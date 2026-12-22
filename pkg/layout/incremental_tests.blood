@@ -98,6 +98,7 @@ priv fn run(mut s: Stage, mut plans: Vec<Plan>, all_fresh: bool) -> Vec<ichor.co
         let c = plans[n].children[k]
         let opened = s.tree.open(plans[c].key)
         ids[c] = opened.id
+        s.tree.set_linger(opened.id.slot, plans[c].key % 4 != 0)
         s.layout.set_style(opened.id, plans[c].style)
         if plans[c].style.flow == .Measured {
             s.cells.set(opened.id.slot, plans[c].cells)
@@ -145,7 +146,12 @@ priv fn attached(plans: Vec<Plan>, n: u64) -> bool {
 
 priv fn edit(mut t: std.Tape, mut plans: Vec<Plan>, tame: bool) {
     let n = t.pick(plans.len())
-    match t.pick(7) {
+    match t.pick(8) {
+        7 => {
+            // Describes a node again that an edit took out. It may still be leaving, or be gone.
+            let p = plans[n].parent
+            if n != 0 && !plans[p].children.contains(n) && plans[p].style.flow != .Measured { plans[p].children.push(n) }
+        }
         6 => {
             plans[n].columns = random_tracks(mut t, tame)
             plans[n].rows = random_tracks(mut t, tame)
@@ -244,8 +250,9 @@ priv fn same(a: Stage, b: Stage, plans: Vec<Plan>, left: Vec<ichor.core.NodeId>,
     true
 }
 
-/// Whether `changed` names exactly the nodes whose box is not what it was.
-priv fn reported(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, old_ids: Vec<ichor.core.NodeId>, old: Vec<ichor.core.Rect>) -> bool {
+/// Whether `changed` names exactly the nodes whose box is not what it was before the solve. With
+/// `others` it may also name nodes that no run describes any more.
+priv fn reported(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, before: Vec<ichor.core.Rect>, others: bool) -> bool {
     let named: Set<u32> = Set.new()
     for slot in s.layout.changed() {
         if !named.insert(slot) { return false }
@@ -253,11 +260,26 @@ priv fn reported(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, old_id
     let count: u64 = 0
     for n in 0..plans.len() {
         if !attached(plans, n) { continue }
-        let moved = n >= old.len() || old_ids[n] != ids[n] || old[n] != s.layout.rect(ids[n])
+        let moved = before[n] != s.layout.rect(ids[n])
         if moved != named.contains(ids[n].slot) { return false }
         if moved { count += 1 }
     }
-    count == named.len()
+    others || count == named.len()
+}
+
+/// The nodes that are leaving, and after them everything below them.
+priv fn leaving(s: Stage, left: Vec<ichor.core.NodeId>) -> Vec<ichor.core.NodeId> {
+    let all = [id for id in left if s.tree.contains(id) && s.tree.is_leaving(id.slot)]
+    let at: u64 = 0
+    while at < all.len() {
+        let c = s.tree.first_child(all[at].slot)
+        while c != ichor.tree.NONE {
+            all.push(s.tree.id_at(c))
+            c = s.tree.next_sibling(c)
+        }
+        at += 1
+    }
+    all
 }
 
 priv fn incremental_equals_full(mut t: std.Tape, tame: bool) -> bool {
@@ -271,27 +293,41 @@ priv fn incremental_equals_full(mut t: std.Tape, tame: bool) -> bool {
     let kept = Stage.new()
     let w = t.pick(600).to_f32()
     let h = t.pick(600).to_f32()
-    let ids = run(mut kept, mut plans, true)
+    let _ = run(mut kept, mut plans, true)
     kept.solve(w, h)
+    let left: Vec<ichor.core.NodeId> = []
+    let solved = true
     for _ in 0..8u64 {
-        let rects = [if kept.tree.contains(id) { kept.layout.rect(id) } else { ichor.core.Rect {} } for id in ids]
-        for _ in 0..t.pick(3) { edit(mut t, mut plans, tame) }
+        for _ in 0..t.pick(4) { edit(mut t, mut plans, tame) }
         if plans[0].style.flow == .Measured { plans[0].style.flow = .Column }
         plans[0].style.pin = .None
         if t.pick(4) == 0 { w = t.pick(600).to_f32() }
         if t.pick(4) == 0 { h = t.pick(600).to_f32() }
-        let next = run(mut kept, mut plans, false)
+        let ids = run(mut kept, mut plans, false)
         for id in kept.tree.removed { if kept.layout.contains(id) { return false } }
+        left.append_copy(kept.tree.left)
+        if t.pick(3) == 0 {
+            let done = [id for id in left if t.pick(3) == 0]
+            kept.tree.release(done)
+            kept.layout.sync(kept.tree)
+        }
         // Sometimes the next run comes before a layout does.
-        if t.pick(5) == 0 { ids = move next; continue }
+        if t.pick(5) == 0 { solved = false; continue }
+        let away = leaving(kept, left)
+        let kept_boxes = [kept.layout.rect(id) for id in away]
+        let before = [if kept.tree.contains(id) { kept.layout.rect(id) } else { ichor.core.Rect {} } for id in ids]
         kept.solve(w, h)
+        for k in 0..away.len() {
+            // What is below a leaving node may still have work from a run that nothing followed.
+            if (solved || kept.tree.is_leaving(away[k].slot)) && kept.layout.rect(away[k]) != kept_boxes[k] { return false }
+        }
         let full = Stage.new()
         let twins = run(mut full, mut plans, true)
         full.solve(w, h)
-        if !same(kept, full, plans, next, twins) { return false }
-        if !contained(kept, plans, next) { return false }
-        if !reported(kept, plans, next, ids, rects) { return false }
-        ids = move next
+        if !same(kept, full, plans, ids, twins) { return false }
+        if !contained(kept, plans, ids) { return false }
+        if !reported(kept, plans, ids, before, !solved) { return false }
+        solved = true
     }
     true
 }
