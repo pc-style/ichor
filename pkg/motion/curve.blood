@@ -1,0 +1,82 @@
+namespace ichor.motion
+
+/// How a value travels to its target.
+@derive(Copy)
+pub enum Curve {
+    /// A spring, such as `motion.SETTLE.enter`. It carries on from the velocity the value has.
+    Spring(motion.Spring)
+    /// A fixed curve over `seconds`, such as `motion.Ease.snap()`. It cannot take on a velocity, so
+    /// a value that is already moving uses a spring of the same length with no bounce instead.
+    Ease { curve: motion.Ease, seconds: f32 }
+}
+
+/// A curve and how long to wait before it starts. Moments are nanoseconds on the clock of
+/// `ichor.event.Frame.target`; lengths of time are seconds.
+@derive(Copy)
+pub struct Transition {
+    pub curve: Curve
+    /// Seconds to hold still first. A value that is already moving turns at once instead, because
+    /// waiting would stop it dead.
+    pub delay: f32 = 0.0
+}
+
+pub fn Transition.spring(s: motion.Spring) -> Transition { Transition { curve: .Spring(s) } }
+
+pub fn Transition.ease(curve: motion.Ease, seconds: f32) -> Transition {
+    Transition { curve: .Ease { curve: curve, seconds: seconds } }
+}
+
+/// The same transition, started `delay` seconds later.
+pub fn Transition.after(t: Transition, delay: f32) -> Transition { Transition { curve: t.curve, delay: delay } }
+
+/// The delay of item `index` in a group whose items start `step` seconds apart. It never exceeds
+/// `limit`, so a long list does not keep its last rows waiting.
+pub fn stagger(index: u64, step: f32, limit: f32) -> f32 { std.f32.min(index.to_f32() * step, limit) }
+
+/// The longest a fade may take in reduced motion.
+priv const REDUCED_FADE: f32 = 0.2
+
+/// `how` for a value that has no place on screen, such as opacity. Such a value never bounces,
+/// because past its target it would flicker. In reduced motion it is also short and starts at once.
+priv fn fade(how: Transition, reduced: bool) -> Transition {
+    let most: f32 = if reduced { REDUCED_FADE } else { std.f32.MAX }
+    let curve: Curve = match how.curve {
+        .Spring(s) => .Spring(motion.Spring { duration: std.f32.min(s.duration, most), bounce: 0.0 })
+        .Ease { curve, seconds } => .Ease { curve: curve, seconds: std.f32.min(seconds, most) }
+    }
+    Transition { curve: curve, delay: if reduced { 0.0 } else { how.delay } }
+}
+
+/// Seconds after which `seg` stays within `rest` of its target, from the curve's envelope.
+///
+/// It never answers early. It is up to 8% late for a spring that starts at rest. One turned around
+/// at an unlucky speed keeps its track longer than it needs, by up to 0.4 s for a 0.6 s spring.
+/// `motion.settle_within` is exact but takes 1.2 to 2.8 us, and one layout change can start tens of
+/// thousands of springs in a single frame.
+priv fn settle_time(seg: motion.Segment, rest: f32) -> f32 {
+    let t: f32 = match seg.form {
+        .Rest => 0.0
+        .Under { decay, x_cos, x_sin, .. } => (std.f32.hypot(x_cos, x_sin) / rest).ln() / decay
+        .Over { slow, x_slow, x_fast, .. } => ((x_slow.abs() + x_fast.abs()) / rest).ln() / -slow
+        .Critical { decay, x_const, x_lin, .. } => {
+            // The largest y with (a + b y) e^-y = rest, where y = decay * t. The first guess lies
+            // above it, and each round of y = ln((a + b y) / rest) lands closer without passing it.
+            let a: f32 = x_const.abs() / rest
+            let b: f32 = x_lin.abs() / decay / rest
+            let y: f32 = 2.0 * (1.2131 * (a + b)).ln()
+            for _ in 0..2 {
+                if !(y > 0.0) { break }
+                y = (a + b * y).ln()
+            }
+            y / decay
+        }
+    }
+    std.f32.clamp(if t.is_nan() { motion.MAX_SETTLE } else { t }, 0.0, motion.MAX_SETTLE)
+}
+
+/// Seconds as nanoseconds, rounded up. Negative and `NaN` lengths are zero.
+priv fn nanos(seconds: f32) -> u64 { (seconds.to_f64() * 1.0e9).ceil().to_u64() }
+
+/// Seconds from `start` to `at`. The difference is taken in whole nanoseconds, so it is as exact
+/// after a month of uptime as after a second.
+priv fn elapsed(start: u64, at: u64) -> f32 { ((at - start).to_f64() * 1.0e-9).to_f32() }
