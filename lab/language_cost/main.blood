@@ -1,0 +1,72 @@
+namespace lab.language_cost
+
+/// Best of `ROUNDS` passes, printed per node (one `open` and one `close`).
+priv const ROUNDS: u64 = 60
+priv const ROWS: u64 = 20_000
+
+priv fn best_of(pass: () -> ()) -> u64 needs { std.sys.Clock } {
+    let best: u64 = std.u64.MAX
+    for _ in 0..ROUNDS {
+        let a = std.sys.Clock.now()
+        pass()
+        let d = std.sys.Clock.now() - a
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn report(name: str, ns: u64, sum: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let nodes = ROWS * 5 + 1
+    std.sys.Stdio.write_out("$name: ${ns * 1000 / nodes} ps per node, sum $sum\n")?
+}
+
+priv fn time_inline_mutex(m: std.sync.Mutex<Tree>, mut clicks: u64) -> u64 needs { std.sys.Clock } {
+    best_of() { m.with { mut t => t.reset() }; run_inline_mutex(m, ROWS, mut clicks) }
+}
+priv fn time_columns(c: Columns, mut clicks: u64) -> u64 needs { std.sys.Clock } {
+    best_of() { c.len.set(0); c.depth.set(0); run_columns(c, ROWS, mut clicks) }
+}
+priv fn time_raw(r: RawTree, mut clicks: u64) -> u64 needs { std.sys.Clock, Heap, std.Unsafe } {
+    best_of() { r.reset(); run_raw(r, ROWS, mut clicks) }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let clicks: u64 = 0
+
+    let w = Tree.empty()
+    let direct = best_of() { w.reset(); wview(mut w, ROWS, mut clicks) }
+    report("trait, explicit mut", direct, w.sum())?
+
+    provide { std.Unsafe, Heap } {
+        let r = RawTree.new()
+        let t = time_raw(r, mut clicks)
+        report("layer, raw pointer in Cell", t, r.sum())?
+        r.release()
+    }
+
+    let c = Columns.sized(ROWS * 5 + 1, 8)
+    let t = time_columns(c, mut clicks)
+    report("layer, Vec<Cell> sized up front", t, c.sum())?
+
+    let g = Nodes.new()
+    let t = best_of() { build_nodes(mut g, ROWS, mut clicks) }
+    report("layer, Vec<Cell<Node>>, grown between passes", t, g.sum())?
+
+    let m = std.sync.Mutex.new(Tree.empty())
+    let t = time_inline_mutex(m, mut clicks)
+    let inner = std.sync.Mutex.into_inner(move m)
+    report("layer, inline Mutex", t, inner.sum())?
+
+    let s = std.sync.Shared.new_mutex(Tree.empty())
+    let t = best_of() { s.with_mutex { mut t => t.reset() }; provide { Sink.SharedMutex(s) } { view(ROWS, mut clicks) } }
+    let sum = s.with_mutex { t => t.sum() }
+    s.release_mutex()
+    report("layer, Shared<Mutex>", t, sum)?
+
+    let raw = std.hot.box_new(Tree.empty())
+    let t = best_of() { std.hot.with_box_mut<Tree, ()>(raw, { mut t => t.reset() }); provide { Sink.HotLease(raw) } { view(ROWS, mut clicks) } }
+    report("layer, std.hot lease", t, std.hot.with_box<Tree, u64>(raw, { t => t.sum() }))?
+    let t = best_of() { std.hot.with_box_mut<Tree, ()>(raw, { mut t => t.reset() }); provide { Sink.HotBox(raw) } { view(ROWS, mut clicks) } }
+    report("layer, std.hot with_box_mut", t, std.hot.with_box<Tree, u64>(raw, { t => t.sum() }))?
+    std.hot.box_drop<Tree>(raw)
+}

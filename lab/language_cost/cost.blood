@@ -1,0 +1,206 @@
+namespace lab.language_cost
+
+/// The arrays a retained layer keeps.
+pub struct Tree {
+    pub kinds: Vec<u8>
+    pub parents: Vec<u32>
+    pub open: Vec<u32>
+}
+
+pub fn Tree.empty() -> Tree { Tree { kinds: [], parents: [], open: [] } }
+pub fn Tree.reset(mut t: Tree) { t.kinds.clear(); t.parents.clear(); t.open.clear() }
+pub fn Tree.enter(mut t: Tree, kind: u8) {
+    let parent = if t.open.len() == 0 { 0u32 } else { t.open[t.open.len() - 1] }
+    let at = t.kinds.len().to_u32()
+    t.kinds.push(kind)
+    t.parents.push(parent)
+    t.open.push(at)
+}
+pub fn Tree.leave(mut t: Tree) { t.open.truncate(t.open.len() - 1) }
+pub fn Tree.sum(t: Tree) -> u64 {
+    let s: u64 = 0
+    for p in t.parents { s += p.to_u64() }
+    s + t.kinds.len()
+}
+
+pub service Sink {
+    fn open(kind: u8) -> bool
+    fn close()
+}
+
+/// `Shared<Mutex<Tree>>`, as `lab.h1.cost` does it.
+pub layer Sink.SharedMutex(tree: std.sync.Shared<std.sync.Mutex<Tree>>): Sink {
+    fn open(kind: u8) -> bool { tree.with_mutex { mut t => t.enter(kind) }; false }
+    fn close() { tree.with_mutex { mut t => t.leave() } }
+}
+
+/// The inline `Mutex`, lent as a view and never shared.
+pub layer Sink.InlineMutex(tree: std.sync.Mutex<Tree>): Sink {
+    fn open(kind: u8) -> bool { tree.with { mut t => t.enter(kind) }; false }
+    fn close() { tree.with { mut t => t.leave() } }
+}
+
+/// `std.hot` boxes: a `u64` handle to an owned value, checked on each access.
+pub layer Sink.HotBox(raw: u64): Sink {
+    fn open(kind: u8) -> bool { std.hot.with_box_mut<Tree, ()>(raw, { mut t => t.enter(kind) }); false }
+    fn close() { std.hot.with_box_mut<Tree, ()>(raw, { mut t => t.leave() }) }
+}
+
+priv const TREE_KEY: std.hot.BoxKey<Tree> = std.hot.box_key<Tree>()
+
+/// `std.hot` with the type tag computed at compile time.
+pub layer Sink.HotLease(raw: u64): Sink {
+    fn open(kind: u8) -> bool { lease_enter(raw, kind); false }
+    fn close() { lease_leave(raw) }
+}
+priv fn lease_enter(raw: u64, kind: u8) {
+    match move std.hot.try_box_lease<Tree>(raw, TREE_KEY) {
+        .Claimed(pair) => { let (lease, t) = move pair; t.enter(kind); std.hot.box_restore(move lease, move t) }
+        .Invalid => { assert false }
+        .Busy => { assert false }
+    }
+}
+priv fn lease_leave(raw: u64) {
+    match move std.hot.try_box_lease<Tree>(raw, TREE_KEY) {
+        .Claimed(pair) => { let (lease, t) = move pair; t.leave(); std.hot.box_restore(move lease, move t) }
+        .Invalid => { assert false }
+        .Busy => { assert false }
+    }
+}
+
+fn group(body: () -> ()) needs { Sink } { let _ = Sink.open(1); body(); Sink.close() }
+fn leaf(kind: u8) -> bool needs { Sink } { let hit = Sink.open(kind); Sink.close(); hit }
+
+/// 1 + rows * 5 nodes.
+pub fn view(rows: u64, mut clicks: u64) needs { Sink } {
+    group() {
+        for _ in 0..rows {
+            group() {
+                let _ = leaf(2)
+                if leaf(3) { clicks += 1 }
+                group() { let _ = leaf(2) }
+            }
+        }
+    }
+}
+
+/// Fixed-size columns of `Cell`s. The owner sizes them before the pass; nothing grows during it.
+pub struct Columns {
+    pub kinds: Vec<std.cell.Cell<u8>>
+    pub parents: Vec<std.cell.Cell<u32>>
+    pub open: Vec<std.cell.Cell<u32>>
+    pub len: std.cell.Cell<u64>
+    pub depth: std.cell.Cell<u64>
+}
+
+pub fn Columns.sized(nodes: u64, depth: u64) -> Columns {
+    let c = Columns { kinds: [], parents: [], open: [], len: std.cell.Cell.new(0u64), depth: std.cell.Cell.new(0u64) }
+    for _ in 0..nodes { c.kinds.push(std.cell.Cell.new(0u8)); c.parents.push(std.cell.Cell.new(0u32)) }
+    for _ in 0..depth { c.open.push(std.cell.Cell.new(0u32)) }
+    c
+}
+pub fn Columns.sum(c: Columns) -> u64 {
+    let s: u64 = c.len.get()
+    for i in 0..c.len.get() { s += c.parents[i].get().to_u64() }
+    s
+}
+
+pub layer Sink.CellColumns(c: Columns): Sink {
+    fn open(kind: u8) -> bool {
+        let at = c.len.get()
+        let d = c.depth.get()
+        let parent = if d == 0 { 0u32 } else { c.open[d - 1].get() }
+        c.kinds[at].set(kind)
+        c.parents[at].set(parent)
+        c.open[d].set(at.to_u32())
+        c.len.set(at + 1)
+        c.depth.set(d + 1)
+        false
+    }
+    fn close() { c.depth.set(c.depth.get() - 1) }
+}
+
+/// The same operations without a service: the state travels as an explicit `mut` argument.
+pub trait Walk {
+    fn open(mut w: Self, kind: u8) -> bool
+    fn close(mut w: Self)
+}
+impl Walk for Tree {
+    fn open(mut w: Self, kind: u8) -> bool { w.enter(kind); false }
+    fn close(mut w: Self) { w.leave() }
+}
+
+fn wgroup<W: Walk + std.Storable>(mut w: W, body: (mut W) -> ()) { let _ = w.open(1); body(mut w); w.close() }
+fn wleaf<W: Walk + std.Storable>(mut w: W, kind: u8) -> bool { let hit = w.open(kind); w.close(); hit }
+pub fn wview<W: Walk + std.Storable>(mut w: W, rows: u64, mut clicks: u64) {
+    wgroup(mut w) { w =>
+        for _ in 0..rows {
+            wgroup(mut w) { w =>
+                let _ = wleaf(mut w, 2)
+                if wleaf(mut w, 3) { clicks += 1 }
+                wgroup(mut w) { w => let _ = wleaf(mut w, 2) }
+            }
+        }
+    }
+}
+
+/// Lends the state as a `view` parameter, which is what lets a layer capture it.
+pub fn run_inline_mutex(m: std.sync.Mutex<Tree>, rows: u64, mut clicks: u64) {
+    provide { Sink.InlineMutex(m) } { view(rows, mut clicks) }
+}
+pub fn run_columns(c: Columns, rows: u64, mut clicks: u64) {
+    provide { Sink.CellColumns(c) } { view(rows, mut clicks) }
+}
+
+/// One row of a retained tree, whole in one `Cell`.
+@derive(Copy)
+pub struct Node { pub kind: u8 = 0, pub parent: u32 = 0 }
+
+/// `Vec<Cell<Node>>` with room for `nodes.len()`. A pass that needs more only counts, so the owner
+/// can grow the array and repeat the pass.
+pub struct Nodes {
+    pub nodes: Vec<std.cell.Cell<Node>>
+    pub open: Vec<std.cell.Cell<u32>>
+    pub len: std.cell.Cell<u64>
+    pub depth: std.cell.Cell<u64>
+}
+
+pub fn Nodes.new() -> Nodes { Nodes { nodes: [], open: [], len: std.cell.Cell.new(0u64), depth: std.cell.Cell.new(0u64) } }
+/// Makes room for what the last pass counted. Answers whether anything was missing.
+pub fn Nodes.grow(mut c: Nodes) -> bool {
+    let short = c.len.get() > c.nodes.len()
+    while c.nodes.len() < c.len.get() { c.nodes.push(std.cell.Cell.new(Node {})) }
+    while c.open.len() < 64 { c.open.push(std.cell.Cell.new(0u32)) }
+    c.len.set(0)
+    c.depth.set(0)
+    short
+}
+pub fn Nodes.sum(c: Nodes) -> u64 {
+    let s: u64 = c.len.get()
+    for i in 0..c.len.get() { s += c.nodes[i].get().parent.to_u64() }
+    s
+}
+
+pub layer Sink.CellNodes(c: Nodes): Sink {
+    fn open(kind: u8) -> bool {
+        let at = c.len.get()
+        let d = c.depth.get()
+        let parent = if d == 0 { 0u32 } else { c.open[d - 1].get() }
+        if at < c.nodes.len() { c.nodes[at].set(Node { kind, parent }) }
+        c.open[d].set(at.to_u32())
+        c.len.set(at + 1)
+        c.depth.set(d + 1)
+        false
+    }
+    fn close() { c.depth.set(c.depth.get() - 1) }
+}
+pub fn run_nodes(c: Nodes, rows: u64, mut clicks: u64) { provide { Sink.CellNodes(c) } { view(rows, mut clicks) } }
+/// Runs the pass, and once more when the first run did not fit.
+pub fn build_nodes(mut c: Nodes, rows: u64, mut clicks: u64) {
+    let _ = c.grow()
+    run_nodes(c, rows, mut clicks)
+    if c.len.get() > c.nodes.len() {
+        let _ = c.grow()
+        run_nodes(c, rows, mut clicks)
+    }
+}
