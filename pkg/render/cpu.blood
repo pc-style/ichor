@@ -1,0 +1,302 @@
+/// The reference renderer. It visits one pixel at a time and says what each kind of primitive looks
+/// like in the plainest way, because the GPU renderers are judged by it.
+namespace ichor.render
+
+priv struct Texture {
+    w: u32
+    h: u32
+    texel_bytes: u64
+    texels: Vec<u8>
+}
+
+/// The offscreen picture of a group, which covers `pixels` of the window.
+priv struct Layer {
+    pixels: ichor.scene.PixelBox = ichor.scene.PixelBox {}
+    picture: Picture = Picture {}
+}
+
+/// Draws planned scenes into pictures. It keeps textures between frames, as a GPU does.
+pub struct CpuRenderer {
+    priv textures: Map<ichor.scene.TextureId, Texture> = Map.new<ichor.scene.TextureId, Texture>()
+    /// By group id. The memory is kept for the next frame.
+    priv layers: Vec<Layer> = []
+}
+
+pub fn CpuRenderer.new() -> CpuRenderer { CpuRenderer {} }
+
+/// Applies one frame's texture changes. Call it before that frame's `render`.
+pub fn CpuRenderer.update(mut c: CpuRenderer, u: ichor.scene.TextureUpdates) {
+    for change in u.changes {
+        match change {
+            .Create { id, width, height } => {
+                let texel_bytes = id.kind().texel_bytes()
+                let texels: Vec<u8> = []
+                for _ in 0..width.to_u64() * height.to_u64() * texel_bytes { texels.push(0) }
+                c.textures.insert(id, Texture { w: width, h: height, texel_bytes, texels })
+            }
+            .Write { id, tile, first_byte } => {
+                if c.textures.remove(id) is .Some(t) {
+                    write_tile(mut t, tile, u.bytes, first_byte)
+                    c.textures.insert(id, move t)
+                }
+            }
+            .Remove { id } => { let _ = c.textures.remove(id) }
+        }
+    }
+}
+
+priv fn write_tile(mut t: Texture, tile: ichor.scene.Tile, bytes: [u8], first: u64) {
+    let from = first
+    for y in 0..tile.h.to_u64() {
+        let to = ((tile.v.to_u64() + y) * t.w.to_u64() + tile.u.to_u64()) * t.texel_bytes
+        for i in 0..tile.w.to_u64() * t.texel_bytes {
+            t.texels[to + i] = bytes[from]
+            from += 1
+        }
+    }
+}
+
+/// Draws `d`, which was built from `s`, over a transparent background.
+pub fn CpuRenderer.render(mut c: CpuRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, mut out: Picture) {
+    while c.layers.len() < s.groups.len() { c.layers.push(Layer {}) }
+    for pass in d.passes {
+        match pass.target {
+            .Window => c.run(s, d, pass, mut out)
+            .Group { id } => {
+                let picture = std.mem.replace(mut c.layers[id].picture, Picture {})
+                c.run(s, d, pass, mut picture)
+                c.layers[id].picture = move picture
+                c.layers[id].pixels = pass.pixels
+            }
+        }
+    }
+}
+
+priv fn CpuRenderer.run(c: CpuRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, pass: ichor.scene.Pass, mut out: Picture) {
+    let area = pass.pixels
+    out.reset((area.x1 - area.x0).to_u32(), (area.y1 - area.y0).to_u32())
+    for b in pass.first_batch..pass.first_batch + pass.batch_count {
+        let batch = d.batches[b]
+        for i in batch.first..batch.first + batch.count {
+            let slot = d.slots[i]
+            let box = slot.pixels.intersect(area)
+            for y in box.y0..std.num.max(box.y1, box.y0) {
+                for x in box.x0..std.num.max(box.x1, box.x0) {
+                    let ink = c.ink(s, d, batch.kind, slot, x, y)
+                    out.blend((x - area.x0).to_u32(), (y - area.y0).to_u32(), ink, slot.opacity)
+                }
+            }
+        }
+    }
+}
+
+/// Puts premultiplied `ink` over a pixel. Like a GPU with an 8-bit target, it rounds after every blend.
+priv fn Picture.blend(mut p: Picture, x: u32, y: u32, ink: [f32; 4], opacity: f32) {
+    if ink[3] <= 0.0 { return }
+    let i = (y.to_u64() * p.w.to_u64() + x.to_u64()) * 4
+    let keep = 1.0 - ink[3] * opacity
+    for k in 0..4u64 {
+        let v = ink[k] * opacity * 255.0 + p.pixels[i + k].to_f32() * keep
+        p.pixels[i + k] = (v + 0.5).to_u8()
+    }
+}
+
+/// The premultiplied color that a slot puts on the pixel at (`x`, `y`), before the slot's opacity.
+priv fn CpuRenderer.ink(c: CpuRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, kind: ichor.scene.BatchKind, slot: ichor.scene.Slot, x: u16, y: u16) -> [f32; 4] {
+    let px = x.to_f32() + 0.5
+    let py = y.to_f32() + 0.5
+    match kind {
+        .Shadows => {
+            let it = s.shadows[slot.index]
+            let row = d.scopes[it.scope.raw]
+            let l = lens(row.to_local, d.scale)
+            let p = l.map.apply(ichor.core.Point { x: px, y: py })
+            let amount = if it.blur > 0.0 { blurred(l, p.x - it.x, p.y - it.y, it.w, it.h, it.radii, it.blur * 0.5) }
+                else { rounded(l, p.x - it.x, p.y - it.y, it.w, it.h, it.radii, ichor.scene.Edges {}) }
+            tint(it.color, amount * clip_at(s, row.clip, d.scale, px, py))
+        }
+        .Quads => {
+            let it = s.quads[slot.index]
+            let row = d.scopes[it.scope.raw]
+            let l = lens(row.to_local, d.scale)
+            let p = l.map.apply(ichor.core.Point { x: px, y: py })
+            quad_ink(s, it, l, p.x - it.x, p.y - it.y, clip_at(s, row.clip, d.scale, px, py))
+        }
+        .Images { texture } => {
+            if c.textures.get_view(texture) is .Some(t) {
+                let it = s.images[slot.index]
+                let row = d.scopes[it.scope.raw]
+                let l = lens(row.to_local, d.scale)
+                let p = l.map.apply(ichor.core.Point { x: px, y: py })
+                let amount = it.opacity * rounded(l, p.x - it.x, p.y - it.y, it.w, it.h, it.radii, ichor.scene.Edges {})
+                faded(image_texel(t, it, (p.x - it.x) / it.w, (p.y - it.y) / it.h), amount * clip_at(s, row.clip, d.scale, px, py))
+            } else { [0.0; 4] }
+        }
+        .Glyphs { texture } => {
+            if c.textures.get_view(texture) is .Some(t) {
+                let it = s.glyphs[slot.index]
+                let row = d.scopes[it.scope.raw]
+                let texel = glyph_texel(t, it, row, d.scale, px, py)
+                let amount = clip_at(s, row.clip, d.scale, px, py)
+                if texture.kind() == .MaskPage { tint(it.color, texel[3] * amount) }
+                    else { faded(texel, it.color.channels()[3] * amount) }
+            } else { [0.0; 4] }
+        }
+        .Group { id } => {
+            let layer = c.layers[id]
+            let q = layer.picture.at((x - layer.pixels.x0).to_u32(), (y - layer.pixels.y0).to_u32())
+            [q[0].to_f32() / 255.0, q[1].to_f32() / 255.0, q[2].to_f32() / 255.0, q[3].to_f32() / 255.0]
+        }
+    }
+}
+
+/// `color` premultiplied, at `amount` of its alpha.
+priv fn tint(color: ichor.scene.Color, amount: f32) -> [f32; 4] {
+    let c = color.channels()
+    let a = c[3] * amount
+    [c[0] * a, c[1] * a, c[2] * a, a]
+}
+
+priv fn faded(c: [f32; 4], amount: f32) -> [f32; 4] { [c[0] * amount, c[1] * amount, c[2] * amount, c[3] * amount] }
+
+/// How much of a pixel, given by its center in the window, the clips from `id` up leave visible.
+priv fn clip_at(s: ichor.scene.Scene, id: ichor.scene.ClipId, scale: f32, px: f32, py: f32) -> f32 {
+    let amount: f32 = 1.0
+    let at = id
+    while at.raw != 0 && amount > 0.0 {
+        let clip = s.clips[at.raw]
+        let l = lens(clip.to_local, scale)
+        let p = l.map.apply(ichor.core.Point { x: px, y: py })
+        amount *= rounded(l, p.x - clip.x, p.y - clip.y, clip.w, clip.h, clip.radii, ichor.scene.Edges {})
+        at = clip.parent
+    }
+    amount
+}
+
+priv fn quad_ink(s: ichor.scene.Scene, q: ichor.scene.Quad, l: Lens, x: f32, y: f32, clip: f32) -> [f32; 4] {
+    let outer = rounded(l, x, y, q.w, q.h, q.radii, ichor.scene.Edges {})
+    if outer <= 0.0 { return [0.0; 4] }
+    let fill = match q.fill {
+        .Solid { color } => tint(color, 1.0)
+        .Gradient { id } => gradient_at(s, s.gradients[id.raw], x, y, q.w, q.h)
+    }
+    if q.border == (ichor.scene.Edges {}) { return faded(fill, outer * clip) }
+    // The border's share of the part of the pixel that the quad covers.
+    let inner = rounded(l, x, y, q.w, q.h, q.radii, q.border)
+    let edge = tint(q.border_color, 1.0 - std.f32.min(inner / outer, 1.0))
+    let under = faded(fill, 1.0 - edge[3])
+    faded([edge[0] + under[0], edge[1] + under[1], edge[2] + under[2], edge[3] + under[3]], outer * clip)
+}
+
+/// The premultiplied color of a gradient at (`x`, `y`) in a rectangle of `w` by `h`.
+priv fn gradient_at(s: ichor.scene.Scene, g: ichor.scene.Gradient, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+    let dx = (g.x1 - g.x0) * w
+    let dy = (g.y1 - g.y0) * h
+    let fx = x - g.x0 * w
+    let fy = y - g.y0 * h
+    let length = dx * dx + dy * dy
+    let t = if length <= 0.0 { 1.0 } else {
+        match g.shape {
+            .Linear => (fx * dx + fy * dy) / length
+            .Radial => std.f32.sqrt((fx * fx + fy * fy) / length)
+        }
+    }
+    let first = g.first_stop.to_u64()
+    let last = first + g.stop_count.to_u64() - 1
+    let i = first
+    while i <= last && t >= s.stops[i].at { i += 1 }
+    let c = if i == first { stop_channels(s.stops[first]) } else if i > last { stop_channels(s.stops[last]) } else {
+        let a = s.stops[i - 1]
+        let b = s.stops[i]
+        let k = (t - a.at) / (b.at - a.at)
+        let p = stop_channels(a)
+        let q = stop_channels(b)
+        [p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k, p[2] + (q[2] - p[2]) * k, p[3] + (q[3] - p[3]) * k]
+    }
+    match g.mix { .Srgb => c, .Oklab => oklab_to_srgb(c) }
+}
+
+priv fn stop_channels(s: ichor.scene.MixedStop) -> [f32; 4] { [s.c0, s.c1, s.c2, s.a] }
+
+/// A premultiplied Oklab color as premultiplied, encoded sRGB. Colors that sRGB cannot show are clamped.
+priv fn oklab_to_srgb(c: [f32; 4]) -> [f32; 4] {
+    if c[3] <= 0.0 { return [0.0; 4] }
+    let lab: [f32; 3] = [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+    let l = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2]
+    let m = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2]
+    let s = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2]
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    [
+        encode(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3) * c[3],
+        encode(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3) * c[3],
+        encode(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3) * c[3],
+        c[3],
+    ]
+}
+
+/// A linear-light channel as encoded sRGB in 0..1.
+priv fn encode(x: f32) -> f32 {
+    let v = unit(x)
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// One texel, premultiplied. A mask has only alpha.
+priv fn Texture.at(t: Texture, x: u32, y: u32) -> [f32; 4] {
+    if x >= t.w || y >= t.h { return [0.0; 4] }
+    let i = (y.to_u64() * t.w.to_u64() + x.to_u64()) * t.texel_bytes
+    if t.texel_bytes == 1 { return [0.0, 0.0, 0.0, t.texels[i].to_f32() / 255.0] }
+    [
+        t.texels[i].to_f32() / 255.0, t.texels[i + 1].to_f32() / 255.0,
+        t.texels[i + 2].to_f32() / 255.0, t.texels[i + 3].to_f32() / 255.0,
+    ]
+}
+
+/// The average of the four texels around (`x`, `y`), weighted by how near they are.
+/// `lo` and `hi` bound the texels that may be used.
+priv fn Texture.smooth(t: Texture, x: f32, y: f32, lo: [f32; 2], hi: [f32; 2], outside: bool) -> [f32; 4] {
+    let fx = std.f32.floor(x - 0.5)
+    let fy = std.f32.floor(y - 0.5)
+    let kx = x - 0.5 - fx
+    let ky = y - 0.5 - fy
+    let out: [f32; 4] = [0.0; 4]
+    for j in 0..2u32 {
+        for i in 0..2u32 {
+            let tx = fx + i.to_f32()
+            let ty = fy + j.to_f32()
+            if outside && (tx < lo[0] || ty < lo[1] || tx > hi[0] || ty > hi[1]) { continue }
+            let texel = t.at(std.f32.min(std.f32.max(tx, lo[0]), hi[0]).to_u32(), std.f32.min(std.f32.max(ty, lo[1]), hi[1]).to_u32())
+            let weight = (if i == 1 { kx } else { 1.0 - kx }) * (if j == 1 { ky } else { 1.0 - ky })
+            for k in 0..4u64 { out[k] += texel[k] * weight }
+        }
+    }
+    out
+}
+
+/// The image's color at (`u`, `v`), both 0..1 across the rectangle it fills. The crop's own edge texels
+/// repeat, so a neighbor in a sheet of pictures never shows.
+priv fn image_texel(t: Texture, it: ichor.scene.Image, u: f32, v: f32) -> [f32; 4] {
+    let w = t.w.to_f32()
+    let h = t.h.to_f32()
+    let c = it.crop
+    let lo: [f32; 2] = [std.f32.floor(std.f32.min(c.u0, c.u1) * w + 0.001), std.f32.floor(std.f32.min(c.v0, c.v1) * h + 0.001)]
+    let hi: [f32; 2] = [std.f32.ceil(std.f32.max(c.u0, c.u1) * w - 0.001) - 1.0, std.f32.ceil(std.f32.max(c.v0, c.v1) * h - 0.001) - 1.0]
+    t.smooth((c.u0 + (c.u1 - c.u0) * u) * w, (c.v0 + (c.v1 - c.v0) * v) * h, lo, hi, false)
+}
+
+priv fn glyph_texel(t: Texture, it: ichor.scene.Glyph, row: ichor.scene.ScopeRow, scale: f32, px: f32, py: f32) -> [f32; 4] {
+    let u = it.tile.u.to_f32()
+    let v = it.tile.v.to_f32()
+    if it.is_native(row.to_window, scale) {
+        let x = px - ichor.scene.snap((row.to_window.a * it.x + row.to_window.tx) * scale)
+        let y = py - ichor.scene.snap((row.to_window.d * it.y + row.to_window.ty) * scale)
+        if x < 0.0 || y < 0.0 || x >= it.tile.w.to_f32() || y >= it.tile.h.to_f32() { return [0.0; 4] }
+        return t.at((u + x).to_u32(), (v + y).to_u32())
+    }
+    let p = lens(row.to_local, scale).map.apply(ichor.core.Point { x: px, y: py })
+    let lo: [f32; 2] = [u, v]
+    let hi: [f32; 2] = [u + it.tile.w.to_f32() - 1.0, v + it.tile.h.to_f32() - 1.0]
+    // What lies outside the tile belongs to another glyph, and counts as empty.
+    t.smooth(u + (p.x - it.x) / it.texel, v + (p.y - it.y) / it.texel, lo, hi, true)
+}
