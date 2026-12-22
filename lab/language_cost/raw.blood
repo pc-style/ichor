@@ -1,0 +1,79 @@
+namespace lab.language_cost
+
+/// The C heap, for arrays whose address a layer keeps in a `Cell`.
+extern service Heap {
+    fn realloc(p: Option<std.ffi.MutPtr<u8>>, bytes: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "realloc";
+    fn free(p: Option<std.ffi.MutPtr<u8>>) = "free";
+}
+
+/// A growing array written through a shared view. Every access is bounds checked against `len`,
+/// and no reference into the storage ever leaves these functions.
+pub struct RawVec<T> {
+    priv at: std.cell.Cell<std.ffi.MutPtr<T>>
+    priv len: std.cell.Cell<u64>
+    priv cap: std.cell.Cell<u64>
+}
+
+pub fn RawVec.new<T: std.Copy>() -> RawVec<T> {
+    RawVec<T> { at: std.cell.Cell.new(std.ffi.MutPtr<T>.null()), len: std.cell.Cell.new(0u64), cap: std.cell.Cell.new(0u64) }
+}
+pub fn RawVec.count<T>(v: RawVec<T>) -> u64 { v.len.get() }
+pub fn RawVec.push<T: std.Copy>(v: RawVec<T>, move x: T) needs { Heap, std.Unsafe } {
+    let n = v.len.get()
+    if n == v.cap.get() { raw_grow(v) }
+    v.at.get().write_at(n, move x)
+    v.len.set(n + 1)
+}
+@cold
+priv fn raw_grow<T: std.Copy>(v: RawVec<T>) needs { Heap, std.Unsafe } {
+    let cap = if v.cap.get() == 0 { 16u64 } else { v.cap.get() * 2 }
+    let .Some(now) = Heap.realloc(raw_bytes(v), std.ffi.CSize.from_u64(cap * std.mem.size_of<T>())) else {
+        assert false
+        return
+    }
+    v.at.set(std.ffi.MutPtr.from_raw<T>(now.raw()))
+    v.cap.set(cap)
+}
+/// The storage as C takes it: a bare `MutPtr` argument traps on null, so an empty array is `.None`.
+priv fn raw_bytes<T: std.Copy>(v: RawVec<T>) -> Option<std.ffi.MutPtr<u8>> needs { std.Unsafe } {
+    let p = v.at.get()
+    if p.is_null() { .None } else { .Some(std.ffi.MutPtr.from_raw<u8>(p.raw())) }
+}
+pub fn RawVec.at<T: std.Copy>(v: RawVec<T>, i: u64) -> T needs { std.Unsafe } {
+    assert i < v.len.get()
+    v.at.get().read_at(i)
+}
+pub fn RawVec.truncate<T>(v: RawVec<T>, n: u64) { if n < v.len.get() { v.len.set(n) } }
+pub fn RawVec.release<T: std.Copy>(v: RawVec<T>) needs { Heap, std.Unsafe } {
+    Heap.free(raw_bytes(v))
+    v.at.set(std.ffi.MutPtr<T>.null()); v.len.set(0); v.cap.set(0)
+}
+
+pub struct RawTree { pub kinds: RawVec<u8>, pub parents: RawVec<u32>, pub open: RawVec<u32> }
+
+pub layer Sink.Raw(t: RawTree): Sink needs { Heap, std.Unsafe } {
+    fn open(kind: u8) -> bool {
+        let d = t.open.count()
+        let parent = if d == 0 { 0u32 } else { t.open.at(d - 1) }
+        let at = t.kinds.count().to_u32()
+        t.kinds.push(kind)
+        t.parents.push(parent)
+        t.open.push(at)
+        false
+    }
+    fn close() { t.open.truncate(t.open.count() - 1) }
+}
+
+pub fn run_raw(t: RawTree, rows: u64, mut clicks: u64) needs { Heap, std.Unsafe } {
+    provide { Sink.Raw(t) } { view(rows, mut clicks) }
+}
+
+/// Three raw arrays, all empty.
+pub fn RawTree.new() -> RawTree { RawTree { kinds: RawVec<u8>.new(), parents: RawVec<u32>.new(), open: RawVec<u32>.new() } }
+pub fn RawTree.reset(t: RawTree) { t.kinds.truncate(0); t.parents.truncate(0); t.open.truncate(0) }
+pub fn RawTree.sum(t: RawTree) -> u64 needs { std.Unsafe } {
+    let s: u64 = t.kinds.count()
+    for i in 0..t.parents.count() { s += t.parents.at(i).to_u64() }
+    s
+}
+pub fn RawTree.release(t: RawTree) needs { Heap, std.Unsafe } { t.kinds.release(); t.parents.release(); t.open.release() }
