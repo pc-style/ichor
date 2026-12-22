@@ -14,7 +14,7 @@ Blood 0.0.19, 8-vCPU Xeon at 2.6 GHz, release builds. Times are the fastest run 
 | Typical: 9 nodes, 3 formatted strings, 4 mixed colors | 27 | 37,000 (4,100 rows) | 73,000 |
 | Heavy: 14 nodes, 8 formatted strings, 9 mixed colors | 51 | 20,000 (1,400 rows) | 39,000 |
 
-A click runs the view up to its target and then builds. In the real `Ui`, with 1,000 rows and 9,002 nodes, a build takes 235 us and a click in the last row 381 us, so plan for 1.6 times the build. That is 26 ns per node with `@caller` and an idle layout pass included.
+A click runs the view up to its target and then builds. In the real `Ui`, with 1,000 rows and 9,002 nodes, a build takes 321 us and a click in the last row 474 us, so plan for 1.5 times the build. That is 36 ns per node, with `@caller`, an idle layout pass and placing every box included.
 
 ## Virtual lists already cover an editor and a chat
 
@@ -61,7 +61,7 @@ The key is the trap. My first benchmark had it: five hand-written row keys left 
 
 ### It works in the real `Ui`
 
-I added `part` to a copy of `pkg/ichor`. It needs a `parts: ichor.state.Parts` field, a call to `ui.parts.wake(ui.tree, target)` at the start of `Ui.click`, and this:
+I added `part` to a copy of `pkg/ichor` at `4457f2a`. It needs a `parts: ichor.state.Parts` field, a call to `ui.parts.wake(ui.tree, target)` in `Ui.activate` before the input pass, and this:
 
 ```blood
 pub fn Ui.part<S: std.Hash, A: std.Hash>(mut ui: Ui, mut state: S, move with: A, view: fn(mut Ui, mut S, move A) -> (), @caller site: std.Site) {
@@ -79,9 +79,11 @@ pub fn Ui.part<S: std.Hash, A: std.Hash>(mut ui: Ui, mut state: S, move with: A,
 
 | Real `Ui`, 9,002 nodes | Full | Parts |
 |---|---:|---:|
-| Build, nothing changed | 235 us | 26 us |
-| Build, one row changed | 234 us | 27 us |
-| Click in the last row, then build | 381 us | 42 us |
+| Build, nothing changed | 321 us | 118 us |
+| Build, one row changed | 323 us | 122 us |
+| Click in the last row, then build | 474 us | 139 us |
+
+About 90 us of each number is `Ui.place`, which walks every node after each build, whether or not a box moved. With that call taken out, one changed row costs 28 us with parts and 246 us in full.
 
 A part adds a node, and so a box. Here it is a column that hugs its content. A pane that fills its space needs `part` to take a `Style`.
 
