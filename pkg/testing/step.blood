@@ -15,7 +15,8 @@ pub enum Step {
     Type(str)
     /// Time passes, in milliseconds.
     Wait(u64)
-    /// Ends the oldest pending request called `what`, or a later one with the same name.
+    /// Answers the request called `what`. `nth` counts from 1, oldest first, and 0 says that there is
+    /// only one.
     Finish { what: str, nth: u32, reply: Reply }
 }
 
@@ -82,18 +83,24 @@ priv const WINDOW: ichor.event.WindowId = ichor.event.WindowId { slot: 0, gen: 0
 /// A timer that is still due after firing this often in one wait is a loop in the app.
 priv const MAX_FIRES: u64 = 10_000
 
-/// A state on its way through a program, with its clock and the inputs it got.
+/// A state on its way through a program, with its clock.
 pub struct Run<S> {
     pub state: S
     pub now: u64 = 0
-    pub log: Vec<Input> = []
-    /// Whether `log` is kept.
+    /// The inputs so far and their frames, when `record` is set.
+    pub session: Session = Session {}
     pub record: bool = false
+    /// Requests the app gave up on. Their answers can still arrive.
+    pub late: Vec<Request> = []
+    /// The request the last step answered.
+    pub answered: Option<u64> = .None
 }
 
 priv fn Run.input<P: Stage<S>, S>(mut r: Run<S>, p: P, move input: Input) {
-    if r.record { r.log.push(input.clone()) }
-    p.send(mut r.state, input)
+    p.send(mut r.state, input.clone())
+    if !r.record { return }
+    r.session.frames.push(frame_id(frame(p, r.state)))
+    r.session.inputs.push(input)
 }
 
 priv fn Run.window<P: Stage<S>, S>(mut r: Run<S>, p: P, move what: ichor.event.WindowEvent) {
@@ -104,6 +111,12 @@ priv fn Run.pointer<P: Stage<S>, S>(mut r: Run<S>, p: P, kind: ichor.event.Point
     r.window(p, .Pointer(ichor.event.Pointer { kind, at }))
 }
 
+priv fn Run.click<P: Stage<S>, S>(mut r: Run<S>, p: P, at: ichor.core.Point) {
+    r.pointer(p, .Move, at)
+    r.pointer(p, .Down { button: .Left, clicks: 1 }, at)
+    r.pointer(p, .Up { button: .Left }, at)
+}
+
 priv fn Run.key<P: Stage<S>, S>(mut r: Run<S>, p: P, key: ichor.event.Key) {
     r.window(p, .Key(key.clone()))
     r.window(p, .Key(ichor.event.Key { down: false, text: "", ..key.clone() }))
@@ -112,15 +125,22 @@ priv fn Run.key<P: Stage<S>, S>(mut r: Run<S>, p: P, key: ichor.event.Key) {
 /// Does `step` to an app that shows `seen`. The answer says why it could not be done.
 pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: Step) -> Option<str> {
     match step {
-        .Click(t) | .ClickBehind(t) => {
-            let .Some(i) = seen.find(t) else { return .Some(missing(seen, t)) }
-            let at = middle(seen.nodes[i].rect)
-            r.pointer(p, .Move, at)
-            r.pointer(p, .Down { button: .Left, clicks: 1 }, at)
-            r.pointer(p, .Up { button: .Left }, at)
+        .Click(t) => match seen.reach(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => r.click(p, middle(seen.nodes[i].rect))
+        }
+        .ClickBehind(t) => match seen.only(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => {
+                if seen.cover(i) is .None { return .Some("nothing is in front of ${describe(seen.nodes[i])}") }
+                r.click(p, middle(seen.nodes[i].rect))
+            }
         }
         .Drag { target, dx, dy } => {
-            let .Some(i) = seen.find(target) else { return .Some(missing(seen, target)) }
+            let i = match seen.reach(target) {
+                .Err(why) => return .Some(why.clone())
+                .Ok(i) => i
+            }
             let from = middle(seen.nodes[i].rect)
             r.pointer(p, .Move, from)
             r.pointer(p, .Down { button: .Left, clicks: 1 }, from)
@@ -144,19 +164,26 @@ pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: St
         }
         .Wait(ms) => return r.wait(p, ms * 1_000_000)
         .Finish { what, nth, reply } => {
-            let left = nth
-            for call in seen.pending {
-                if call.what != what { continue }
-                if left == 0 {
-                    r.input(p, .Finish { id: call.id, reply: reply.clone() })
-                    return .None
-                }
-                left -= 1
-            }
-            return .Some("the app is not waiting for \"$what\"")
+            // What the app waits for comes first, then the requests it gave up on.
+            let ids: Vec<u64> = []
+            for call in seen.pending { if call.what == what { ids.push(call.id) } }
+            if nth == 0 && ids.len() > 1 { return .Some("${ids.len()} requests are called \"$what\": add `nth:`") }
+            for call in r.late { if call.what == what { ids.push(call.id) } }
+            let at = nth.to_u64().saturating_sub(1)
+            if at >= ids.len() { return .Some("the app is not waiting for \"$what\"") }
+            r.answered = .Some(ids[at])
+            r.input(p, .Finish { id: ids[at], reply: reply.clone() })
         }
     }
     .None
+}
+
+/// Remembers the requests that are gone after an input which answered `answered` or nothing.
+fn Run.note_late<S>(mut r: Run<S>, before: Snapshot, after: Snapshot) {
+    for call in before.pending {
+        if !after.pending.contains(call) && r.answered != .Some(call.id) { r.late.push(call.clone()) }
+    }
+    r.answered = .None
 }
 
 /// Lets `ns` pass, waking the app at each timer that falls due on the way.
@@ -172,32 +199,6 @@ priv fn Run.wait<P: Stage<S>, S>(mut r: Run<S>, p: P, ns: u64) -> Option<str> {
         r.input(p, .Event(.App { at: r.now, what: .Wake }))
     }
     .Some("a timer is still due after it fired $MAX_FIRES times")
-}
-
-/// Why `t` was not found, with what is there instead.
-priv fn missing(s: Snapshot, t: Target) -> str {
-    let out: str = "no "
-    push_wanted(mut out, t)
-    let some = false
-    for n in s.nodes {
-        if n.role != t.role { continue }
-        out.push(if some { ", " } else { "; there is " })
-        push_quoted(mut out, n.name)
-        some = true
-    }
-    if !some { out.push("; there is no ${t.role.text()} at all") }
-    out
-}
-
-priv fn push_wanted(mut out: str, t: Target) {
-    out.push(t.role.text())
-    out.push(" ")
-    push_quoted(mut out, t.name)
-    if t.within != "" {
-        out.push(" within ")
-        push_quoted(mut out, t.within)
-    }
-    if t.nth > 0 { out.push(" number ${t.nth + 1}") }
 }
 
 /// The key press `name` stands for: `Enter`, `a`, `Shift+Tab`, `Ctrl+Alt+Delete`.

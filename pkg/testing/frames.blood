@@ -1,0 +1,245 @@
+/// Frames: how they read as text, and a session that repeats to the same ones.
+namespace ichor.testing
+
+/// Everything an app was told from its first state on, and which frame it showed after each input.
+@derive(Eq, Show, std.Json)
+pub struct Session {
+    pub inputs: Vec<Input> = []
+    /// One `frame_id` for each input.
+    pub frames: Vec<u64> = []
+}
+
+/// What `program` paints in `state`.
+pub fn frame<P: Stage<S>, S>(program: P, state: S) -> ichor.scene.Scene {
+    let nodes: Vec<Node> = []
+    program.tree(state, mut nodes)
+    let window = if nodes.is_empty() { ichor.core.Rect {} } else { nodes[0].rect }
+    let out = ichor.scene.Scene.new(ichor.core.Size { w: window.w, h: window.h })
+    program.paint(state, mut out)
+    out
+}
+
+/// Names a frame by all it draws. Two that differ in the last bit of one number have different ids.
+pub fn frame_id(s: ichor.scene.Scene) -> u64 {
+    // `Show` writes the shortest text that reads back as the same number, and keeps the sign of a zero.
+    let all: str = std.text.show(s.size)
+    all.push(std.text.show(s.items))
+    all.push(std.text.show(s.shadows))
+    all.push(std.text.show(s.quads))
+    all.push(std.text.show(s.images))
+    all.push(std.text.show(s.glyphs))
+    all.push(std.text.show(s.gradients))
+    all.push(std.text.show(s.stops))
+    all.push(std.text.show(s.scopes))
+    all.push(std.text.show(s.clips))
+    all.push(std.text.show(s.groups))
+    all.hash()
+}
+
+/// Runs `session` again from `state`. Answers with the place of the first input after which the app
+/// showed another frame than it did then, or `.None` when every frame is the same.
+pub fn replay<P: Stage<S>, S>(program: P, move state: S, session: Session) -> Option<u64> {
+    for i in 0..session.inputs.len() {
+        program.send(mut state, session.inputs[i].clone())
+        if frame_id(frame(program, state)) != session.frames[i] { return .Some(i) }
+    }
+    .None
+}
+
+/// What a scene draws, one line for each step of painting, last on top. The glyphs of a run are
+/// counted and not named, because where their tiles lie depends on what was drawn before.
+pub fn scene_text(s: ichor.scene.Scene) -> str {
+    let out: str = "scene "
+    push_number(mut out, s.size.w)
+    out.push("x")
+    push_number(mut out, s.size.h)
+    out.push("\n")
+    let depth: u64 = 1
+    for item in s.items {
+        if item.kind == .Close { depth -= 1 }
+        for _ in 0..depth { out.push("  ") }
+        if item.kind == .Open { depth += 1 }
+        push_item(mut out, s, item)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_item(mut out: str, s: ichor.scene.Scene, item: ichor.scene.Item) {
+    let first = item.first.to_u64()
+    match item.kind {
+        .Quad => {
+            let q = s.quads[first]
+            out.push("quad ")
+            push_rect(mut out, ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h })
+            push_corners(mut out, q.radii)
+            match q.fill {
+                .Solid(c) => if !c.is_clear() {
+                    out.push(" ")
+                    push_color(mut out, c)
+                }
+                .Gradient(id) => push_gradient(mut out, s, s.gradients[id.raw])
+            }
+            let b = q.border
+            if b != ichor.scene.Edges.all(0.0) {
+                out.push(" border ")
+                push_sides(mut out, [b.top, b.right, b.bottom, b.left])
+                out.push(" ")
+                push_color(mut out, q.border_color)
+            }
+            push_scope(mut out, s, q.scope, ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h }, item.bounds)
+        }
+        .Shadow => {
+            let q = s.shadows[first]
+            out.push("shadow ")
+            push_rect(mut out, ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h })
+            push_corners(mut out, q.radii)
+            out.push(" blur ")
+            push_number(mut out, q.blur)
+            out.push(" ")
+            push_color(mut out, q.color)
+            let r = q.reach()
+            push_scope(mut out, s, q.scope, ichor.core.Rect { x: q.x - r, y: q.y - r, w: q.w + 2.0 * r, h: q.h + 2.0 * r }, item.bounds)
+        }
+        .Image(texture) => {
+            let q = s.images[first]
+            out.push("image ${texture.number()} ")
+            push_rect(mut out, ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h })
+            push_corners(mut out, q.radii)
+            if q.crop != (ichor.scene.Crop {}) {
+                out.push(" crop ")
+                push_list(mut out, [q.crop.u0, q.crop.v0, q.crop.u1, q.crop.v1])
+            }
+            if q.opacity != 1.0 {
+                out.push(" opacity ")
+                push_number(mut out, q.opacity)
+            }
+            push_scope(mut out, s, q.scope, ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h }, item.bounds)
+        }
+        .Glyphs(_) => {
+            out.push("${item.count} glyphs in ")
+            push_rect(mut out, rect_of(item.bounds))
+            let last: Option<ichor.scene.Color> = .None
+            for i in first..first + item.count.to_u64() {
+                let c = s.glyphs[i].color
+                if last is .Some(l) && l == c { continue }
+                out.push(" ")
+                push_color(mut out, c)
+                last = .Some(c)
+            }
+        }
+        .Open => {
+            out.push("group opacity ")
+            push_number(mut out, s.groups[first].opacity)
+        }
+        .Close => out.push("end")
+    }
+}
+
+priv fn rect_of(b: ichor.scene.Bounds) -> ichor.core.Rect { ichor.core.Rect { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 } }
+
+/// Where something lands when a transform moves it, and what is left of it when a clip cuts it.
+priv fn push_scope(mut out: str, s: ichor.scene.Scene, scope: ichor.scene.ScopeId, r: ichor.core.Rect, shown: ichor.scene.Bounds) {
+    let t = s.scopes[scope.raw].transform
+    if t != ichor.scene.Transform.identity() {
+        if t == ichor.scene.Transform.translate(t.tx, t.ty) {
+            out.push(" moved ")
+            push_list(mut out, [t.tx, t.ty])
+        } else {
+            out.push(" transform ")
+            push_list(mut out, [t.a, t.b, t.c, t.d, t.tx, t.ty])
+        }
+    }
+    if shown != t.bounds(r.x, r.y, r.w, r.h) {
+        out.push(" cut to ")
+        push_rect(mut out, rect_of(shown))
+    }
+}
+
+priv fn push_corners(mut out: str, c: ichor.scene.Corners) {
+    if c.is_square() { return }
+    out.push(" radius ")
+    push_sides(mut out, [c.tl, c.tr, c.br, c.bl])
+}
+
+priv fn push_gradient(mut out: str, s: ichor.scene.Scene, g: ichor.scene.Gradient) {
+    out.push(if g.shape == .Linear { " linear " } else { " radial " })
+    push_list(mut out, [g.x0, g.y0, g.x1, g.y1])
+    for i in g.first_stop..g.first_stop + g.stop_count {
+        let stop = s.stops[i]
+        out.push(" (")
+        push_list(mut out, [stop.at, stop.c0, stop.c1, stop.c2, stop.a])
+        out.push(")")
+    }
+}
+
+/// One number when all four are the same.
+priv fn push_sides(mut out: str, v: [f32; 4]) {
+    if v[0] == v[1] && v[1] == v[2] && v[2] == v[3] { push_number(mut out, v[0]) } else { push_list(mut out, v) }
+}
+
+priv fn push_list(mut out: str, numbers: [f32]) {
+    for i in 0..numbers.len() {
+        if i > 0 { out.push(",") }
+        push_number(mut out, numbers[i])
+    }
+}
+
+/// `#rrggbb`, with the alpha after it when the color lets something through.
+priv fn push_color(mut out: str, c: ichor.scene.Color) {
+    out.push("#")
+    let parts: u32 = if (c.rgba >> 24) == 255 { 3 } else { 4 }
+    for i in 0..parts {
+        let byte = (c.rgba >> (i * 8)) & 255
+        out.push(hex_digit(byte >> 4))
+        out.push(hex_digit(byte & 15))
+    }
+}
+
+priv fn hex_digit(n: u32) -> str { "0123456789abcdef"[n.to_u64()..n.to_u64() + 1].clone() }
+
+/// Fails when `got` is not `want`, and shows which lines went (`-`) and which came (`+`). Write `want`
+/// as a `"""` block, so that a review shows the same lines. Such a block has no newline at its end, so
+/// one more or less there does not count.
+pub fn golden(got: str, want: str) needs { std.test.Asserts } {
+    if got.lines() == want.lines() { return }
+    report("not the golden text\n${line_diff(want, got)}\nthe text now:\n$got")
+}
+
+/// The lines of `a` and `b`, with `-` before those only in `a` and `+` before those only in `b`.
+pub fn line_diff(a: str, b: str) -> str {
+    let from = a.lines()
+    let to = b.lines()
+    let n = from.len()
+    let m = to.len()
+    // The length of the longest common run of lines, not necessarily neighbors, from each pair on.
+    let same: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
+    for back in 0..n {
+        let i = n - 1 - back
+        for left in 0..m {
+            let j = m - 1 - left
+            same[i * (m + 1) + j] = if from[i] == to[j] {
+                same[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                std.num.max(same[(i + 1) * (m + 1) + j], same[i * (m + 1) + j + 1])
+            }
+        }
+    }
+    let out: str = ""
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && from[i] == to[j] {
+            out.push("  ${from[i]}\n")
+            i += 1
+            j += 1
+        } else if j == m || (i < n && same[(i + 1) * (m + 1) + j] >= same[i * (m + 1) + j + 1]) {
+            out.push("- ${from[i]}\n")
+            i += 1
+        } else {
+            out.push("+ ${to[j]}\n")
+            j += 1
+        }
+    }
+    out
+}

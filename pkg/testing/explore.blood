@@ -14,11 +14,19 @@ pub struct Explore {
     pub text: str = "a"
     pub longest: u64 = 2
     pub keys: Vec<str> = ["Tab", "Enter", "Escape"]
+    /// The answers to try for a request.
+    pub answers: fn(str) -> Vec<Reply> = usual_answers()
     /// How far to drag sliders, to the left and to the right.
     pub drag: i32 = 20
     /// The lines that open the app in a printed test.
     pub setup: str = "let s = ichor.testing.open(program(), State {})\n    s.always(ichor.testing.basics())"
 }
+
+/// A field default may call a function but not name one.
+priv fn usual_answers() -> fn(str) -> Vec<Reply> { echo_or_fail }
+
+/// Answers with the name of the request, so that an answer in the wrong place shows, or fails.
+pub fn echo_or_fail(what: str) -> Vec<Reply> { [.Done(what.clone()), .Failed("failed")] }
 
 /// What an exploration found.
 pub enum Outcome {
@@ -64,9 +72,15 @@ pub fn Snapshot.choices(s: Snapshot, o: Explore, mut out: Vec<Step>) {
     for key in o.keys { out.push(.Press(key.clone())) }
     for i in 0..s.pending.len() {
         let nth: u32 = 0
-        for j in 0..i { if s.pending[j].what == s.pending[i].what { nth += 1 } }
-        out.push(.Finish { what: s.pending[i].what.clone(), nth, reply: .Done("") })
-        out.push(.Finish { what: s.pending[i].what.clone(), nth, reply: .Failed("failed") })
+        let all: u32 = 0
+        for j in 0..s.pending.len() {
+            if s.pending[j].what != s.pending[i].what { continue }
+            all += 1
+            if j <= i { nth += 1 }
+        }
+        if all == 1 { nth = 0 }
+        let answers = o.answers
+        for reply in answers(s.pending[i].what) { out.push(.Finish { what: s.pending[i].what.clone(), nth, reply: reply.clone() }) }
     }
     if s.due is .Some(ns) { out.push(.Wait((ns + 999_999) / 1_000_000)) }
 }
@@ -129,8 +143,9 @@ priv fn advance<P: Stage<S>, S: Clone + Storable>(p: P, state: S, seen: Snapshot
     .Some((run.state, after))
 }
 
-/// Does `steps` from `start` and answers with the first rule that breaks. Steps that cannot be done are
-/// left out of `steps` in the answer.
+/// Does `steps` from `start` and answers with the first rule that breaks. `steps` in the answer are the
+/// ones it did: it leaves out what cannot be done, and answers the oldest request when the one a step
+/// names is not there.
 pub fn replay_steps<P: Stage<S>, S: Clone + Storable>(p: P, start: S, steps: Vec<Step>, rules: Vec<Rule>) -> Option<Broken> {
     let now: S = own(start)
     let seen = look(p, now, 0)
@@ -138,7 +153,8 @@ pub fn replay_steps<P: Stage<S>, S: Clone + Storable>(p: P, start: S, steps: Vec
     if broken_rule(rules, seen, .Wait(0), seen) is .Some((rule, why)) {
         return .Some(Broken { rule, why, steps: done, shortest: true, screen: seen.text(.Layout) })
     }
-    for step in steps {
+    for written in steps {
+        let step = fit(written, seen)
         let .Some((next, after)) = advance(p, now, seen, step) else { continue }
         done.push(step.clone())
         if broken_rule(rules, seen, step, after) is .Some((rule, why)) {
@@ -150,13 +166,52 @@ pub fn replay_steps<P: Stage<S>, S: Clone + Storable>(p: P, start: S, steps: Vec
     .None
 }
 
-/// Leaves out steps, in ever smaller groups, for as long as the same rule still breaks.
-priv fn shrink<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>) -> Broken {
+/// `step`, aimed at the oldest request when the app is not waiting for the one it names. The name of a
+/// request often holds what was typed, and a shorter way types less.
+priv fn fit(step: Step, seen: Snapshot) -> Step {
+    if step is .Finish { what, reply, .. } && !seen.pending.is_empty() {
+        for r in seen.pending { if r.what == what { return step.clone() } }
+        return .Finish { what: seen.pending[0].what.clone(), nth: 0, reply: reply.clone() }
+    }
+    step.clone()
+}
+
+/// Makes a failure shorter for as long as the same rule still breaks.
+priv fn shrink<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>, o: Explore) -> Broken {
+    let best = cut(p, start, found, rules)
+    while join(p, start, best, rules, o) is .Some(next) { best = cut(p, start, next.clone(), rules) }
+    best
+}
+
+/// Replaces two steps in a row by any one step, such as Tab and Enter by a click.
+priv fn join<P: Stage<S>, S: Clone + Storable>(p: P, start: S, b: Broken, rules: Vec<Rule>, o: Explore) -> Option<Broken> {
+    let now: S = own(start)
+    let seen = look(p, now, 0)
+    let choices: Vec<Step> = []
+    for i in 1..b.steps.len() {
+        choices.clear()
+        seen.choices(o, mut choices)
+        for one in choices {
+            let fewer: Vec<Step> = []
+            for j in 0..i - 1 { fewer.push(b.steps[j].clone()) }
+            fewer.push(one.clone())
+            for j in i + 1..b.steps.len() { fewer.push(b.steps[j].clone()) }
+            if replay_steps(p, start, fewer, rules) is .Some(next) && next.rule == b.rule { return .Some(next.clone()) }
+        }
+        let .Some((after, shown)) = advance(p, now, seen, b.steps[i - 1]) else { return .None }
+        now = after
+        seen = shown
+    }
+    .None
+}
+
+/// Leaves out steps, in ever smaller groups.
+priv fn cut<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>) -> Broken {
     let best = found
     let size = best.steps.len()
     while size > 0 {
         let at: u64 = 0
-        let cut = false
+        let shorter = false
         while at < best.steps.len() {
             let fewer: Vec<Step> = []
             for i in 0..best.steps.len() {
@@ -164,12 +219,12 @@ priv fn shrink<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Bro
             }
             if replay_steps(p, start, fewer, rules) is .Some(next) && next.rule == best.rule {
                 best = next.clone()
-                cut = true
+                shorter = true
             } else {
                 at += size
             }
         }
-        if !cut || size > best.steps.len() { size /= 2 }
+        if !shorter || size > best.steps.len() { size /= 2 }
     }
     best
 }
@@ -222,7 +277,7 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             path.push(step.clone())
             if broken_rule(rules, seen, step, shown) is .Some((rule, why)) {
                 let found = Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: false, screen: "" }
-                let small = shrink(p, start, found, rules)
+                let small = shrink(p, start, found, rules, o)
                 small.shortest = small.steps.len() <= searched.to_u64() + 1
                 return .Broken(small)
             }
@@ -236,7 +291,7 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
 /// The failure with a test that repeats it.
 pub fn Broken.text(b: Broken, o: Explore = Explore {}) -> str {
     let out: str = "${b.rule}: ${b.why}\n"
-    out.push(if b.shortest { "This is the shortest way there" } else { "No step below can be left out" })
+    out.push(if b.shortest { "This is the shortest way there" } else { "No step below can be left out, and no two in a row can become one" })
     out.push(":\n\ntest \"${b.rule}\" {\n    ${o.setup}\n")
     for step in b.steps {
         out.push("    ")

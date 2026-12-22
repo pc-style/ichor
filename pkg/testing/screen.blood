@@ -14,7 +14,7 @@ pub struct Screen<P, S> {
 pub struct Pick {
     /// The name of something that contains it.
     pub within: str = ""
-    /// Its place among those that still match, from 0.
+    /// Its place among those that still match, from 1. 0 says that there is only one.
     pub nth: u32 = 0
 }
 
@@ -28,11 +28,7 @@ pub fn open<P: Stage<S>, S>(move program: P, move state: S) -> Screen<P, S> {
 /// Checks `rules` now and after every step from here on.
 pub fn Screen.always<P: Stage<S>, S>(mut s: Screen<P, S>, move rules: Vec<Rule>) needs { std.test.Asserts } {
     s.rules = rules
-    s.judge(s.seen, .Wait(0))
-}
-
-priv fn Screen.judge<P, S>(s: Screen<P, S>, before: Snapshot, step: Step) needs { std.test.Asserts } {
-    if broken_rule(s.rules, before, step, s.seen) is .Some((name, why)) { s.fail("$name: $why") }
+    if broken_rule(s.rules, s.seen, .Wait(0), s.seen) is .Some((name, why)) { s.fail("$name: $why") }
 }
 
 /// The screen as it is now.
@@ -41,33 +37,44 @@ pub fn Screen.now<P, S>(s: Screen<P, S>) -> view Snapshot from { s } { s.seen }
 /// Every step so far.
 pub fn Screen.steps<P, S>(s: Screen<P, S>) -> view Vec<Step> from { s } { s.done }
 
+/// Everything the app was told so far and the frames it showed, for `replay`. It can be saved as JSON.
+pub fn Screen.session<P, S>(s: Screen<P, S>) -> view Session from { s } { s.run.session }
+
+/// The frame on screen, as `scene_text` writes it.
+pub fn Screen.scene<P: Stage<S>, S>(s: Screen<P, S>) -> str { scene_text(frame(s.program, s.run.state)) }
+
 /// The state under test, for checks the screen cannot answer.
 pub fn Screen.state<P, S>(s: Screen<P, S>) -> view S from { s } { s.run.state }
 
-/// Does one step.
+/// Does one step, and ends the test when it cannot be done or breaks a rule.
 pub fn Screen.step<P: Stage<S>, S>(mut s: Screen<P, S>, move step: Step) needs { std.test.Asserts } {
-    if s.run.perform(s.program, s.seen, step) is .Some(why) { s.fail(why) }
+    if s.try_step(step) is .Some(why) { s.fail(why) }
+}
+
+/// Does one step. The answer says why it cannot be done, or which rule it broke.
+pub fn Screen.try_step<P: Stage<S>, S>(mut s: Screen<P, S>, step: Step) -> Option<str> {
+    if s.run.perform(s.program, s.seen, step) is .Some(why) { return .Some(why.clone()) }
     s.done.push(step.clone())
     let before = std.mem.replace<Snapshot>(mut s.seen, look(s.program, s.run.state, s.run.now))
-    s.judge(before, step)
+    s.run.note_late(before, s.seen)
+    if broken_rule(s.rules, before, step, s.seen) is .Some((name, why)) { return .Some("$name: $why") }
+    .None
 }
 
-/// Clicks the middle of a control. It fails when the control is missing, disabled, covered, or when
-/// the query matches several.
+/// Clicks the middle of a control. It fails when the control is missing, disabled, covered or outside
+/// the window, and when the query matches several.
 pub fn Screen.click<P: Stage<S>, S>(mut s: Screen<P, S>, role: Role, name: str, pick: Pick = Pick {}) needs { std.test.Asserts } {
-    let t = s.reachable(role, name, pick)
-    s.step(.Click(t))
+    s.step(.Click(target(role, name, pick)))
 }
 
-/// Clicks where a control is although a dialog is in the way, to check that nothing happens.
+/// Clicks where a control is although something is in front of it, to check that nothing happens.
 pub fn Screen.click_behind<P: Stage<S>, S>(mut s: Screen<P, S>, role: Role, name: str, pick: Pick = Pick {}) needs { std.test.Asserts } {
-    s.step(.ClickBehind(Target { role, name: name.clone(), within: pick.within.clone(), nth: pick.nth }))
+    s.step(.ClickBehind(target(role, name, pick)))
 }
 
 /// Holds the middle of a control, moves it by `dx` and `dy` points in four parts, and lets go.
 pub fn Screen.drag<P: Stage<S>, S>(mut s: Screen<P, S>, role: Role, name: str, dx: i32, dy: i32, pick: Pick = Pick {}) needs { std.test.Asserts } {
-    let t = s.reachable(role, name, pick)
-    s.step(.Drag { target: t, dx, dy })
+    s.step(.Drag { target: target(role, name, pick), dx, dy })
 }
 
 /// Presses and releases a key, such as `Enter`, `Shift+Tab` or `Meta+S`.
@@ -79,22 +86,26 @@ pub fn Screen.type_text<P: Stage<S>, S>(mut s: Screen<P, S>, text: str) needs { 
 /// Lets `ms` milliseconds pass and fires every timer that falls due.
 pub fn Screen.wait<P: Stage<S>, S>(mut s: Screen<P, S>, ms: u64) needs { std.test.Asserts } { s.step(.Wait(ms)) }
 
-/// Ends the oldest pending request called `what`.
+/// Answers a request. The app may have given up on it: then this is the answer that comes too late.
 pub fn Screen.finish<P: Stage<S>, S>(mut s: Screen<P, S>, what: str, move reply: Reply, pick: Pick = Pick {}) needs { std.test.Asserts } {
     s.step(.Finish { what: what.clone(), nth: pick.nth, reply })
 }
 
 /// The one control a query names.
 pub fn Screen.find<P, S>(s: Screen<P, S>, role: Role, name: str, pick: Pick = Pick {}) -> view Node from { s } needs { std.test.Asserts } {
-    let t = Target { role, name: name.clone(), within: pick.within.clone(), nth: pick.nth }
-    let i = s.seen.find(t) ?? std.u32.MAX
-    if i == std.u32.MAX { s.fail(missing(s.seen, t)) }
-    s.seen.nodes[i]
+    let found = s.seen.only(target(role, name, pick))
+    if found is .Err(why) { s.fail(why) }
+    s.seen.nodes[found.ok() ?? 0]
+}
+
+priv fn target(role: Role, name: str, pick: Pick) -> Target {
+    Target { role, name: name.clone(), within: pick.within.clone(), nth: pick.nth }
 }
 
 /// Fails when nothing on screen matches.
 pub fn Screen.see<P, S>(s: Screen<P, S>, role: Role, name: str, pick: Pick = Pick {}) needs { std.test.Asserts } {
-    let _ = s.find(role, name, pick)
+    let t = target(role, name, pick)
+    if s.seen.find(t) is .None { s.fail(missing(s.seen, t)) }
 }
 
 /// Fails when something on screen matches.
@@ -105,21 +116,6 @@ pub fn Screen.gone<P, S>(s: Screen<P, S>, role: Role, name: str) needs { std.tes
         push_wanted(mut out, t)
         s.fail(out)
     }
-}
-
-/// The target of a query, after checking that a person could reach it.
-priv fn Screen.reachable<P, S>(s: Screen<P, S>, role: Role, name: str, pick: Pick) -> Target needs { std.test.Asserts } {
-    let t = Target { role, name: name.clone(), within: pick.within.clone(), nth: pick.nth }
-    let i = s.seen.find(t) ?? std.u32.MAX
-    if i == std.u32.MAX { s.fail(missing(s.seen, t)) }
-    let n = s.seen.nodes[i]
-    if pick.nth == 0 && s.seen.count(t) > 1 {
-        s.fail("${s.seen.count(t)} controls match ${describe(n)}: add `within:` or `nth:`")
-    }
-    if n.disabled { s.fail("${describe(n)} is disabled") }
-    if s.seen.cover(i) is .Some(top) { s.fail("${describe(n)} is behind ${describe(s.seen.nodes[top])}") }
-    if !s.seen.nodes[0].rect.contains(middle(n.rect)) { s.fail("${describe(n)} is outside the window") }
-    t
 }
 
 /// Ends the test with `why`, the steps so far and the screen. The whole text goes to stderr because
