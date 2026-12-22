@@ -49,7 +49,7 @@ Each arrow is plain data that a test can record, compare and replay. The tree, l
 
 - The horizontal phase is chosen from the glyph's position in device pixels when it is painted. Scroll offsets snap to device pixels, so scrolling never changes a phase. Under an animated transform a glyph keeps the phase it has at rest.
 - A frame's atlas updates run in that frame's command buffer, before its draws. Writing to the texture from the CPU could change a slot that an earlier frame is still drawing.
-- The atlas has an `epoch` that changes whenever a slot is reused. A cached piece of a scene stores the epoch it was built with, and looks its glyphs up again when that is out of date. Without this, a part of the interface that was skipped could show another glyph's pixels.
+- Tiles are reused only when a frame begins, before anything is painted, and the atlas `epoch` changes when that happens. A frame that runs out of room while painting adds a page. A cached piece of a scene stores the epoch it was built with, and looks its glyphs up again when that is out of date. Reuse in the middle of a frame would be unsafe: a cached piece that already passed the check could lose a tile to a glyph painted after it.
 
 ## Open
 
