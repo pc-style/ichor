@@ -1,0 +1,161 @@
+/// A settings panel, for measuring how many states `verify` can walk: `rows` switches, a focus
+/// ring over them, a scroll offset and a modal. It has `rows * 2^rows * 3` reachable states.
+namespace lab.testing.panel
+
+/// The panel as plain bits.
+@derive(Copy, Eq, Hash)
+pub struct Panel {
+    pub on: u32 = 0
+    pub focus: u8 = 0
+    pub modal: u8 = 0
+}
+
+/// The same panel holding one owned `Vec`, the shape an ordinary component state has.
+@derive(Eq, Hash)
+pub struct PanelVec {
+    pub on: Vec<bool>
+    pub focus: u8 = 0
+    pub modal: u8 = 0
+}
+
+/// The same panel as the rendered text of its tree, the shape an opaque app gives a test.
+@derive(Eq, Hash)
+pub struct PanelText {
+    pub on: u32 = 0
+    pub focus: u8 = 0
+    pub modal: u8 = 0
+    pub text: str = ""
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PanelAct { Next, Prev, Toggle, Open, Confirm, Cancel }
+
+pub fn PanelAct.name(a: PanelAct) -> str {
+    match a {
+        .Next => "press Tab",
+        .Prev => "press Shift+Tab",
+        .Toggle => "press Space",
+        .Open => "press Enter",
+        .Confirm => "press Enter in modal",
+        .Cancel => "press Escape",
+    }
+}
+
+@derive(Copy)
+pub struct PanelModel { pub rows: u8 }
+
+pub fn panel_step(rows: u8, s: Panel, a: PanelAct) -> Option<Panel> {
+    if s.modal == 0 {
+        match a {
+            .Next => .Some(Panel { focus: (s.focus + 1) % rows, ..s }),
+            .Prev => .Some(Panel { focus: (s.focus + rows - 1) % rows, ..s }),
+            .Toggle => .Some(Panel { on: s.on ^ (1u32 << s.focus.to_u32()), ..s }),
+            .Open => .Some(Panel { modal: 1, ..s }),
+            _ => .None,
+        }
+    } else {
+        match a {
+            .Next | .Prev => .Some(Panel { modal: 3 - s.modal, ..s }),
+            .Confirm | .Cancel => .Some(Panel { modal: 0, ..s }),
+            _ => .None,
+        }
+    }
+}
+
+priv fn panel_actions(modal: u8, mut out: Vec<PanelAct>) {
+    if modal == 0 {
+        out.push(.Next)
+        out.push(.Prev)
+        out.push(.Toggle)
+        out.push(.Open)
+    } else {
+        out.push(.Next)
+        out.push(.Prev)
+        out.push(.Confirm)
+        out.push(.Cancel)
+    }
+}
+
+impl verify.Model<Panel, PanelAct> for PanelModel {
+    fn init(_m: Self, mut out: Vec<Panel>) { out.push(Panel {}) }
+    fn actions(_m: Self, s: Panel, mut out: Vec<PanelAct>) { panel_actions(s.modal, mut out) }
+    fn step(m: Self, s: Panel, a: PanelAct) -> Option<Panel> { panel_step(m.rows, s, a) }
+    fn check(m: Self, s: Panel, mut broken: Vec<verify.FailureId>) {
+        if s.focus >= m.rows { broken.push(verify.FailureId.invariant("focus", .Custom("lost"))) }
+    }
+}
+
+priv fn PanelVec.bits(s: PanelVec) -> Panel {
+    let on: u32 = 0
+    for i in 0..s.on.len() {
+        if s.on[i] { on = on | (1u32 << i.to_u32()) }
+    }
+    Panel { on: on, focus: s.focus, modal: s.modal }
+}
+
+priv fn PanelVec.of(rows: u8, p: Panel) -> PanelVec {
+    let on: Vec<bool> = Vec.with_capacity<bool>(rows.to_u64())
+    for i in 0..rows.to_u32() { on.push((p.on >> i) & 1 == 1) }
+    PanelVec { on: on, focus: p.focus, modal: p.modal }
+}
+
+@derive(Copy)
+pub struct PanelVecModel { pub rows: u8 }
+
+impl verify.Model<PanelVec, PanelAct> for PanelVecModel {
+    fn init(m: Self, mut out: Vec<PanelVec>) { out.push(PanelVec.of(m.rows, Panel {})) }
+    fn actions(_m: Self, s: PanelVec, mut out: Vec<PanelAct>) { panel_actions(s.modal, mut out) }
+    fn step(m: Self, s: PanelVec, a: PanelAct) -> Option<PanelVec> {
+        if panel_step(m.rows, s.bits(), a) is .Some(p) { return .Some(PanelVec.of(m.rows, p)) }
+        .None
+    }
+    fn check(m: Self, s: PanelVec, mut broken: Vec<verify.FailureId>) {
+        if s.focus >= m.rows { broken.push(verify.FailureId.invariant("focus", .Custom("lost"))) }
+    }
+}
+
+priv fn PanelText.of(rows: u8, p: Panel) -> PanelText {
+    let out: str = ""
+    if p.modal != 0 { out.push("dialog \"Sure?\"\n") }
+    for i in 0..rows.to_u32() {
+        out.push("  switch \"Row ")
+        out.push_u64(i.to_u64())
+        out.push(if (p.on >> i) & 1 == 1 { "\" on" } else { "\" off" })
+        out.push(if p.focus.to_u32() == i { " focused\n" } else { "\n" })
+    }
+    PanelText { on: p.on, focus: p.focus, modal: p.modal, text: out }
+}
+
+@derive(Copy)
+pub struct PanelTextModel { pub rows: u8 }
+
+impl verify.Model<PanelText, PanelAct> for PanelTextModel {
+    fn init(m: Self, mut out: Vec<PanelText>) { out.push(PanelText.of(m.rows, Panel {})) }
+    fn actions(_m: Self, s: PanelText, mut out: Vec<PanelAct>) { panel_actions(s.modal, mut out) }
+    fn step(m: Self, s: PanelText, a: PanelAct) -> Option<PanelText> {
+        let p = Panel { on: s.on, focus: s.focus, modal: s.modal }
+        if panel_step(m.rows, p, a) is .Some(q) { return .Some(PanelText.of(m.rows, q)) }
+        .None
+    }
+    fn check(m: Self, s: PanelText, mut broken: Vec<verify.FailureId>) {
+        if s.focus >= m.rows { broken.push(verify.FailureId.invariant("focus", .Custom("lost"))) }
+    }
+}
+
+/// Rows walked by the tests below. The report quotes larger values, set here by hand.
+const ROWS: u8 = 10
+
+priv fn walked<M: verify.Model<S, PanelAct>, S: std.Clone + std.Eq + std.Hash>(label: str, move m: M) -> u64 {
+    let from = std.perf.now_ns()
+    let found = verify.spec<M, S, PanelAct>(move m).try_explore(.{ deadlock: true })
+    let ms = (std.perf.now_ns() - from) / 1_000_000
+    let _ = dbg("$label ${found.space.states_len()} states, ${found.space.generated_edges()} steps, $ms ms")
+    if found.verdict is .Proved { .. } { found.space.states_len() } else { 0 }
+}
+
+test "every state of a panel is walked, as bits, with a Vec, and as text" {
+    let want: u64 = ROWS.to_u64() * (1u64 << ROWS.to_u64()) * 3
+    assert walked<PanelModel, Panel>("bits", PanelModel { rows: ROWS }) == want
+    assert walked<PanelVecModel, PanelVec>("vec", PanelVecModel { rows: ROWS }) == want
+    assert walked<PanelTextModel, PanelText>("text", PanelTextModel { rows: ROWS }) == want
+}

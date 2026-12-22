@@ -29,7 +29,7 @@ if gone is .Some(i) { let _ = try items.remove(i) }
 
 A handler fails with `Done`, and every view on the way out passes that on. The second line of the wrong form runs only in passes without a click, when `gone` is `.None`. The value that a component returns is lost the same way, so a component reports through a block it is given.
 
-**`Ui.probe` finds this in a test.** It clicks in a copy, and if neither the state nor the interface changed, it runs the view again past the handler. If the state changes that time, the result is `.Lost`. A reset of zero gives `.Idle`. Running past the handler is safe there, because nothing changed that could make an index stale. It misses a handler that changes something and leaves the rest for later. The state needs `Eq` and `Clone`.
+**`Ui.probe` finds this in a test.** It clicks, and if neither the state nor the interface changed, it runs the view again past the handler. If the state changes that time, the result is `.Lost`. A reset of zero gives `.Idle`. Running past the handler is safe there, because nothing changed that could make an index stale. It misses a handler that changes something and leaves the rest for later. The state needs `Eq` and `Clone`.
 
 ## The forms compared
 

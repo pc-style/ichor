@@ -1,0 +1,207 @@
+/// The interface a view draws with: one owned struct passed as `mut ui`, run in a build pass or in an
+/// input pass. It stands in for the real runtime and keeps only what testing touches.
+namespace lab.testing_toy
+
+/// Runtime state that survives between passes. It is plain data, so two of them can be compared.
+@derive(Eq, Hash)
+pub struct Core {
+    pub now: u64 = 0
+    /// The key of the control with the keyboard focus, or 0.
+    pub focus: u64 = 0
+    /// The control under a held button, and where the pointer was last.
+    pub pressed: u64 = 0
+    pub grab: i32 = 0
+    /// Where the focus returns when each open dialog closes, innermost last.
+    pub back: Vec<u64> = []
+    pub calls: Vec<Call> = []
+    pub next_call: u64 = 0
+    pub timers: Vec<Timer> = []
+}
+
+/// A request in flight. It is cancelled when the node `owner` leaves the screen.
+@derive(Eq, Hash)
+pub struct Call {
+    pub id: u64
+    pub name: str
+    pub detail: str
+    pub owner: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Timer {
+    pub key: u64
+    pub at: u64
+}
+
+/// What an input pass delivers, and to whom.
+pub enum Hit {
+    Nothing
+    Click(u64)
+    Insert { key: u64, text: str }
+    Backspace(u64)
+    Slide { key: u64, dx: i32 }
+    Escape(u64)
+    Fired(u64)
+    Reply { name: str, reply: ichor.testing.Reply }
+}
+
+@derive(Copy, Eq)
+pub enum Axis { Down, Across, Over }
+
+pub struct Ui {
+    pub core: Core
+    pub nodes: Vec<ichor.testing.Node> = []
+    pub keys: Vec<u64> = []
+    pub axes: Vec<Axis> = []
+    pub open: Vec<u32> = []
+    pub hit: Hit = .Nothing
+    /// A handler ran in this pass, so every container after it leaves its content out.
+    pub handled: bool = false
+    /// Timers this pass asked for.
+    pub asked: Vec<Timer> = []
+    /// The control the app wants to focus next, by name.
+    pub wanted: str = ""
+}
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 { std.rand.splitmix_mix(a * 31 + b) }
+
+/// Adds a node under the open container and answers with its key, made from its parent, its role and
+/// `id`. The name is left out of a container's key, because a name can change while it is on screen.
+pub fn Ui.add(mut ui: Ui, move node: ichor.testing.Node, axis: Axis, id: u64) -> u64 {
+    let parent: u32 = if ui.open.is_empty() { 0 } else { ui.open[ui.open.len() - 1] }
+    let above: u64 = if ui.keys.is_empty() { 7 } else { ui.keys[parent] }
+    let key = mix(mix(above, node.role.hash()), id)
+    node.parent = parent
+    node.focused = ui.core.focus == key && !node.disabled
+    ui.nodes.push(node)
+    ui.keys.push(key)
+    ui.axes.push(axis)
+    key
+}
+
+priv fn Ui.inside(mut ui: Ui, move node: ichor.testing.Node, axis: Axis, id: u64, body: (mut Ui) -> ()) -> u64 {
+    let at = ui.nodes.len().to_u32()
+    let key = ui.add(move node, axis, id)
+    ui.open.push(at)
+    body(mut ui)
+    ui.open.truncate(ui.open.len() - 1)
+    key
+}
+
+/// Children side by side.
+pub fn Ui.row(mut ui: Ui, body: (mut Ui) -> ()) {
+    if ui.handled { return }
+    let _ = ui.inside(ichor.testing.Node { role: .Group }, .Across, 0, body)
+}
+
+pub fn Ui.list(mut ui: Ui, name: str, body: (mut Ui) -> ()) {
+    if ui.handled { return }
+    let _ = ui.inside(ichor.testing.Node { role: .List, name: name.clone() }, .Down, name.hash(), body)
+}
+
+/// One entry of a list, with its content side by side. `id` tells it apart from the other entries.
+pub fn Ui.entry(mut ui: Ui, id: u64, name: str, body: (mut Ui) -> ()) {
+    if ui.handled { return }
+    let _ = ui.inside(ichor.testing.Node { role: .Item, name: name.clone() }, .Across, id, body)
+}
+
+/// A dialog over everything drawn before it. True when Escape asks it to close.
+pub fn Ui.dialog(mut ui: Ui, name: str, body: (mut Ui) -> ()) -> bool {
+    if ui.handled { return false }
+    let key = ui.inside(ichor.testing.Node { role: .Dialog, name: name.clone(), modal: true }, .Over, name.hash(), body)
+    let mine = if ui.hit is .Escape(k) { k == key } else { false }
+    ui.take(mine)
+}
+
+pub fn Ui.text(mut ui: Ui, text: str) {
+    if ui.handled { return }
+    let _ = ui.add(ichor.testing.Node { role: .Text, name: text.clone() }, .Down, 0)
+}
+
+/// Text a screen reader says as soon as it appears.
+pub fn Ui.alert(mut ui: Ui, text: str) {
+    if ui.handled { return }
+    let _ = ui.add(ichor.testing.Node { role: .Alert, name: text.clone() }, .Down, 0)
+}
+
+priv fn Ui.take(mut ui: Ui, mine: bool) -> bool {
+    if mine { ui.handled = true }
+    mine
+}
+
+/// True in the pass that clicks it.
+pub fn Ui.button(mut ui: Ui, name: str, enabled: bool = true) -> bool {
+    if ui.handled { return false }
+    let key = ui.add(ichor.testing.Node { role: .Button, name: name.clone(), focusable: true, disabled: !enabled }, .Down, name.hash())
+    let mine = if ui.hit is .Click(k) { k == key && enabled } else { false }
+    ui.take(mine)
+}
+
+pub fn Ui.switch(mut ui: Ui, name: str, mut on: bool) {
+    if ui.handled { return }
+    let node = ichor.testing.Node { role: .Switch, name: name.clone(), value: if on { "on" } else { "off" }, focusable: true }
+    let key = ui.add(node, .Down, name.hash())
+    if ui.hit is .Click(k) && k == key {
+        on = !on
+        ui.handled = true
+    }
+}
+
+/// One line of text, edited at its end.
+pub fn Ui.field(mut ui: Ui, name: str, mut value: str, enabled: bool = true) {
+    if ui.handled { return }
+    let node = ichor.testing.Node { role: .TextField, name: name.clone(), value: value.clone(), focusable: true, disabled: !enabled }
+    let key = ui.add(node, .Down, name.hash())
+    if ui.hit is .Insert { key: k, text } && k == key {
+        value.push(text)
+        ui.handled = true
+    } else if ui.hit is .Backspace(k) && k == key && value != "" {
+        value = value[0..value.floor_char_boundary(value.len() - 1)].clone()
+        ui.handled = true
+    }
+}
+
+/// A value in `0..=max` that follows the pointer point for point.
+pub fn Ui.slider(mut ui: Ui, name: str, mut value: i32, max: i32) {
+    if ui.handled { return }
+    let key = ui.add(ichor.testing.Node { role: .Slider, name: name.clone(), value: "$value", focusable: true }, .Down, name.hash())
+    if ui.hit is .Slide { key: k, dx } && k == key {
+        value = std.num.clamp(value + dx, 0, max)
+        ui.handled = true
+    }
+}
+
+/// Starts a request that belongs to the container it is made in: closing that cancels it.
+pub fn Ui.request(mut ui: Ui, name: str, detail: str) { ui.call(name, detail, ui.keys[ui.open[ui.open.len() - 1]]) }
+
+/// Starts a request that lives as long as the window.
+pub fn Ui.request_forever(mut ui: Ui, name: str, detail: str) { ui.call(name, detail, ui.keys[0]) }
+
+priv fn Ui.call(mut ui: Ui, name: str, detail: str, owner: u64) {
+    ui.core.calls.push(Call { id: ui.core.next_call, name: name.clone(), detail: detail.clone(), owner })
+    ui.core.next_call += 1
+}
+
+/// The answer to a request called `name`, in the pass that delivers it.
+pub fn Ui.reply(mut ui: Ui, name: str) -> Option<ichor.testing.Reply> {
+    if ui.handled { return .None }
+    if ui.hit is .Reply { name: n, reply } && n == name {
+        let answer = reply.clone()
+        ui.handled = true
+        return .Some(answer)
+    }
+    .None
+}
+
+/// True once, `ms` after the first pass that reaches this call. Leaving it out stops the timer.
+pub fn Ui.after(mut ui: Ui, name: str, ms: u64) -> bool {
+    if ui.handled { return false }
+    let key = mix(ui.keys[ui.open[ui.open.len() - 1]], name.hash())
+    ui.asked.push(Timer { key, at: ui.core.now + ms * 1_000_000 })
+    let mine = if ui.hit is .Fired(k) { k == key } else { false }
+    ui.take(mine)
+}
+
+/// Moves the focus to the first control called `name` after this pass.
+pub fn Ui.focus_on(mut ui: Ui, name: str) { ui.wanted = name.clone() }
