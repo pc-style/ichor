@@ -117,6 +117,14 @@ Fading a group as one picture needs an offscreen texture only where its items ov
 
 - **Triangles** need multisampling for smooth edges and have to be cut again when the scale changes.
 - **Curves evaluated per pixel**, as GPUI does with tiles (read, `shaders.metal:778-900`) and Slug does, stay sharp at any scale. They cost the most per pixel and are the most code.
-- **Coverage tiles** rasterized on the CPU into the glyph atlas cost nothing new on the GPU, and `ichor.text` needs that rasterizer anyway. They must be redrawn when the scale changes.
+- **Coverage tiles** rasterized on the CPU into the glyph atlas cost nothing new on the GPU, and `ichor.text` needs a rasterizer anyway. They must be redrawn when the scale changes.
 
-Icons are small, still, and drawn at one size, so coverage tiles come first. Curves are the candidate for large or animated paths. Blood's `svg` package is still to be measured against this.
+Blood's `svg` package draws an icon on the CPU, parsing included, in these times with one allocation each (verified, `lab/render_paths`, best of 200):
+
+| Icon | 16 px | 32 px | 256 px |
+|---|---|---|---|
+| Filled heart | 4 us | 5 us | 33 us |
+| Stroked magnifier | 15 us | 15 us | 150 us |
+| Stroked gear | 40 us | 55 us | 380 us |
+
+A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing after that. So **icons can go through `svg` into atlas tiles**, and no new rasterizer is needed for them. Paths that change shape or scale in every frame are the open part: at 256 px and above they would cost a visible share of a frame, and curves in the shader are the candidate.
