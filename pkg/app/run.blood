@@ -1,78 +1,51 @@
 namespace ichor.app
 
-/// The window that `run` shows, and what it needs to know about it.
-pub struct Shown {
-    pub ui: ichor.Ui
-    pub metrics: ichor.event.Metrics
-    /// `run` returns once this is false.
-    pub open: bool
-    built: bool
-}
-
-/// Opens a window and returns once the user closes it or quits.
+/// Opens a window, shows `view` of `state` in it, and returns what the user left of the state once they
+/// close the window or quit.
 ///
-/// `on` gets every event and hands it to the view together with the program's state. `draw` puts a
-/// finished scene on the surface. It is called only when the picture changed or the system asks for
-/// one, so a window that rests costs nothing.
+/// `draw` puts a finished scene on the surface. It is called only when the picture changed or the
+/// system asks for one, so a window that rests costs nothing.
 ///
 /// ```text
-/// let count: u64 = 0
-/// ichor.app.run(options, { surface, scene, metrics, _ => gpu.draw(surface, scene, metrics.scale) }) { mut window, e =>
-///     window.show(mut count, e, counter)
-/// }
+/// let count = ichor.app.run(options, 0u64, counter) { surface, scene, metrics, _ => gpu.draw(surface, scene, metrics.scale) }?
 /// ```
-///
-/// The state stays with the caller because Blood 0.0.19 refuses a value of a generic type in a closure
-/// given to a service operation (`view_escapes`), and `Platform.pump` is one.
-pub fn run(
+pub fn run<S: std.Storable>(
     options: ichor.platform.WindowOptions
+    move state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.event.Metrics, ichor.event.Frame) -> ()
-    on: (mut Shown, ichor.event.Event) -> ()
-) needs { ichor.platform.Platform } fails { ichor.platform.Refused } {
+) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused } {
+    let state = move state
     let (window, surface) = ichor.platform.Platform.open(options)?
     let metrics = ichor.platform.Platform.metrics(window)
-    let shown = Shown { ui: ichor.Ui.new(metrics.size), metrics, open: true, built: false }
+    let ui = ichor.Ui.new(metrics.size)
     let scene = ichor.scene.Scene.new(metrics.size)
-    // The view has to run once before anything happens.
-    on(mut shown, .Window { id: window.id(), at: ichor.platform.Platform.now(), what: .Resized(metrics) })
+    ui.build(mut state, view)
+    let open = true
     // A request that was not answered yet. One is enough.
     let asked = false
-    while shown.open {
-        if shown.ui.dirty && !asked {
+    while open {
+        if ui.dirty && !asked {
             ichor.platform.Platform.request_frame(window)
             asked = true
         }
         ichor.platform.Platform.pump(ichor.platform.NEVER, { e =>
-            on(mut shown, e)
-            if frame_of(e) is .Some(frame) {
-                asked = false
-                shown.ui.paint(mut scene)
-                draw(surface, scene, shown.metrics, frame)
+            match e {
+                .App { what, .. } => { if what is .QuitRequested { open = false } }
+                .Window { what, .. } => {
+                    if what is .CloseRequested { open = false }
+                    if what is .Resized(m) { metrics = m }
+                    if what is .Frame(frame) {
+                        asked = false
+                        ui.paint(mut scene)
+                        draw(surface, scene, metrics, frame)
+                    } else {
+                        ui.handle(mut state, what, view)
+                    }
+                }
             }
         })
     }
     ichor.platform.Platform.close(move window, move surface)
-}
-
-/// Shows `view` of `state` and lets the event change both. Call it once for each event.
-pub fn Shown.show<S>(mut s: Shown, mut state: S, e: ichor.event.Event, view: fn(mut ichor.Ui, mut S) -> ()) {
-    match e {
-        .App { what, .. } => { if what is .QuitRequested { s.open = false } }
-        .Window { what, .. } => {
-            if what is .CloseRequested { s.open = false }
-            if what is .Resized(m) { s.metrics = m }
-            s.ui.handle(mut state, what, view)
-        }
-    }
-    if !s.built {
-        s.built = true
-        s.ui.build(mut state, view)
-    }
-}
-
-priv fn frame_of(e: ichor.event.Event) -> Option<ichor.event.Frame> {
-    match e {
-        .Window { what, .. } => match what { .Frame(f) => .Some(f), _ => .None }
-        .App { .. } => .None
-    }
+    state
 }

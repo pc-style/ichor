@@ -1,0 +1,214 @@
+namespace lab.state
+
+@overflow(wrap) priv fn mix(h: u64, v: u64) -> u64 { let x = (h ^ v) * 0x9E37_79B9_7F4A_7C15
+    x ^ (x >> 29) }
+
+/// Sums up the theme, as a derived boundary would for each parameter it is given.
+pub fn Theme.stamp(t: Theme) -> u64 {
+    mix(mix(mix(mix(t.base.to_u64(), t.accent.to_u64()), t.ink.to_u64()), t.faint.to_u64()), (t.scale * 1000.0).to_u64())
+}
+
+// ── Plain structs, compared at row boundaries ───────────────────────────────────────────────
+
+/// The rows are boundaries that compare a hash of every argument. The application state is plain.
+pub fn view_hash(mut cx: Cx, app: App) {
+    let shown: u64 = 0
+    let total: u64 = 0
+    for r in app.items { if shows(r, app.filter) { shown += 1; total += r.count } }
+    cx.runs += 3
+    cx.group(1, Style {}) { mut cx => toolbar(mut cx, app.filter, shown, app.items.len(), app.theme) }
+    cx.group(2, Style { grow: 1.0, direction: 1 }) { mut cx =>
+        for r in app.items {
+            if shows(r, app.filter) {
+                let on = r.id == app.selected
+                cx.part(ichor.tree.key_of(1, r.id), mix(mix(std.Hash.hash(r), app.theme.stamp()), if on { 1 } else { 2 })) { mut cx => row(mut cx, r, on, app.theme) }
+            }
+        }
+    }
+    cx.group(3, Style {}) { mut cx => footer(mut cx, total, app.theme) }
+}
+
+/// The rows compare a kept copy field by field instead of a hash.
+pub fn view_copy(mut cx: Cx, app: App, mut last: Vec<Item>) {
+    let shown: u64 = 0
+    let total: u64 = 0
+    for r in app.items { if shows(r, app.filter) { shown += 1; total += r.count } }
+    cx.runs += 3
+    cx.group(1, Style {}) { mut cx => toolbar(mut cx, app.filter, shown, app.items.len(), app.theme) }
+    cx.group(2, Style { grow: 1.0, direction: 1 }) { mut cx =>
+        for i in 0..app.items.len() {
+            let r: view Item = app.items[i]
+            if shows(r, app.filter) {
+                let on = r.id == app.selected
+                let same = i < last.len() && last[i] == r
+                if !same { if i < last.len() { last[i] = r.to_owned() } else { last.push(r.to_owned()) } }
+                // The stamp only has to differ from the last one when the copy did.
+                cx.part_if(ichor.tree.key_of(1, r.id), !same, mix(app.theme.stamp(), if on { 1 } else { 2 })) { mut cx => row(mut cx, r, on, app.theme) }
+            }
+        }
+    }
+    cx.group(3, Style {}) { mut cx => footer(mut cx, total, app.theme) }
+}
+
+/// Like [[Cx.part]], with part of the comparison already done.
+pub fn Cx.part_if(mut cx: Cx, key: u64, stale: bool, stamp: u64, body: (mut Cx) -> ()) {
+    let o = cx.tree.open(key)
+    let at = o.id.slot.to_u64()
+    if o.fresh { cx.make_room(at) }
+    if !o.fresh && !stale && cx.stamp[at] == stamp {
+        cx.skips += 1
+        cx.tree.keep()
+    } else {
+        cx.stamp[at] = stamp
+        cx.runs += 1
+        body(mut cx)
+    }
+    cx.tree.close()
+}
+
+// ── A revision per row ──────────────────────────────────────────────────────────────────────
+
+/// The rows compare a revision that every write to an item bumps, and the sum over all rows is
+/// redone only when some row changed.
+pub struct Revs { pub theme: u64, pub row: Vec<u64>, pub any: u64, pub seen: u64, pub filter: str, pub shown: u64, pub total: u64 }
+
+pub fn Revs.new(rows: u64) -> Revs { Revs { theme: 1, row: Vec.filled(rows, 1u64), any: 1, seen: 0, filter: "", shown: 0, total: 0 } }
+
+pub fn view_rev(mut cx: Cx, app: App, mut revs: Revs) {
+    if revs.seen != revs.any || revs.filter != app.filter {
+        revs.seen = revs.any
+        revs.filter = app.filter.clone()
+        revs.shown = 0
+        revs.total = 0
+        for r in app.items { if shows(r, app.filter) { revs.shown += 1; revs.total += r.count } }
+    }
+    cx.runs += 3
+    cx.group(1, Style {}) { mut cx => toolbar(mut cx, app.filter, revs.shown, app.items.len(), app.theme) }
+    cx.group(2, Style { grow: 1.0, direction: 1 }) { mut cx =>
+        for i in 0..app.items.len() {
+            let r: view Item = app.items[i]
+            if shows(r, app.filter) {
+                let on = r.id == app.selected
+                cx.part(ichor.tree.key_of(1, r.id), mix(mix(revs.row[i], revs.theme), if on { 1 } else { 2 })) { mut cx => row(mut cx, r, on, app.theme) }
+            }
+        }
+    }
+    cx.group(3, Style {}) { mut cx => footer(mut cx, revs.total, app.theme) }
+}
+
+// ── A dependency graph filled in by reads ───────────────────────────────────────────────────
+
+/// Each value's link into the graph.
+pub struct Links { pub theme: std.cell.Cell<u32>, pub row: Vec<std.cell.Cell<u32>>, pub filter: std.cell.Cell<u32>, pub selected: std.cell.Cell<u32>, pub sums: std.cell.Cell<u32>, pub shown: u64, pub total: u64 }
+
+pub fn Links.new(rows: u64) -> Links {
+    let row: Vec<std.cell.Cell<u32>> = []
+    for _ in 0..rows { row.push(std.cell.Cell.new<u32>(0)) }
+    Links { theme: std.cell.Cell.new<u32>(0), row, filter: std.cell.Cell.new<u32>(0), selected: std.cell.Cell.new<u32>(0), sums: std.cell.Cell.new<u32>(0), shown: 0, total: 0 }
+}
+
+/// Runs `body` when a value it read changed, walks through it when something below did, and keeps
+/// the subtree otherwise.
+priv fn tracked(mut cx: Cx, g: view Graph, part: u32, key: u64, style: Style, body: (mut Cx) -> ()) {
+    let _ = cx.open(key, style)
+    match g.enter(part, key, 0) {
+        .Skip => { cx.skips += 1; cx.tree.keep() }
+        .Pass => { body(mut cx); g.leave() }
+        .Run => { cx.runs += 1; body(mut cx); g.leave() }
+    }
+    cx.tree.close()
+}
+
+pub fn view_graph(mut cx: Cx, g: view Graph, app: App, mut links: Links, sums_stale: bool) {
+    // The sum reads every row, so any row makes it stale; its readers run only if it changed.
+    if sums_stale {
+        let shown: u64 = 0
+        let total: u64 = 0
+        for r in app.items { if shows(r, app.filter) { shown += 1; total += r.count } }
+        if shown != links.shown || total != links.total {
+            links.shown = shown
+            links.total = total
+            g.mark(links.sums, 0)
+        }
+    }
+    g.begin()
+    tracked(mut cx, g, 1, 1, Style {}) { mut cx =>
+        g.note(links.theme, 0)
+        g.note(links.filter, 0)
+        g.note(links.sums, 0)
+        toolbar(mut cx, app.filter, links.shown, app.items.len(), app.theme)
+    }
+    tracked(mut cx, g, 2, 2, Style { grow: 1.0, direction: 1 }) { mut cx =>
+        g.note(links.filter, 0)
+        for i in 0..app.items.len() {
+            let r: view Item = app.items[i]
+            if shows(r, app.filter) {
+                tracked(mut cx, g, 3, ichor.tree.key_of(1, r.id), Style {}) { mut cx =>
+                    g.note(links.theme, 0)
+                    g.note(links.row[i], 0)
+                    g.note(links.selected, r.id.to_u32())
+                    row(mut cx, r, r.id == app.selected, app.theme)
+                }
+            }
+        }
+    }
+    tracked(mut cx, g, 4, 3, Style {}) { mut cx =>
+        g.note(links.theme, 0)
+        g.note(links.sums, 0)
+        footer(mut cx, links.total, app.theme)
+    }
+    g.end()
+}
+
+// ── Memoized functions checked by pulling ───────────────────────────────────────────────────
+
+/// Salsa's shape: inputs hold the revision that last changed them, and every memo checks its
+/// inputs against the revision it was verified at.
+pub struct Pull { pub theme: u64, pub on: Vec<bool>, pub now: u64, pub row: Vec<u64>, pub filter: u64, pub selected: u64, pub sums: u64, pub items: u64, pub verified: Vec<u64>, pub shown: u64, pub total: u64, pub checks: u64 }
+
+pub fn Pull.new(rows: u64) -> Pull {
+    Pull { theme: 1, on: Vec.filled(rows, false), now: 1, row: Vec.filled(rows, 1u64), filter: 1, selected: 1, sums: 1, items: 1, verified: Vec.filled(rows + 4, 0u64), shown: 0, total: 0, checks: 0 }
+}
+
+priv fn memo(mut cx: Cx, mut p: Pull, at: u64, key: u64, changed: u64, body: (mut Cx) -> ()) {
+    let had = cx.tree.len()
+    let _ = cx.open(key, Style {})
+    p.checks += 1
+    if cx.tree.len() == had && p.verified[at] >= changed { cx.skips += 1; cx.tree.keep() } else { cx.runs += 1; body(mut cx) }
+    p.verified[at] = p.now
+    cx.tree.close()
+}
+
+priv fn newest(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn view_pull(mut cx: Cx, app: App, mut p: Pull) {
+    // The sum depends on every row, so checking it costs a comparison for each.
+    let newest_row = p.filter
+    for v in p.row { newest_row = newest(newest_row, v) }
+    if newest_row == p.now {
+        let shown: u64 = 0
+        let total: u64 = 0
+        for r in app.items { if shows(r, app.filter) { shown += 1; total += r.count } }
+        if shown != p.shown || total != p.total { p.shown = shown; p.total = total; p.sums = p.now }
+    }
+    let shown = p.shown
+    let total = p.total
+    let bar = newest(newest(p.filter, p.sums), p.theme)
+    let n = app.items.len()
+    memo(mut cx, mut p, n, 1, bar) { mut cx => toolbar(mut cx, app.filter, shown, n, app.theme) }
+    let _ = cx.open(2, Style { grow: 1.0, direction: 1 })
+    for i in 0..n {
+        let r: view Item = app.items[i]
+        if shows(r, app.filter) {
+            let on = r.id == app.selected
+            // A selector memo per row keeps a selection change to the two rows it touches.
+            let moved = p.on[i] != on
+            p.on[i] = on
+            let changed = newest(newest(p.row[i], p.theme), if moved { p.now } else { 0 })
+            memo(mut cx, mut p, i, ichor.tree.key_of(1, r.id), changed) { mut cx => row(mut cx, r, on, app.theme) }
+        }
+    }
+    cx.tree.close()
+    let sums = newest(p.sums, p.theme)
+    memo(mut cx, mut p, n + 1, 3, sums) { mut cx => footer(mut cx, total, app.theme) }
+}

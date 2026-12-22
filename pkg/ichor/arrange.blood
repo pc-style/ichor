@@ -1,23 +1,20 @@
 /// From a built interface to boxes in the window, and from boxes to a scene.
 namespace ichor
 
+/// How thick the outline of the focused control is, in points.
+priv const RING: f32 = 2.0
+
 /// Works out where every node goes.
 fn Ui.arrange(mut ui: Ui) {
     loop {
         match ui.layout.advance(ui.tree, ui.size) {
-            .Widths => for k in 0..ui.layout.width_asks.len() {
-                let slot = ui.layout.width_asks[k].slot.to_u64()
-                ui.layout.answer_width(k, block_width(ui.labels[slot], ui.nodes[slot].style.text_size))
-            }
-            .Heights => for k in 0..ui.layout.height_asks.len() {
-                let ask = ui.layout.height_asks[k]
-                let slot = ask.id.slot.to_u64()
-                ui.layout.answer_height(k, block_height(ui.labels[slot], ui.nodes[slot].style.text_size, ask.width))
-            }
+            .Widths => ui.answer_widths()
+            .Heights => ui.answer_heights()
             .Done => break
         }
     }
-    ui.place()
+    ui.watch.moved(ui.layout.changed())
+    if ui.unplaced || !ui.layout.changed().is_empty() { ui.place() }
 }
 
 /// The node's box in the window.
@@ -29,7 +26,9 @@ pub fn Ui.rect(ui: Ui, id: ichor.core.NodeId) -> ichor.core.Rect requires ui.tre
 /// view is done, so it can reach content that the same run adds.
 pub fn Ui.scroll_to(mut ui: Ui, id: ichor.core.NodeId, x: f32, y: f32) requires ui.tree.contains(id) {
     ui.scrolls[id.slot.to_u64()] = ichor.core.Point { x, y }
+    ui.watch.moved([id.slot])
     ui.dirty = true
+    ui.unplaced = true
     if ui.pass is .Idle {
         ui.place()
         ui.settle()
@@ -41,10 +40,11 @@ pub fn Ui.scroll(ui: Ui, id: ichor.core.NodeId) -> ichor.core.Point requires ui.
     ui.scrolls[id.slot.to_u64()]
 }
 
-/// Fills `scene` with the interface.
+/// Fills `scene` with the interface. The renderer has to apply `Ui.textures` before it draws it.
 pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
     ui.dirty = false
     scene.begin(ui.size)
+    ui.begin_glyphs()
     let slot: u32 = 0
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
@@ -62,10 +62,20 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
                 ..ichor.scene.Quad.at(box)
             })
         }
-        if ui.nodes[i].flow is .Measured { paint_blocks(mut scene, scope, inside(box, style.pad), ui.labels[i], style) }
+        if ui.nodes[i].flow is .Measured { ui.paint_label(mut scene, scope, i, inside(box, style.pad)) }
+        if ui.input.shows_focus(ui.tree.id_at(slot)) {
+            // Inside the box, where no neighbour covers it and no scrolling node cuts it off.
+            scene.quad(scope, ichor.scene.Quad {
+                radii: ichor.scene.Corners.all(style.radius)
+                border: ichor.scene.Edges.all(RING)
+                border_color: style.ring
+                ..ichor.scene.Quad.at(box)
+            })
+        }
         ui.scopes[i] = if style.scroll_x || style.scroll_y { scene.clipped(scope, box, ichor.scene.Corners.all(style.radius)) } else { scope }
         slot = ui.after(slot)
     }
+    ui.end_glyphs()
 }
 
 /// The node's fill, which can follow the pointer.
@@ -82,6 +92,7 @@ priv fn Ui.fill_now(ui: Ui, slot: u32) -> ichor.scene.Color {
 /// parent comes before its children in reading order, which is also the order of painting, so one
 /// walk is enough.
 fn Ui.place(mut ui: Ui) {
+    ui.unplaced = false
     let clip = ichor.core.Rect { w: ui.size.w, h: ui.size.h }
     ui.targets.begin_regions()
     let slot: u32 = 0
@@ -101,7 +112,13 @@ fn Ui.place(mut ui: Ui) {
         let node = ui.nodes[i]
         ui.clips[i] = if node.style.scroll_x || node.style.scroll_y { box.intersect(clip) } else { clip }
         if node.can_be_hit() { ui.targets.region(id, box, clip) }
-        if ui.scrolls[i].x != 0.0 || ui.scrolls[i].y != 0.0 { ui.scrolls[i] = ui.within_ends(id, ui.scrolls[i]) }
+        if ui.scrolls[i].x != 0.0 || ui.scrolls[i].y != 0.0 {
+            let to = ui.within_ends(id, ui.scrolls[i])
+            if to != ui.scrolls[i] {
+                ui.scrolls[i] = to
+                ui.watch.moved([slot])
+            }
+        }
         slot = ui.after(slot)
     }
 }
@@ -109,6 +126,11 @@ fn Ui.place(mut ui: Ui) {
 /// Whether the pointer stops at the node. It passes through what draws nothing and does nothing.
 priv fn Node.can_be_hit(n: Node) -> bool {
     n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || n.style.scroll_x || n.style.scroll_y
+}
+
+/// Whether `place` treats both nodes the same, given the same box.
+fn Node.places_like(a: Node, b: Node) -> bool {
+    a.can_be_hit() == b.can_be_hit() && a.style.scroll_x == b.style.scroll_x && a.style.scroll_y == b.style.scroll_y && a.style.pad == b.style.pad
 }
 
 /// `to`, kept between the ends of what the node can show.

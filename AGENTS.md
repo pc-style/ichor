@@ -19,6 +19,11 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Commit tests for behavior callers rely on. Delete scratch experiments, or keep them in `lab/` when a report cites them.
 - Follow `~/ref/blood/docs/blood-style.md`: `pub` on exports, `priv` on helpers, a `///` doc on each public item.
 
+## Traps
+
+- In generic code, call a trait method by its trait: `Measure.width(m, ..)`, not `m.width(..)`. A dot call becomes ambiguous as soon as any trait in the workspace has a method of that name, also in a package you do not depend on.
+- `blood check` does not find everything that a build does. Run `blood test` too.
+
 ## Hot loops
 
 Measured in `research/12-performance.md`, section 1.
