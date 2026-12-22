@@ -40,7 +40,7 @@ pub struct Ui {
     /// By slot. An entry whose slot is not in use is stale.
     priv nodes: Vec<Node>
     priv labels: Vec<str>
-    /// Slots whose style or label changed in the last build. A new node is not in here.
+    /// Slots whose style, label or painting changed in the last build. A new node is not in here.
     pub changed: Vec<u32>
     /// The interface looks different from what `paint` drew last. `paint` clears it.
     pub dirty: bool
@@ -62,12 +62,15 @@ pub struct Ui {
     priv clips: Vec<ichor.core.Rect>
     priv scopes: Vec<ichor.scene.ScopeId>
     priv letters: Typesetter
+    priv canvases: Canvases
     /// The controls have to be listed again: one came, went, moved or was disabled.
     priv relist: bool
     priv pass: Pass
     priv target: ichor.core.NodeId
     /// A handler ran in this pass.
     priv handled: bool
+    /// This event already ran the view again for a canvas.
+    priv refitted: bool
     /// Handlers do not end the pass. Only `probe` sets this.
     priv through: bool
     /// By slot: the last build in which a click on the node had a handler, or 0.
@@ -108,10 +111,12 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         clips: [ichor.core.Rect {}]
         scopes: [ichor.scene.ScopeId.window()]
         letters: new_typesetter(scale)
+        canvases: new_canvases()
         relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
         handled: false
+        refitted: false
         through: false
         clicks: [0]
         run: 0
@@ -135,6 +140,7 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 
 /// Takes in one event of the window and brings the interface up to date with it.
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+    ui.refitted = false
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -167,6 +173,11 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
                 if !took && what is .Key(k) && moves_focus(k) { ui.input.tab(k.mods.shift) }
             }
         }
+    }
+    if !ui.refitted && ui.has_misfit() {
+        ui.begin_build()
+        ui.refit(mut state, view)
+        ui.settle()
     }
 }
 
@@ -215,12 +226,30 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
 }
 
 priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
-    ui.pass = .Build
+    ui.begin_build()
+    ui.run_build(mut state, view)
+    if ui.has_misfit() { ui.refit(mut state, view) }
+}
+
+/// Runs the view again because a canvas got another size than the one it painted for. An event does
+/// this at most once, so a view whose canvas never settles cannot loop: the canvas shows what it
+/// painted, cut off at its box, until the next event.
+priv fn Ui.refit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.refitted = true
+    ui.run_build(mut state, view)
+}
+
+/// Forgets what the build before this one changed. `changed` then collects over the runs of a build. The
+/// lists of `ui.tree` hold one run each, but a second run always leaves its canvas in `changed`, so
+/// looking at both never misses that something changed.
+priv fn Ui.begin_build(mut ui: Ui) {
     ui.changed.clear()
-    if ui.checks_keys {
-        ui.twin = .None
-        ui.turns.clear()
-    }
+    ui.twin = .None
+}
+
+priv fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.pass = .Build
+    if ui.checks_keys { ui.turns.clear() }
     ui.begin_run()
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
@@ -245,6 +274,7 @@ priv fn Ui.finish_run(mut ui: Ui) {
     for id in ui.tree.removed {
         ui.targets.unlink(id)
         ui.locals.remove(id)
+        ui.canvases.remove(id)
     }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
     let moved = ui.has_moved()
@@ -439,7 +469,7 @@ priv fn Ui.settle_clicks(mut ui: Ui, node: ichor.core.NodeId) {
     if ui.clicks[node.slot.to_u64()] != ui.run { ui.set_clickable(node, false) }
 }
 
-priv fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
     let id = ui.enter(site, node, label)
     ui.tree.close()
     id

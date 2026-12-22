@@ -1,0 +1,118 @@
+/// Shapes that a view paints itself. The view records them while it runs, so what `Ui` keeps is data: it
+/// can be compared with what the view paints next time, and drawn again without the view.
+namespace ichor
+
+/// No recording.
+priv const NONE: u32 = 0xffff_ffff
+
+/// What a canvas painted last, for a box of `scene.size`.
+priv struct Recording {
+    node: ichor.core.NodeId
+    scene: ichor.scene.Scene
+}
+
+struct Canvases {
+    /// By slot: the node's place in `all`. Shorter than the tree when the last nodes are not canvases.
+    priv at: Vec<u32>
+    /// A place that no node uses has the slot `ichor.tree.NONE`.
+    priv all: Vec<Recording>
+    priv free: Vec<u32>
+    /// Scenes to record into. There is one more than canvases painted at once, which is one.
+    priv spare: Vec<ichor.scene.Scene>
+}
+
+fn new_canvases() -> Canvases { Canvases { at: [], all: [], free: [], spare: [] } }
+
+/// A box whose content `draw` paints into an ordinary scene. (0, 0) is the corner of the box inside its
+/// padding, `s.size` is the room there, and what falls outside is cut off.
+///
+/// ```text
+/// ui.canvas(width: .Fill(1.0), height: .Fixed(8.0)) { s =>
+///     let done = ichor.core.Rect { w: s.size.w * me.progress, h: s.size.h }
+///     s.quad(.window(), ichor.scene.Quad { fill: .Solid(BLUE), ..ichor.scene.Quad.at(done) })
+/// }
+/// ```
+///
+/// `draw` runs in every build and must only paint. It does not run while the box has no room, and a
+/// canvas does not grow with what is painted, so give it a width and a height. When layout gives it
+/// another size than the one it painted for, the view runs once more in the same event.
+@inline
+pub fn Ui.canvas(mut ui: Ui, style: Style = Style {}, draw: (mut ichor.scene.Scene) -> (), @caller site: std.Site) {
+    let id = ui.leaf(site, Node { style }, "")
+    if ui.pass is .Build {
+        let scene = ui.open_canvas(id)
+        if scene.size.w > 0.0 && scene.size.h > 0.0 { draw(mut scene) }
+        ui.close_canvas(id, move scene)
+    }
+}
+
+/// A spare scene, emptied for the size the node has now. A node that never painted has none yet.
+fn Ui.open_canvas(mut ui: Ui, id: ichor.core.NodeId) -> ichor.scene.Scene {
+    let size = if ui.canvases.find(id.slot) == NONE { ichor.core.Size {} } else { ui.room(id.slot.to_u64()) }
+    let scene = ui.canvases.spare.pop() ?? ichor.scene.Scene.new(size)
+    scene.begin(size)
+    scene
+}
+
+/// Keeps `scene` if it differs from what the node painted last.
+fn Ui.close_canvas(mut ui: Ui, id: ichor.core.NodeId, move scene: ichor.scene.Scene) {
+    let k = ui.canvases.find(id.slot)
+    if k == NONE {
+        ui.canvases.add(id, move scene)
+    } else if ui.canvases.all[k].scene == scene {
+        ui.canvases.spare.push(move scene)
+    } else {
+        ui.changed.push(id.slot)
+        ui.canvases.spare.push(std.mem.replace(mut ui.canvases.all[k].scene, move scene))
+    }
+}
+
+/// Whether a canvas painted for another size than the one it has.
+fn Ui.has_misfit(ui: Ui) -> bool {
+    for it in ui.canvases.all {
+        if it.node.slot != ichor.tree.NONE && it.scene.size != ui.room(it.node.slot.to_u64()) { return true }
+    }
+    false
+}
+
+/// Draws what the canvas in `slot` painted last. Any other node draws nothing here.
+fn Ui.paint_canvas(ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32) {
+    let k = ui.canvases.find(slot)
+    if k == NONE { return }
+    let style = ui.nodes[slot].style
+    let box = ui.boxes[slot]
+    let inner = inside(box, style.pad)
+    let cut = scene.clipped(scope, box, ichor.scene.Corners.all(style.radius))
+    scene.place(scene.translated(cut, inner.x, inner.y), ui.canvases.all[k].scene)
+}
+
+/// The size of a node inside its padding.
+priv fn Ui.room(ui: Ui, slot: u64) -> ichor.core.Size {
+    let r = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
+    if r.is_empty() { ichor.core.Size {} } else { ichor.core.Size { w: r.w, h: r.h } }
+}
+
+@inline
+fn Canvases.find(c: Canvases, slot: u32) -> u32 { if slot.to_u64() < c.at.len() { c.at[slot] } else { NONE } }
+
+priv fn Canvases.add(mut c: Canvases, id: ichor.core.NodeId, move scene: ichor.scene.Scene) {
+    while c.at.len() <= id.slot.to_u64() { c.at.push(NONE) }
+    let k = c.free.pop() ?? NONE
+    if k != NONE {
+        c.at[id.slot] = k
+        c.all[k].node = id
+        c.spare.push(std.mem.replace(mut c.all[k].scene, move scene))
+    } else {
+        c.at[id.slot] = c.all.len().to_u32()
+        c.all.push(Recording { node: id, scene: move scene })
+    }
+}
+
+/// Forgets what a removed node painted, and keeps the memory for the next canvas.
+fn Canvases.remove(mut c: Canvases, id: ichor.core.NodeId) {
+    let k = c.find(id.slot)
+    if k == NONE { return }
+    c.at[id.slot] = NONE
+    c.all[k].node.slot = ichor.tree.NONE
+    c.free.push(k)
+}
