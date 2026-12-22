@@ -1,0 +1,158 @@
+/// The code that runs a frame says which phase it is in, and `Perf` adds up the time, the
+/// allocations and the work of each one:
+///
+/// ```blood
+/// Perf.enter(.View)
+/// build(mut ui)
+/// Perf.add(.Visited, ui.visited())
+/// Perf.enter(.Layout)
+/// solve(mut layout)
+/// if Perf.on() { window.push(Perf.end()) }
+/// ```
+///
+/// Views cannot reach a service, so parts that run inside a view count in their own fields and the
+/// frame code adds the totals here, once a phase.
+namespace ichor.perf
+
+/// The parts of a frame, in the order they run.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Phase {
+    /// Delivering events to the controls that own them, and the handlers this runs.
+    Input
+    /// Running views and matching them against the retained tree.
+    View
+    /// Measuring and placing, with the text shaping it asks for.
+    Layout
+    /// Filling the scene.
+    Paint
+    /// Turning the scene into batches, buffers and GPU commands.
+    Encode
+}
+
+/// Every phase, so that `PHASES[i].index() == i`.
+pub const PHASES: [Phase; 5] = [Phase.Input, Phase.View, Phase.Layout, Phase.Paint, Phase.Encode]
+
+pub fn Phase.index(p: Phase) -> u64 {
+    match p { .Input => 0, .View => 1, .Layout => 2, .Paint => 3, .Encode => 4 }
+}
+
+pub fn Phase.name(p: Phase) -> str {
+    match p { .Input => "input", .View => "view", .Layout => "layout", .Paint => "paint", .Encode => "encode" }
+}
+
+/// Work worth counting beside the time it took.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Count {
+    /// Nodes that any phase looked at.
+    Visited
+    /// Component functions that ran.
+    Ran
+    /// Draw calls encoded.
+    Draws
+    /// Bytes copied to GPU buffers and textures.
+    Uploaded
+}
+
+/// Every count, so that `COUNTS[i].index() == i`.
+pub const COUNTS: [Count; 4] = [Count.Visited, Count.Ran, Count.Draws, Count.Uploaded]
+
+pub fn Count.index(c: Count) -> u64 {
+    match c { .Visited => 0, .Ran => 1, .Draws => 2, .Uploaded => 3 }
+}
+
+pub fn Count.name(c: Count) -> str {
+    match c { .Visited => "visited", .Ran => "ran", .Draws => "draws", .Uploaded => "uploaded" }
+}
+
+/// What one frame cost.
+@derive(Eq, Show)
+pub struct Frame {
+    /// Nanoseconds in each phase, by `Phase.index`.
+    pub ns: [u64; 5] = [0; 5]
+    /// Heap allocations in each phase, on the thread that ran the frame.
+    pub allocs: [u64; 5] = [0; 5]
+    /// By `Count.index`.
+    pub counts: [u64; 4] = [0; 4]
+}
+
+pub fn Frame.total_ns(f: Frame) -> u64 { f.ns[0] + f.ns[1] + f.ns[2] + f.ns[3] + f.ns[4] }
+pub fn Frame.total_allocs(f: Frame) -> u64 {
+    f.allocs[0] + f.allocs[1] + f.allocs[2] + f.allocs[3] + f.allocs[4]
+}
+
+/// Where a frame reports what it is doing.
+pub service Perf default Perf.Off {
+    /// Whether anything is recorded. Guard work that only prepares a measurement with it.
+    fn on() -> bool
+    /// Ends the phase that is running and starts `p`. A phase may run several times in a frame.
+    fn enter(p: Phase) -> ()
+    fn add(c: Count, n: u64) -> ()
+    /// Ends the phase and the frame, and returns what the frame cost. The time until the next
+    /// `enter` belongs to no frame.
+    fn end() -> Frame
+}
+
+/// Records nothing.
+pub layer Perf.Off: Perf {
+    fn on() -> bool { false }
+    fn enter(_p: Phase) -> () {}
+    fn add(_c: Count, _n: u64) -> () {}
+    fn end() -> Frame { Frame {} }
+}
+
+/// The frame so far. `phase` is the running phase's index, or `IDLE`; `since` and `allocs_since` are
+/// the clock and the allocation counter when it started.
+priv struct Open {
+    ns: std.cell.Cell<[u64; 5]>
+    allocs: std.cell.Cell<[u64; 5]>
+    counts: std.cell.Cell<[u64; 4]>
+    phase: std.cell.Cell<u64>
+    since: std.cell.Cell<u64>
+    allocs_since: std.cell.Cell<u64>
+}
+
+priv const IDLE: u64 = 5
+
+priv fn Open.new() -> Open {
+    Open {
+        ns: std.cell.Cell.new([0; 5])
+        allocs: std.cell.Cell.new([0; 5])
+        counts: std.cell.Cell.new([0; 4])
+        phase: std.cell.Cell.new(IDLE)
+        since: std.cell.Cell.new(0)
+        allocs_since: std.cell.Cell.new(0)
+    }
+}
+
+/// Charges the time and allocations since the last switch to the running phase, then runs `next`.
+priv fn Open.switch(o: Open, now: u64, next: u64) {
+    let made = std.perf.heap_allocs()
+    let p = o.phase.get()
+    if p != IDLE {
+        let ns = o.ns.get()
+        ns[p] += now - o.since.get()
+        o.ns.set(ns)
+        let allocs = o.allocs.get()
+        allocs[p] += made - o.allocs_since.get()
+        o.allocs.set(allocs)
+    }
+    o.phase.set(next)
+    o.since.set(now)
+    o.allocs_since.set(made)
+}
+
+/// Records with the clock the program provides, on the thread that calls it.
+pub layer Perf.Live: Perf needs { std.sys.Clock } {
+    let open: Open = Open.new()
+    fn on() -> bool { true }
+    fn enter(p: Phase) -> () { open.switch(std.sys.Clock.now(), p.index()) }
+    fn add(c: Count, n: u64) -> () {
+        let counts = open.counts.get()
+        counts[c.index()] += n
+        open.counts.set(counts)
+    }
+    fn end() -> Frame {
+        open.switch(std.sys.Clock.now(), IDLE)
+        Frame { ns: open.ns.replace([0; 5]), allocs: open.allocs.replace([0; 5]), counts: open.counts.replace([0; 4]) }
+    }
+}
