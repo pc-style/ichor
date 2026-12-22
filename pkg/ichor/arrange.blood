@@ -46,11 +46,14 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
     scene.begin(ui.size)
     ui.begin_glyphs()
     let slot: u32 = 0
+    let walk = Walk {}
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
+        if slot == walk.top && ui.is_hidden(slot) { slot = ui.next_layer(mut walk); continue }
         let up = ui.tree.parent_of(slot)
-        let scope = if up == ichor.tree.NONE { ichor.scene.ScopeId.window() } else { ui.scopes[up.to_u64()] }
+        let scope = if slot == walk.top { ichor.scene.ScopeId.window() } else { ui.scopes[up.to_u64()] }
         let box = ui.boxes[i]
+        if walk.begun > 0 { paint_shadow(mut scene, ui.nodes[i].layer, box, ui.nodes[i].style.radius) }
         let style = ui.nodes[i].style
         style.fill = ui.fill_now(slot)
         if !style.fill.is_clear() || style.border > 0.0 {
@@ -73,7 +76,7 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
             })
         }
         ui.scopes[i] = if style.scroll_x || style.scroll_y { scene.clipped(scope, box, ichor.scene.Corners.all(style.radius)) } else { scope }
-        slot = ui.after(slot)
+        slot = ui.over(slot, mut walk)
     }
     ui.end_glyphs()
 }
@@ -83,25 +86,31 @@ priv fn Ui.fill_now(ui: Ui, slot: u32) -> ichor.scene.Color {
     let node = ui.nodes[slot.to_u64()]
     if node.disabled { return node.style.fill }
     let id = ui.tree.id_at(slot)
-    if node.style.pressed is .Some(c) && ui.input.presses(id) { return c }
-    if node.style.hover is .Some(c) && ui.input.hovers(id) { return c }
+    if node.style.pressed is .Some(c) && ui.input.presses(id) && ui.is_pointed(id) { return c }
+    if node.style.hover is .Some(c) && ui.is_pointed(id) { return c }
     node.style.fill
 }
 
 /// Turns boxes relative to a parent into boxes in the window, and lists where nodes can be hit. A
-/// parent comes before its children in reading order, which is also the order of painting, so one
-/// walk is enough.
+/// parent comes before its children in the order of painting, and the container that opened a layer
+/// comes before the layer, so one walk is enough.
 fn Ui.place(mut ui: Ui) {
     ui.unplaced = false
     let clip = ichor.core.Rect { w: ui.size.w, h: ui.size.h }
     ui.targets.begin_regions()
     let slot: u32 = 0
+    let walk = Walk {}
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
         let id = ui.tree.id_at(slot)
         let box = ui.layout.rect(id)
         let up = ui.tree.parent_of(slot)
-        if up != ichor.tree.NONE {
+        if slot == walk.top && walk.begun > 0 {
+            let (put, open) = ui.float(slot, box)
+            box = put
+            clip = open
+            ui.watch.moved([slot])
+        } else if up != ichor.tree.NONE {
             let from = ui.boxes[up.to_u64()]
             let moved = ui.scrolls[up.to_u64()]
             box.x += from.x - moved.x
@@ -119,18 +128,22 @@ fn Ui.place(mut ui: Ui) {
                 ui.watch.moved([slot])
             }
         }
-        slot = ui.after(slot)
+        slot = ui.over(slot, mut walk)
     }
 }
 
 /// Whether the pointer stops at the node. It passes through what draws nothing and does nothing.
 priv fn Node.can_be_hit(n: Node) -> bool {
-    n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || n.style.scroll_x || n.style.scroll_y
+    match n.layer {
+        .None => n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || n.style.scroll_x || n.style.scroll_y
+        .Tooltip(_) => false
+        _ => true
+    }
 }
 
 /// Whether `place` treats both nodes the same, given the same box.
 fn Node.places_like(a: Node, b: Node) -> bool {
-    a.can_be_hit() == b.can_be_hit() && a.style.scroll_x == b.style.scroll_x && a.style.scroll_y == b.style.scroll_y && a.style.pad == b.style.pad
+    a.can_be_hit() == b.can_be_hit() && a.style.scroll_x == b.style.scroll_x && a.style.scroll_y == b.style.scroll_y && a.style.pad == b.style.pad && a.layer == b.layer
 }
 
 /// `to`, kept between the ends of what the node can show.

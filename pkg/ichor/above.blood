@@ -1,0 +1,428 @@
+/// What lies above the rest of the interface: popovers, menus, tooltips and modals.
+///
+/// A layer is a node with everything inside it. In the tree it stays where the view opened it, so it
+/// comes and goes with the container around it, and its keys go on to that container. Its boxes, hit
+/// regions and picture come after everything else, and only the window cuts them off. The layer that
+/// opened last is on top.
+namespace ichor
+
+/// How a node takes part in layers.
+@derive(Copy, Eq)
+pub enum Layer {
+    /// Belongs to the layer of the container around it.
+    None
+    /// Starts a layer next to the container around it.
+    Popover { beside: Beside, focus: bool }
+    /// Starts a layer that shows while the container around it has the pointer or the focus.
+    Tooltip(Beside)
+    /// Starts a layer that covers the window, dims what is behind and takes the pointer from it.
+    Modal
+    /// The box in the middle of a modal.
+    Panel
+}
+
+@derive(Copy, Eq)
+pub enum Side { Below, Above, Right, Left }
+
+/// Where a layer goes, seen from the container it was opened in.
+@derive(Copy, Eq)
+pub struct Beside {
+    pub side: Side
+    pub align: ichor.layout.Align
+    pub distance: f32
+}
+
+pub struct PopoverOptions {
+    /// Another side is taken when only that one has room.
+    pub side: Side = .Below
+    /// Which edges line up with the container: the left or upper ones for `Start`, the others for `End`.
+    /// The layer moves along the side to stay in the window.
+    pub align: ichor.layout.Align = .Start
+    /// Room between the container and the layer.
+    pub distance: f32 = 4.0
+    /// The keyboard focus moves in when the layer opens, stays there, and goes back when it closes. A
+    /// menu wants this. A list of completions under a text field does not.
+    pub focus: bool = false
+    pub style: Style = POPOVER
+}
+
+pub struct ModalOptions {
+    pub style: Style = MODAL
+}
+
+pub struct TooltipOptions {
+    pub side: Side = .Below
+    pub align: ichor.layout.Align = .Center
+    pub distance: f32 = 4.0
+    pub style: Style = TOOLTIP
+}
+
+/// How near a layer comes to the edges of the window.
+priv const EDGE: f32 = 8.0
+
+pub const POPOVER: Style = Style {
+    pad: ichor.layout.Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 }
+    gap: 2.0
+    radius: 8.0
+    fill: ichor.scene.Color { rgba: 0xff302c2a }
+    border: 1.0
+    border_color: ichor.scene.Color { rgba: 0xff4a4440 }
+}
+
+pub const MODAL: Style = Style {
+    pad: ichor.layout.Edges { left: 20.0, top: 20.0, right: 20.0, bottom: 20.0 }
+    gap: 12.0
+    radius: 12.0
+    fill: ichor.scene.Color { rgba: 0xff302c2a }
+    border: 1.0
+    border_color: ichor.scene.Color { rgba: 0xff4a4440 }
+}
+
+pub const TOOLTIP: Style = Style {
+    pad: ichor.layout.Edges { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
+    radius: 5.0
+    fill: ichor.scene.Color { rgba: 0xff4a4440 }
+    text_size: 12.0
+}
+
+/// Lies over what is behind a modal.
+priv const DIM: ichor.scene.Color = ichor.scene.Color { rgba: 0x80000000 }
+
+/// The open layers.
+priv struct Above {
+    /// Those that opened later come after, so a layer inside another one always does.
+    layers: Vec<ichor.core.NodeId> = []
+    /// Those whose view called `on_dismiss` in the last build.
+    closers: Vec<ichor.core.NodeId> = []
+    /// Layers that hold the focus and are still open in the walk of `list_controls`.
+    holders: Vec<u32> = []
+}
+
+/// Children from top to bottom in a box of their own, next to the container around this call. With
+/// a style of `width: .Fill(1.0)` it is as wide as that container.
+@inline
+pub fn Ui.popover(mut ui: Ui, options: PopoverOptions = PopoverOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_layer(site, Node {
+        layer: .Popover { beside: Beside { side: options.side, align: options.align, distance: options.distance }, focus: options.focus }
+        style: options.style
+    })
+    defer ui.close(move box)
+    body(mut ui)?
+}
+
+/// Children from top to bottom in a box in the middle of the window. Nothing behind it can be reached
+/// until it is gone.
+@inline
+pub fn Ui.modal(mut ui: Ui, options: ModalOptions = ModalOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let dim = ui.open_layer(site, Node { layer: .Modal, style: Style { fill: DIM } })
+    defer ui.close(move dim)
+    let box = ui.open_layer(site, Node { layer: .Panel, style: options.style })
+    defer ui.close(move box)
+    body(mut ui)?
+}
+
+/// Explains the container around this call while the pointer is over it or the keyboard is in it.
+pub fn Ui.tooltip(mut ui: Ui, text: str, options: TooltipOptions = TooltipOptions {}, @caller site: std.Site) {
+    let beside = Beside { side: options.side, align: options.align, distance: options.distance }
+    let old = ui.tree.added.len()
+    let id = ui.leaf(site, Node { role: .Text, flow: .Measured, layer: .Tooltip(beside), style: options.style }, text)
+    if ui.tree.added.len() > old { ui.above.layers.push(id) }
+}
+
+/// Runs `act` when the user wants the layer around this call gone: with Escape, or with a press outside
+/// it. The layer goes when the view stops opening it. One without this call stays.
+@inline
+pub fn Ui.on_dismiss(mut ui: Ui, act: () -> ()) fails { Done } {
+    let id = ui.tree.id_at(ui.layer_of(ui.tree.current().slot))
+    if ui.pass is .Build { ui.above.closers.push(id) }
+    if ui.hears(id, .Dismiss) {
+        act()
+        ui.done()?
+    }
+}
+
+priv fn Ui.open_layer(mut ui: Ui, site: std.Site, node: Node) -> Open {
+    let salt = ui.salt
+    let old = ui.tree.added.len()
+    let id = ui.enter(site, node, "")
+    if ui.tree.added.len() > old && node.layer.starts() { ui.above.layers.push(id) }
+    ui.salt = 0
+    Open { salt }
+}
+
+/// Whether the node is the outermost one of a layer.
+@inline
+fn Layer.starts(l: Layer) -> bool { l is .Popover { .. } | .Tooltip(_) | .Modal }
+
+/// The layer that `slot` belongs to, or the root.
+fn Ui.layer_of(ui: Ui, slot: u32) -> u32 {
+    let at = slot
+    while at != 0 && at != ichor.tree.NONE && !ui.nodes[at.to_u64()].layer.starts() { at = ui.tree.parent_of(at) }
+    at
+}
+
+/// The node around `slot` in the same layer.
+fn Ui.around(ui: Ui, slot: u32) -> u32 {
+    if ui.nodes[slot.to_u64()].layer.starts() { ichor.tree.NONE } else { ui.tree.parent_of(slot) }
+}
+
+/// Whether `slot` is `outer` or lies inside it.
+priv fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
+    let at = slot
+    while at != ichor.tree.NONE && at != outer { at = ui.tree.parent_of(at) }
+    at == outer
+}
+
+/// Where a walk in the order of painting is: in the layer that starts at `top`, or in the rest of the
+/// interface while that is the root. `begun` counts the layers it has come to.
+@derive(Copy)
+priv struct Walk { top: u32 = 0, begun: u64 = 0 }
+
+/// The node painted after `slot`. It is the next one in reading order without the layers, and after
+/// that come the layers, one by one.
+@inline
+fn Ui.over(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
+    if ui.above.layers.is_empty() { ui.after(slot) } else { ui.over_layers(slot, mut walk) }
+}
+
+priv fn Ui.over_layers(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
+    let up = slot
+    let at = ui.tree.first_child(slot)
+    loop {
+        while at != ichor.tree.NONE && ui.nodes[at.to_u64()].layer.starts() { at = ui.tree.next_sibling(at) }
+        if at != ichor.tree.NONE { return at }
+        if up == walk.top { return ui.next_layer(mut walk) }
+        at = ui.tree.next_sibling(up)
+        up = ui.tree.parent_of(up)
+    }
+}
+
+/// The first node of the next layer.
+fn Ui.next_layer(ui: Ui, mut walk: Walk) -> u32 {
+    if walk.begun == ui.above.layers.len() { return ichor.tree.NONE }
+    walk.top = ui.above.layers[walk.begun].slot
+    walk.begun += 1
+    walk.top
+}
+
+/// Drops the layers that a run of the view left out.
+fn Ui.prune_layers(mut ui: Ui) {
+    let kept: u64 = 0
+    for k in 0..ui.above.layers.len() {
+        let id = ui.above.layers[k]
+        if ui.tree.contains(id) {
+            ui.above.layers[kept] = id
+            kept += 1
+        }
+    }
+    ui.above.layers.truncate(kept)
+}
+
+/// The node's style for layout. A layer is laid out as a pinned box, so it takes no room where it was
+/// opened, and is kept as small as the window.
+fn Ui.fitted(ui: Ui, node: Node) -> ichor.layout.Style {
+    let s = node.style.layout(node.flow)
+    match node.layer {
+        .None | .Panel => s
+        .Popover { .. } | .Tooltip(_) => ichor.layout.Style {
+            max_width: s.max_width.min(ui.size.w - EDGE * 2.0)
+            max_height: s.max_height.min(ui.size.h - EDGE * 2.0)
+            pin: .Some(ichor.layout.Pin {})
+            ..s
+        }
+        .Modal => ichor.layout.Style {
+            flow: .Overlay
+            width: .Fixed(ui.size.w)
+            height: .Fixed(ui.size.h)
+            padding: ichor.layout.Edges.all(EDGE)
+            align_x: .Center
+            align_y: .Center
+            pin: .Some(ichor.layout.Pin {})
+            ..s
+        }
+    }
+}
+
+/// Fits the layers to a window of a new size.
+fn Ui.fit_layers(mut ui: Ui) {
+    for k in 0..ui.above.layers.len() {
+        let id = ui.above.layers[k]
+        ui.layout.set_style(id, ui.fitted(ui.nodes[id.slot.to_u64()]))
+    }
+}
+
+/// Where a layer of this size goes, and the clip that its content shows in. A layer goes out of sight
+/// together with its container, and then the clip is empty.
+fn Ui.float(ui: Ui, slot: u32, size: ichor.core.Rect) -> (ichor.core.Rect, ichor.core.Rect) {
+    let window = ichor.core.Rect { w: ui.size.w, h: ui.size.h }
+    let up = ui.tree.parent_of(slot).to_u64()
+    match ui.nodes[slot.to_u64()].layer {
+        .Popover { beside: b, .. } | .Tooltip(b) => {
+            let shows = touch(ui.boxes[up], ui.clips[up])
+            (b.place(size, ui.boxes[up], window), if shows { window } else { ichor.core.Rect {} })
+        }
+        _ => (window, window)
+    }
+}
+
+/// Whether any of `r` shows in `clip`. A container without a size of its own still has a place.
+priv fn touch(r: ichor.core.Rect, clip: ichor.core.Rect) -> bool {
+    !clip.is_empty() && r.x <= clip.right() && r.y <= clip.bottom() && r.right() >= clip.x && r.bottom() >= clip.y
+}
+
+/// A box of this size next to `anchor`, inside `window`.
+fn Beside.place(b: Beside, size: ichor.core.Rect, anchor: ichor.core.Rect, window: ichor.core.Rect) -> ichor.core.Rect {
+    if b.side is .Below | .Above {
+        ichor.core.Rect {
+            x: along(b.align, size.w, anchor.x, anchor.w, window.w)
+            y: across(b.side is .Below, b.distance, size.h, anchor.y, anchor.h, window.h)
+            ..size
+        }
+    } else {
+        ichor.core.Rect {
+            x: across(b.side is .Right, b.distance, size.w, anchor.x, anchor.w, window.w)
+            y: along(b.align, size.h, anchor.y, anchor.h, window.h)
+            ..size
+        }
+    }
+}
+
+/// Behind the anchor or before it: on the wanted side if there is room, else on the other one if there
+/// is room, else on the larger one.
+priv fn across(behind: bool, distance: f32, size: f32, at: f32, length: f32, room: f32) -> f32 {
+    let before = at - distance - size
+    let after = at + length + distance
+    let fits_before = before >= EDGE
+    let fits_after = after + size <= room - EDGE
+    let goes_behind = if fits_before == fits_after && !fits_after { room - at - length >= at } else if behind { fits_after } else { !fits_before }
+    between(if goes_behind { after } else { before }, EDGE, room - EDGE - size)
+}
+
+priv fn along(align: ichor.layout.Align, size: f32, at: f32, length: f32, room: f32) -> f32 {
+    let start = match align {
+        .Center => at + (length - size) / 2.0
+        .End => at + length - size
+        _ => at
+    }
+    between(start, EDGE, room - EDGE - size)
+}
+
+/// Whether the pointer is over the node, on the same layer. The container that opened a menu does not
+/// count as hovered while the pointer is in the menu.
+fn Ui.is_pointed(ui: Ui, id: ichor.core.NodeId) -> bool {
+    ui.input.hovers(id) && ui.layer_of(id.slot) == ui.layer_of(ui.input.state.hover[ui.input.state.hover.len() - 1].slot)
+}
+
+/// Whether the pointer and the wheel go no further than this node. Keys do, so that what a menu does
+/// not know reaches the view that opened it.
+fn Ui.ends_pointer(ui: Ui, node: ichor.core.NodeId, what: ichor.event.WindowEvent) -> bool {
+    what is .Pointer(_) | .Wheel(_) && ui.tree.contains(node) && ui.nodes[node.slot.to_u64()].layer.starts()
+}
+
+/// Whether the layer that starts at `slot` is left out of the picture.
+fn Ui.is_hidden(ui: Ui, slot: u32) -> bool {
+    if ui.clips[slot.to_u64()].is_empty() { return true }
+    if !(ui.nodes[slot.to_u64()].layer is .Tooltip(_)) { return false }
+    let of = ui.tree.id_at(ui.tree.parent_of(slot))
+    !(ui.is_pointed(of) && !ui.input.presses(of) || ui.input.state.keyboard && ui.input.state.focus.contains(of))
+}
+
+/// The node's box inside its parent, for a reader that follows the tree.
+fn Ui.box_in_parent(ui: Ui, slot: u32) -> ichor.core.Rect {
+    if !ui.nodes[slot.to_u64()].layer.starts() { return ui.layout.rect(ui.tree.id_at(slot)) }
+    let box = ui.boxes[slot.to_u64()]
+    let up = ui.tree.parent_of(slot).to_u64()
+    ichor.core.Rect { x: box.x - ui.boxes[up].x + ui.scrolls[up].x, y: box.y - ui.boxes[up].y + ui.scrolls[up].y, ..box }
+}
+
+/// Draws what makes a layer stand out from what is behind it.
+fn paint_shadow(mut scene: ichor.scene.Scene, layer: Layer, box: ichor.core.Rect, radius: f32) {
+    if layer is .None | .Modal { return }
+    let low = ichor.core.Rect { y: box.y + 6.0, ..box }
+    scene.shadow(ichor.scene.ScopeId.window(), ichor.scene.Shadow {
+        radii: ichor.scene.Corners.all(radius)
+        blur: 24.0
+        color: ichor.scene.Color { rgba: 0x70000000 }
+        ..ichor.scene.Shadow.at(low)
+    })
+}
+
+/// Opens and closes the scopes of layers that hold the focus, as the walk of `list_controls` comes to
+/// `slot`. Give it `NONE` at the end.
+fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
+    while !ui.above.holders.is_empty() && (slot == ichor.tree.NONE || !ui.holds(ui.above.holders[ui.above.holders.len() - 1], slot)) {
+        ui.targets.close_scope()
+        ui.above.holders.truncate(ui.above.holders.len() - 1)
+    }
+    if slot == ichor.tree.NONE { return }
+    let holds = match ui.nodes[slot.to_u64()].layer { .Modal => true, .Popover { focus, .. } => focus, _ => false }
+    if holds {
+        ui.targets.open_scope(ichor.input.Scope { node: ui.tree.id_at(slot), trap: true })
+        ui.above.holders.push(slot)
+    }
+}
+
+/// Takes a press that is meant for layers rather than for what it hits. It dismisses the layers above
+/// the one that it hits, the newest first. On what a modal dims it dismisses the modal, but only when
+/// nothing above it had to go. Returns whether the press is used up: one that closed a menu does
+/// nothing else, unless it lands in the menu that opened it.
+fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if ui.above.layers.is_empty() { return false }
+    let .Pointer(p) = what else { return false }
+    if !(p.kind is .Down { .. }) { return false }
+    let hit = ui.targets.hit(p.at) ?? ui.tree.root()
+    let under = ui.tree.id_at(ui.layer_of(hit.slot))
+    let closed = false
+    let k = ui.above.layers.len()
+    while k > 0 && ui.above.layers[k - 1] != under {
+        k -= 1
+        if ui.dismiss(mut state, ui.above.layers[k], view) { closed = true }
+        // The view may have closed more than it was asked to.
+        k = std.num.min(k, ui.above.layers.len())
+    }
+    if ui.tree.contains(under) {
+        let layer = ui.nodes[under.slot.to_u64()].layer
+        if layer is .Popover { .. } { return false }
+        if layer is .Modal && !closed && hit == under { closed = ui.dismiss(mut state, under, view) }
+    }
+    // Input still learns where the pointer is. The release that follows finds no button held.
+    if closed { ui.input.start(.Pointer(ichor.event.Pointer { kind: .Move, ..p })) }
+    closed
+}
+
+/// Escape dismisses the layer on top before a node outside that layer hears of it. Nodes inside hear
+/// it first. Returns whether the key is used up.
+fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if !(k.name is .Escape) || !k.down || k.repeat || k.mods != (ichor.event.Mods {}) { return false }
+    let n = ui.above.layers.len()
+    while n > 0 {
+        n -= 1
+        let id = ui.above.layers[n]
+        if ui.can_dismiss(id) { return !ui.holds(id.slot, node.slot) && ui.dismiss(mut state, id, view) }
+        // A modal that has to be answered also keeps Escape from what is behind it.
+        if ui.nodes[id.slot.to_u64()].layer is .Modal { return false }
+    }
+    false
+}
+
+/// Whether the user can see the layer and its view can close it.
+priv fn Ui.can_dismiss(ui: Ui, id: ichor.core.NodeId) -> bool {
+    ui.above.closers.contains(id) && !ui.is_hidden(id.slot)
+}
+
+priv fn Ui.dismiss<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+    ui.can_dismiss(id) && ui.deliver(mut state, id, .Dismiss, view)
+}
+
+/// Whether a modal keeps the user from the node.
+fn Ui.is_blocked(ui: Ui, id: ichor.core.NodeId) -> bool {
+    let k = ui.above.layers.len()
+    let own = ui.layer_of(id.slot)
+    while k > 0 {
+        k -= 1
+        let layer = ui.above.layers[k]
+        if layer.slot == own { return false }
+        if ui.nodes[layer.slot.to_u64()].layer is .Modal { return true }
+    }
+    false
+}
