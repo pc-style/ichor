@@ -5,6 +5,8 @@ namespace ichor.testing
 @derive(Eq, Hash)
 pub enum Step {
     Click(Target)
+    /// A click where a control would be if a dialog were not in the way.
+    ClickBehind(Target)
     /// Holds the middle of a control and moves it by whole points.
     Drag { target: Target, dx: i32, dy: i32 }
     /// A key with its modifiers, such as `Enter`, `Shift+Tab` or `Meta+S`.
@@ -23,6 +25,10 @@ pub fn Step.code(step: Step) -> str {
     match step {
         .Click(t) => {
             out.push("click(")
+            push_target(mut out, t)
+        }
+        .ClickBehind(t) => {
+            out.push("click_behind(")
             push_target(mut out, t)
         }
         .Drag { target, dx, dy } => {
@@ -76,73 +82,73 @@ priv const WINDOW: ichor.event.WindowId = ichor.event.WindowId { slot: 0, gen: 0
 /// A timer that is still due after firing this often in one wait is a loop in the app.
 priv const MAX_FIRES: u64 = 10_000
 
-/// A stage, its clock, and the inputs it got so far.
+/// A state on its way through a program, with its clock and the inputs it got.
 pub struct Run<S> {
-    pub stage: S
+    pub state: S
     pub now: u64 = 0
-    /// Every input since `Run.record` was turned on.
     pub log: Vec<Input> = []
+    /// Whether `log` is kept.
     pub record: bool = false
 }
 
-priv fn Run.input<S: Stage>(mut r: Run<S>, move input: Input) {
+priv fn Run.input<P: Stage<S>, S>(mut r: Run<S>, p: P, move input: Input) {
     if r.record { r.log.push(input.clone()) }
-    r.stage.send(input)
+    p.send(mut r.state, input)
 }
 
-priv fn Run.window<S: Stage>(mut r: Run<S>, move what: ichor.event.WindowEvent) {
-    r.input(.Event(.Window { id: WINDOW, at: r.now, what }))
+priv fn Run.window<P: Stage<S>, S>(mut r: Run<S>, p: P, move what: ichor.event.WindowEvent) {
+    r.input(p, .Event(.Window { id: WINDOW, at: r.now, what }))
 }
 
-priv fn Run.pointer<S: Stage>(mut r: Run<S>, kind: ichor.event.PointerKind, at: ichor.core.Point) {
-    r.window(.Pointer(ichor.event.Pointer { kind, at }))
+priv fn Run.pointer<P: Stage<S>, S>(mut r: Run<S>, p: P, kind: ichor.event.PointerKind, at: ichor.core.Point) {
+    r.window(p, .Pointer(ichor.event.Pointer { kind, at }))
 }
 
-priv fn Run.key<S: Stage>(mut r: Run<S>, key: ichor.event.Key) {
-    r.window(.Key(key.clone()))
-    r.window(.Key(ichor.event.Key { down: false, text: "", ..key.clone() }))
+priv fn Run.key<P: Stage<S>, S>(mut r: Run<S>, p: P, key: ichor.event.Key) {
+    r.window(p, .Key(key.clone()))
+    r.window(p, .Key(ichor.event.Key { down: false, text: "", ..key.clone() }))
 }
 
 /// Does `step` to an app that shows `seen`. The answer says why it could not be done.
-pub fn Run.perform<S: Stage>(mut r: Run<S>, seen: Snapshot, step: Step) -> Option<str> {
+pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: Step) -> Option<str> {
     match step {
-        .Click(t) => {
+        .Click(t) | .ClickBehind(t) => {
             let .Some(i) = seen.find(t) else { return .Some(missing(seen, t)) }
             let at = middle(seen.nodes[i].rect)
-            r.pointer(.Move, at)
-            r.pointer(.Down { button: .Left, clicks: 1 }, at)
-            r.pointer(.Up { button: .Left }, at)
+            r.pointer(p, .Move, at)
+            r.pointer(p, .Down { button: .Left, clicks: 1 }, at)
+            r.pointer(p, .Up { button: .Left }, at)
         }
         .Drag { target, dx, dy } => {
             let .Some(i) = seen.find(target) else { return .Some(missing(seen, target)) }
             let from = middle(seen.nodes[i].rect)
-            r.pointer(.Move, from)
-            r.pointer(.Down { button: .Left, clicks: 1 }, from)
+            r.pointer(p, .Move, from)
+            r.pointer(p, .Down { button: .Left, clicks: 1 }, from)
             for part in 1..=4i32 {
-                r.pointer(.Move, ichor.core.Point {
+                r.pointer(p, .Move, ichor.core.Point {
                     x: from.x + (dx * part).to_f32() / 4.0
                     y: from.y + (dy * part).to_f32() / 4.0
                 })
             }
-            r.pointer(.Up { button: .Left }, ichor.core.Point { x: from.x + dx.to_f32(), y: from.y + dy.to_f32() })
+            r.pointer(p, .Up { button: .Left }, ichor.core.Point { x: from.x + dx.to_f32(), y: from.y + dy.to_f32() })
         }
         .Press(name) => {
             let .Some(key) = parse_key(name) else { return .Some("no key is called \"$name\"") }
-            r.key(key)
+            r.key(p, key)
         }
         .Type(text) => {
             for c in text.chars() {
                 let one = std.text.from_scalar(c)
-                r.key(ichor.event.Key { down: true, name: .Char, base: one.lower(), text: one })
+                r.key(p, ichor.event.Key { down: true, name: .Char, base: one.lower(), text: one })
             }
         }
-        .Wait(ms) => return r.wait(ms * 1_000_000)
+        .Wait(ms) => return r.wait(p, ms * 1_000_000)
         .Finish { what, nth, reply } => {
             let left = nth
-            for p in seen.pending {
-                if p.what != what { continue }
+            for call in seen.pending {
+                if call.what != what { continue }
                 if left == 0 {
-                    r.input(.Finish { id: p.id, reply: reply.clone() })
+                    r.input(p, .Finish { id: call.id, reply: reply.clone() })
                     return .None
                 }
                 left -= 1
@@ -154,16 +160,16 @@ pub fn Run.perform<S: Stage>(mut r: Run<S>, seen: Snapshot, step: Step) -> Optio
 }
 
 /// Lets `ns` pass, waking the app at each timer that falls due on the way.
-priv fn Run.wait<S: Stage>(mut r: Run<S>, ns: u64) -> Option<str> {
+priv fn Run.wait<P: Stage<S>, S>(mut r: Run<S>, p: P, ns: u64) -> Option<str> {
     let end = r.now + ns
     for _ in 0..MAX_FIRES {
-        let next = r.stage.next_timer() ?? std.u64.MAX
+        let next = p.next_timer(r.state) ?? std.u64.MAX
         if next > end {
             r.now = end
             return .None
         }
         if next > r.now { r.now = next }
-        r.input(.Event(.App { at: r.now, what: .Wake }))
+        r.input(p, .Event(.App { at: r.now, what: .Wake }))
     }
     .Some("a timer is still due after it fired $MAX_FIRES times")
 }

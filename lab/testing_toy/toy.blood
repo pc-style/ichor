@@ -1,0 +1,246 @@
+/// Runs a view: hit testing, focus, dialogs, requests and timers, and the `ichor.testing.Stage` over
+/// them.
+namespace lab.testing_toy
+
+/// A program: a view and the window it is shown in.
+pub struct Toy<S> {
+    pub view: fn(mut Ui, mut S) -> ()
+    pub title: str
+    pub size: ichor.core.Size = ichor.core.Size { w: 320.0, h: 240.0 }
+}
+
+/// Everything that changes: the application's state and the runtime's.
+@derive(Eq, Hash)
+pub struct World<S> {
+    pub app: S
+    pub core: Core = Core {}
+}
+
+priv fn own<S: Clone + Storable>(s: S) -> S { s.clone() }
+
+/// Runs the view once and answers with what it drew.
+priv fn pass<S>(t: Toy<S>, mut app: S, move core: Core, move hit: Hit) -> Ui {
+    let ui = Ui { core, hit }
+    let window = ichor.testing.Node { role: .Window, name: t.title.clone(), rect: ichor.core.Rect { w: t.size.w, h: t.size.h } }
+    let _ = ui.add(window, .Down, 0)
+    ui.open.push(0)
+    let view = t.view
+    view(mut ui, mut app)
+    ui
+}
+
+/// A fresh build pass with every rectangle filled in.
+priv fn build<S: Clone + Storable>(t: Toy<S>, w: World<S>) -> Ui {
+    let app = own(w.app)
+    let ui = pass(t, mut app, w.core.clone(), .Nothing)
+    place(mut ui)
+    ui
+}
+
+/// Delivers `hit`, then rebuilds and settles focus, requests and timers.
+priv fn deliver<S: Clone + Storable>(t: Toy<S>, mut w: World<S>, move hit: Hit) {
+    let was = dialogs(build(t, w).nodes)
+    let done = pass(t, mut w.app, w.core.clone(), move hit)
+    w.core = done.core
+    settle(t, mut w, was, done.wanted)
+}
+
+priv fn dialogs(nodes: Vec<ichor.testing.Node>) -> u64 {
+    let n: u64 = 0
+    for x in nodes { if x.modal { n += 1 } }
+    n
+}
+
+priv fn Ui.at_key(ui: Ui, key: u64) -> Option<u32> {
+    for i in 0..ui.keys.len().to_u32() { if ui.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// The top dialog, or the window when none is open.
+priv fn Ui.top(ui: Ui) -> u32 {
+    let top: u32 = 0
+    for i in 0..ui.nodes.len().to_u32() { if ui.nodes[i].modal { top = i } }
+    top
+}
+
+priv fn Ui.holds(ui: Ui, top: u32, node: u32) -> bool {
+    let at = node
+    while at != top && at != 0 { at = ui.nodes[at].parent }
+    at == top
+}
+
+/// The controls Tab visits: those in the top dialog, or in the window when none is open.
+priv fn Ui.stops(ui: Ui) -> Vec<u32> {
+    let top = ui.top()
+    let out: Vec<u32> = []
+    for i in 0..ui.nodes.len().to_u32() {
+        if ui.nodes[i].focusable && !ui.nodes[i].disabled && ui.holds(top, i) { out.push(i) }
+    }
+    out
+}
+
+priv fn settle<S: Clone + Storable>(t: Toy<S>, mut w: World<S>, was: u64, wanted: str) {
+    let ui = build(t, w)
+    let has = dialogs(ui.nodes)
+    let stops = ui.stops()
+    if has > was {
+        w.core.back.push(w.core.focus)
+        w.core.focus = if stops.is_empty() { 0 } else { ui.keys[stops[0]] }
+    }
+    let back = w.core.focus
+    while w.core.back.len() > has {
+        back = w.core.back[w.core.back.len() - 1]
+        w.core.back.truncate(w.core.back.len() - 1)
+        w.core.focus = back
+    }
+    if wanted != "" {
+        for i in stops { if ui.nodes[i].name == wanted { w.core.focus = ui.keys[i] } }
+    }
+    match ui.at_key(w.core.focus) {
+        .None => { w.core.focus = 0 }
+        .Some(i) => {
+            if ui.nodes[i].disabled { w.core.focus = if stops.is_empty() { 0 } else { ui.keys[stops[0]] } }
+        }
+    }
+    let kept: Vec<Call> = []
+    for c in w.core.calls { if ui.at_key(c.owner) is .Some(_) { kept.push(c.clone()) } }
+    w.core.calls = kept
+    let timers: Vec<Timer> = []
+    for a in ui.asked {
+        let at = a.at
+        for old in w.core.timers { if old.key == a.key { at = old.at } }
+        timers.push(Timer { key: a.key, at })
+    }
+    w.core.timers = timers
+}
+
+/// The control under `p`, or `.None` when a dialog is in the way.
+priv fn Ui.under(ui: Ui, p: ichor.core.Point) -> Option<u32> {
+    let top = ui.top()
+    let found: Option<u32> = .None
+    for i in 0..ui.nodes.len().to_u32() {
+        if ui.nodes[i].rect.contains(p) && ui.holds(top, i) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn pointer<S: Clone + Storable>(t: Toy<S>, mut w: World<S>, p: ichor.event.Pointer) {
+    match p.kind {
+        .Move => {
+            let x = p.at.x.round().to_i32()
+            let dx = x - w.core.grab
+            if w.core.pressed == 0 || dx == 0 { return }
+            w.core.grab = x
+            deliver(t, mut w, .Slide { key: w.core.pressed, dx })
+        }
+        .Down { .. } => {
+            let ui = build(t, w)
+            let .Some(i) = ui.under(p.at) else { return }
+            if !ui.nodes[i].focusable || ui.nodes[i].disabled { return }
+            w.core.focus = ui.keys[i]
+            w.core.pressed = ui.keys[i]
+            w.core.grab = p.at.x.round().to_i32()
+        }
+        .Up { .. } => {
+            let key = std.mem.replace<u64>(mut w.core.pressed, 0)
+            w.core.grab = 0
+            let ui = build(t, w)
+            if ui.under(p.at) is .Some(i) && ui.keys[i] == key { deliver(t, mut w, .Click(key)) }
+        }
+        .Leave => {}
+    }
+}
+
+priv fn key<S: Clone + Storable>(t: Toy<S>, mut w: World<S>, k: ichor.event.Key) {
+    let ui = build(t, w)
+    match k.name {
+        .Tab => {
+            let stops = ui.stops()
+            if stops.is_empty() { return }
+            let n = stops.len()
+            let next: u64 = if k.mods.shift { n - 1 } else { 0 }
+            for i in 0..n {
+                if ui.keys[stops[i]] == w.core.focus { next = if k.mods.shift { (i + n - 1) % n } else { (i + 1) % n } }
+            }
+            w.core.focus = ui.keys[stops[next]]
+        }
+        .Escape => {
+            let top = ui.top()
+            if top != 0 { deliver(t, mut w, .Escape(ui.keys[top])) }
+        }
+        .Enter => {
+            if ui.at_key(w.core.focus) is .Some(i) && ui.nodes[i].role is .Button | .Switch { deliver(t, mut w, .Click(w.core.focus)) }
+        }
+        .Backspace => deliver(t, mut w, .Backspace(w.core.focus))
+        .Char => if k.text != "" { deliver(t, mut w, .Insert { key: w.core.focus, text: k.text.clone() }) }
+        _ => {}
+    }
+}
+
+priv fn fire_due<S: Clone + Storable>(t: Toy<S>, mut w: World<S>) {
+    while next_due(w.core) is .Some(i) {
+        let key = w.core.timers[i].key
+        let _ = w.core.timers.remove(i) ?? Timer { key: 0, at: 0 }
+        deliver(t, mut w, .Fired(key))
+    }
+}
+
+/// The earliest timer that is due.
+priv fn next_due(core: Core) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..core.timers.len() {
+        let at = core.timers[i].at
+        if at > core.now { continue }
+        if best is .Some(b) && core.timers[b].at <= at { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+impl<S: Clone + Storable> ichor.testing.Stage<World<S>> for Toy<S> {
+    fn send(t: Self, mut w: World<S>, input: ichor.testing.Input) {
+        match input {
+            .Event(e) => {
+                w.core.now = e.at()
+                fire_due(t, mut w)
+                if e is .Window { what, .. } {
+                    match what {
+                        .Pointer(p) => pointer(t, mut w, p)
+                        .Key(k) => if k.down { key(t, mut w, k) }
+                        _ => {}
+                    }
+                }
+            }
+            .Finish { id, reply } => {
+                for i in 0..w.core.calls.len() {
+                    if w.core.calls[i].id != id { continue }
+                    let name = w.core.calls[i].name.clone()
+                    let _ = try w.core.calls.remove(i)
+                    deliver(t, mut w, .Reply { name, reply: reply.clone() })
+                    return
+                }
+            }
+        }
+    }
+    fn tree(t: Self, w: World<S>, mut out: Vec<ichor.testing.Node>) {
+        let ui = build(t, w)
+        out.append_move(move ui.nodes)
+    }
+    fn pending(_t: Self, w: World<S>, mut out: Vec<ichor.testing.Request>) {
+        for c in w.core.calls {
+            out.push(ichor.testing.Request { id: c.id, what: if c.detail == "" { c.name.clone() } else { "${c.name} ${c.detail}" } })
+        }
+    }
+    fn next_timer(_t: Self, w: World<S>) -> Option<u64> {
+        let first: Option<u64> = .None
+        for x in w.core.timers { first = .Some(std.num.min(x.at, first ?? x.at)) }
+        first
+    }
+    fn rebase(_t: Self, mut w: World<S>, now: u64) {
+        w.core.now = w.core.now.saturating_sub(now)
+        for x in mut w.core.timers { x.at = x.at.saturating_sub(now) }
+        for i in 0..w.core.calls.len() { w.core.calls[i].id = i }
+        w.core.next_call = w.core.calls.len()
+    }
+    fn paint(t: Self, w: World<S>, mut out: ichor.scene.Scene) { draw(build(t, w).nodes, mut out) }
+}
