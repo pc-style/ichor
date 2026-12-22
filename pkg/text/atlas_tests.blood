@@ -1,0 +1,91 @@
+namespace ichor.text
+
+/// What a renderer keeps: the texels of each page, by number.
+priv struct Sheets { priv pages: Vec<Vec<u8>>, priv sizes: Vec<(u32, u32)> }
+
+priv fn apply(mut s: Sheets, mut u: AtlasUpdates) {
+    for p in u.gone { s.pages[p.page].clear() }
+    for p in u.pages {
+        while s.pages.len() <= p.page.to_u64() {
+            s.pages.push([])
+            s.sizes.push((0, 0))
+        }
+        s.pages[p.page].clear()
+        for _ in 0..p.w.to_u64() * p.h.to_u64() { s.pages[p.page].push(0) }
+        s.sizes[p.page] = (p.w.to_u32(), p.h.to_u32())
+    }
+    for r in u.rects {
+        for y in 0..r.h.to_u64() {
+            for x in 0..r.w.to_u64() {
+                let to = (r.y.to_u64() + y) * s.sizes[r.page].0.to_u64() + r.x.to_u64() + x
+                s.pages[r.page][to] = u.bytes[r.offset.to_u64() + y * r.w.to_u64() + x]
+            }
+        }
+    }
+    u.clear()
+}
+
+/// Whether a tile holds what the rasterizer draws, with an empty texel all around it.
+priv fn shows(s: Sheets, t: Tile, want: Bitmap) -> bool {
+    if t.w.to_u32() != want.w || t.h.to_u32() != want.h { return false }
+    if t.w == 0 { return true }
+    let stride = s.sizes[t.page].0.to_u64()
+    for y in 0..want.h.to_u64() + 2 {
+        for x in 0..want.w.to_u64() + 2 {
+            let got = s.pages[t.page][(t.y.to_u64() + y - 1) * stride + t.x.to_u64() + x - 1]
+            let edge = x == 0 || y == 0 || x > want.w.to_u64() || y > want.h.to_u64()
+            if got != (if edge { 0 } else { want.bytes[(y - 1) * want.w.to_u64() + x - 1] }) { return false }
+        }
+    }
+    true
+}
+
+test "tiles hold their glyphs to the end of the frame, through growth and trims" {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        let a = Atlas.new(1)
+        let sheets = Sheets { pages: [], sizes: [] }
+        let r = Rasterizer.new()
+        let want = Bitmap.new()
+        let grew = false
+        let trims: u32 = 0
+        for frame in 0u32..6 {
+            let before = a.epoch()
+            if frame == 3 { for _ in 0..200 { a.begin_frame() } } else { a.begin_frame() }
+            if a.epoch() != before { trims += 1 }
+            let epoch = a.epoch()
+            let tiles: Vec<Tile> = []
+            for k in 0u32..500 {
+                let pixels = 14.0 + ((k * 7 + frame * 13) % 60).to_f32()
+                tiles.push(a.glyph(fonts, FontId { index: k % 2 }, 30 + k, pixels, k % PHASES))
+            }
+            if a.page_count() > 1 { grew = true }
+            assert a.epoch() == epoch
+            apply(mut sheets, mut a.updates)
+            for k in 0u32..500 {
+                let pixels = 14.0 + ((k * 7 + frame * 13) % 60).to_f32()
+                r.glyph(fonts.face(FontId { index: k % 2 }), 30 + k, pixels, k % PHASES, mut want)
+                assert shows(sheets, tiles[k], want)
+            }
+        }
+        assert grew && trims > 0
+    }
+}
+
+test "a glyph is drawn once, and a screen larger than the budget is not trimmed again and again" {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        let a = Atlas.new(1)
+        let inter = FontId { index: 0 }
+        a.begin_frame()
+        let first = a.glyph(fonts, inter, 40, 28.0, 0)
+        assert a.updates.rects.len() == 1 && a.glyph(fonts, inter, 40, 28.0, 0) == first && a.updates.rects.len() == 1
+        assert a.glyph(fonts, inter, 40, 28.0, 1) != first
+        for _ in 0..50 {
+            for k in 0u32..700 { let _ = a.glyph(fonts, inter, 20 + k, 60.0, 0) }
+            a.updates.clear()
+            a.begin_frame()
+        }
+        assert a.page_count() > 1 && a.epoch() <= 1
+    }
+}

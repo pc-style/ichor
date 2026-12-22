@@ -32,6 +32,8 @@ pub struct Ui {
     pub changed: Vec<u32>
     /// The interface looks different from what `paint` drew last. `paint` clears it.
     pub dirty: bool
+    /// Glyphs drawn since the renderer last took them. Apply these before drawing the scene, then clear.
+    pub textures: ichor.scene.TextureUpdates
     priv size: ichor.core.Size
     /// Boxes, clips or hit regions may differ from what `place` left, for a reason that layout does
     /// not know about.
@@ -47,6 +49,7 @@ pub struct Ui {
     priv scrolls: Vec<ichor.core.Point>
     priv clips: Vec<ichor.core.Rect>
     priv scopes: Vec<ichor.scene.ScopeId>
+    priv letters: Typesetter
     /// The controls have to be listed again: one came, went, moved or was disabled.
     priv relist: bool
     priv pass: Pass
@@ -57,8 +60,8 @@ pub struct Ui {
     priv salt: u64
 }
 
-/// An empty interface for a window of `size` points.
-pub fn Ui.new(size: ichor.core.Size) -> Ui {
+/// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
+pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
     require_sites()
     let ui = Ui {
         tree: ichor.tree.Tree.new()
@@ -66,6 +69,7 @@ pub fn Ui.new(size: ichor.core.Size) -> Ui {
         labels: [""]
         changed: []
         dirty: true
+        textures: ichor.scene.TextureUpdates.new()
         size: size
         unplaced: true
         layout: ichor.layout.Layout.new()
@@ -76,6 +80,7 @@ pub fn Ui.new(size: ichor.core.Size) -> Ui {
         scrolls: [ichor.core.Point {}]
         clips: [ichor.core.Rect {}]
         scopes: [ichor.scene.ScopeId.window()]
+        letters: new_typesetter(scale)
         relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
@@ -97,6 +102,7 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
     if what is .Resized(m) {
         ui.size = m.size
+        ui.letters.scale = m.scale
         ui.dirty = true
         ui.unplaced = true
         ui.arrange()
@@ -296,6 +302,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let found = ui.tree.open(ichor.tree.key_of(site.raw, ui.salt))
     if ui.pass is .Input && !found.fresh { return found.id }
     let i = found.id.slot.to_u64()
+    let text = node.style.text_in(ui.letters.styles[ui.tree.parent_of(found.id.slot).to_u64()])
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
@@ -303,6 +310,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
         ui.scrolls.push(ichor.core.Point {})
         ui.clips.push(ichor.core.Rect {})
         ui.scopes.push(ichor.scene.ScopeId.window())
+        ui.letters.styles.push(text)
         ui.layout.set_style(found.id, node.style.layout(node.flow))
         return found.id
     }
@@ -310,18 +318,23 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let restyled = found.fresh || ui.nodes[i] != node
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
-        let resized = ui.nodes[i].style.text_size != node.style.text_size
         if ui.nodes[i].disabled != node.disabled || ui.nodes[i].role != node.role { ui.relist = true }
         if !ui.nodes[i].places_like(node) { ui.unplaced = true }
         ui.nodes[i] = node
         ui.layout.set_style(found.id, node.style.layout(node.flow))
-        if resized && node.flow is .Measured { ui.layout.content_changed(found.id) }
+    }
+    // An ancestor can change how text looks here.
+    let was = ui.letters.styles[i]
+    let retyped = was != text
+    if retyped {
+        ui.letters.styles[i] = text
+        if node.flow is .Measured && (TextStyle { color: text.color, ..was }) != text { ui.layout.content_changed(found.id) }
     }
     if relabeled {
         ui.labels[i] = label.clone()
         if node.flow is .Measured { ui.layout.content_changed(found.id) }
     }
-    if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled { ui.changed.push(found.id.slot) }
+    if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled || retyped { ui.changed.push(found.id.slot) }
     found.id
 }
 
