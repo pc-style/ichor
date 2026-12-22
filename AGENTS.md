@@ -34,4 +34,5 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Work on the branch `t/TOPIC` named in your brief and push it often. The lead thread merges to `main`; do not push `main` yourself.
 - Rebase on `origin/main` before you report. Edit only the paths your brief gives you. To change another area, message the lead.
 - Do the work yourself. Do not use the Task tool or create threads.
-- Use only the user's Claude subscription and included orb time. Never enable or buy a paid service.
+- Use only the user's Claude subscription and included orb time. Never enable or buy a paid service. Included orb time covers a Mac satellite, but at a much higher rate than Linux, so only the rendering and platform threads start one. Ask the lead if you need something run on a Mac.
+- A `.Blood` dependency changes the root `package.lock`. Run `blood pkg lock` and commit the result with the dependency. The lead runs it again on every merge, so do not resolve lock conflicts by hand.
