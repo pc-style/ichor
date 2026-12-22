@@ -1,0 +1,119 @@
+/// Replacing the clock, file system, network and scheduler under UI-shaped code, and finding a
+/// lost-update race by varying the schedule.
+namespace lab.testing.tests
+
+/// Saves a draft once the clock passes `due`.
+fn autosave(draft: str, due: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Clock.now() < due { return false }
+    std.sys.write_text("/draft.txt", draft)?
+    true
+}
+
+test "clock and file system are replaced" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        assert !autosave("a", 300_000_000)?
+        std.sys.Clock.TestControl.advance(std.time.millis(300))
+        assert autosave("a", 300_000_000)?
+        assert std.sys.Fs.read_text("/draft.txt")? == "a"
+    }
+}
+
+test "a failing disk is injected" {
+    provide { std.sys.Clock.Test, std.sim.SimDisk(), std.sys.SimFs } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+        let failed = try {
+            let _ = autosave("a", 0)?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert failed
+        assert autosave("a", 0)?
+    }
+}
+
+/// A save that reads the revision, takes `ns`, and writes the next one.
+fn save(doc: std.sync.Shared<std.sync.Mutex<u64>>, ns: u64) needs { std.sys.Clock } {
+    let rev = std.sync.Shared.with_mutex(doc) { mut r => r }
+    std.sys.Clock.sleep(std.time.nanos(ns))
+    std.sync.Shared.with_mutex(doc) { mut r => r = rev + 1 }
+}
+
+test "sleep is virtual under the simulated clock" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let from = std.sys.Clock.now()
+        scope {
+            let nap = fork { std.sys.Clock.sleep(std.time.seconds(3600)) }
+            std.tasks.Task.join_ok(move nap)
+        }
+        assert std.sys.Clock.now() - from >= 3600_000_000_000
+    }
+}
+
+fn two_saves(first: u64, gap: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let doc = std.sync.Shared.new_mutex<u64>(0)
+    scope {
+        let one = fork { save(doc, first) }
+        let two = fork {
+            std.sys.Clock.sleep(std.time.nanos(gap))
+            save(doc, 1)
+        }
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    let end = std.sync.Shared.with_mutex(doc) { mut r => r }
+    std.sync.Shared.release_mutex(move doc)
+    end
+}
+
+test "saves that do not overlap keep both updates" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert two_saves(10, 20) == 2
+        assert two_saves(20, 10) == 1
+    }
+}
+
+/// Fails on some seeds: the schedule comes from the tape.
+test "overlapping saves lose an update" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let first = t.uint_span(1, 100)
+        let gap = t.uint_span(0, 1000)
+        assert two_saves(first, gap) == 2
+    }
+}
+
+/// A read and a write with a yield between them, and no clock.
+fn bump(doc: std.sync.Shared<std.sync.Mutex<u64>>) {
+    let rev = std.sync.Shared.with_mutex(doc) { mut r => r }
+    std.tasks.fiber_yield()
+    std.sync.Shared.with_mutex(doc) { mut r => r = rev + 1 }
+}
+
+fn two_bumps() -> u64 needs { std.tasks.Tasks } {
+    let doc = std.sync.Shared.new_mutex<u64>(0)
+    scope {
+        let one = fork { bump(doc) }
+        let two = fork { bump(doc) }
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    let end = std.sync.Shared.with_mutex(doc) { mut r => r }
+    std.sync.Shared.release_mutex(move doc)
+    end
+}
+
+/// Takes a seed so it runs on the VM: native `Tasks.Deterministic` runs each fork inline.
+test "the seed picks the schedule" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let lost: u64 = 0
+        let kept: u64 = 0
+        for i in 0u64..64 {
+            std.tasks.fiber_seed(seed * 64 + i)
+            let first = two_bumps()
+            std.tasks.fiber_seed(seed * 64 + i)
+            assert two_bumps() == first
+            if first == 1 { lost += 1 } else { kept += 1 }
+        }
+        assert lost > 0
+        assert kept > 0
+    }
+}
