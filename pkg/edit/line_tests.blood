@@ -1,0 +1,254 @@
+namespace ichor.edit_tests
+
+priv fn at(anchor: u32, caret: u32) -> ichor.edit.Line { ichor.edit.Line { anchor, caret, ..Default.default<ichor.edit.Line>() } }
+
+/// The places that the same step visits, until it stays where it is.
+priv fn walk(text: str, from: u32, by: ichor.edit.Step) -> Vec<u32> {
+    let l = at(from, from)
+    let out: Vec<u32> = []
+    loop {
+        let old = l.caret
+        l.go(text, by)
+        if l.caret == old { break }
+        out.push(l.caret)
+    }
+    out
+}
+
+test "a step goes around a whole accent, emoji or flag" {
+    // é as two characters, x, a person with a skin tone and a laptop, two flags.
+    let text = "e\u{0301}x👩🏽‍💻🇯🇵🇺🇸"
+    let forward: Vec<u32> = [3, 4, 19, 27, 35]
+    let back: Vec<u32> = [27, 19, 4, 3, 0]
+    assert walk(text, 0, .Forward) == forward
+    assert walk(text, 35, .Back) == back
+}
+
+test "words end before signs, and an apostrophe between letters is part of one" {
+    let forward: Vec<u32> = [5, 10, 17]
+    let back: Vec<u32> = [12, 6, 0]
+    assert walk("don't stop, café", 0, .WordForward) == forward
+    assert walk("don't stop, café", 17, .WordBack) == back
+    let quoted: Vec<u32> = [4, 12, 13]
+    let quoted_back: Vec<u32> = [6, 0]
+    assert walk("it's 'quoted'", 0, .WordForward) == quoted
+    assert walk("it's 'quoted'", 13, .WordBack) == quoted_back
+}
+
+test "without Shift a selection collapses to the end the key points at" {
+    for l in [at(2, 5), at(5, 2)] {
+        let (a, b, c) = (l.clone(), l.clone(), l.clone())
+        a.go("ab cdefg hi", .Back)
+        b.go("ab cdefg hi", .Forward)
+        c.go("ab cdefg hi", .WordForward)
+        assert a == at(2, 2)
+        assert b.caret == 5 && b.anchor == 5
+        assert c.caret == 8 && c.anchor == 8
+    }
+    let l = at(2, 5)
+    l.go("ab cdefg hi", .Start, true)
+    assert l.selected() == (0, 2)
+}
+
+test "typing replaces the selection and leaves the caret after a whole cluster" {
+    let text = "one two"
+    let l = at(7, 4)
+    l.insert(mut text, "2")
+    assert text == "one 2" && l.caret == 5 && !l.has_selection()
+
+    // The letter joins the accent that follows it.
+    let accent = "\u{0301}x"
+    let m = at(0, 0)
+    m.insert(mut accent, "e")
+    assert m.caret == 3
+
+    // Deleting the space joins two halves of a flag.
+    let flag = "🇯 🇵"
+    let n = at(5, 5)
+    assert n.delete(mut flag, .Back)
+    assert flag == "🇯🇵" && n.caret == 8
+}
+
+test "pasted text stays one line" {
+    for (pasted, kept) in [("a\r\nb\n", "a b"), ("a\n\n\nb", "a b"), ("x\ty", "x y"), ("\n\u{7}bell", "bell"), ("a\u{2028}é", "a é")] {
+        let text = "<>"
+        let l = at(1, 1)
+        l.insert(mut text, pasted)
+        assert text == "<$kept>" && l.caret.to_u64() == 1 + kept.len()
+    }
+}
+
+test "a deletion says whether there was anything to delete" {
+    let text = "one two"
+    let l = at(0, 0)
+    assert !l.delete(mut text, .Back) && !l.delete(mut text, .WordBack) && text == "one two"
+    assert l.delete(mut text, .WordForward) && text == " two"
+    l.select_all(text)
+    // A selection goes as it is, however far the key reaches.
+    l.go(text, .Back, true)
+    assert l.delete(mut text, .Start) && text == "o"
+    assert l.delete(mut text, .Forward) && text.is_empty() && !l.delete(mut text, .End)
+}
+
+test "a caret survives a text that the program changed" {
+    let text = "👩🏽‍💻"
+    let l = at(30, 5)
+    l.fit(text)
+    assert l.caret == 15 && l.anchor == 15
+    let empty = ""
+    l.insert(mut empty, "a")
+    assert empty == "a" && l.caret == 1
+}
+
+test "unfinished text is shown but not in the text until it is inserted" {
+    let text = "say hello now"
+    let l = at(4, 9)
+    let shown = ""
+    l.compose(mut text, ichor.event.Composition { text: "にほ", from: 3, to: 6 })
+    assert text == "say  now" && l.caret == 4
+    l.show(text, mut shown)
+    assert shown == "say にほ now" && l.composed_from == 3 && l.composed_to == 6
+
+    let given_up = l.clone()
+    given_up.compose(mut text, ichor.event.Composition { text: "" })
+    given_up.show(text, mut shown)
+    assert shown == "say  now"
+
+    l.insert(mut text, "日本")
+    l.show(text, mut shown)
+    assert text == "say 日本 now" && shown == text && l.caret == 10
+}
+
+test "a double click selects a word and a drag adds whole words on either side" {
+    let text = "one two, three"
+    let l = at(0, 0)
+    // On the right half of the `o` in "two", the nearest place is after it.
+    l.select_word(text, 7, true)
+    assert l.selected() == (4, 7)
+    l.drag_word(text, 10, false)
+    assert l.anchor == 4 && l.caret == 14
+    l.drag_word(text, 1, false)
+    assert l.anchor == 7 && l.caret == 0
+    l.drag_word(text, 5, false)
+    assert l.anchor == 4 && l.caret == 7
+    l.select_word(text, 7, false)
+    assert l.selected() == (7, 8)
+    l.select_word("", 3, true)
+    assert l.selected() == (0, 0)
+}
+
+priv fn press(name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}, base: str = "") -> ichor.event.Key {
+    ichor.event.Key { down: true, name, mods, base: base.clone() }
+}
+
+/// Where a key leaves the selection in "one two three", from the end of "two", or none if it is not one
+/// of the line's.
+priv fn after(k: ichor.event.Key, mac: bool, rtl: bool = false) -> Option<(u32, u32)> {
+    let text = "one two three"
+    let l = at(7, 7)
+    if l.key(mut text, k, rtl: rtl, mac: mac) { .Some((l.anchor, l.caret)) } else { .None }
+}
+
+/// What a key leaves of "one two three", with the caret at the end of "two".
+priv fn left_by(k: ichor.event.Key, mac: bool) -> str {
+    let text = "one two three"
+    let l = at(7, 7)
+    let _ = l.key(mut text, k, mac: mac)
+    text
+}
+
+test "movement keys of macOS" {
+    let alt = ichor.event.Mods { alt: true }
+    let meta = ichor.event.Mods { meta: true }
+    let ctrl = ichor.event.Mods { ctrl: true }
+    assert after(press(.Left), true) == .Some((6, 6))
+    assert after(press(.Left, alt), true) == .Some((4, 4))
+    assert after(press(.Right, ichor.event.Mods { alt: true, shift: true }), true) == .Some((7, 13))
+    assert after(press(.Left, meta), true) == .Some((0, 0))
+    assert after(press(.Char, ctrl, "e"), true) == .Some((13, 13))
+    assert after(press(.Left, ctrl), true) is .None
+    assert left_by(press(.Backspace, alt), true) == "one  three"
+    assert left_by(press(.Backspace, meta), true) == " three"
+    assert left_by(press(.Char, ctrl, "k"), true) == "one two"
+    assert left_by(press(.Delete, ichor.event.Mods { shift: true }), true) == "one twothree"
+}
+
+test "movement keys of Windows and Linux" {
+    let ctrl = ichor.event.Mods { ctrl: true }
+    assert after(press(.Left, ctrl), false) == .Some((4, 4))
+    assert after(press(.Home, ichor.event.Mods { shift: true }), false) == .Some((7, 0))
+    assert after(press(.Left, ichor.event.Mods { alt: true }), false) is .None
+    assert after(press(.Char, ctrl, "e"), false) is .None
+    assert left_by(press(.Backspace, ctrl), false) == "one  three"
+    // Shift+Delete is Cut there.
+    assert after(press(.Delete, ichor.event.Mods { shift: true }), false) is .None
+}
+
+test "keys that belong to what is around the line" {
+    for name in [ichor.event.KeyName.Up, .Down, .Enter, .Escape, .Tab] { assert after(press(name), true) is .None && after(press(name), false) is .None }
+    assert after(ichor.event.Key { down: false, name: .Left }, true) is .None
+    let empty = ""
+    let l = at(0, 0)
+    assert !l.key(mut empty, press(.Backspace), mac: true)
+}
+
+test "Left moves on the screen, and Home in the text" {
+    assert after(press(.Left), true, true) == .Some((8, 8))
+    assert after(press(.Right, ichor.event.Mods { meta: true }), true, true) == .Some((0, 0))
+    assert after(press(.Home), true, true) == .Some((0, 0))
+}
+
+/// Every place a caret can be, found from the start of the text.
+priv fn places(text: str) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    let p: u64 = 0
+    while p < text.len() {
+        p = text.next_grapheme(p)
+        out.push(p.to_u32())
+    }
+    out
+}
+
+/// Which of the places `at` is. A caret anywhere else fails the test.
+priv fn index_of(all: Vec<u32>, at: u32) -> u64 {
+    for i in 0..all.len() { if all[i] == at { return i } }
+    assert false
+    0
+}
+
+test "no edit leaves the caret inside a cluster" {
+    // Pieces that join each other in many ways: marks, joiners, flags, Hangul, Devanagari, skin tones.
+    let pieces = ["a", " ", "\u{0301}", "\u{200D}", "🇯", "🇵", "👩", "🏽", "💻", "\u{1100}", "\u{1161}", "क", "्", "ष", "'", "日"]
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    let seed: u64 = 7
+    let text = ""
+    let l = at(0, 0)
+    for round in 0..4000 {
+        seed = std.rand.splitmix_word(7, round)
+        let pick = (seed >> 8) % 6
+        let extend = (seed >> 16) % 3 == 0
+        let by = steps[pick]
+        match seed % 4 {
+            0 | 1 => {
+                let piece = pieces[(seed >> 24) % pieces.len()]
+                let (from, to) = l.selected()
+                let want = "${text[..from.to_u64()]}$piece${text[to.to_u64()..]}"
+                l.insert(mut text, piece)
+                assert text == want
+            }
+            2 => {
+                let all = places(text)
+                let (from, to) = l.selected()
+                let old = l.caret
+                l.go(text, by, extend)
+                let plain = from == to || extend
+                if by is .Forward { assert l.caret == (if plain { all[std.num.min(index_of(all, old) + 1, all.len() - 1)] } else { to }) }
+                if by is .Back { assert l.caret == (if plain { all[index_of(all, old).saturating_sub(1)] } else { from }) }
+            }
+            _ => if text.len() > 40 || pick < 2 { let _ = l.delete(mut text, by) }
+        }
+        let all = places(text)
+        let _ = index_of(all, l.caret)
+        let _ = index_of(all, l.anchor)
+    }
+}

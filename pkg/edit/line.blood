@@ -1,0 +1,230 @@
+/// One line of text while it is edited. The caller keeps the text and lends it to every call, so it may
+/// also change the text in between: each call first brings the caret back to a place that exists.
+///
+/// Every step is a grapheme cluster, so an accented letter or an emoji of several characters is never
+/// split. Places are bytes into the text.
+namespace ichor.edit
+
+/// What an edited line has besides its text.
+@derive(Default, Eq, Show, ichor.state.Local)
+pub struct Line {
+    /// The end of the selection that stays. It equals `caret` when nothing is selected.
+    pub anchor: u32
+    pub caret: u32
+    /// The caret belongs to the text before it. This matters only where the writing direction changes,
+    /// because one place in the text is then two places on the screen.
+    pub before: bool
+    /// The input method's unfinished text. It is drawn at the caret and is not part of the text yet.
+    pub composed: str
+    /// The part of `composed` that the input method is working on. Equal ends are a caret.
+    pub composed_from: u32
+    pub composed_to: u32
+}
+
+/// Where a movement goes, and how far a deletion reaches.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Back
+    Forward
+    /// To the start of a word, over the spaces and signs after it. Text without spaces, such as
+    /// Chinese, counts as one word.
+    WordBack
+    /// To the end of a word, over the spaces and signs before it.
+    WordForward
+    Start
+    End
+}
+
+/// The selected bytes, from the first to the one after the last.
+pub fn Line.selected(l: Line) -> (u32, u32) { if l.anchor < l.caret { (l.anchor, l.caret) } else { (l.caret, l.anchor) } }
+
+pub fn Line.has_selection(l: Line) -> bool { l.anchor != l.caret }
+
+/// Brings caret and selection back into a text that someone else changed.
+pub fn Line.fit(mut l: Line, text: str) {
+    l.anchor = settle(text, l.anchor)
+    l.caret = settle(text, l.caret)
+}
+
+/// Puts the caret at a place in the text. `extend` keeps the other end of the selection.
+pub fn Line.place(mut l: Line, text: str, at: u32, before: bool, extend: bool = false) {
+    l.fit(text)
+    l.caret = settle(text, at)
+    l.before = before
+    if !extend { l.anchor = l.caret }
+}
+
+/// Moves the caret. Without `extend`, a selection collapses to the end that the movement points at.
+pub fn Line.go(mut l: Line, text: str, by: Step, extend: bool = false) {
+    l.fit(text)
+    let (from, to) = l.selected()
+    let backward = by is .Back | .WordBack | .Start
+    let start = if extend { l.caret } else if backward { from } else { to }
+    let collapses = !extend && from != to && by is .Back | .Forward
+    l.caret = if collapses { start } else { reach(text, start.to_u64(), by).to_u32() }
+    l.before = !backward
+    if !extend { l.anchor = l.caret }
+}
+
+pub fn Line.select_all(mut l: Line, text: str) {
+    l.anchor = 0
+    l.caret = text.len().to_u32()
+    l.before = true
+}
+
+/// Selects the word, the spaces or the signs around a place, as a double click does.
+pub fn Line.select_word(mut l: Line, text: str, at: u32, before: bool) {
+    let (from, to) = run_at(text, settle(text, at).to_u64(), before)
+    l.anchor = from.to_u32()
+    l.caret = to.to_u32()
+    l.before = true
+}
+
+/// Extends a selection that `select_word` began up to the word at another place. The first word stays
+/// selected on either side.
+pub fn Line.drag_word(mut l: Line, text: str, at: u32, before: bool) {
+    l.fit(text)
+    // The anchor is the start of the first word, or its end while the selection goes backward.
+    let (first, last) = run_at(text, l.anchor.to_u64(), l.caret < l.anchor)
+    let (from, to) = run_at(text, settle(text, at).to_u64(), before)
+    let backward = from < first
+    l.anchor = (if backward { last } else { first }).to_u32()
+    l.caret = (if backward { from } else { std.num.max(last, to) }).to_u32()
+    l.before = !backward
+}
+
+/// Puts `new` in place of the selection, or at the caret, and ends a composition. The text stays one
+/// line: line breaks and tabs become a space, and other control characters go.
+pub fn Line.insert(mut l: Line, mut text: str, new: str) {
+    l.composed = ""
+    l.fit(text)
+    let (from, to) = l.selected()
+    if is_plain(new) { l.replace(mut text, from, to, new) } else { l.replace(mut text, from, to, one_line(new)) }
+}
+
+/// Deletes the selection, or else everything up to where the step leads. Returns whether there was
+/// anything to delete.
+pub fn Line.delete(mut l: Line, mut text: str, by: Step) -> bool {
+    l.fit(text)
+    if !l.has_selection() { l.anchor = reach(text, l.caret.to_u64(), by).to_u32() }
+    let (from, to) = l.selected()
+    if from == to { return false }
+    l.replace(mut text, from, to, "")
+    true
+}
+
+/// Takes in the input method's unfinished text. It replaces the selection as soon as there is any.
+pub fn Line.compose(mut l: Line, mut text: str, c: ichor.event.Composition) {
+    if c.text.is_empty() {
+        l.composed = ""
+        return
+    }
+    l.fit(text)
+    let (from, to) = l.selected()
+    if from != to { l.replace(mut text, from, to, "") }
+    l.composed = c.text.clone()
+    l.composed_from = settle(c.text, c.from)
+    l.composed_to = settle(c.text, c.to)
+}
+
+/// Writes the text as it is drawn, with the unfinished text at the caret.
+pub fn Line.show(l: Line, text: str, mut out: str) {
+    let at = l.caret.to_u64()
+    out.clear()
+    out.push(text[..at])
+    out.push(l.composed)
+    out.push(text[at..])
+}
+
+priv fn Line.replace(mut l: Line, mut text: str, from: u32, to: u32, new: str) {
+    let out = ""
+    out.reserve(text.len() - (to - from).to_u64() + new.len())
+    out.push(text[..from.to_u64()])
+    out.push(new)
+    out.push(text[to.to_u64()..])
+    text = out
+    // The new text can join what follows it into one cluster, such as a letter before an accent.
+    l.caret = settle(text, from + new.len().to_u32())
+    l.anchor = l.caret
+    l.before = true
+}
+
+/// The nearest place at or after `at` where a caret can be, or the end of the text.
+priv fn settle(text: str, at: u32) -> u32 {
+    if at.to_u64() >= text.len() { return text.len().to_u32() }
+    let near = text.floor_char_boundary(at.to_u64())
+    if near == 0 { return 0 }
+    // The cluster before ends at `near`, or it goes on and `near` is inside it.
+    text.next_grapheme(text.prev_grapheme(near)).to_u32()
+}
+
+/// Where a step from `at` leads.
+priv fn reach(text: str, at: u64, by: Step) -> u64 {
+    let p = at
+    match by {
+        .Start => return 0
+        .End => return text.len()
+        .Back => if p > 0 { p = text.prev_grapheme(p) }
+        .Forward => if p < text.len() { p = text.next_grapheme(p) }
+        .WordBack => {
+            while p > 0 && !(kind_at(text, text.prev_grapheme(p)) is .Word) { p = text.prev_grapheme(p) }
+            while p > 0 && kind_at(text, text.prev_grapheme(p)) is .Word { p = text.prev_grapheme(p) }
+        }
+        .WordForward => {
+            while p < text.len() && !(kind_at(text, p) is .Word) { p = text.next_grapheme(p) }
+            while p < text.len() && kind_at(text, p) is .Word { p = text.next_grapheme(p) }
+        }
+    }
+    p
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Space, Sign }
+
+priv fn is_letter(text: str, at: u64) -> bool {
+    let c = text.decode_char(at).c
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+/// What the cluster that starts at `at` belongs to. An apostrophe between letters is part of the word.
+priv fn kind_at(text: str, at: u64) -> Kind {
+    if is_letter(text, at) { return .Word }
+    let c = text.decode_char(at).c
+    if c == ' ' || c == 0xA0 || c == 0x3000 { return .Space }
+    let next = text.next_grapheme(at)
+    if (c == '\'' || c == 0x2019) && at > 0 && next < text.len() && is_letter(text, text.prev_grapheme(at)) && is_letter(text, next) { return .Word }
+    .Sign
+}
+
+/// The stretch of one kind around the cluster after `at`, or around the one before it.
+priv fn run_at(text: str, at: u64, before: bool) -> (u64, u64) {
+    if text.is_empty() { return (0, 0) }
+    let from = if at > 0 && (before || at == text.len()) { text.prev_grapheme(at) } else { at }
+    let to = text.next_grapheme(from)
+    let kind = kind_at(text, from)
+    while from > 0 && kind_at(text, text.prev_grapheme(from)) == kind { from = text.prev_grapheme(from) }
+    while to < text.len() && kind_at(text, to) == kind { to = text.next_grapheme(to) }
+    (from, to)
+}
+
+/// Whether the text can stay as it is in a single line.
+priv fn is_plain(text: str) -> bool {
+    for c in text.chars() { if is_control(c) { return false } }
+    true
+}
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029 }
+
+/// Line breaks at the end go, because a copied line often has one.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029 { gap = true }
+        if is_control(c) && c != '\t' { continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        if c == '\t' { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
