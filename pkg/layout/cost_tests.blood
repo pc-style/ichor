@@ -1,0 +1,148 @@
+/// What a layout may cost: no allocation once warm, no stack for depth, and work only where a
+/// change reaches.
+namespace ichor.layout.tests
+
+/// An editor of sorts: a fixed sidebar of `files` rows and a scrolling pane of `lines` rows, each
+/// with a number, a text that wraps and tags. Returns the texts of the pane.
+priv fn editor(mut s: Stage, files: u64, lines: u64) -> Vec<ichor.core.NodeId> {
+    let texts: Vec<ichor.core.NodeId> = []
+    s.begin(ichor.layout.Style { flow: .Row, ..FULL })
+    let _ = s.open(ichor.layout.Style { flow: .Column, width: .Fixed(200.0), height: .Fill(1.0), scroll_y: true })
+    for i in 0..files {
+        let _ = s.open(ichor.layout.Style { flow: .Row, width: .Fill(1.0), gap: 4.0, align_y: .Baseline })
+        let _ = s.box(sized(12.0, 12.0))
+        let _ = s.text(3 + i % 20, ichor.layout.Style { width: .Fill(1.0) })
+        s.close()
+    }
+    s.close()
+    let _ = s.open(ichor.layout.Style { flow: .Column, scroll_y: true, ..FULL })
+    for i in 0..lines {
+        let _ = s.open(ichor.layout.Style { flow: .Row, width: .Fill(1.0) })
+        let _ = s.box(ichor.layout.Style { width: .Fixed(40.0), height: .Fill(1.0) })
+        texts.push(s.text(i % 90, ichor.layout.Style { width: .Fill(1.0) }))
+        let _ = s.open(ichor.layout.Style { flow: .Wrap, gap: 2.0 })
+        for _ in 0..i % 3 { let _ = s.text(2, ichor.layout.Style {}) }
+        s.close()
+        s.close()
+    }
+    s.close()
+    texts
+}
+
+@budget(max_heap_allocs: 0)
+priv fn free_solve(mut s: Stage, w: f32, h: f32) { s.solve(w, h) }
+
+@budget(max_heap_allocs: 0)
+priv fn free_edit(mut s: Stage, id: ichor.core.NodeId, n: u64) {
+    s.cells.set(id.slot, n)
+    s.layout.content_changed(id)
+    s.solve(900.0, 700.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn free_style(mut s: Stage, id: ichor.core.NodeId, width: f32) {
+    s.layout.set_style(id, ichor.layout.Style { flow: .Measured, width: .Fixed(width) })
+    s.solve(900.0, 700.0)
+}
+
+test "a warm layout allocates nothing, whatever changed" {
+    let s = Stage.new()
+    let texts = editor(mut s, 100, 400)
+    s.finish(900.0, 700.0)
+    // One round of each to grow the lists that a solve reuses.
+    s.solve(800.0, 600.0)
+    s.solve(900.0, 700.0)
+    free_solve(mut s, 640.0, 480.0)
+    free_solve(mut s, 1200.0, 900.0)
+    free_solve(mut s, 900.0, 700.0)
+    free_edit(mut s, texts[17], 300)
+    free_edit(mut s, texts[17], 1)
+    free_style(mut s, texts[200], 77.0)
+    assert_rect(s, texts[200], 40.0, 0.0, 77.0, s.layout.rect(texts[200]).h)
+}
+
+test "ten thousand levels need no stack" {
+    let s = Stage.new()
+    s.begin(FULL)
+    let ids: Vec<ichor.core.NodeId> = []
+    let flows: Vec<ichor.layout.Flow> = [.Row, .Column, .Overlay, .Wrap, .Grid]
+    for i in 0..10_000u64 {
+        ids.push(s.open(ichor.layout.Style { flow: flows[i % 5], align_y: .Baseline, padding: ichor.layout.Edges { left: 1.0, top: 0.5 } }))
+    }
+    let leaf = s.text(3, ichor.layout.Style {})
+    for _ in 0..10_000u64 { s.close() }
+    s.finish(20_000.0, 20_000.0)
+    assert_rect(s, ids[0], 0.0, 0.0, 10_030.0, 5016.0)
+    assert_rect(s, ids[9999], 1.0, 0.5, 31.0, 16.5)
+    s.cells.set(leaf.slot, 5)
+    s.layout.content_changed(leaf)
+    s.solve(20_000.0, 20_000.0)
+    assert_rect(s, ids[0], 0.0, 0.0, 10_050.0, 5016.0)
+}
+
+test "a change stops at the first box it does not resize" {
+    let s = Stage.new()
+    let texts = editor(mut s, 100, 400)
+    s.finish(900.0, 700.0)
+    let all = s.layout.steps()
+    // 5 cells become 6 on one line. The text is measured and its row looks for a new width twice,
+    // but the row fills its pane, so nothing above it is worked out again.
+    s.cells.set(texts[5].slot, 6)
+    s.layout.content_changed(texts[5])
+    s.solve(900.0, 700.0)
+    assert s.layout.changed().is_empty()
+    assert all > 2000
+    assert s.layout.steps() < 12
+    // Nothing to do at all.
+    s.solve(900.0, 700.0)
+    assert s.layout.steps() == 0
+    // One line more moves the rows below, but opens none of them.
+    s.cells.set(texts[5].slot, 80)
+    s.layout.content_changed(texts[5])
+    s.solve(900.0, 700.0)
+    assert s.layout.changed().len() > 390
+    assert s.layout.steps() < 20
+}
+
+/// Describes a column with a row for each key. Every row holds one text of a single line.
+priv fn describe(mut s: Stage, keys: Vec<u64>) {
+    s.tree.begin()
+    s.layout.set_style(s.tree.root(), ichor.layout.Style { flow: .Column, ..FULL })
+    for key in keys {
+        s.layout.set_style(s.tree.open(key).id, ichor.layout.Style { flow: .Row, width: .Fill(1.0) })
+        let text = s.tree.open(1).id
+        s.layout.set_style(text, ichor.layout.Style { flow: .Measured })
+        s.cells.set(text.slot, 4)
+        s.tree.close()
+        s.tree.close()
+    }
+    s.tree.finish()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn free_sync(mut s: Stage) {
+    s.layout.sync(s.tree)
+    s.solve(900.0, 700.0)
+}
+
+test "a row that comes, goes or moves opens no other row and allocates nothing" {
+    let plain: Vec<u64> = [k for k in 0..40u64]
+    let longer: Vec<u64> = [if k < 30 { k } else if k == 30 { 99 } else { k - 1 } for k in 0..41u64]
+    let shorter: Vec<u64> = [k for k in 0..40u64 if k != 30]
+    let moved: Vec<u64> = [if k < 30 { k } else if k < 39 { k + 1 } else { 30 } for k in 0..40u64]
+    // Each with the boxes it changes: the rows after it, and a new row with its text.
+    let views: Vec<(Vec<u64>, u64)> = [(longer, 12), (shorter, 9), (moved, 10)]
+    let s = Stage.new()
+    // The first round grows the lists that the second reuses.
+    for round in 0..2u64 {
+        for k in 0..views.len() {
+            describe(mut s, plain)
+            s.layout.sync(s.tree)
+            s.solve(900.0, 700.0)
+            describe(mut s, views[k].0)
+            if round == 0 { s.layout.sync(s.tree); s.solve(900.0, 700.0) } else { free_sync(mut s) }
+            assert s.layout.changed().len() == views[k].1
+            assert s.layout.steps() <= 12
+        }
+    }
+}

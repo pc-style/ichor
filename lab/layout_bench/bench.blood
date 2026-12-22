@@ -1,0 +1,199 @@
+namespace lab.layout_bench
+
+/// Text made of cells 8 points wide that may break anywhere. It answers in a few nanoseconds, so
+/// the times below are the engine's own.
+priv struct Cells {
+    count: Vec<u64> = []
+}
+
+impl ichor.layout.Measure for Cells {
+    fn width(mut m: Cells, id: ichor.core.NodeId) -> f32 { m.count[id.slot].to_f32() * 8.0 }
+    fn height(mut m: Cells, ask: ichor.layout.HeightAsk) -> ichor.layout.Height {
+        let n = m.count[ask.id.slot]
+        let fit = std.num.max((ask.width / 8.0).to_u64(), 1)
+        ichor.layout.Height {
+            height: std.num.max((n + fit - 1) / fit, 1).to_f32() * 18.0
+            baseline: .Some(13.0)
+            same_from: if fit >= n { n.to_f32() * 8.0 } else { fit.to_f32() * 8.0 }
+            same_to: if fit >= n { std.f32.INFINITY } else { (fit + 1).to_f32() * 8.0 }
+        }
+    }
+}
+
+/// What one view run changes about the rows. `at` counts all rows in the order they are described.
+@derive(Copy, Eq)
+priv enum Edit {
+    None
+    /// A new row comes before row `at`.
+    Insert(u64)
+    Remove(u64)
+    /// Row `at` goes behind its last sibling.
+    Move(u64)
+}
+
+priv struct Bench {
+    /// How many panes of sections stand side by side, or 0 for one list.
+    panes: u64
+    /// How many rows the tree has when nothing is edited.
+    rows: u64
+    tree: ichor.tree.Tree
+    layout: ichor.layout.Layout
+    cells: Cells
+    /// The wrapping text of each row.
+    texts: Vec<ichor.core.NodeId> = []
+}
+
+priv const FULL: ichor.layout.Style = ichor.layout.Style { width: .Fill(1.0), height: .Fill(1.0) }
+priv const WIDE: ichor.layout.Style = ichor.layout.Style { width: .Fill(1.0) }
+
+priv fn leaf(mut b: Bench, key: u64, cells: u64, style: ichor.layout.Style) -> ichor.core.NodeId {
+    let id = b.tree.open(key).id
+    b.layout.set_style(id, ichor.layout.Style { flow: .Measured, ..style })
+    while b.cells.count.len() <= id.slot.to_u64() { b.cells.count.push(0) }
+    b.cells.count[id.slot] = cells
+    b.tree.close()
+    id
+}
+
+priv fn open(mut b: Bench, key: u64, style: ichor.layout.Style) {
+    let id = b.tree.open(key).id
+    b.layout.set_style(id, style)
+}
+
+/// An icon, a text that wraps and a label: 4 nodes. Every second text is long.
+priv fn row(mut b: Bench, i: u64) {
+    open(mut b, i + 1, ichor.layout.Style { flow: .Row, gap: 6.0, ..WIDE })
+    open(mut b, 1, ichor.layout.Style { width: .Fixed(16.0), height: .Fixed(16.0) })
+    b.tree.close()
+    b.texts.push(leaf(mut b, 2, 20 + i % 2 * (i % 180), WIDE))
+    let _ = leaf(mut b, 3, i % 9, ichor.layout.Style {})
+    b.tree.close()
+}
+
+/// Rows `from..to` as siblings.
+priv fn siblings(mut b: Bench, from: u64, to: u64, edit: Edit) {
+    let last: Option<u64> = .None
+    for i in from..to {
+        match edit {
+            .Insert(at) if at == i => row(mut b, b.rows + 1)
+            .Remove(at) if at == i => continue
+            .Move(at) if at == i => { last = .Some(i); continue }
+            _ => {}
+        }
+        row(mut b, i)
+    }
+    if last is .Some(i) { row(mut b, i) }
+}
+
+/// Rows `from..to` in columns inside columns, eight to each.
+priv fn sections(mut b: Bench, from: u64, to: u64, edit: Edit) {
+    if to - from <= 8 { siblings(mut b, from, to, edit); return }
+    for k in 0..8u64 {
+        open(mut b, k + 1, ichor.layout.Style { flow: .Column, gap: 4.0, padding: ichor.layout.Edges.all(2.0), ..WIDE })
+        sections(mut b, from + (to - from) * k / 8, from + (to - from) * (k + 1) / 8, edit)
+        b.tree.close()
+    }
+}
+
+/// Describes the whole interface in a window: scrolling panes side by side with sections inside
+/// sections, or one scrolling list that holds every row directly.
+priv fn view(mut b: Bench, edit: Edit) {
+    b.texts.clear()
+    b.tree.begin()
+    b.layout.set_style(b.tree.root(), ichor.layout.Style { flow: .Row, ..FULL })
+    if b.panes > 0 {
+        for k in 0..b.panes {
+            open(mut b, k + 1, ichor.layout.Style { flow: .Column, scroll_y: true, ..FULL })
+            sections(mut b, b.rows * k / b.panes, b.rows * (k + 1) / b.panes, edit)
+            b.tree.close()
+        }
+    } else {
+        open(mut b, 1, ichor.layout.Style { flow: .Column, scroll_y: true, ..FULL })
+        siblings(mut b, 0, b.rows, edit)
+        b.tree.close()
+    }
+    b.tree.finish()
+}
+
+priv fn build(panes: u64, rows: u64) -> Bench {
+    let b = Bench { panes, rows, tree: ichor.tree.Tree.new(), layout: ichor.layout.Layout.new(), cells: Cells {} }
+    view(mut b, .None)
+    b.layout.sync(b.tree)
+    b
+}
+
+priv fn solve(mut b: Bench, w: f32) -> u64 {
+    let start = std.perf.now_ns()
+    b.layout.solve(b.tree, ichor.core.Size { w: w, h: 900.0 }, mut b.cells)
+    std.perf.now_ns() - start
+}
+
+/// Runs the view with an edit, and then times what layout does about it.
+priv fn change(mut b: Bench, edit: Edit) -> u64 {
+    view(mut b, edit)
+    let start = std.perf.now_ns()
+    b.layout.sync(b.tree)
+    b.layout.solve(b.tree, ichor.core.Size { w: WIDTH, h: 900.0 }, mut b.cells)
+    std.perf.now_ns() - start
+}
+
+priv fn put(mut b: Bench, id: ichor.core.NodeId, cells: u64) -> u64 {
+    b.cells.count[id.slot] = cells
+    b.layout.content_changed(id)
+    solve(mut b, WIDTH)
+}
+
+/// The window's width for every edit.
+priv const WIDTH: f32 = 1600.0
+
+/// The fastest run of one kind of change, and what it did.
+@derive(Copy)
+priv struct Best {
+    ns: u64 = std.u64.MAX
+    steps: u64 = 0
+    moved: u64 = 0
+}
+
+priv fn note(mut best: Best, b: Bench, ns: u64) {
+    best = Best { ns: std.num.min(best.ns, ns), steps: b.layout.steps(), moved: b.layout.changed().len() }
+}
+
+priv fn micros(ns: u64) -> str { "${ns / 1000}.${ns / 100 % 10}" }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let names: Vec<str> = ["first layout", "resize", "leaf, same size", "leaf, taller", "insert a row", "remove a row", "move a row", "insert the last row but one"]
+    let trees: Vec<(u64, u64)> = [(5, 5 * 512), (6, 6 * 4096), (0, 2_500), (0, 25_000)]
+    for (panes, rows) in trees {
+        let best = Vec.filled(names.len(), Best {})
+        let nodes: u64 = 0
+        for _ in 0..10u64 {
+            let b = build(panes, rows)
+            nodes = b.tree.len().to_u64()
+            note(mut best[0], b, solve(mut b, 1400.0))
+            for r in 0..4u64 { note(mut best[1], b, solve(mut b, 1401.0 + r.to_f32() * 40.0)) }
+            let _ = solve(mut b, WIDTH)
+            let at = rows / 2 + 3
+            for r in 0..6u64 {
+                let text = b.texts[at]
+                let old = b.cells.count[text.slot]
+                note(mut best[2], b, put(mut b, text, old))
+                note(mut best[3], b, put(mut b, text, old + 900 + r))
+                let _ = put(mut b, text, old)
+            }
+            for _ in 0..4u64 {
+                note(mut best[4], b, change(mut b, .Insert(at)))
+                let _ = change(mut b, .None)
+                note(mut best[5], b, change(mut b, .Remove(at)))
+                let _ = change(mut b, .None)
+                note(mut best[6], b, change(mut b, .Move(at)))
+                let _ = change(mut b, .None)
+                note(mut best[7], b, change(mut b, .Insert(rows - 1)))
+                let _ = change(mut b, .None)
+            }
+        }
+        std.sys.Stdio.write_out("${if panes > 0 { "sections" } else { "list" }}, $nodes nodes\n")?
+        for k in 0..names.len() {
+            std.sys.Stdio.write_out("  ${names[k]}: ${micros(best[k].ns)} us, ${best[k].steps} steps, ${best[k].moved} boxes changed\n")?
+        }
+    }
+}
