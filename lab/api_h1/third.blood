@@ -1,0 +1,71 @@
+namespace lab.api_h1
+
+/// Boxed component state, one per identity, kept across passes.
+pub struct Slot { key: u64, box: u64, drop: fn(u64) -> bool }
+
+pub service Slots {
+    fn find(key: u64) -> u64
+    fn keep(key: u64, box: u64, drop: fn(u64) -> bool)
+}
+
+pub layer Slots.Live: Slots {
+    let all: Shared<Mutex<Vec<Slot>>> = Shared.new_mutex<Vec<Slot>>([])
+    defer drop_slots(all)
+    fn find(key: u64) -> u64 {
+        all.with_mutex { mut v => find_box(v, key) }
+    }
+    fn keep(key: u64, box: u64, drop: fn(u64) -> bool) { all.with_mutex { mut v => v.push(Slot { key, box, drop }) } }
+}
+
+priv fn find_box(v: Vec<Slot>, key: u64) -> u64 {
+    for s in v { if s.key == key { return s.box } }
+    0
+}
+
+priv fn run_drop(f: fn(u64) -> bool, box: u64) { let _ = f(box) }
+
+priv fn drop_slots(all: Shared<Mutex<Vec<Slot>>>) {
+    all.with_mutex { mut v => for s in v { run_drop(s.drop, s.box) } }
+}
+
+/// State the framework keeps for one component. It starts as `T.default()`.
+pub fn local<T: std.Default + std.Storable>(key: u64, body: (mut T) -> ()) needs { Slots } {
+    let box = Slots.find(key)
+    let v = if box == 0 { std.Default.default<T>() } else { std.hot.box_take<T>(box) }
+    body(mut v)
+    if box == 0 { Slots.keep(key, std.hot.box_new<T>(move v), std.hot.try_box_drop<T>) } else { std.hot.box_put<T>(box, move v) }
+}
+
+@derive(std.Default)
+struct Fold { open: bool, name: str }
+
+fn fold(key: u64, title: str, body: () -> ()) needs { Ui, Slots } {
+    local<Fold>(key) { mut f =>
+        col() {
+            if button(title) { f.open = !f.open; f.name.push("!") }
+            if f.open { text(f.name); body() }
+        }
+    }
+}
+
+fn page(mut n: u64) needs { Ui, Slots } {
+    fold(1, "outer") {
+        fold(2, "inner") {
+            if button("Add") { n += 1 }
+            text("$n")
+        }
+    }
+}
+
+test "framework-held local state, nested" {
+    let n: u64 = 0
+    provide { Ui.Live, Slots.Live } {
+        step(.Click(0)) { page(mut n) }
+        step(.Click(1)) { page(mut n) }
+        step(.Click(2)) { page(mut n) }
+        step(.Click(2)) { page(mut n) }
+        step(.Build) { page(mut n) }
+        assert Driver.outline() == "col \n  button outer\n  text !\n  col \n    button inner\n    text !\n    button Add\n    text 2\n"
+    }
+    assert n == 2
+}

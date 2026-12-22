@@ -1,0 +1,97 @@
+namespace lab.api_h1
+
+/// Which pass is running. One layer reads it, because a view cannot be handed to a function that
+/// provides a different layer around it.
+pub enum Pass { Idle, Build, Click { hit: u64 } }
+
+pub struct Session { pass: Pass = .Idle, tree: Tree, seen: u64 = 0 }
+
+pub fn Session.new() -> Shared<Mutex<Session>> { Shared.new_mutex(Session { tree: Tree { nodes: [] } }) }
+
+pub service Driver {
+    fn start(move p: Pass)
+    fn finish()
+    fn outline() -> str
+}
+
+pub layer Ui.Live: Ui, Driver {
+    let s: Shared<Mutex<Session>> = Session.new()
+    fn start(move p: Pass) {
+        s.with_mutex { mut s =>
+            s.pass = p.clone()
+            s.seen = 0
+            if s.pass is .Build { s.tree.nodes.clear() }
+        }
+    }
+    fn finish() { s.with_mutex { mut s => s.pass = .Idle } }
+    fn outline() -> str {
+        let out = ""
+        s.with_mutex { mut s => out = dump(s.tree) }
+        out
+    }
+    fn open(kind: Kind) {
+        s.with_mutex { mut s =>
+            if s.pass is .Build {
+                s.tree.nodes.push(Node { kind: kind.clone(), depth: s.tree.depth, text: "" })
+                s.tree.depth += 1
+            }
+        }
+    }
+    fn close() { s.with_mutex { mut s => if s.pass is .Build { s.tree.depth -= 1 } } }
+    fn text(t: str) {
+        s.with_mutex { mut s =>
+            if s.pass is .Build { s.tree.nodes.push(Node { kind: .Text, depth: s.tree.depth, text: t.clone() }) }
+        }
+    }
+    fn button(label: str) -> bool {
+        let hit = false
+        s.with_mutex { mut s =>
+            if s.pass is .Build { s.tree.nodes.push(Node { kind: .Button, depth: s.tree.depth, text: label.clone() }) }
+            if s.pass is .Click(want) { hit = s.seen == want }
+            s.seen += 1
+        }
+        hit
+    }
+}
+
+// Closure form: the view literal is written inside `provide`, so it uses that layer.
+pub fn step(move p: Pass, view: () -> ()) needs { Driver } {
+    Driver.start(move p)
+    view()
+    Driver.finish()
+}
+
+// Generic component: rows drawn by the caller's closure.
+fn each<T>(xs: [T], row: (T, u64) -> ()) needs { Ui } {
+    col() { for i in 0..xs.len() { row(xs[i], i) } }
+}
+
+struct Todo { title: str, done: bool }
+struct Todos { items: Vec<Todo>, removed: u64 = 0 }
+
+fn todos(mut me: Todos) needs { Ui } {
+    let drop: Option<u64> = .None
+    each(me.items) { t, i =>
+        text(t.title)
+        if button("x") { drop = .Some(i) }
+    }
+    if drop is .Some(i) {
+        let _ = try me.items.remove(i)
+        me.removed += 1
+    }
+}
+
+test "closure form, one layer" {
+    let a = App {}
+    let t = Todos { items: [Todo { title: "a", done: false }, Todo { title: "b", done: false }] }
+    provide { Ui.Live } {
+        step(.Click(0)) { app(mut a) }
+        step(.Click(2)) { app(mut a) }
+        step(.Click(1)) { todos(mut t) }
+        step(.Build) { todos(mut t) }
+        assert Driver.outline() == "col \n  text a\n  button x\n"
+    }
+    assert a.left == 1
+    assert a.right == 1
+    assert t.removed == 1
+}
