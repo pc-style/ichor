@@ -1,0 +1,195 @@
+namespace lab.perf_traps
+
+/// A record that owns heap text, 48 bytes long so it never fits inline.
+struct Item { label: str, w: f32 }
+
+priv fn items() -> Vec<Item> {
+    let v: Vec<Item> = Vec.with_capacity(N)
+    for i in 0..N { v.push(Item { label: "a label long enough to live on the heap ${i % 10}", w: 1.0 }) }
+    v
+}
+
+pub fn bench_clone_get(mut b: std.perf.Bencher) -> u64 {
+    let v = items()
+    let s: f32 = 0.0
+    while b.step() {
+        s = 0.0
+        for i in 0..v.len() { if (try v.get(i)).ok() is .Some(it) { s += it.w } }
+        s = s.black_box()
+    }
+    if s > 0.0 { 1 } else { 0 }
+}
+
+pub fn bench_clone_get_view(mut b: std.perf.Bencher) -> u64 {
+    let v = items()
+    let s: f32 = 0.0
+    while b.step() {
+        s = 0.0
+        for i in 0..v.len() { if v.get_view(i) is .Some(it) { s += it.w } }
+        s = s.black_box()
+    }
+    if s > 0.0 { 1 } else { 0 }
+}
+
+pub fn bench_clone_index(mut b: std.perf.Bencher) -> u64 {
+    let v = items()
+    let s: f32 = 0.0
+    while b.step() {
+        s = 0.0
+        for i in 0..v.len() { s += v[i].w }
+        s = s.black_box()
+    }
+    if s > 0.0 { 1 } else { 0 }
+}
+
+// ---- slicing text ----
+
+pub fn bench_str_slice_owned(mut b: std.perf.Bencher) -> u64 {
+    let v = items()
+    let n: u64 = 0
+    while b.step() {
+        n = 0
+        for it in v { let t = it.label[2..38]; n += t.len() + t.byte(3).to_u64() }
+        n = n.black_box()
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+pub fn bench_str_slice_view(mut b: std.perf.Bencher) -> u64 {
+    let v = items()
+    let n: u64 = 0
+    while b.step() {
+        n = 0
+        for it in v { let t: view str = it.label[2..38]; n += t.len() + t.byte(3).to_u64() }
+        n = n.black_box()
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+// ---- an enum with an owned payload ----
+
+enum Kind { Text { s: str }, Box { w: f32 }, None }
+
+priv fn kinds() -> Vec<Kind> {
+    let v: Vec<Kind> = Vec.with_capacity(N)
+    for i in 0..N {
+        v.push(if i % 2 == 0 { Kind.Text { s: "a label long enough to live on the heap" } } else { Kind.Box { w: 2.0 } })
+    }
+    v
+}
+
+pub fn bench_match_owned_payload(mut b: std.perf.Bencher) -> u64 {
+    let v = kinds()
+    let n: u64 = 0
+    while b.step() {
+        n = 0
+        for k in v { match k { .Text { s } => { n += s.len() }, .Box { w } => { n += w.to_u64() }, .None => {} } }
+        n = n.black_box()
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+// ---- scratch memory: a new Vec each time, or one that is cleared ----
+
+pub fn bench_vec_new_each_time(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        n = 0
+        for i in 0..N / 10 {
+            let v: Vec<u32> = []
+            for k in 0..10 { v.push((i + k).to_u32()) }
+            n += opaque_len(v)
+        }
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+pub fn bench_vec_clear_reuse(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let v: Vec<u32> = []
+    while b.step() {
+        n = 0
+        for i in 0..N / 10 {
+            v.clear()
+            for k in 0..10 { v.push((i + k).to_u32()) }
+            n += opaque_len(v)
+        }
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+@inline(never)
+fn opaque_len(v: Vec<u32>) -> u64 { v.len().black_box() }
+
+// ---- filling an output buffer ----
+
+pub fn bench_push_each(mut b: std.perf.Bencher) -> u64 {
+    let src = u32s(1000)
+    let out: Vec<u32> = Vec.with_capacity(N)
+    while b.step() { out.clear(); for x in src { out.push(x) } }
+    if out[7].black_box() < 1000 { 1 } else { 0 }
+}
+
+pub fn bench_push_bulk(mut b: std.perf.Bencher) -> u64 {
+    let src = u32s(1000)
+    let out: Vec<u32> = Vec.with_capacity(N)
+    while b.step() { out.clear(); out.append_copy(src) }
+    if out[7].black_box() < 1000 { 1 } else { 0 }
+}
+
+// ---- finding a node: a Map, or an array indexed by slot ----
+
+pub fn bench_lookup_map(mut b: std.perf.Bencher) -> u64 {
+    let ids = u32s(N)
+    let m: Map<u32, u32> = Map.new()
+    for i in 0..N { m.insert(i.to_u32(), (i * 3).to_u32()) }
+    let s: u64 = 0
+    while b.step() {
+        s = 0
+        for id in ids { if m.lookup(id) is .Some(v) { s += v.to_u64() } }
+        s = s.black_box()
+    }
+    if s > 0 { 1 } else { 0 }
+}
+
+pub fn bench_lookup_slot(mut b: std.perf.Bencher) -> u64 {
+    let ids = u32s(N)
+    let t: Vec<u32> = []
+    for i in 0..N { t.push((i * 3).to_u32()) }
+    let s: u64 = 0
+    while b.step() {
+        s = 0
+        for id in ids { s += t[id].to_u64() }
+        s = s.black_box()
+    }
+    if s > 0 { 1 } else { 0 }
+}
+
+// ---- formatting a number into text ----
+
+pub fn bench_format_interpolate(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        n = 0
+        for i in 0..N { let s = "row number ${i} of the big list"; n += s.len() }
+        n = n.black_box()
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+pub fn bench_format_into_bytes(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while b.step() {
+        n = 0
+        for i in 0..N {
+            out.clear()
+            out.push_str("row number ")
+            out.push_u64(i)
+            out.push_str(" of the big list")
+            n += out.len()
+        }
+        n = n.black_box()
+    }
+    if n > 0 { 1 } else { 0 }
+}
