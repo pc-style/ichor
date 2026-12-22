@@ -1,0 +1,309 @@
+namespace ichor.text
+
+/// Why a font could not be loaded.
+@derive(Copy, Eq, Show)
+pub enum FontError {
+    /// Not an OpenType or TrueType file.
+    NotAFont
+    /// A collection has no face with that number.
+    NoSuchFace
+    /// A table the engine needs is missing, or too short to read.
+    MissingTable { tag: u32 }
+    /// It has no outlines the engine can read.
+    NoGlyphs
+}
+
+/// A table's place in the file. An absent table has length 0.
+@derive(Copy)
+priv struct Table {
+    priv at: u64 = 0
+    priv len: u64 = 0
+}
+
+/// One font face: the file's bytes and what was read from them when it was loaded.
+pub struct Face {
+    priv data: Vec<u8>
+    priv units_per_em: f32
+    priv glyph_count: u32
+    /// Vertical metrics in font units, `y` up.
+    priv ascent: f32
+    priv descent: f32
+    priv line_gap: f32
+    priv cap_height: f32
+    priv x_height: f32
+    priv underline_top: f32
+    priv underline_thickness: f32
+    priv advances: Vec<u16>
+    /// `cmap_blocks[c >> 8]` is the page of 256 glyph ids in `cmap_pages`. Page 0 is empty.
+    priv cmap_blocks: Vec<u16>
+    priv cmap_pages: Vec<u16>
+    priv loca_long: bool
+    priv loca: Table
+    priv glyf: Table
+    priv cff: Table
+    priv gdef: Table
+    priv gsub: Table
+    priv gpos: Table
+    priv kern: Table
+    priv colr: Table
+    priv cpal: Table
+    /// Every glyph has the same advance, as in a coding font.
+    priv monospace: bool
+    /// It has color glyphs the engine can draw, so emoji prefer it.
+    priv color: bool
+}
+
+// Reads past the end give 0. A damaged font then draws wrong glyphs and never stops the program.
+
+@inline
+@overflow(wrap)
+priv fn u8_at(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+
+@inline
+@overflow(wrap)
+priv fn u16_at(d: [u8], at: u64) -> u32 {
+    if at + 1 < d.len() { (d[at].to_u32() << 8) | d[at + 1].to_u32() } else { 0 }
+}
+
+@inline
+priv fn i16_at(d: [u8], at: u64) -> i32 { u16_at(d, at).to_i16().to_i32() }
+
+@inline
+@overflow(wrap)
+priv fn u32_at(d: [u8], at: u64) -> u32 { (u16_at(d, at) << 16) | u16_at(d, at + 2) }
+
+priv const TAG_CFF: u32 = 0x43464620
+priv const TAG_COLR: u32 = 0x434F4C52
+priv const TAG_CPAL: u32 = 0x4350414C
+priv const TAG_GDEF: u32 = 0x47444546
+priv const TAG_GPOS: u32 = 0x47504F53
+priv const TAG_GSUB: u32 = 0x47535542
+priv const TAG_OS2: u32 = 0x4F532F32
+priv const TAG_CMAP: u32 = 0x636D6170
+priv const TAG_GLYF: u32 = 0x676C7966
+priv const TAG_HEAD: u32 = 0x68656164
+priv const TAG_HHEA: u32 = 0x68686561
+priv const TAG_HMTX: u32 = 0x686D7478
+priv const TAG_KERN: u32 = 0x6B65726E
+priv const TAG_LOCA: u32 = 0x6C6F6361
+priv const TAG_MAXP: u32 = 0x6D617870
+priv const TAG_POST: u32 = 0x706F7374
+
+/// Finds a table in the directory at `font`. One that runs past the file counts as absent.
+priv fn find_table(d: [u8], font: u64, tag: u32) -> Table {
+    for i in 0..u16_at(d, font + 4).to_u64() {
+        let row = font + 12 + i * 16
+        if u32_at(d, row) != tag { continue }
+        let at = u32_at(d, row + 8).to_u64()
+        let len = u32_at(d, row + 12).to_u64()
+        if at <= d.len() && len <= d.len() - at { return Table { at, len } }
+    }
+    Table {}
+}
+
+priv fn need_table(d: [u8], font: u64, tag: u32, least: u64) -> Table fails { FontError } {
+    let t = find_table(d, font, tag)
+    if t.len < least { fail FontError.MissingTable { tag } }
+    t
+}
+
+/// Reads face `index` of a font file, which is 0 unless the file is a collection.
+pub fn Face.load(move data: Vec<u8>, index: u32) -> Face fails { FontError } {
+    let font: u64 = if u32_at(data, 0) == 0x74746366 {
+        if index >= u32_at(data, 8) { fail .NoSuchFace }
+        u32_at(data, 12 + index.to_u64() * 4).to_u64()
+    } else {
+        if index != 0 { fail .NoSuchFace }
+        0
+    }
+    let magic = u32_at(data, font)
+    if magic != 0x0001_0000 && magic != 0x4F54_544F && magic != 0x7472_7565 { fail .NotAFont }
+    let head = need_table(data, font, TAG_HEAD, 54)?
+    let hhea = need_table(data, font, TAG_HHEA, 36)?
+    let maxp = need_table(data, font, TAG_MAXP, 6)?
+    let hmtx = need_table(data, font, TAG_HMTX, 4)?
+    let cmap = need_table(data, font, TAG_CMAP, 4)?
+    let os2 = find_table(data, font, TAG_OS2)
+    let post = find_table(data, font, TAG_POST)
+    let colr = find_table(data, font, TAG_COLR)
+    let cpal = find_table(data, font, TAG_CPAL)
+    let glyph_count = u16_at(data, maxp.at + 4)
+    let units = u16_at(data, head.at + 18)
+
+    let face = Face {
+        units_per_em: if units == 0 { 1000.0 } else { units.to_f32() },
+        glyph_count,
+        ascent: i16_at(data, hhea.at + 4).to_f32(),
+        descent: i16_at(data, hhea.at + 6).to_f32(),
+        line_gap: i16_at(data, hhea.at + 8).to_f32(),
+        cap_height: 0.0,
+        x_height: 0.0,
+        underline_top: 0.0,
+        underline_thickness: 0.0,
+        advances: [],
+        cmap_blocks: [],
+        cmap_pages: [],
+        loca_long: i16_at(data, head.at + 50) != 0,
+        loca: find_table(data, font, TAG_LOCA),
+        glyf: find_table(data, font, TAG_GLYF),
+        cff: find_table(data, font, TAG_CFF),
+        gdef: find_table(data, font, TAG_GDEF),
+        gsub: find_table(data, font, TAG_GSUB),
+        gpos: find_table(data, font, TAG_GPOS),
+        kern: find_table(data, font, TAG_KERN),
+        monospace: true,
+        color: colr.len >= 14 && cpal.len >= 14,
+        colr,
+        cpal,
+        data: move data,
+    }
+    if face.glyf.len == 0 && face.cff.len == 0 { fail .NoGlyphs }
+    face.read_vertical(os2, post)
+    face.read_advances(hhea, hmtx)
+    face.read_cmap(cmap)
+    face
+}
+
+/// Takes the vertical metrics from OS/2 where the font asks for that or `hhea` is empty.
+priv fn Face.read_vertical(mut f: Face, os2: Table, post: Table) {
+    if os2.len >= 78 {
+        let typographic = (u16_at(f.data, os2.at + 62) & 0x80) != 0
+        if typographic || (f.ascent == 0.0 && f.descent == 0.0) {
+            f.ascent = i16_at(f.data, os2.at + 68).to_f32()
+            f.descent = i16_at(f.data, os2.at + 70).to_f32()
+            f.line_gap = i16_at(f.data, os2.at + 72).to_f32()
+        }
+        if os2.len >= 90 && u16_at(f.data, os2.at) >= 2 {
+            f.x_height = i16_at(f.data, os2.at + 86).to_f32()
+            f.cap_height = i16_at(f.data, os2.at + 88).to_f32()
+        }
+    }
+    if f.x_height <= 0.0 { f.x_height = f.units_per_em * 0.5 }
+    if f.cap_height <= 0.0 { f.cap_height = f.units_per_em * 0.7 }
+    if post.len >= 12 {
+        f.underline_top = i16_at(f.data, post.at + 8).to_f32()
+        f.underline_thickness = i16_at(f.data, post.at + 10).to_f32()
+    }
+    if f.underline_thickness <= 0.0 {
+        f.underline_top = f.units_per_em * -0.1
+        f.underline_thickness = f.units_per_em * 0.05
+    }
+}
+
+priv fn Face.read_advances(mut f: Face, hhea: Table, hmtx: Table) {
+    let long = u16_at(f.data, hhea.at + 34).to_u64()
+    let end = hmtx.at + hmtx.len
+    f.advances.reserve(f.glyph_count.to_u64())
+    let last: u32 = 0
+    let common: u32 = 0
+    for g in 0..f.glyph_count.to_u64() {
+        if g < long && hmtx.at + g * 4 + 2 <= end { last = u16_at(f.data, hmtx.at + g * 4) }
+        f.advances.push(last.to_u16())
+        if last != 0 {
+            if common == 0 { common = last }
+            if last != common { f.monospace = false }
+        }
+    }
+}
+
+/// Unpacks the best Unicode subtable (format 12, then 4, 6 or 0) into pages.
+priv fn Face.read_cmap(mut f: Face, cmap: Table) {
+    f.cmap_blocks = Vec.filled(0x1100, 0)
+    f.cmap_pages = Vec.filled(256, 0)
+    let best: u64 = 0
+    let best_rank: u32 = 0
+    let symbol = false
+    for i in 0..u16_at(f.data, cmap.at + 2).to_u64() {
+        let row = cmap.at + 4 + i * 8
+        let platform = u16_at(f.data, row)
+        let encoding = u16_at(f.data, row + 2)
+        let at = cmap.at + u32_at(f.data, row + 4).to_u64()
+        let format = u16_at(f.data, at)
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10 || encoding == 0))
+        if !unicode { continue }
+        let rank: u32 = if format == 12 { 4 } else if format == 4 { 3 } else if format == 6 { 2 } else if format == 0 { 1 } else { 0 }
+        if rank > best_rank {
+            best = at
+            best_rank = rank
+            symbol = platform == 3 && encoding == 0
+        }
+    }
+    if best_rank == 4 {
+        let groups = u32_at(f.data, best + 12).to_u64()
+        for g in 0..std.num.min(groups, f.data.len() / 12) {
+            let at = best + 16 + g * 12
+            let lo = u32_at(f.data, at)
+            let hi = std.num.min(u32_at(f.data, at + 4), 0x10FFFF)
+            let glyph = u32_at(f.data, at + 8)
+            let c = lo
+            while c <= hi && glyph.to_u64() + (c - lo).to_u64() < f.glyph_count.to_u64() {
+                f.map(c, glyph + (c - lo))
+                c += 1
+            }
+        }
+    } else if best_rank == 3 {
+        let segments = (u16_at(f.data, best + 6) / 2).to_u64()
+        for s in 0..segments {
+            let hi = u16_at(f.data, best + 14 + s * 2)
+            let lo = u16_at(f.data, best + 16 + segments * 2 + s * 2)
+            let delta = u16_at(f.data, best + 16 + segments * 4 + s * 2)
+            let offset_at = best + 16 + segments * 6 + s * 2
+            let offset = u16_at(f.data, offset_at).to_u64()
+            let c = lo
+            while c <= hi && c != 0xFFFF {
+                let glyph: u32 = if offset == 0 { (c + delta) & 0xFFFF } else {
+                    let raw = u16_at(f.data, offset_at + offset + (c - lo).to_u64() * 2)
+                    if raw == 0 { 0 } else { (raw + delta) & 0xFFFF }
+                }
+                f.map(c, glyph)
+                // Symbol fonts keep their characters at U+F000.
+                if symbol && c >= 0xF000 && c < 0xF100 { f.map(c - 0xF000, glyph) }
+                c += 1
+            }
+        }
+    } else if best_rank == 2 {
+        let first = u16_at(f.data, best + 6)
+        for i in 0..u16_at(f.data, best + 8) { f.map(first + i, u16_at(f.data, best + 10 + i.to_u64() * 2)) }
+    } else if best_rank == 1 {
+        for c in 0u32..256 { f.map(c, u8_at(f.data, best + 6 + c.to_u64())) }
+    }
+}
+
+priv fn Face.map(mut f: Face, c: u32, glyph: u32) {
+    if glyph == 0 || glyph >= f.glyph_count || c > 0x10FFFF { return }
+    if f.cmap_blocks[c >> 8] == 0 {
+        f.cmap_blocks[c >> 8] = (f.cmap_pages.len() / 256).to_u16()
+        for _ in 0u32..256 { f.cmap_pages.push(0) }
+    }
+    f.cmap_pages[(f.cmap_blocks[c >> 8].to_u32() << 8) | (c & 255)] = glyph.to_u16()
+}
+
+/// The glyph for a character, or 0 when the face has none.
+@inline
+pub fn Face.glyph(f: Face, c: u32) -> u32 {
+    if c > 0x10FFFF { return 0 }
+    f.cmap_pages[(f.cmap_blocks[c >> 8].to_u32() << 8) | (c & 255)].to_u32()
+}
+
+/// A glyph's advance in font units.
+@inline
+pub fn Face.advance(f: Face, glyph: u32) -> f32 {
+    if glyph < f.glyph_count { f.advances[glyph].to_f32() } else { 0.0 }
+}
+
+pub fn Face.units_per_em(f: Face) -> f32 { f.units_per_em }
+pub fn Face.glyph_count(f: Face) -> u32 { f.glyph_count }
+
+/// The face's vertical metrics at `size` logical points.
+pub fn Face.metrics(f: Face, size: f32) -> Metrics {
+    let k = size / f.units_per_em
+    Metrics {
+        ascent: f.ascent * k,
+        descent: 0.0 - f.descent * k,
+        line_gap: f.line_gap * k,
+        cap_height: f.cap_height * k,
+        x_height: f.x_height * k,
+        underline_offset: 0.0 - f.underline_top * k,
+        underline_thickness: f.underline_thickness * k,
+    }
+}

@@ -1,0 +1,210 @@
+namespace ichor.text
+
+// Which slots a feature may change. Joining forms have a bit each.
+priv const MASK_ALL: u32 = 0x1
+priv const MASK_ISOL: u32 = 0x2
+priv const MASK_FINA: u32 = 0x4
+priv const MASK_MEDI: u32 = 0x8
+priv const MASK_INIT: u32 = 0x10
+
+/// A font's lookups for one script, direction and set of features, in the order they run.
+priv struct Plan {
+    priv font: FontId
+    priv script: u8
+    priv rtl: bool
+    priv joins: bool
+    priv features: Features
+    priv gsub: LookupSet
+    priv gpos: LookupSet
+    /// The font kerns through GPOS, so its old `kern` table stays unused.
+    priv kerns: bool
+}
+
+/// A feature tag, the bit of `Features` that turns it on (0 for always) and the slots it may change.
+@derive(Copy)
+priv struct FeatureRule {
+    priv tag: u32
+    priv bit: u32
+    priv mask: u32
+    /// When joining scripts run it. Other scripts run everything at once.
+    priv stage: u32
+}
+
+/// A four-letter tag as the number it is stored as.
+priv fn tag_of(s: str) -> u32 {
+    (s.byte(0).to_u32() << 24) | (s.byte(1).to_u32() << 16) | (s.byte(2).to_u32() << 8) | s.byte(3).to_u32()
+}
+
+priv const SUBSTITUTION_RULES: [FeatureRule; 22] = [
+    FeatureRule { tag: 0x72766E72, bit: 0, mask: 1, stage: 0 },
+    // ccmp, locl
+    FeatureRule { tag: 0x63636D70, bit: 0, mask: 1, stage: 1 },
+    FeatureRule { tag: 0x6C6F636C, bit: 0, mask: 1, stage: 1 },
+    // isol, fina, medi, init
+    FeatureRule { tag: 0x69736F6C, bit: 0, mask: 0x2, stage: 2 },
+    FeatureRule { tag: 0x66696E61, bit: 0, mask: 0x4, stage: 3 },
+    FeatureRule { tag: 0x6D656469, bit: 0, mask: 0x8, stage: 4 },
+    FeatureRule { tag: 0x696E6974, bit: 0, mask: 0x10, stage: 5 },
+    // rlig, rclt
+    FeatureRule { tag: 0x726C6967, bit: 0, mask: 1, stage: 6 },
+    FeatureRule { tag: 0x72636C74, bit: 0, mask: 1, stage: 7 },
+    // calt, liga, clig, dlig
+    FeatureRule { tag: 0x63616C74, bit: 0x4, mask: 1, stage: 7 },
+    FeatureRule { tag: 0x6C696761, bit: 0x2, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x636C6967, bit: 0x2, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x646C6967, bit: 0x8, mask: 1, stage: 8 },
+    // tnum, zero, frac, smcp
+    FeatureRule { tag: 0x746E756D, bit: 0x10, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x7A65726F, bit: 0x20, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x66726163, bit: 0x40, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x736D6370, bit: 0x80, mask: 1, stage: 8 },
+    // ltra, ltrm, rtla, rtlm run only where their direction does; see `wanted`.
+    FeatureRule { tag: 0x6C747261, bit: 0, mask: 1, stage: 1 },
+    FeatureRule { tag: 0x6C74726D, bit: 0, mask: 1, stage: 1 },
+    FeatureRule { tag: 0x72746C61, bit: 0, mask: 1, stage: 1 },
+    // ss01 to ss09, then ss10 to ss20: matched by their digits.
+    FeatureRule { tag: 0x73733030, bit: 0x1000, mask: 1, stage: 8 },
+    FeatureRule { tag: 0x73733130, bit: 0x1000, mask: 1, stage: 8 },
+]
+priv const LAST_STAGE: u32 = 8
+
+/// The rule for a GSUB feature under these settings, if it runs at all.
+priv fn substitution_rule(tag: u32, features: Features, rtl: bool, joins: bool) -> Option<FeatureRule> {
+    if (tag >> 16) == 0x7373 {
+        // Stylistic sets: `ss` and two digits.
+        let n = (((tag >> 8) & 255) - '0') * 10 + ((tag & 255) - '0')
+        if n < 1 || n > 20 || !features.has(Features.stylistic_set(n)) { return .None }
+        return .Some(FeatureRule { tag, bit: 0, mask: MASK_ALL, stage: 8 })
+    }
+    if tag == 0x6C747261 || tag == 0x6C74726D {
+        if rtl { return .None }
+    } else if tag == 0x72746C61 && !rtl {
+        return .None
+    }
+    for rule in SUBSTITUTION_RULES {
+        if rule.tag != tag { continue }
+        if (features.bits & rule.bit) != rule.bit { return .None }
+        if (rule.mask & ~MASK_ALL) != 0 && !joins { return .None }
+        return .Some(rule)
+    }
+    .None
+}
+
+/// Whether a GPOS feature runs: kerning when asked, and always marks, cursive joins and distances.
+priv fn positions(tag: u32, features: Features) -> bool {
+    // kern
+    if tag == 0x6B65726E { return features.has(Features.KERN) }
+    // mark, mkmk, curs, dist, abvm, blwm
+    tag == 0x6D61726B || tag == 0x6D6B6D6B || tag == 0x63757273 || tag == 0x64697374 || tag == 0x6162766D || tag == 0x626C776D
+}
+
+/// The language system a script uses in the GSUB or GPOS table at `at`: its own default, or that of
+/// `DFLT` or `latn`. 0 when there is none.
+priv fn language_system(d: [u8], at: u64, script: u8) -> u64 {
+    let scripts = at + u16_at(d, at + 4).to_u64()
+    let tag = SCRIPT_TAGS[script]
+    for want in [tag, 0x44464C54, 0x64666C74, 0x6C61746E] {
+        for i in 0..u16_at(d, scripts).to_u64() {
+            let row = scripts + 2 + i * 6
+            if u32_at(d, row) != want { continue }
+            let table = scripts + u16_at(d, row + 4).to_u64()
+            let system = u16_at(d, table).to_u64()
+            if system != 0 { return table + system }
+        }
+    }
+    0
+}
+
+priv fn build_plan(f: Face, font: FontId, script: u8, rtl: bool, joins: bool, features: Features) -> Plan {
+    let plan = Plan { font, script, rtl, joins, features, gsub: new_lookup_set(), gpos: new_lookup_set(), kerns: false }
+    if f.gsub.len >= 10 {
+        if joins {
+            for stage in 0..LAST_STAGE + 1 { gather_lookups(f, mut plan, false, .Some(stage)) }
+        } else {
+            gather_lookups(f, mut plan, false, .None)
+        }
+    }
+    if f.gpos.len >= 10 { gather_lookups(f, mut plan, true, .None) }
+    index_starts(mut plan.gsub, f, false)
+    index_starts(mut plan.gpos, f, true)
+    plan
+}
+
+/// Adds the lookups of one stage, or of all of them, in the order the font lists them.
+priv fn gather_lookups(f: Face, mut plan: Plan, gpos: bool, stage: Option<u32>) {
+    let d: [u8] = f.data
+    let at = if gpos { f.gpos.at } else { f.gsub.at }
+    let system = language_system(d, at, plan.script)
+    if system == 0 { return }
+    let list = at + u16_at(d, at + 6).to_u64()
+    let lookups = at + u16_at(d, at + 8).to_u64()
+    let required = u16_at(d, system + 2)
+    let count = u16_at(d, system + 4).to_u64()
+    // (lookup index, mask)
+    let found: Vec<(u32, u32)> = []
+    for i in 0..count + 1 {
+        let index = if i == count { required } else { u16_at(d, system + 6 + i * 2) }
+        if index >= u16_at(d, list) { continue }
+        let row = list + 2 + index.to_u64() * 6
+        let tag = u32_at(d, row)
+        let mask: u32 = MASK_ALL
+        if gpos {
+            if i != count && !positions(tag, plan.features) { continue }
+            if tag == 0x6B65726E { plan.kerns = true }
+        } else if substitution_rule(tag, plan.features, plan.rtl, plan.joins) is .Some(rule) {
+            if stage is .Some(s) && s != rule.stage { continue }
+            mask = rule.mask
+        } else {
+            if i != count { continue }
+            if stage is .Some(s) && s != 1 { continue }
+        }
+        let table = list + u16_at(d, row + 4).to_u64()
+        for k in 0..u16_at(d, table + 2).to_u64() { found.push((u16_at(d, table + 4 + k * 2), mask)) }
+    }
+    found.sort_by { x, y => x.0.cmp(y.0) }
+    let k: u64 = 0
+    while k < found.len() {
+        let index = found[k].0
+        let mask: u32 = 0
+        while k < found.len() && found[k].0 == index {
+            mask |= found[k].1
+            k += 1
+        }
+        let .Some(l) = read_lookup(f, lookups, index, gpos, mask) else { continue }
+        if gpos { plan.gpos.lookups.push(l) } else { plan.gsub.lookups.push(l) }
+    }
+}
+
+/// Adds pair kerning from the old `kern` table (format 0, horizontal).
+priv fn apply_kern_table(f: Face, mut b: ShapeBuffer) {
+    let d: [u8] = f.data
+    if f.kern.len < 4 || u16_at(d, f.kern.at) != 0 { return }
+    let at = f.kern.at + 4
+    for _ in 0..u16_at(d, f.kern.at + 2) {
+        let coverage_bits = u16_at(d, at + 4)
+        if (coverage_bits & 0xFF07) == 1 {
+            let pairs = u16_at(d, at + 6).to_u64()
+            let i: u64 = 0
+            while i + 1 < b.slots.len() {
+                let j = i + 1
+                while j < b.slots.len() && (b.slots[j].info & SLOT_MARK) != 0 { j += 1 }
+                if j == b.slots.len() { break }
+                let key = (b.slots[i].glyph << 16) | (b.slots[j].glyph & 0xFFFF)
+                let lo: u64 = 0
+                let hi = pairs
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let row = at + 14 + mid * 6
+                    let x = u32_at(d, row)
+                    if x == key {
+                        b.slots[i].advance += i16_at(d, row + 4)
+                        break
+                    }
+                    if x < key { lo = mid + 1 } else { hi = mid }
+                }
+                i = j
+            }
+        }
+        at += u16_at(d, at + 2).to_u64()
+    }
+}

@@ -1,0 +1,177 @@
+namespace ichor.text
+
+/// Runs one GSUB subtable at slot `i`. True when it changed something.
+priv fn substitute(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, depth: u32) -> bool {
+    if l.kind == 5 || l.kind == 6 { return apply_context(f, mut b, l, at, i, l.kind == 6, false, depth) }
+    let d: [u8] = f.data
+    let glyph = b.slots[i].glyph
+    let covered = coverage(d, at + u16_at(d, at + 2).to_u64(), glyph)
+    if covered == NOT_COVERED { return false }
+    let k = covered.to_u64()
+    let format = u16_at(d, at)
+    match l.kind {
+        1 => {
+            if format == 2 && covered >= u16_at(d, at + 4) { return false }
+            let to = if format == 1 { (glyph + u16_at(d, at + 4)) & 0xFFFF } else { u16_at(d, at + 6 + k * 2) }
+            replace_glyph(f, mut b, i, to)
+            true
+        }
+        2 => {
+            if covered >= u16_at(d, at + 4) { return false }
+            let sequence = at + u16_at(d, at + 6 + k * 2).to_u64()
+            let count = u16_at(d, sequence).to_u64()
+            if count == 0 {
+                b.slots[i].info |= SLOT_DELETED
+                return true
+            }
+            if count > 1 { insert_after(mut b, i, count - 1) }
+            for n in 0..count { replace_glyph(f, mut b, i + n, u16_at(d, sequence + 2 + n * 2)) }
+            b.next = i + count
+            true
+        }
+        3 => {
+            // The first alternate. Nothing asks for another one yet.
+            if covered >= u16_at(d, at + 4) { return false }
+            let set = at + u16_at(d, at + 6 + k * 2).to_u64()
+            if u16_at(d, set) == 0 { return false }
+            replace_glyph(f, mut b, i, u16_at(d, set + 2))
+            true
+        }
+        4 => {
+            if covered >= u16_at(d, at + 4) { return false }
+            let set = at + u16_at(d, at + 6 + k * 2).to_u64()
+            // A set can hold hundreds of ligatures, and most fail on their second glyph.
+            let plain = i + 1 < b.slots.len() && !skips(l, d, b.slots[i + 1]) && (b.slots[i + 1].info & SLOT_IGNORABLE) == 0
+            let second = if plain { b.slots[i + 1].glyph } else { 0 }
+            for n in 0..u16_at(d, set).to_u64() {
+                let ligature = set + u16_at(d, set + 2 + n * 2).to_u64()
+                if plain && u16_at(d, ligature + 2) > 1 && u16_at(d, ligature + 4) != second { continue }
+                if join_ligature(f, mut b, l, ligature, i) { return true }
+            }
+            false
+        }
+        8 => {
+            let back = at + 4
+            let back_count = u16_at(d, back).to_u64()
+            let ahead = back + 2 + back_count * 2
+            let ahead_count = u16_at(d, ahead).to_u64()
+            let glyphs = ahead + 2 + ahead_count * 2
+            if covered >= u16_at(d, glyphs) { return false }
+            let p = i
+            for n in 0..back_count {
+                p = previous_match(d, b, l, p, .Coverage, at, u16_at(d, back + 2 + n * 2))
+                if p == NO_SLOT { return false }
+            }
+            p = i
+            for n in 0..ahead_count {
+                p = next_match(d, b, l, p, .Coverage, at, u16_at(d, ahead + 2 + n * 2), std.u32.MAX, false)
+                if p == NO_SLOT { return false }
+            }
+            replace_glyph(f, mut b, i, u16_at(d, glyphs + 2 + k * 2))
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Puts another glyph in a slot and looks its class up again.
+priv fn replace_glyph(f: Face, mut b: ShapeBuffer, i: u64, glyph: u32) {
+    b.slots[i].glyph = glyph
+    let kept = b.slots[i].info & (SLOT_DELETED | SLOT_UNICODE_MARK)
+    b.slots[i].info = kept | glyph_class(f, glyph, (kept & SLOT_UNICODE_MARK) != 0)
+}
+
+/// A glyph's class from GDEF, or from Unicode when the face has no GDEF classes.
+priv fn glyph_class(f: Face, glyph: u32, unicode_mark: bool) -> u32 {
+    let d: [u8] = f.data
+    let classes: u32 = if f.gdef.len >= 12 { u16_at(d, f.gdef.at + 4) } else { 0 }
+    if classes == 0 { return if unicode_mark { SLOT_MARK } else { SLOT_BASE } }
+    match class_in(d, f.gdef.at + classes.to_u64(), glyph) {
+        1 => SLOT_BASE,
+        2 => SLOT_LIGATURE,
+        3 => {
+            let attach = u16_at(d, f.gdef.at + 10)
+            let class: u32 = if attach == 0 { 0 } else { class_in(d, f.gdef.at + attach.to_u64(), glyph) }
+            SLOT_MARK | ((class & 255) << 8)
+        }
+        _ => 0,
+    }
+}
+
+/// Joins slot `i` and the ones that follow into the ligature at `at`, if they spell it.
+priv fn join_ligature(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64) -> bool {
+    let d: [u8] = f.data
+    let count = u16_at(d, at + 2).to_u64()
+    if count == 0 || count > MAX_CONTEXT { return false }
+    if count == 1 {
+        replace_glyph(f, mut b, i, u16_at(d, at))
+        return true
+    }
+    let m = Matched { at: [0; 64], count }
+    m.at[0] = i.to_u32()
+    let k = i
+    let only_marks = (b.slots[i].info & SLOT_MARK) != 0
+    let on_base = !only_marks
+    for n in 1..count {
+        k = next_match(d, b, l, k, .Glyph, 0, u16_at(d, at + 4 + (n - 1) * 2), l.mask, true)
+        if k == NO_SLOT { return false }
+        // Marks on one letter can join only if they sit on the same part of a ligature.
+        if only_marks && (b.slots[k].ligature != b.slots[i].ligature || b.slots[k].component != b.slots[i].component) {
+            return false
+        }
+        m.at[n] = k.to_u32()
+        if (b.slots[k].info & SLOT_MARK) == 0 {
+            only_marks = false
+            on_base = false
+        }
+    }
+    merge_clusters(mut b, i, k)
+    // A base that swallows its own marks is still a base, and marks that merge are still a mark.
+    let real = !only_marks && !on_base
+    let id: u32 = 0
+    if real {
+        b.ligatures += 1
+        id = b.ligatures
+    }
+    let last_id = b.slots[i].ligature
+    let last_count = parts_of(b.slots[i])
+    let so_far = last_count
+    for n in 1..count {
+        for between in m.at[n - 1] + 1..m.at[n] {
+            let j = between.to_u64()
+            if !real || (b.slots[j].info & SLOT_DELETED) != 0 { continue }
+            let part = if b.slots[j].component == 0 { last_count } else { b.slots[j].component }
+            b.slots[j].ligature = id
+            b.slots[j].component = so_far - last_count + std.num.min(part, last_count)
+        }
+        let s = b.slots[m.at[n]]
+        last_id = s.ligature
+        last_count = parts_of(s)
+        so_far += last_count
+        b.slots[m.at[n]].info |= SLOT_DELETED
+    }
+    if real && last_id != 0 {
+        // Marks after the last part belonged to that part. They now belong to the whole.
+        let j = k + 1
+        while j < b.slots.len() && b.slots[j].ligature == last_id && (b.slots[j].info & SLOT_MARK) != 0 {
+            if b.slots[j].component == 0 { break }
+            b.slots[j].ligature = id
+            b.slots[j].component = so_far - last_count + std.num.min(b.slots[j].component, last_count)
+            j += 1
+        }
+    }
+    replace_glyph(f, mut b, i, u16_at(d, at))
+    if real {
+        b.slots[i].ligature = id
+        b.slots[i].component = so_far
+        if (b.slots[i].info & 7) == 0 { b.slots[i].info |= SLOT_LIGATURE }
+    }
+    b.next = k + 1
+    true
+}
+
+/// How many parts a slot adds to a ligature.
+@inline
+priv fn parts_of(s: Slot) -> u32 {
+    if (s.info & SLOT_LIGATURE) != 0 && s.ligature != 0 && s.component > 0 { s.component } else { 1 }
+}

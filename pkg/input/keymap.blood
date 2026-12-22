@@ -1,0 +1,193 @@
+/// Key bindings. An action is a value of the application's own type, so a binding that names an
+/// action that does not exist does not compile.
+namespace ichor.input
+
+/// Marks a node for the keymap: what it is, such as an editor, or a state it is in, such as an open
+/// menu. The application chooses the numbers.
+@derive(Copy, Eq, Hash, Show)
+pub struct Tag { pub id: u32 }
+
+@derive(Copy)
+priv struct Tagged {
+    node: ichor.core.NodeId
+    tag: Tag
+}
+
+/// Drops all tags, to list them again.
+pub fn Targets.begin_tags(mut t: Targets) { t.tags.clear() }
+
+/// Gives a node a tag. It may have several.
+pub fn Targets.tag(mut t: Targets, node: ichor.core.NodeId, tag: Tag) { t.tags.push(Tagged { node, tag }) }
+
+/// Which key a stroke means.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyCap {
+    /// The key that types this character, in lower case. When the character needs Shift, as `?` does,
+    /// leave Shift out of the modifiers. On a layout without Latin letters, such as Russian, the key
+    /// in the same place on a US keyboard counts too.
+    Char(u32)
+    /// A key with a name, such as Enter.
+    Name(ichor.event.KeyName)
+    /// A physical key by its USB HID usage, whatever it types: the only way to tell the numeric pad
+    /// from the digit row.
+    Code(u16)
+}
+
+/// One key pressed with exactly these modifiers.
+@derive(Copy, Eq)
+pub struct Stroke {
+    pub key: KeyCap
+    pub mods: ichor.event.Mods = ichor.event.Mods {}
+}
+
+/// A condition on the focused node and its ancestors.
+pub enum When {
+    Always
+    /// The node the binding belongs to has this tag as well.
+    Here(Tag)
+    /// The focused node or any of its ancestors has this tag.
+    Within(Tag)
+    Not(When)
+    All(When, When)
+    Any(When, When)
+}
+
+/// Ties a chord to an action. Of all bindings that fit, the one whose node is deepest wins, and among
+/// those the one added last.
+pub struct Binding<A> {
+    /// The strokes in order. Releasing keys or modifiers between them does not matter.
+    pub chord: Vec<Stroke>
+    /// `.None` turns the chord off: bindings of the same chord that this one outranks do not run.
+    pub action: Option<A>
+    /// The binding belongs to the deepest node with this tag for which `when` holds. `.None` is the
+    /// window as a whole, which every node outranks.
+    pub at: Option<Tag> = .None
+    pub when: When = .Always
+}
+
+pub struct Keymap<A> {
+    priv bindings: Vec<Binding<A>>
+    /// How long, in nanoseconds, an unfinished chord may hold back a key that means something alone.
+    pub timeout: u64
+}
+
+/// A keymap without bindings that waits one second.
+pub fn Keymap.new<A>() -> Keymap<A> { Keymap { bindings: [], timeout: 1_000_000_000 } }
+
+pub fn Keymap.add<A>(mut m: Keymap<A>, move b: Binding<A>) requires !b.chord.is_empty() { m.bindings.push(b) }
+
+/// The binding that `Step.Action` names.
+pub fn Keymap.binding<A>(m: Keymap<A>, index: u32) -> view Binding<A> { m.bindings[index.to_u64()] }
+
+/// A tag on the focus path. The root has depth 1.
+@derive(Copy)
+priv struct Placed {
+    tag: Tag
+    depth: u32
+}
+
+/// The best bindings for some strokes. A rank orders bindings by depth and then by position: the
+/// depth is in the high half and the position plus one in the low half. 0 is none.
+@derive(Copy)
+priv struct Found {
+    /// Uses exactly the strokes given.
+    exact: u64
+    /// Needs more strokes.
+    longer: u64
+}
+
+priv fn rank_index(rank: u64) -> u32 { (rank & 0xFFFF_FFFF).to_u32() - 1 }
+
+/// Whether a rank names a binding that has an action.
+priv fn is_bound<A>(m: Keymap<A>, rank: u64) -> bool { rank != 0 && m.bindings[rank_index(rank).to_u64()].action is .Some(_) }
+
+/// The characters of a US keyboard for the usages 0x04 to 0x27 and 0x2D to 0x38.
+priv const US_LETTERS: str = "abcdefghijklmnopqrstuvwxyz1234567890"
+priv const US_SIGNS: str = "-=[]\\#;'`,./"
+
+priv fn us_char(code: u16) -> u32 {
+    let c = code.to_u64()
+    if c >= 0x04 && c <= 0x27 { return US_LETTERS.byte(c - 0x04).to_u32() }
+    if c >= 0x2D && c <= 0x38 { return US_SIGNS.byte(c - 0x2D).to_u32() }
+    0
+}
+
+/// The character `text` starts with, or 0.
+priv fn first_char(text: str) -> u32 {
+    for c in text.chars() { return c }
+    0
+}
+
+priv fn stroke_fits(s: Stroke, k: ichor.event.Key) -> bool {
+    let same = s.mods == k.mods
+    match s.key {
+        .Name(n) => same && k.name == n
+        .Code(c) => same && k.code == c
+        .Char(c) => {
+            if k.name != .Char { return false }
+            let base = first_char(k.base)
+            if same && (base == c || (base > 127 && us_char(k.code) == c)) { return true }
+            // Shift was needed to type the character, so it is no modifier here.
+            k.mods.shift && s.mods == ichor.event.Mods { shift: false, ..k.mods } && first_char(k.shifted) == c
+        }
+    }
+}
+
+priv fn starts_with(chord: Vec<Stroke>, keys: [ichor.event.Key]) -> bool {
+    if chord.len() < keys.len() { return false }
+    for i in 0..keys.len() { if !stroke_fits(chord[i], keys[i]) { return false } }
+    true
+}
+
+/// Whether `w` holds for a binding that belongs to the node at `depth`.
+priv fn holds(w: When, path: [Placed], depth: u32) -> bool {
+    match w {
+        .Always => true
+        .Here(tag) => has_tag(path, tag, depth)
+        .Within(tag) => (for p in path { if p.tag == tag { return true } } else { false })
+        .Not(a) => !holds(a, path, depth)
+        .All(a, b) => holds(a, path, depth) && holds(b, path, depth)
+        .Any(a, b) => holds(a, path, depth) || holds(b, path, depth)
+    }
+}
+
+priv fn has_tag(path: [Placed], tag: Tag, depth: u32) -> bool {
+    for p in path { if p.depth == depth && p.tag == tag { return true } }
+    false
+}
+
+/// The rank of a binding for this focus path, or 0 when it does not apply. `path` lists deeper nodes
+/// later.
+priv fn rank_of<A>(m: Keymap<A>, index: u64, path: [Placed]) -> u64 {
+    let low = index + 1
+    let .Some(at) = m.bindings[index].at else { return if holds(m.bindings[index].when, path, 0) { low } else { 0 } }
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i].tag == at && holds(m.bindings[index].when, path, path[i].depth) { return (path[i].depth.to_u64() << 32) | low }
+    }
+    0
+}
+
+/// Whether a binding without an action turns off the chord of a binding with this rank.
+priv fn is_off<A>(m: Keymap<A>, index: u64, rank: u64, path: [Placed]) -> bool {
+    for j in 0..m.bindings.len() {
+        if m.bindings[j].action is .None && m.bindings[j].chord == m.bindings[index].chord && rank_of(m, j, path) > rank { return true }
+    }
+    false
+}
+
+/// Finds the best bindings for `keys`. Of the exact ones it takes the best that ranks under `below`.
+priv fn find<A>(m: Keymap<A>, keys: [ichor.event.Key], path: [Placed], below: u64) -> Found {
+    let found = Found { exact: 0, longer: 0 }
+    for i in 0..m.bindings.len() {
+        if !starts_with(m.bindings[i].chord, keys) { continue }
+        let rank = rank_of(m, i, path)
+        if m.bindings[i].chord.len() == keys.len() {
+            if rank < below && rank > found.exact { found.exact = rank }
+        } else if rank > found.longer && m.bindings[i].action is .Some(_) && !is_off(m, i, rank, path) {
+            found.longer = rank
+        }
+    }
+    found
+}

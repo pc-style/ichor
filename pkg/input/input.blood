@@ -4,15 +4,18 @@
 ///
 /// ```text
 /// input.start(at, event)
-/// while input.next(targets) is .Some(step) {
-///     // .Event: hand the event to the nodes that `input.visit()` returns, one after another.
+/// while input.next(targets, keymap) is .Some(step) {
+///     // .Event, .Action, .Key: hand it to the nodes that `input.visit()` returns, one after another.
 ///     // .Look: draw the nodes in `input.changed` again.
 ///     // .Focus: tell the nodes that lost and got the focus, and the platform's text input.
 /// }
 /// ```
 ///
-/// After `targets` changed, call `next` until `.None` as well, before painting. A node that moved
-/// under a resting pointer is then drawn as hovered in the same frame.
+/// After `targets` changed without an event, call `settle` until `.None`, before painting. A node that
+/// moved under a resting pointer is then drawn as hovered in the same frame.
+///
+/// While `input.deadline()` is set, a key is held back. Once that time comes, call `wake` and then
+/// `next` until `.None`.
 namespace ichor.input
 
 /// Everything that lasts from one event to the next. Paths start at the root.
@@ -36,6 +39,9 @@ pub struct State {
     priv first: u32
     /// The focused node and its ancestors, or empty.
     pub focus: Vec<ichor.core.NodeId>
+    /// The position of the focus in tab order. When its control goes away and nothing takes the focus
+    /// over, Tab goes on from here.
+    priv place: u64
     /// The user was last seen using the keyboard, so the focus is worth showing.
     pub keyboard: bool
     /// The node that is drawn as focused.
@@ -47,6 +53,11 @@ pub struct State {
     /// Who gets the wheel until the gesture ends, momentum included.
     priv wheel: Vec<ichor.core.NodeId>
     priv gesture: Gesture
+    /// Keys that begin a chord, and when they stop waiting for the rest of it.
+    priv waiting: Vec<ichor.event.Key>
+    priv deadline: Option<u64>
+    /// The last key that was pressed ended a chord of several. Holding it down means nothing.
+    priv spent: bool
 }
 
 @derive(Copy, Eq, Hash)
@@ -66,8 +77,16 @@ priv enum Gesture {
 }
 
 pub enum Step {
-    /// Deliver the event given to `start` to the nodes that `Input.visit` returns.
+    /// Deliver the event given to `start` to the nodes that `Input.visit` returns. A key comes as
+    /// `Action` or `Key` instead.
     Event
+    /// Offer the action of this binding to the nodes that `Input.visit` returns. The one that does it
+    /// calls `stop`. If none does, the next binding that fits is offered, and after the last one the
+    /// keys are delivered. `node` is the one the binding belongs to: the root if it names no tag.
+    Action { binding: u32, node: ichor.core.NodeId }
+    /// Deliver a key that is no action to the nodes that `Input.visit` returns. It may have been
+    /// pressed some time ago, and waited for the rest of a chord. Releases and modifiers never wait.
+    Key(ichor.event.Key)
     /// The nodes in `Input.changed` are hovered, pressed or shown as focused now, or no longer.
     Look
     /// The focus moved. A node that lost it may be gone.
@@ -86,7 +105,7 @@ pub struct Visit {
 
 /// What is left to do for the current event.
 @derive(Copy, Eq)
-priv enum Task { Press, Deliver, Release, Scroll(ichor.event.WheelPhase) }
+priv enum Task { Press, Deliver, Release, Scroll(ichor.event.WheelPhase), Type }
 
 /// What a handler asked for.
 @derive(Copy, Eq)
@@ -108,6 +127,18 @@ pub struct Input {
     priv todo: Vec<Task>
     /// Requests in the order they were made.
     priv asked: Vec<Request>
+    /// The time of the last event.
+    priv now: u64
+    /// The key of the current event, until its turn comes.
+    priv typed: Option<ichor.event.Key>
+    /// Keys that waited and have to be matched again, in reverse order.
+    priv feed: Vec<Fed>
+    /// The step offers an action.
+    priv offer: Option<Offer>
+    /// Waiting keys have to go out now, before what comes next.
+    priv draining: bool
+    /// The tags on the route.
+    priv placed: Vec<Placed>
     /// The step delivers this wheel event.
     priv scrolling: Option<ichor.event.WheelPhase>
     /// The button that the current event presses or releases.
@@ -115,8 +146,9 @@ pub struct Input {
     priv releasing: bool
     /// Hover, press and focus ring have to be worked out again.
     priv look: bool
-    /// The version of `Targets` last seen.
+    /// The version of `Targets` last seen, and its count of control lists.
     priv seen: u64
+    priv lists: u64
     priv path: Vec<ichor.core.NodeId>
 }
 
@@ -131,12 +163,16 @@ pub fn Input.new() -> Input {
             held: 0
             first: 0
             focus: []
+            place: 0
             keyboard: false
             ring: .None
             traps: []
             behind: []
             wheel: []
             gesture: .None
+            waiting: []
+            deadline: .None
+            spent: false
         }
         changed: []
         route: []
@@ -145,18 +181,34 @@ pub fn Input.new() -> Input {
         stopped: false
         todo: []
         asked: []
+        now: 0
+        typed: .None
+        feed: []
+        offer: .None
+        draining: false
+        placed: []
         scrolling: .None
         button: 0
         releasing: false
         look: false
         seen: 0
+        lists: 0
         path: []
     }
 }
 
-/// Takes in an event of this window. Every step of the one before must have been taken.
-pub fn Input.start(mut i: Input, e: ichor.event.WindowEvent) requires i.todo.is_empty() {
+/// Takes in an event of this window and the time it happened. Every step of the one before must have
+/// been taken.
+pub fn Input.start(mut i: Input, at: u64, e: ichor.event.WindowEvent) requires i.todo.is_empty() {
+    i.now = at
     i.releasing = false
+    // What comes after an unfinished chord must not overtake its keys.
+    i.draining = match e {
+        .Pointer(p) => p.kind is .Down { .. }
+        .Compose(_) | .Commit(_) => true
+        .Focused(on) => !on
+        _ => false
+    }
     match e {
         .Pointer(p) => i.start_pointer(p)
         .Wheel(w) => {
@@ -164,6 +216,15 @@ pub fn Input.start(mut i: Input, e: ichor.event.WindowEvent) requires i.todo.is_
             i.look = true
             i.todo.push(.Scroll(w.phase))
         }
+        .Key(k) => {
+            if is_stroke(k) && !i.state.keyboard {
+                i.state.keyboard = true
+                i.look = true
+            }
+            i.typed = .Some(k.clone())
+            i.todo.push(.Type)
+        }
+        .Compose(_) | .Commit(_) => i.todo.push(.Type)
         _ => {}
     }
 }
@@ -199,35 +260,20 @@ priv fn Input.start_pointer(mut i: Input, p: ichor.event.Pointer) {
 }
 
 /// Works out the next step, or `.None` when the event is dealt with and hover is up to date.
-pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
+pub fn Input.next<A>(mut i: Input, t: Targets, m: Keymap<A>) -> Option<Step> {
     i.finish_wheel()
+    finish_offer(mut i)
     i.route.clear()
     i.visits = 0
     i.reach = 0
     i.stopped = false
-    if t.version != i.seen {
-        i.seen = t.version
-        i.look = true
-        if cut_dead(t, mut i.state.press) { i.state.intact = false }
-        // A gesture that has an owner dies with it. Momentum must not go on in what lies behind.
-        if cut_dead(t, mut i.state.wheel) && i.state.gesture is .Taken { i.state.wheel.clear() }
-        if i.settle_focus(t) is .Some(step) { return .Some(step) }
-    }
     loop {
-        if !i.asked.is_empty() {
-            let request = i.asked[0]
-            let _ = i.asked.try_remove(0)
-            let to = match request {
-                .Focus(node) => node
-                .Tab { back } => tab_from(t, last_of(i.state.focus), back, i.trap())
-            }
-            if i.move_focus(t, to) is .Some(step) { return .Some(step) }
-            continue
-        }
-        if i.look {
-            i.look = false
-            if i.update_look(t) { return .Some(.Look) }
-        }
+        if i.settle(t) is .Some(step) { return .Some(step) }
+        // Keys that were typed before the focus was asked to move go to the old one.
+        if !i.asked.is_empty() { i.draining = true }
+        if keys_step(mut i, t, m) is .Some(step) { return .Some(step) }
+        i.draining = false
+        if !i.asked.is_empty() { continue }
         if i.todo.is_empty() { return .None }
         let task = i.todo[i.todo.len() - 1]
         i.todo.truncate(i.todo.len() - 1)
@@ -259,6 +305,22 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
                     i.look = true
                 }
             }
+            .Type => {
+                let key = std.mem.take(mut i.typed)
+                if move key is .Some(k) {
+                    if is_stroke(k) {
+                        i.feed.push(Fed { key: k, due: .None })
+                        continue
+                    }
+                    aim_at_focus(mut i, t)
+                    i.reach = i.route.len() * 2
+                    if !i.route.is_empty() { return .Some(.Key(k)) }
+                } else {
+                    aim_at_focus(mut i, t)
+                    i.reach = i.route.len() * 2
+                    if !i.route.is_empty() { return .Some(.Event) }
+                }
+            }
             .Scroll(phase) => {
                 let starts = phase is .Notch | .Rest | .Began || i.state.gesture is .None
                 if starts {
@@ -273,6 +335,33 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
             }
         }
     }
+}
+
+/// Works out what a change of `targets` or a request for the focus leads to, or `.None` when all of it
+/// is dealt with. It only returns `.Look` and `.Focus`. A request waits while a chord is unfinished.
+pub fn Input.settle(mut i: Input, t: Targets) -> Option<Step> {
+    if t.version != i.seen {
+        i.seen = t.version
+        i.look = true
+        if cut_dead(t, mut i.state.press) { i.state.intact = false }
+        // A gesture that has an owner dies with it. Momentum must not go on in what lies behind.
+        if cut_dead(t, mut i.state.wheel) && i.state.gesture is .Taken { i.state.wheel.clear() }
+        if i.settle_focus(t) is .Some(step) { return .Some(step) }
+    }
+    while !i.asked.is_empty() && !i.draining && i.state.waiting.is_empty() {
+        let request = i.asked[0]
+        let _ = i.asked.try_remove(0)
+        let to = match request {
+            .Focus(node) => node
+            .Tab { back } => tab_from(t, i.focused(), i.state.place, back, i.trap())
+        }
+        if i.move_focus(t, to) is .Some(step) { return .Some(step) }
+    }
+    if i.look {
+        i.look = false
+        if i.update_look(t) { return .Some(.Look) }
+    }
+    .None
 }
 
 /// Gives the rest of a wheel gesture to the node that took this event, and ends the gesture after its
@@ -332,6 +421,9 @@ pub fn Input.focus(mut i: Input, t: Targets, node: Option<ichor.core.NodeId>) ->
 /// ends and stays inside a modal.
 pub fn Input.tab(mut i: Input, back: bool) { i.asked.push(.Tab { back }) }
 
+/// The node that has the focus.
+pub fn Input.focused(i: Input) -> Option<ichor.core.NodeId> { last_of(i.state.focus) }
+
 /// Whether to draw `node` as focused: it has the focus, and the user is using the keyboard.
 pub fn Input.shows_focus(i: Input, node: ichor.core.NodeId) -> bool { i.state.ring == .Some(node) }
 
@@ -376,7 +468,7 @@ priv fn Input.under_pointer(i: Input, t: Targets) -> Option<ichor.core.NodeId> {
 }
 
 /// The modal that holds the focus.
-priv fn Input.trap(i: Input) -> Option<ichor.core.NodeId> {
+fn Input.trap(i: Input) -> Option<ichor.core.NodeId> {
     let n = i.state.traps.len()
     if n == 0 { .None } else { .Some(i.state.traps[n - 1].node) }
 }
@@ -389,6 +481,7 @@ priv fn Input.move_focus(mut i: Input, t: Targets, to: Option<ichor.core.NodeId>
     let from = last_of(i.state.focus)
     if to == from || !i.allows(t, to) { return .None }
     path_to(t, to, mut i.state.focus)
+    i.remember_place(t)
     i.look = true
     .Some(.Focus { from, to })
 }
@@ -426,9 +519,18 @@ priv fn Input.settle_focus(mut i: Input, t: Targets) -> Option<Step> {
         i.find_survivor(t)
     }
     let to = last_of(i.state.focus)
+    if t.lists != i.lists {
+        i.lists = t.lists
+        i.state.place = gap_now(t, i.state.place)
+    }
+    i.remember_place(t)
     if from == to { return .None }
     i.look = true
     .Some(.Focus { from, to })
+}
+
+priv fn Input.remember_place(mut i: Input, t: Targets) {
+    if i.focused() is .Some(node) { i.state.place = place_in_tabs(t, node) ?? i.state.place }
 }
 
 priv fn Input.holds_focus(i: Input, node: ichor.core.NodeId) -> bool {
@@ -441,7 +543,7 @@ priv fn Input.holds_focus(i: Input, node: ichor.core.NodeId) -> bool {
 priv fn Input.find_survivor(mut i: Input, t: Targets) {
     let trap = i.trap()
     while last_of(i.state.focus) is .Some(node) && !can_focus(t, node, trap) { i.state.focus.truncate(i.state.focus.len() - 1) }
-    if i.state.focus.is_empty() && trap is .Some(_) { path_to(t, tab_from(t, .None, false, trap), mut i.state.focus) }
+    if i.state.focus.is_empty() && trap is .Some(_) { path_to(t, tab_from(t, .None, 0, false, trap), mut i.state.focus) }
 }
 
 priv fn last_of(path: Vec<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {

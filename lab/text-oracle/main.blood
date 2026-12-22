@@ -1,0 +1,103 @@
+namespace lab.text_oracle
+
+/// `raster FONT PIXELS PHASE`: one line per glyph with its number, width, height, left, top and
+/// coverage in hex.
+fn raster(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let face = ichor.text.Face.load(std.sys.Fs.read(args[1])?, 0)?
+    let pixels = std.num.parse_f64(args[2])?.to_f32()
+    let phase = std.num.parse_f64(args[3])?.to_u32()
+    let r = ichor.text.Rasterizer.new()
+    let bitmap = ichor.text.Bitmap.new()
+    let out = std.bytes.Bytes.new()
+    for g in 0..face.glyph_count() {
+        r.glyph(face, g, pixels, phase, mut bitmap)
+        out.push_str("$g ${bitmap.w} ${bitmap.h} ${bitmap.left} ${bitmap.top} ")
+        for b in bitmap.bytes {
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15))
+        }
+        out.push_str("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// `shape FILE DIRECTION FONT...`: shapes each line of a file at one point per font unit of the first
+/// font, with the other fonts as fallbacks. Each run is a line: the text line's number, the font's
+/// number, level, first and last byte, width, then `glyph@byte:x,y` for each glyph.
+fn shape(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let text = std.sys.Fs.read_text(args[1])?
+    let direction: ichor.text.Direction = if args[2] == "rtl" { .Rtl } else if args[2] == "ltr" { .Ltr } else { .Auto }
+    let fonts = ichor.text.Fonts.new()
+    for i in 3..args.len() {
+        let id = fonts.add(std.sys.Fs.read(args[i])?, 0)?
+        if i > 3 { fonts.add_fallback(id) }
+    }
+    let first = ichor.text.FontId { index: 0 }
+    let style = ichor.text.Style { font: first, size: fonts.face(first).units_per_em() }
+    let engine = ichor.text.TextEngine.new()
+    let shaped = ichor.text.Shaped.new()
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for line in text.lines() {
+        let spans = [ichor.text.Span { end: line.len().to_u32(), style }]
+        engine.shape(fonts, line, spans, direction, mut shaped)
+        for i in 0..shaped.ellipsis {
+            let r = shaped.runs[i]
+            out.push_str("$n ${r.font.index} ${r.level.to_u32()} ${r.start} ${r.end} ${r.width.to_f64()}")
+            for g in r.glyph_start..r.glyph_end {
+                let glyph = shaped.glyphs[g]
+                out.push_str(" ${glyph.id}@${glyph.byte}:${glyph.x.to_f64()},${glyph.y.to_f64()}")
+            }
+            out.push_str("\n")
+        }
+        n += 1
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// `cells FILE FONT PIXELS`: draws each line of a file in one font, `PIXELS` to the em, into a square of its
+/// own twice that wide. The pen starts a quarter em in, on a baseline one and a quarter down. Prints
+/// the squares as premultiplied RGBA, one after another.
+fn cells(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let fonts = ichor.text.Fonts.new()
+    let font = fonts.add(std.sys.Fs.read(args[2])?, 0)?
+    let pixels = std.num.parse_f64(args[3])?.to_f32()
+    let side = (pixels * 2.0).to_i32()
+    let engine = ichor.text.TextEngine.new()
+    let shaped = ichor.text.Shaped.new()
+    let r = ichor.text.Rasterizer.new()
+    let b = ichor.text.Bitmap.new()
+    let out = std.bytes.Bytes.new()
+    for line in std.sys.Fs.read_text(args[1])?.lines() {
+        let spans = [ichor.text.Span { end: line.len().to_u32(), style: ichor.text.Style { font, size: pixels } }]
+        engine.shape(fonts, line, spans, .Ltr, mut shaped)
+        let cell: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 0)
+        for i in 0..shaped.ellipsis {
+            for g in shaped.runs[i].glyph_start..shaped.runs[i].glyph_end {
+                r.glyph(fonts.face(font), shaped.glyphs[g].id, pixels, 0, mut b)
+                if b.kind == .Mask { continue }
+                for y in 0..b.h.to_i32() {
+                    for x in 0..b.w.to_i32() {
+                        let to_x = x + b.left + (pixels / 4.0 + shaped.glyphs[g].x).to_i32()
+                        let to_y = y - b.top + (pixels * 1.25).to_i32()
+                        if to_x < 0 || to_y < 0 || to_x >= side || to_y >= side { continue }
+                        let to = (to_y * side + to_x).to_u64() * 4
+                        let from = (y * b.w.to_i32() + x).to_u64() * 4
+                        for n in 0..4 { cell[to + n] = b.bytes[from + n] }
+                    }
+                }
+            }
+        }
+        out.push_bytes(cell)
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let args = std.os.args()
+    if args[0] == "raster" { raster(args)? }
+    if args[0] == "shape" { shape(args)? }
+    if args[0] == "image" { image(args)? }
+    if args[0] == "cells" { cells(args)? }
+}

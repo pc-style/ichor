@@ -3,29 +3,29 @@ namespace ichor.tests
 struct Todo { id: u64, title: str, done: bool = false }
 struct App { items: Vec<Todo>, removed: u64 = 0 }
 
-fn item(mut ui: ichor.Ui, mut it: Todo) {
+fn item(mut ui: ichor.Ui, mut it: Todo) fails { ichor.Done } {
     ui.row(gap: 8.0) { ui =>
         ui.text(it.title)
-        if ui.button(if it.done { "Undo" } else { "Done" }) { it.done = !it.done }
+        ui.button(if it.done { "Undo" } else { "Done" }) { it.done = !it.done }?
     }
 }
 
 fn todos(mut ui: ichor.Ui, mut me: App) {
-    let gone: Option<u64> = .None
-    ui.column(gap: 4.0) { ui =>
-        for it in mut me.items {
-            ui.keyed(it.id) { ui =>
-                item(mut ui, mut it)
-                if ui.button("Remove ${it.title}") { gone = .Some(it.id) }
+    try {
+        ui.column(gap: 4.0) { ui =>
+            for i in 0..me.items.len() {
+                ui.keyed(me.items[i].id) { ui =>
+                    item(mut ui, mut me.items[i])?
+                    ui.button("Remove ${me.items[i].title}") {
+                        let _ = try me.items.remove(i)
+                        me.removed += 1
+                    }?
+                }
             }
+            if me.items.is_empty() { ui.text("Nothing left") }
+            ui.button("Clear", disabled: me.items.is_empty()) { me.items.clear() }?
         }
-        if me.items.is_empty() { ui.text("Nothing left") }
-        if ui.button("Clear", disabled: me.items.is_empty()) { me.items.clear() }
-    }
-    if gone is .Some(id) {
-        me.items.retain({ it => it.id != id })
-        me.removed += 1
-    }
+    } catch { ichor.Done {} => {} }
 }
 
 fn sample() -> App {
@@ -89,10 +89,12 @@ test "a disabled button, and one that is gone, do not take a click" {
 @budget(max_heap_allocs: 0)
 priv fn rebuild(mut ui: ichor.Ui, mut n: u64) { ui.build(mut n, plain) }
 fn plain(mut ui: ichor.Ui, mut n: u64) {
-    ui.column() { ui =>
-        for i in 0..50 { ui.keyed(i) { ui => if ui.button("Add") { n += 1 } } }
-        ui.text("total $n")
-    }
+    try {
+        ui.column() { ui =>
+            for i in 0..50 { ui.keyed(i) { ui => ui.button("Add") { n += 1 }? } }
+            ui.text("total $n")
+        }
+    } catch { ichor.Done {} => {} }
 }
 
 test "a warm build allocates nothing" {
@@ -104,4 +106,55 @@ test "a warm build allocates nothing" {
     n = 9
     rebuild(mut ui, mut n)
     assert ui.changed.len() == 1
+}
+
+struct Rows { ids: Vec<u64> }
+
+fn rows(mut ui: ichor.Ui, mut me: Rows) {
+    try {
+        ui.column() { ui =>
+            for id in me.ids {
+                ui.keyed(id) { ui =>
+                    ui.column() { ui =>
+                        ui.column(height: .Fixed(20.0), scroll_y: true) { ui => ui.text("row $id", min_height: 100.0) }
+                    }
+                }
+            }
+            ui.button("Reverse") { me.ids.reverse() }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// The scrolling box around a row's text.
+priv fn row_box(ui: ichor.Ui, name: str) -> ichor.core.NodeId {
+    match ui.find(.Text, name) { .Some(id) => ui.tree.id_at(ui.tree.parent_of(id.slot)), .None => ui.tree.root() }
+}
+
+test "a click on a state that changed since the last build finds and keeps what is new" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Rows { ids: [] }
+    ui.build(mut me, rows)
+    // An answer from elsewhere arrives, and the click comes before the next build.
+    me.ids = [1, 2, 3]
+    let id = ui.find(.Button, "Reverse") ?? ui.tree.root()
+    assert ui.click(mut me, id, rows)
+    assert me.ids == [3, 2, 1]
+    assert ui.rect(row_box(ui, "row 3")).y == 0.0 && ui.rect(row_box(ui, "row 1")).y == 40.0
+}
+
+test "a new node in a used slot takes over neither the scroll offset nor the layout" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Rows { ids: [1] }
+    ui.build(mut me, rows)
+    // Slots are handed out in reverse, so the middle one of a row's three nodes goes to its like.
+    let old = row_box(ui, "row 1")
+    ui.scroll_to(old, 0.0, 50.0)
+    assert ui.scroll(old).y == 50.0
+    me.ids = [2]
+    let id = ui.find(.Button, "Reverse") ?? ui.tree.root()
+    assert ui.click(mut me, id, rows)
+    me.ids = [3]
+    assert ui.click(mut me, id, rows)
+    assert row_box(ui, "row 3").slot == old.slot
+    assert ui.scroll(row_box(ui, "row 3")).y == 0.0 && ui.rect(row_box(ui, "row 3")).h == 20.0
 }

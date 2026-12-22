@@ -1,0 +1,108 @@
+namespace ichor.text
+
+priv fn inter_span(text: str) -> [Span; 1] { [Span { end: text.len().to_u32(), style: INTER }] }
+
+priv fn same_glyph_places(a: Paragraph, b: Paragraph) -> bool {
+    if a.lines.pieces.len() != b.lines.pieces.len() || a.lines.size != b.lines.size { return false }
+    for i in 0..a.lines.pieces.len() { if a.lines.pieces[i] != b.lines.pieces[i] { return false } }
+    for i in 0..a.lines.lines.len() { if a.lines.lines[i] != b.lines.lines[i] { return false } }
+    true
+}
+
+test "a text is shaped once, and a width breaks lines only when no earlier one covers it" {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        let c = TextCache.new()
+        c.begin_frame()
+        let words = SAMPLES[0]
+        let id = c.text(fonts, words, inter_span(words), .Auto)
+        let wide = c.size(SizeRequest { text: id, options: LineOptions { width: 300.0 } })
+        let narrow = c.size(SizeRequest { text: id, options: LineOptions { width: 90.0 } })
+        assert c.work() == (1, 2) && wide.size.h < narrow.size.h
+        // Neither width pushed the other out.
+        assert c.paragraph(wide.lines).lines.size == wide.size && c.paragraph(narrow.lines).lines.size == narrow.size
+        // A width inside the range has the same answer. The next frame finds it all again.
+        c.begin_frame()
+        assert c.text(fonts, words, inter_span(words), .Auto) == id
+        let near = c.size(SizeRequest { text: id, options: LineOptions { width: (wide.same_from + 300.0) * 0.5 } })
+        assert near.lines == wide.lines && c.work() == (1, 2)
+        // Text at the right edge moves with the width, so it is placed again.
+        for width in [250.0f32, 251.0] {
+            let end = c.size(SizeRequest { text: id, options: LineOptions { width, align: .End } })
+            let line = c.paragraph(end.lines).lines.lines[0]
+            assert (line.x + line.width - width).abs() < 0.01
+        }
+        assert c.work() == (1, 4)
+        // A new face may change any shape.
+        fonts.add_fallback(FontId { index: 1 })
+        let _ = c.text(fonts, words, inter_span(words), .Auto)
+        assert !c.holds(id) && c.work().0 == 2
+    }
+}
+
+test "the cache answers like a fresh layout while texts come and go" {
+    provide { std.sys.Host } {
+        let s = new_setting()?
+        let c = TextCache.new()
+        let seed: u64 = 7
+        for frame in 0..60 {
+            c.begin_frame()
+            // A window that slides over 400 texts, as a list does, and sometimes jumps.
+            let first = if frame % 17 == 16 { 300 } else { frame * 5 }
+            for k in first..first + 70 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let text = "${SAMPLES[k % 9]} ${k % 400}"
+                let width = 60.0 + ((seed >> 40) % 200).to_f32()
+                let align = if k % 3 == 0 { Align.End } else { Align.Start }
+                let options = LineOptions { width, align }
+                let id = c.text(s.fonts, text, inter_span(text), .Auto)
+                let got = c.size(SizeRequest { text: id, options })
+                set(mut s, text, INTER, options)
+                let want = Paragraph { shaped: s.shaped, lines: s.lines }
+                let p = c.paragraph(got.lines)
+                assert got.size == s.lines.size && got.baseline == s.lines.lines[0].baseline
+                assert same_glyph_places(p, want)
+            }
+            assert c.live <= 210
+        }
+        // Nothing is kept for good.
+        for _ in 0..3 { c.begin_frame() }
+        assert c.live == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ask_warm(mut c: TextCache, fonts: Fonts, mut asks: Vec<SizeRequest>, mut widths: Vec<NaturalWidth>, mut sizes: Vec<TextSize>) {
+    c.begin_frame()
+    asks.clear()
+    widths.clear()
+    sizes.clear()
+    for text in SAMPLES {
+        let id = c.text(fonts, text, inter_span(text), .Auto)
+        for width in [80.0f32, 240.0] { asks.push(SizeRequest { text: id, options: LineOptions { width } }) }
+    }
+    c.natural_widths(asks, mut widths)
+    c.sizes(asks, mut sizes)
+    for size in sizes {
+        let p = c.paragraph(size.lines)
+        let _ = p.caret(p.hit(ichor.core.Point { x: 30.0, y: 10.0 }))
+    }
+}
+
+test "a cached paragraph costs no memory" {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        let c = TextCache.new()
+        let asks: Vec<SizeRequest> = Vec.with_capacity<SizeRequest>(32)
+        let widths: Vec<NaturalWidth> = Vec.with_capacity<NaturalWidth>(32)
+        let sizes: Vec<TextSize> = Vec.with_capacity<TextSize>(32)
+        c.begin_frame()
+        for text in SAMPLES {
+            let id = c.text(fonts, text, inter_span(text), .Auto)
+            for width in [80.0f32, 240.0] { let _ = c.size(SizeRequest { text: id, options: LineOptions { width } }) }
+        }
+        let work = c.work()
+        ask_warm(mut c, fonts, mut asks, mut widths, mut sizes)
+        assert sizes.len() == SAMPLES.len() * 2 && c.work() == work
+    }
+}

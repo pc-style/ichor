@@ -1,0 +1,138 @@
+namespace lab.text_oracle
+
+/// An RGB picture that text is drawn into, `scale` pixels to a logical point.
+priv struct Canvas {
+    priv w: u64
+    priv h: u64
+    priv scale: f32
+    priv pixels: Vec<u8>
+    priv raster: ichor.text.Rasterizer
+    priv bitmap: ichor.text.Bitmap
+}
+
+priv fn blend(mut c: Canvas, x: i64, y: i64, rgb: [u8; 3], cover: u32) {
+    if x < 0 || y < 0 || x >= c.w.to_i64() || y >= c.h.to_i64() { return }
+    let at = (y.to_u64() * c.w + x.to_u64()) * 3
+    for i in 0..3 {
+        let under = c.pixels[at + i].to_u32()
+        c.pixels[at + i] = ((under * (255 - cover) + rgb[i].to_u32() * cover + 127) / 255).to_u8()
+    }
+}
+
+/// Puts a premultiplied color over a pixel.
+priv fn put(mut c: Canvas, x: i64, y: i64, rgba: [u8; 4]) {
+    if x < 0 || y < 0 || x >= c.w.to_i64() || y >= c.h.to_i64() { return }
+    let at = (y.to_u64() * c.w + x.to_u64()) * 3
+    for i in 0..3 {
+        let under = c.pixels[at + i].to_u32() * (255 - rgba[3].to_u32())
+        c.pixels[at + i] = std.num.min((under + 127) / 255 + rgba[i].to_u32(), 255).to_u8()
+    }
+}
+
+priv fn fill(mut c: Canvas, r: ichor.core.Rect, rgb: [u8; 3], cover: u32) {
+    let x0 = nearest(r.x * c.scale)
+    let x1 = nearest((r.x + r.w) * c.scale)
+    for y in nearest(r.y * c.scale)..nearest((r.y + r.h) * c.scale) {
+        for x in x0..x1 { blend(mut c, x, y, rgb, cover) }
+    }
+}
+
+priv fn draw(mut c: Canvas, fonts: ichor.text.Fonts, p: ichor.text.Paragraph, x: f32, y: f32) {
+    for line in p.lines.lines {
+        let base = nearest((y + line.baseline) * c.scale)
+        for i in line.piece_start..line.piece_end {
+            let piece = p.lines.pieces[i]
+            let run = p.shaped.runs[piece.run]
+            for g in piece.glyph_start..piece.glyph_end {
+                let glyph = p.shaped.glyphs[g]
+                let quarter = nearest((x + piece.x + glyph.x) * c.scale * 4.0)
+                let phase = ((quarter % 4) + 4) % 4
+                c.raster.glyph(fonts.face(run.font), glyph.id, run.size * c.scale, phase.to_u32(), mut c.bitmap)
+                let left = (quarter - phase) / 4 + c.bitmap.left.to_i64()
+                let top = base + nearest(glyph.y * c.scale) - c.bitmap.top.to_i64()
+                for row in 0..c.bitmap.h.to_u64() {
+                    for column in 0..c.bitmap.w.to_u64() {
+                        let n = row * c.bitmap.w.to_u64() + column
+                        let x = left + column.to_i64()
+                        let y = top + row.to_i64()
+                        if c.bitmap.kind == .Mask {
+                            blend(mut c, x, y, [24, 26, 32], c.bitmap.bytes[n].to_u32())
+                        } else {
+                            let b = c.bitmap.bytes[n * 4..n * 4 + 4]
+                            let rgba = [b[0], b[1], b[2], b[3]]
+                            put(mut c, x, y, rgba)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One paragraph of a picture: a line of the scene file is `font size width align direction max_lines
+/// line_height from to|text`, where `from to` is a selection and `\n` and `\t` in the text are read.
+priv struct Block {
+    priv style: ichor.text.Style
+    priv options: ichor.text.LineOptions
+    priv direction: ichor.text.Direction
+    priv from: u32
+    priv to: u32
+    priv text: str
+}
+
+priv fn nearest(x: f32) -> i64 { (x + 0.5).floor().to_i64() }
+
+priv fn number(s: str) -> f32 fails { std.Malformed } { std.num.parse_f64(s)?.to_f32() }
+
+priv fn read_block(line: str) -> Block fails { std.Malformed } {
+    let w = line.split("|")[0].split(" ")
+    Block {
+        style: ichor.text.Style { font: ichor.text.FontId { index: number(w[0])?.to_u32() }, size: number(w[1])? },
+        options: ichor.text.LineOptions {
+            width: number(w[2])?,
+            align: if w[3] == "end" { .End } else if w[3] == "center" { .Center } else { .Start },
+            max_lines: number(w[5])?.to_u32(), line_height: number(w[6])?,
+        },
+        direction: if w[4] == "rtl" { .Rtl } else if w[4] == "ltr" { .Ltr } else { .Auto },
+        from: number(w[7])?.to_u32(), to: number(w[8])?.to_u32(),
+        text: line.split("|")[1].replace("\\n", "\n").replace("\\t", "\t"),
+    }
+}
+
+/// `image SCENE WIDTH HEIGHT SCALE FONT...`: draws the blocks of a scene file one under another, 20
+/// points apart, as a binary PPM on standard output. Fonts after the first are fallbacks too.
+fn image(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let scale = number(args[4])?
+    let w = (number(args[2])? * scale).to_u64()
+    let h = (number(args[3])? * scale).to_u64()
+    let c = Canvas { w, h, scale, pixels: [], raster: ichor.text.Rasterizer.new(), bitmap: ichor.text.Bitmap.new() }
+    for _ in 0..w * h * 3 { c.pixels.push(255) }
+    let fonts = ichor.text.Fonts.new()
+    for i in 5..args.len() {
+        let id = fonts.add(std.sys.Fs.read(args[i])?, 0)?
+        fonts.add_fallback(id)
+    }
+    let engine = ichor.text.TextEngine.new()
+    let y: f32 = 20.0
+    for line in std.sys.Fs.read_text(args[1])?.lines() {
+        if line.is_empty() { continue }
+        let block = read_block(line)?
+        let shaped = ichor.text.Shaped.new()
+        let lines = ichor.text.Lines.new()
+        let spans = [ichor.text.Span { end: block.text.len().to_u32(), style: block.style }]
+        engine.shape(fonts, block.text, spans, block.direction, mut shaped)
+        engine.wrap(shaped, block.options, mut lines)
+        let p = ichor.text.Paragraph { shaped, lines }
+        fill(mut c, ichor.core.Rect { x: 20.0, y, w: block.options.width, h: lines.size.h }, [232, 236, 244], 120)
+        let marked: Vec<ichor.core.Rect> = []
+        p.selection(block.from, block.to, mut marked)
+        for r in marked { fill(mut c, ichor.core.Rect { x: r.x + 20.0, y: r.y + y, ..r }, [120, 170, 255], 150) }
+        draw(mut c, fonts, p, 20.0, y)
+        y += lines.size.h + 14.0
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n$w $h\n255\n")
+    out.push_bytes(c.pixels)
+    std.sys.Stdio.write_out(out)?
+}

@@ -1,0 +1,415 @@
+namespace ichor.text
+
+/// Everything shaping needs to keep between calls: plans and working memory. One per thread.
+pub struct TextEngine {
+    priv shaper: Shaper
+    priv bidi: Bidi
+    priv breaker: LineBreaker
+    priv scalars: Vec<u32>
+    /// The byte offset of each character, and the text's length after the last.
+    priv offsets: Vec<u32>
+    priv levels: Vec<u8>
+    priv breaks: Vec<u8>
+    /// The index of each cluster's first character, and the number of characters after the last.
+    priv clusters: Vec<u32>
+    /// The font and script of each cluster.
+    priv fonts: Vec<FontId>
+    priv scripts: Vec<u8>
+    priv missing: Vec<u32>
+    priv ordering: LineOrder
+}
+
+/// The most characters without a font that are remembered.
+priv const MAX_MISSING: u64 = 256
+
+pub fn TextEngine.new() -> TextEngine {
+    TextEngine {
+        shaper: Shaper.new(), bidi: Bidi.new(), breaker: LineBreaker.new(), scalars: [], offsets: [], levels: [],
+        breaks: [], clusters: [], fonts: [], scripts: [], missing: [], ordering: new_line_order(),
+    }
+}
+
+/// The characters that no loaded font could draw, each once. The platform can look for fonts that
+/// have them, add those as fallbacks, and lay the text out again.
+pub fn TextEngine.missing(e: TextEngine) -> [u32] { e.missing }
+pub fn TextEngine.clear_missing(mut e: TextEngine) { e.missing.clear() }
+
+pub fn Shaped.new() -> Shaped {
+    Shaped {
+        text: [], level: 0, runs: [], clusters: [], glyphs: [], ellipsis: 0, ascent: 0.0, descent: 0.0, line_gap: 0.0,
+        space: 0.0,
+    }
+}
+
+/// Shapes `text` into `out`, reusing its memory. `spans` cover the text in order. An empty text still
+/// needs one span, for the height of its line.
+pub fn TextEngine.shape(mut e: TextEngine, fonts: Fonts, text: str, spans: [Span], direction: Direction, mut out: Shaped)
+    requires spans.len() > 0 {
+    let bytes: [u8] = text
+    out.text.clear()
+    out.text.push_bytes(bytes)
+    out.runs.clear()
+    out.clusters.clear()
+    out.glyphs.clear()
+    let first = spans[0].style
+    let metrics = fonts.metrics(first.font, first.size)
+    out.ascent = metrics.ascent
+    out.descent = metrics.descent
+    out.line_gap = metrics.line_gap
+    let main = fonts.face(first.font)
+    out.space = main.advance(main.glyph(' ')) * first.size / main.units_per_em
+    read_text(mut e, bytes)
+    out.level = resolve_levels(mut e, direction)
+    e.breaker.breaks(e.scalars, mut e.breaks)
+    split_clusters(mut e, bytes)
+    choose_scripts(mut e)
+    choose_fonts(mut e, fonts, spans)
+    shape_runs(mut e, fonts, spans, mut out)
+    push_ellipsis(fonts, first, mut out)
+}
+
+priv fn read_text(mut e: TextEngine, bytes: [u8]) {
+    e.scalars.clear()
+    e.offsets.clear()
+    let at: u64 = 0
+    while at < bytes.len() {
+        e.offsets.push(at.to_u32())
+        let b = bytes[at].to_u32()
+        if b < 0x80 {
+            e.scalars.push(b)
+            at += 1
+        } else if b < 0xE0 {
+            e.scalars.push(((b & 0x1F) << 6) | (u8_at(bytes, at + 1) & 0x3F))
+            at += 2
+        } else if b < 0xF0 {
+            e.scalars.push(((b & 0xF) << 12) | ((u8_at(bytes, at + 1) & 0x3F) << 6) | (u8_at(bytes, at + 2) & 0x3F))
+            at += 3
+        } else {
+            e.scalars.push(((b & 7) << 18) | ((u8_at(bytes, at + 1) & 0x3F) << 12) | ((u8_at(bytes, at + 2) & 0x3F) << 6)
+                | (u8_at(bytes, at + 3) & 0x3F))
+            at += 4
+        }
+    }
+    e.offsets.push(bytes.len().to_u32())
+}
+
+/// Resolves each stretch between paragraph separators on its own, all with one base direction.
+priv fn resolve_levels(mut e: TextEngine, direction: Direction) -> u8 {
+    e.levels.clear()
+    let base: u8 = if direction is .Auto { find_direction(e.scalars) } else if direction is .Rtl { 1 } else { 0 }
+    let fixed: Direction = if base == 1 { .Rtl } else { .Ltr }
+    let from: u64 = 0
+    while from < e.scalars.len() {
+        let to = from
+        while to < e.scalars.len() {
+            to += 1
+            let c = e.scalars[to - 1]
+            if c < 32 || c >= 0x80 {
+                if bidi_class(properties(c)) == BC_B { break }
+            }
+        }
+        let _ = e.bidi.resolve(e.scalars[from..to], fixed)
+        for level in e.bidi.levels() { e.levels.push(level) }
+        from = to
+    }
+    base
+}
+
+/// P2 and P3 over a whole text, newlines included.
+priv fn find_direction(scalars: [u32]) -> u8 {
+    let depth: u64 = 0
+    for c in scalars {
+        let class = bidi_class(properties(c))
+        if in_set(class, SET_ISOLATES) { depth += 1 }
+        if class == BC_PDI && depth > 0 { depth -= 1 }
+        if depth > 0 { continue }
+        if class == BC_L { return 0 }
+        if class == BC_R || class == BC_AL { return 1 }
+    }
+    0
+}
+
+/// Finds the grapheme clusters, as indices of characters.
+priv fn split_clusters(mut e: TextEngine, bytes: [u8]) {
+    e.clusters.clear()
+    let i: u64 = 0
+    while i < e.scalars.len() {
+        e.clusters.push(i.to_u32())
+        let end = std.text.next_grapheme_bytes(bytes, e.offsets[i].to_u64())
+        i += 1
+        while e.offsets[i].to_u64() < end { i += 1 }
+    }
+    e.clusters.push(e.scalars.len().to_u32())
+}
+
+/// Gives each cluster its script. Spaces, digits and punctuation take the script before them, or the
+/// first one after them at the start of the text (UAX 24, 5.1).
+priv fn choose_scripts(mut e: TextEngine) {
+    e.scripts.clear()
+    let now: u8 = SCRIPT_COMMON
+    for k in 0..e.clusters.len() - 1 {
+        let own = script_of(e.scalars[e.clusters[k]])
+        if own != SCRIPT_COMMON && own != SCRIPT_INHERITED {
+            if now == SCRIPT_COMMON {
+                for j in 0..k { e.scripts[j] = own }
+            }
+            now = own
+        }
+        e.scripts.push(now)
+    }
+}
+
+priv fn choose_fonts(mut e: TextEngine, fonts: Fonts, spans: [Span]) {
+    e.fonts.clear()
+    let span: u64 = 0
+    let last: Option<FontId> = .None
+    for k in 0..e.clusters.len() - 1 {
+        let from = e.clusters[k].to_u64()
+        let to = e.clusters[k + 1].to_u64()
+        while span + 1 < spans.len() && spans[span].end <= e.offsets[from] {
+            span += 1
+            last = .None
+        }
+        let own = spans[span].style.font
+        let c = e.scalars[from]
+        // Most text is in the style's own font, one character to a cluster.
+        if to == from + 1 && c < 0x2000 && fonts.faces[own.index].glyph(c) != 0 && !(c == ' ' && last.is_some()) {
+            e.fonts.push(own)
+            last = .None
+            continue
+        }
+        if c < 32 {
+            e.fonts.push(last ?? own)
+            continue
+        }
+        // A space between two words of a fallback font belongs to that font.
+        if c == ' ' && last is .Some(id) && fonts.faces[id.index].glyph(c) != 0 {
+            e.fonts.push(id)
+            continue
+        }
+        if choose_font(fonts, own, e.scalars[from..to]) is .Some(id) {
+            e.fonts.push(id)
+            // The space of an emoji font is as wide as an emoji, so the text's own font keeps those.
+            last = if id == own || fonts.faces[id.index].color { .None } else { .Some(id) }
+        } else {
+            e.fonts.push(own)
+            last = .None
+            if (properties(c) & PROP_IGNORABLE) == 0 && e.missing.len() < MAX_MISSING && !e.missing.contains(c) {
+                e.missing.push(c)
+            }
+        }
+    }
+}
+
+@inline
+priv fn is_newline(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+/// Cuts the text where the font, style, script or direction changes, and shapes each piece.
+priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shaped) {
+    let count = e.clusters.len() - 1
+    let span: u64 = 0
+    let k: u64 = 0
+    while k < count {
+        let first = e.clusters[k].to_u64()
+        while span + 1 < spans.len() && spans[span].end <= e.offsets[first] { span += 1 }
+        let style = spans[span].style
+        let c = e.scalars[first]
+        let level = e.levels[first]
+        let font = e.fonts[k]
+        if c == '\t' || is_newline(c) {
+            push_control(e, fonts, k, style, if c == '\t' { .Tab } else { .Newline }, mut out)
+            k += 1
+            continue
+        }
+        let end = k + 1
+        while end < count {
+            let at = e.clusters[end].to_u64()
+            let next = e.scalars[at]
+            if e.fonts[end] != font || e.scripts[end] != e.scripts[k] || e.levels[at] != level { break }
+            if next < 32 || (next >= 0x80 && is_newline(next)) {
+                if next == '\t' || is_newline(next) { break }
+            }
+            if e.offsets[at] >= spans[span].end && span + 1 < spans.len() {
+                // Neighboring spans with one style are one run, so that a ligature can cross them.
+                if spans[span + 1].style != style { break }
+                span += 1
+            }
+            end += 1
+        }
+        shape_run(mut e, fonts, k, end, style, font, level, mut out)
+        k = end
+    }
+}
+
+/// Adds the run of a tab or newline: one cluster and no glyphs. A tab gets its width on the line.
+priv fn push_control(e: TextEngine, fonts: Fonts, k: u64, style: Style, kind: RunKind, mut out: Shaped) {
+    let first = e.clusters[k]
+    let start = e.offsets[first]
+    let glyphs = out.glyphs.len().to_u32()
+    let clusters = out.clusters.len().to_u32()
+    let flags: u32 = if kind == .Tab { Cluster.TAB | Cluster.SPACE } else { Cluster.NEWLINE | Cluster.SPACE }
+    if e.breaks[first] != BREAK_NO { flags |= Cluster.BREAK }
+    out.clusters.push(Cluster { start, glyph: glyphs, x: 0.0, width: 0.0, flags })
+    let m = fonts.metrics(style.font, style.size)
+    out.runs.push(Run {
+        kind, level: e.levels[first], font: style.font, size: style.size, start, end: e.offsets[e.clusters[k + 1]],
+        glyph_start: glyphs, glyph_end: glyphs, cluster_start: clusters, cluster_end: clusters + 1, width: 0.0,
+        ascent: m.ascent, descent: m.descent,
+    })
+}
+
+/// Shapes clusters `from..to` as one run and adds its glyphs and clusters.
+priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, mut out: Shaped) {
+    let rtl = (level & 1) == 1
+    let features = if style.letter_spacing != 0.0 {
+        style.features.without(Features.LIGATURES.with(Features.CONTEXTUAL))
+    } else {
+        style.features
+    }
+    let face = fonts.face(font)
+    shape_glyphs(mut e.shaper, face, e.scalars, ShapeRequest {
+        font, from: e.clusters[from].to_u64(), to: e.clusters[to].to_u64(), script: e.scripts[from], rtl, features,
+    })
+    let k = style.size / face.units_per_em
+    let space = face.glyph(' ')
+    let glyph_start = out.glyphs.len()
+    let cluster_start = out.clusters.len()
+    // Pens count in font units, so that a long line gathers no rounding error.
+    let pen: i64 = 0
+    let n = e.shaper.buffer.slots.len()
+    // Clusters come in text order: from the left in a left-to-right run, from the right otherwise.
+    let i: u64 = 0
+    let spaced: f32 = 0.0
+    let joined = false
+    for c in from..to {
+        let first = e.clusters[c].to_u64()
+        let end = e.clusters[c + 1]
+        let count: u64 = 0
+        let advance: i64 = 0
+        let own_glyph: u32 = 0
+        while i + count < n {
+            let s = e.shaper.buffer.slots[if rtl { n - 1 - i - count } else { i + count }]
+            if s.cluster >= end { break }
+            own_glyph = s.glyph
+            advance += s.advance.to_i64()
+            count += 1
+        }
+        let scalar = e.scalars[first]
+        let flags: u32 = if e.breaks[first] != BREAK_NO { Cluster.BREAK } else { 0 }
+        if hangs(scalar) && end.to_u64() == first + 1 { flags |= Cluster.SPACE }
+        if count == 0 && c > from { flags |= Cluster.LIGATED }
+        if joined { flags |= JOINED }
+        // A coding font draws an arrow as an empty glyph and then one that covers both cells.
+        joined = count == 1 && own_glyph != face.glyph(scalar) && is_blank(face, own_glyph)
+        let width = advance.to_f32() * k + (if (flags & Cluster.LIGATED) == 0 { style.letter_spacing } else { 0.0 })
+        let x = pen.to_f32() * k + spaced
+        // `glyph` holds the slot for now; `place_glyphs` turns it into a glyph.
+        out.clusters.push(Cluster { start: e.offsets[first], glyph: i.to_u32(), x, width, flags })
+        if (flags & Cluster.LIGATED) == 0 { spaced += style.letter_spacing }
+        pen += advance
+        i += count
+    }
+    let width = pen.to_f32() * k + spaced
+    share_ligatures(mut out, cluster_start)
+    place_glyphs(e.shaper.buffer, e.offsets, k, rtl, space, cluster_start, width, mut out)
+    let m = face.metrics(style.size)
+    out.runs.push(Run {
+        kind: .Text, level, font, size: style.size, start: e.offsets[e.clusters[from]], end: e.offsets[e.clusters[to]],
+        glyph_start: glyph_start.to_u32(), glyph_end: out.glyphs.len().to_u32(),
+        cluster_start: cluster_start.to_u32(), cluster_end: out.clusters.len().to_u32(),
+        width, ascent: m.ascent, descent: m.descent,
+    })
+}
+
+/// Marks a cluster whose neighbor draws nothing by itself, until the ligatures have shared their
+/// widths. It then becomes `Cluster.LIGATED`.
+priv const JOINED: u32 = 0x20
+
+/// The spaces that hang at the end of a line. No-break spaces do not.
+@inline
+priv fn hangs(c: u32) -> bool {
+    c == ' ' || (c >= 0x1680 && (c == 0x1680 || (c >= 0x2000 && c <= 0x200A && c != 0x2007) || c == 0x205F || c == 0x3000))
+}
+
+/// Splits a ligature's width evenly between the clusters that made it.
+priv fn share_ligatures(mut out: Shaped, from: u64) {
+    let i = from
+    while i < out.clusters.len() {
+        let end = i + 1
+        while end < out.clusters.len() && (out.clusters[end].flags & Cluster.LIGATED) != 0 { end += 1 }
+        if end > i + 1 {
+            let x = out.clusters[i].x
+            let part = out.clusters[i].width / (end - i).to_f32()
+            for j in i..end {
+                out.clusters[j].x = x + part * (j - i).to_f32()
+                out.clusters[j].width = part
+            }
+        }
+        i = end
+    }
+}
+
+/// Adds the buffer's glyphs in visual order and points each cluster at its first one.
+priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u32, from: u64, width: f32, mut out: Shaped) {
+    let n = b.slots.len()
+    let count = out.clusters.len()
+    let base = out.glyphs.len()
+    // Walk clusters in visual order next to the slots.
+    for v in from..count {
+        let c = if rtl { count - 1 - (v - from) } else { v }
+        // `Cluster.glyph` counts slots in text order: this cluster's first, and the next one's.
+        let first = out.clusters[c].glyph.to_u64()
+        let last = if c + 1 < count { out.clusters[c + 1].glyph.to_u64() } else { n }
+        // A right-to-left run measured its clusters from the right.
+        if rtl { out.clusters[c].x = width - out.clusters[c].x - out.clusters[c].width }
+        let left = out.clusters[c].x
+        // The glyph of a ligature starts at the ligature's left edge, which in a right-to-left run is
+        // that of its last part.
+        if rtl && last > first {
+            let tail = c
+            while tail + 1 < count && (out.clusters[tail + 1].flags & Cluster.LIGATED) != 0 { tail += 1 }
+            left = out.clusters[tail].x
+        }
+        let pen: i64 = 0
+        let start = out.glyphs.len()
+        for i in 0..last - first {
+            let s = b.slots[if rtl { n - last + i } else { first + i }]
+            if (s.info & SLOT_IGNORABLE) == 0 && s.glyph != space {
+                out.glyphs.push(Glyph {
+                    id: s.glyph, byte: offsets[s.cluster], x: left + (pen + s.x.to_i64()).to_f32() * k, y: 0.0 - s.y.to_f32() * k,
+                })
+            }
+            pen += s.advance.to_i64()
+        }
+        // Kept apart until every cluster has read its neighbor's slot.
+        out.clusters[c].flags |= (start - base).to_u32() << 8
+    }
+    for c in from..count {
+        out.clusters[c].glyph = base.to_u32() + (out.clusters[c].flags >> 8)
+        let flags = out.clusters[c].flags & 0xFF
+        out.clusters[c].flags = if (flags & JOINED) != 0 { (flags & ~JOINED) | Cluster.LIGATED } else { flags }
+    }
+}
+
+/// Adds the run that stands for cut text: an ellipsis, or three periods in a font without one.
+priv fn push_ellipsis(fonts: Fonts, style: Style, mut out: Shaped) {
+    let face = fonts.face(style.font)
+    let k = style.size / face.units_per_em
+    let glyph = face.glyph(0x2026)
+    let start = out.glyphs.len().to_u32()
+    let end = out.text.len().to_u32()
+    let clusters = out.clusters.len().to_u32()
+    let pen: f32 = 0.0
+    let count: u32 = if glyph != 0 { 1 } else { 3 }
+    if glyph == 0 { glyph = face.glyph('.') }
+    for _ in 0..count {
+        out.glyphs.push(Glyph { id: glyph, byte: end, x: pen, y: 0.0 })
+        pen += face.advance(glyph) * k
+    }
+    out.ellipsis = out.runs.len().to_u32()
+    out.runs.push(Run {
+        kind: .Ellipsis, level: out.level, font: style.font, size: style.size, start: end, end, glyph_start: start,
+        glyph_end: start + count, cluster_start: clusters, cluster_end: clusters, width: pen,
+        ascent: out.ascent, descent: out.descent,
+    })
+}

@@ -1,0 +1,361 @@
+namespace lab.state
+
+// ── The component tree ──────────────────────────────────────────────────────────────────────
+
+@overflow(wrap) priv fn index_hash(parent: u32, part: u32, key: u64, occurrence: u32) -> u64 {
+    let h = (key ^ (parent.to_u64() << 32 | part.to_u64())) * 0x9E37_79B9_7F4A_7C15
+    let h = (h ^ (h >> 32) ^ occurrence.to_u64()) * 0xD6E8_FEB8_6659_FD93
+    h ^ (h >> 32)
+}
+
+priv fn index_put(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    let mask = g.index.len() - 1
+    let at = index_hash(s.parent.get(), s.part.get(), s.key.get(), s.occurrence.get()) & mask
+    while g.index[at].get() != 0 { at = (at + 1) & mask }
+    g.index[at].set(slot)
+}
+
+priv fn index_find(g: Graph, parent: u32, part: u32, key: u64, occurrence: u32) -> u32 {
+    let mask = g.index.len() - 1
+    let at = index_hash(parent, part, key, occurrence) & mask
+    loop {
+        let slot = g.index[at].get()
+        if slot == 0 { break 0 }
+        let s: view Scope = g.scopes[slot]
+        if s.parent.get() == parent && s.part.get() == part && s.key.get() == key && s.occurrence.get() == occurrence {
+            break slot
+        }
+        at = (at + 1) & mask
+        continue
+    }
+}
+
+/// Removes `slot` and moves later entries of its probe run back, so no tombstones build up.
+priv fn index_drop(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    let mask = g.index.len() - 1
+    let hole = index_hash(s.parent.get(), s.part.get(), s.key.get(), s.occurrence.get()) & mask
+    while g.index[hole].get() != slot { hole = (hole + 1) & mask }
+    let at = (hole + 1) & mask
+    while g.index[at].get() != 0 {
+        let e: view Scope = g.scopes[g.index[at].get()]
+        let home = index_hash(e.parent.get(), e.part.get(), e.key.get(), e.occurrence.get()) & mask
+        // Move the entry unless its home lies after the hole on the way round to `at`.
+        let from_home = (at + mask + 1 - home) & mask
+        let from_hole = (at + mask + 1 - hole) & mask
+        if from_home >= from_hole {
+            g.index[hole].set(g.index[at].get())
+            hole = at
+        }
+        at = (at + 1) & mask
+    }
+    g.index[hole].set(0)
+}
+
+/// Puts `slot` after `prev` in `parent`'s child list, or first when `prev` is 0.
+priv fn child_link(g: Graph, parent: u32, prev: u32, slot: u32) {
+    let p: view Scope = g.scopes[parent]
+    let s: view Scope = g.scopes[slot]
+    let next = if prev == 0 { p.first.get() } else { g.scopes[prev].next.get() }
+    s.prev.set(prev)
+    s.next.set(next)
+    if prev == 0 { p.first.set(slot) } else { g.scopes[prev].next.set(slot) }
+    if next == 0 { p.last.set(slot) } else { g.scopes[next].prev.set(slot) }
+}
+
+priv fn child_unlink(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    let p: view Scope = g.scopes[s.parent.get()]
+    if p.cursor.get() == slot { p.cursor.set(s.next.get()) }
+    if s.prev.get() == 0 { p.first.set(s.next.get()) } else { g.scopes[s.prev.get()].next.set(s.next.get()) }
+    if s.next.get() == 0 { p.last.set(s.prev.get()) } else { g.scopes[s.next.get()].prev.set(s.prev.get()) }
+}
+
+/// Takes a scope slot, or 0 when none is free.
+priv fn scope_take(g: Graph) -> u32 {
+    let slot = g.free_scope.get()
+    if slot == 0 {
+        g.short.set(g.short.get() + 1)
+        return 0
+    }
+    let s: view Scope = g.scopes[slot]
+    g.free_scope.set(s.next.get())
+    s.next.set(0)
+    s.flags.set(LIVE)
+    g.live.set(g.live.get() + 1)
+    slot
+}
+
+/// Forgets `slot` and everything under it. Their ids stop being alive at once.
+priv fn scope_remove(g: Graph, slot: u32) {
+    child_unlink(g, slot)
+    let at = slot
+    loop {
+        // Deepest first child, so a whole subtree goes without recursion.
+        while g.scopes[at].first.get() != 0 { at = g.scopes[at].first.get() }
+        let up = g.scopes[at].parent.get()
+        let done = at == slot
+        if !done { child_unlink(g, at) }
+        index_drop(g, at)
+        scope_free(g, at)
+        if done { break }
+        at = up
+        continue
+    }
+}
+
+priv fn scope_free(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    dep_trim(g, slot, 0)
+    if s.flags.get() & DIRTY != 0 { g.dirty.set(g.dirty.get() - 1) }
+    s.flags.set(0)
+    s.gen.set(s.gen.get().wrapping_add(1))
+    s.parent.set(0)
+    s.stamp.set(0)
+    s.seen.set(0)
+    s.next.set(g.free_scope.get())
+    g.free_scope.set(slot)
+    g.live.set(g.live.get() - 1)
+}
+
+/// The child of the open scope with this identity, moved to where the walk is, and whether it is new.
+priv fn child_at(g: Graph, part: u32, key: u64) -> (u32, bool) {
+    let parent = g.open.get()
+    let p: view Scope = g.scopes[parent]
+    let visit = p.visit.get()
+    let next = p.cursor.get()
+    if next != 0 {
+        let s: view Scope = g.scopes[next]
+        if s.part.get() == part && s.key.get() == key && s.seen.get() != visit {
+            p.cursor.set(s.next.get())
+            s.seen.set(visit)
+            return (next, false)
+        }
+    }
+    // The child before the cursor is the one visited last. Siblings of one kind count up from it.
+    let prev = if next == 0 { p.last.get() } else { g.scopes[next].prev.get() }
+    let occurrence: u32 = 0
+    if prev != 0 && g.scopes[prev].part.get() == part && g.scopes[prev].key.get() == key {
+        occurrence = g.scopes[prev].occurrence.get() + 1
+    }
+    let slot: u32 = 0
+    loop {
+        slot = index_find(g, parent, part, key, occurrence)
+        if slot == 0 || g.scopes[slot].seen.get() != visit { break }
+        occurrence += 1
+        continue
+    }
+    if key != 0 && occurrence != 0 { g.duplicates.set(g.duplicates.get() + 1) }
+    let fresh = slot == 0
+    if fresh {
+        slot = scope_take(g)
+        if slot == 0 { return (0, true) }
+        let s: view Scope = g.scopes[slot]
+        s.parent.set(parent)
+        s.part.set(part)
+        s.key.set(key)
+        s.occurrence.set(occurrence)
+        index_put(g, slot)
+    } else {
+        child_unlink(g, slot)
+    }
+    child_link(g, parent, prev, slot)
+    g.scopes[slot].seen.set(visit)
+    (slot, fresh)
+}
+
+// ── Visiting ────────────────────────────────────────────────────────────────────────────────
+
+priv fn next_visit(g: Graph) -> u32 {
+    let v = g.visit.get().wrapping_add(1)
+    // 0 means "never", so the count skips it when it wraps.
+    let v = if v == 0 { 1u32 } else { v }
+    g.visit.set(v)
+    v
+}
+
+/// Starts one walk over the components from the root.
+pub fn Graph.begin(g: Graph) {
+    let root: view Scope = g.scopes[0]
+    assert root.flags.get() & RUNNING == 0
+    root.cursor.set(root.first.get())
+    root.visit.set(next_visit(g))
+    root.flags.set(RUNNING)
+}
+
+/// Ends the walk. Root components it did not reach are gone.
+pub fn Graph.end(g: Graph) {
+    let root: view Scope = g.scopes[0]
+    assert g.open.get() == 0 && g.lost.get() == 0 && root.flags.get() & RUNNING != 0
+    drop_unseen(g, 0)
+    root.flags.set(0)
+}
+
+/// Enters the component `part` under the open one. `key` tells siblings apart in a loop and is 0
+/// elsewhere; `stamp` sums up its plain arguments. Call [[Graph.leave]] unless this answers `Skip`.
+pub fn Graph.enter(g: Graph, part: u32, key: u64, stamp: u64) -> Enter {
+    if g.lost.get() > 0 {
+        g.lost.set(g.lost.get() + 1)
+        g.runs.set(g.runs.get() + 1)
+        return .Run
+    }
+    let (slot, fresh) = child_at(g, part, key)
+    if slot == 0 {
+        // No room: run it without remembering it, and come back for it once there is.
+        g.lost.set(1)
+        scope_mark(g, g.open.get())
+        g.runs.set(g.runs.get() + 1)
+        return .Run
+    }
+    let s: view Scope = g.scopes[slot]
+    let flags = s.flags.get()
+    if fresh || flags & DIRTY != 0 || s.stamp.get() != stamp {
+        s.stamp.set(stamp)
+        run_open(g, slot)
+        return .Run
+    }
+    if flags & BELOW != 0 {
+        s.flags.set(flags & ~BELOW)
+        s.cursor.set(s.first.get())
+        s.visit.set(next_visit(g))
+        g.passes.set(g.passes.get() + 1)
+        g.open.set(slot)
+        return .Pass
+    }
+    g.skips.set(g.skips.get() + 1)
+    .Skip
+}
+
+/// Leaves the component entered last. Children a full run did not reach are gone.
+pub fn Graph.leave(g: Graph) {
+    if g.lost.get() > 0 {
+        g.lost.set(g.lost.get() - 1)
+        return
+    }
+    let slot = g.open.get()
+    assert slot != 0
+    let s: view Scope = g.scopes[slot]
+    let flags = s.flags.get()
+    if flags & RUNNING != 0 {
+        drop_unseen(g, slot)
+        dep_trim(g, slot, s.dep.get())
+        s.flags.set(s.flags.get() & ~RUNNING)
+    }
+    g.open.set(s.parent.get())
+}
+
+/// Marks `slot` as running and forgets that it was dirty. A write from here on marks it again.
+priv fn run_open(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    let flags = s.flags.get()
+    if flags & DIRTY != 0 { g.dirty.set(g.dirty.get() - 1) }
+    s.flags.set(flags & ~(DIRTY | BELOW) | RUNNING)
+    s.cursor.set(s.first.get())
+    s.visit.set(next_visit(g))
+    s.dep.set(0)
+    g.runs.set(g.runs.get() + 1)
+    g.open.set(slot)
+}
+
+/// Visited children sit before the cursor in the order they were visited, so the rest are gone.
+priv fn drop_unseen(g: Graph, slot: u32) {
+    let s: view Scope = g.scopes[slot]
+    while s.cursor.get() != 0 { scope_remove(g, s.cursor.get()) }
+}
+
+// ── Reads and writes ────────────────────────────────────────────────────────────────────────
+
+/// Records that the running component read `cell`'s value, or the part of it named by `key`.
+/// `cell` is the value's own link into the graph and is filled in on the first read.
+pub fn Graph.note(g: Graph, cell: std.cell.Cell<u32>, key: u32) {
+    let slot = g.open.get()
+    if g.lost.get() > 0 || slot == 0 { return }
+    let s: view Scope = g.scopes[slot]
+    if s.flags.get() & RUNNING == 0 { return }
+    let node = cell.get()
+    if node == 0 {
+        node = g.free_node.get()
+        if node == 0 { return dep_short(g, slot) }
+        g.free_node.set(g.nodes[node].readers.get())
+        g.nodes[node].readers.set(0)
+        g.nodes[node].visit.set(0)
+        cell.set(node)
+    }
+    let n: view Node = g.nodes[node]
+    // Already recorded whole in this visit.
+    if n.visit.get() == s.visit.get() { return }
+    if key == 0 { n.visit.set(s.visit.get()) }
+    let prev = s.dep.get()
+    let next = if prev == 0 { s.deps.get() } else { g.edges[prev].next_dep.get() }
+    if next != 0 && g.edges[next].node.get() == node && g.edges[next].key.get() == key {
+        s.dep.set(next)
+        return
+    }
+    let at = g.free_edge.get()
+    if at == 0 { return dep_short(g, slot) }
+    let e: view Edge = g.edges[at]
+    g.free_edge.set(e.next_dep.get())
+    e.scope.set(slot)
+    e.node.set(node)
+    e.key.set(key)
+    e.next_dep.set(next)
+    if prev == 0 { s.deps.set(at) } else { g.edges[prev].next_dep.set(at) }
+    s.dep.set(at)
+    let first = n.readers.get()
+    e.prev.set(0)
+    e.next.set(first)
+    if first != 0 { g.edges[first].prev.set(at) }
+    n.readers.set(at)
+}
+
+/// The read could not be recorded, so the component runs again next frame, when there is room.
+priv fn dep_short(g: Graph, slot: u32) {
+    g.short.set(g.short.get() + 1)
+    scope_mark(g, slot)
+}
+
+/// Frees the dependencies of `slot` after `keep`, or all of them when `keep` is 0.
+priv fn dep_trim(g: Graph, slot: u32, keep: u32) {
+    let s: view Scope = g.scopes[slot]
+    let at = if keep == 0 { s.deps.get() } else { g.edges[keep].next_dep.get() }
+    if keep == 0 { s.deps.set(0) } else { g.edges[keep].next_dep.set(0) }
+    while at != 0 {
+        let e: view Edge = g.edges[at]
+        let after = e.next_dep.get()
+        if e.prev.get() == 0 { g.nodes[e.node.get()].readers.set(e.next.get()) } else { g.edges[e.prev.get()].next.set(e.next.get()) }
+        if e.next.get() != 0 { g.edges[e.next.get()].prev.set(e.prev.get()) }
+        e.next_dep.set(g.free_edge.get())
+        g.free_edge.set(at)
+        at = after
+    }
+}
+
+/// Marks every component that read the value, or the part of it named by `key`; 0 is all of it.
+pub fn Graph.mark(g: Graph, cell: std.cell.Cell<u32>, key: u32) {
+    let node = cell.get()
+    if node == 0 { return }
+    let at = g.nodes[node].readers.get()
+    while at != 0 {
+        let e: view Edge = g.edges[at]
+        if key == 0 || e.key.get() == 0 || e.key.get() == key { scope_mark(g, e.scope.get()) }
+        at = e.next.get()
+    }
+}
+
+/// Marks `slot` dirty and tells its ancestors that something below them is.
+priv fn scope_mark(g: Graph, slot: u32) {
+    if slot == 0 { return }
+    let s: view Scope = g.scopes[slot]
+    let flags = s.flags.get()
+    if flags & DIRTY != 0 { return }
+    s.flags.set(flags | DIRTY)
+    g.dirty.set(g.dirty.get() + 1)
+    let up = s.parent.get()
+    while up != 0 {
+        let p: view Scope = g.scopes[up]
+        if p.flags.get() & BELOW != 0 { break }
+        p.flags.set(p.flags.get() | BELOW)
+        up = p.parent.get()
+    }
+}

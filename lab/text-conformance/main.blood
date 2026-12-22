@@ -1,0 +1,165 @@
+namespace lab.text_conformance
+
+const BIDI_CLASSES: str = "L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO RLE RLO PDF LRI RLI FSI PDI"
+
+@derive(Copy)
+struct Tally { cases: u64 = 0, failed: u64 = 0 }
+
+fn Tally.add(mut t: Tally, ok: bool, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    t.cases += 1
+    if ok { return }
+    t.failed += 1
+    if t.failed <= 5 { std.sys.Stdio.write_out("  failed: ${line}\n")? }
+}
+
+fn hex(s: str) -> u32 {
+    let n: u32 = 0
+    let bytes: [u8] = s
+    for b in bytes {
+        let d: u8 = if b >= 'a' { b - 'a' + 10 } else if b >= 'A' { b - 'A' + 10 } else { b - '0' }
+        n = n * 16 + d.to_u32()
+    }
+    n
+}
+
+fn index_of(names: Vec<str>, name: str) -> u8 fails { std.NotFound } {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_u8() }
+    }
+    fail std.NotFound {}
+}
+
+/// Rule L1 at the end of a line, which `ichor.text` leaves to line layout.
+fn trim(classes: [u8], mut levels: Vec<u8>, base: u8) {
+    let i = classes.len()
+    while i > 0 {
+        i -= 1
+        let c = classes[i]
+        if c == 12 || (c >= 19 && c <= 22) { levels[i] = base } else if c != 9 && (c < 14 || c > 18) { break }
+    }
+}
+
+/// Compares levels ("x" for a removed character) and the visual order of the rest.
+fn same(levels: Vec<u8>, want_levels: str, want_order: str) -> bool {
+    let shown: Vec<u8> = []
+    let at: Vec<u32> = []
+    let text = ""
+    for i in 0..levels.len() {
+        if i > 0 { text.push(" ") }
+        if levels[i] == 255 {
+            text.push("x")
+        } else {
+            text.push_u64(levels[i].to_u64())
+            shown.push(levels[i])
+            at.push(i.to_u32())
+        }
+    }
+    let order: Vec<u32> = []
+    ichor.text.visual_order(shown, mut order)
+    let places = ""
+    for i in 0..order.len() {
+        if i > 0 { places.push(" ") }
+        places.push_u64(at[order[i]].to_u64())
+    }
+    text == want_levels && places == want_order
+}
+
+fn bidi_classes(dir: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
+    let names = BIDI_CLASSES.split(" ")
+    let bidi = ichor.text.Bidi.new()
+    let t = Tally {}
+    let levels = ""
+    let order = ""
+    for line in std.sys.Fs.read_text("$dir/BidiTest.txt")?.lines() {
+        if line.starts_with("@Levels:") { levels = line.replace("@Levels:", "").trim(); continue }
+        if line.starts_with("@Reorder:") { order = line.replace("@Reorder:", "").trim(); continue }
+        if line.is_empty() || line.starts_with("#") || line.starts_with("@") { continue }
+        let parts = line.split(";")
+        let classes: Vec<u8> = []
+        for name in parts[0].trim().split(" ") { classes.push(index_of(names, name)?) }
+        let bits = std.num.parse_u64(parts[1].trim())?
+        for d in 0u64..3 {
+            if ((bits >> d) & 1) == 0 { continue }
+            let direction: ichor.text.Direction = if d == 0 { .Auto } else if d == 1 { .Ltr } else { .Rtl }
+            let base = bidi.resolve_class_names(classes, direction)
+            let got: Vec<u8> = []
+            for x in bidi.levels() { got.push(x) }
+            trim(classes, mut got, base)
+            t.add(same(got, levels, order), "$line direction $d")?
+        }
+    }
+    t
+}
+
+fn bidi_characters(dir: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
+    let bidi = ichor.text.Bidi.new()
+    let t = Tally {}
+    for line in std.sys.Fs.read_text("$dir/BidiCharacterTest.txt")?.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split(";")
+        let scalars: Vec<u32> = []
+        for x in parts[0].split(" ") { scalars.push(hex(x)) }
+        let direction: ichor.text.Direction = match parts[1] { "0" => .Ltr, "1" => .Rtl, _ => .Auto }
+        let base = bidi.resolve_strict(scalars, direction)
+        let got: Vec<u8> = []
+        for x in bidi.levels() { got.push(x) }
+        trim(bidi.classes(), mut got, base)
+        t.add(base.to_u64() == std.num.parse_u64(parts[2])? && same(got, parts[3], parts[4]), line)?
+    }
+    t
+}
+
+fn line_breaks(dir: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let breaker = ichor.text.LineBreaker.new()
+    let t = Tally {}
+    let got: Vec<u8> = []
+    for raw in std.sys.Fs.read_text("$dir/LineBreakTest.txt")?.lines() {
+        let line = raw.split("#")[0].trim()
+        if line.is_empty() { continue }
+        let scalars: Vec<u32> = []
+        let want: Vec<bool> = []
+        for word in line.split(" ") {
+            if word == "÷" { want.push(true) } else if word == "×" { want.push(false) } else { scalars.push(hex(word)) }
+        }
+        breaker.breaks(scalars, mut got)
+        let ok = true
+        for i in 1..scalars.len() {
+            if (got[i] != 0) != want[i] { ok = false }
+        }
+        t.add(ok, raw)?
+    }
+    t
+}
+
+fn graphemes(dir: str) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let t = Tally {}
+    for raw in std.sys.Fs.read_text("$dir/GraphemeBreakTest.txt")?.lines() {
+        let line = raw.split("#")[0].trim()
+        if line.is_empty() { continue }
+        let text = ""
+        let want: Vec<u64> = []
+        for word in line.split(" ") {
+            if word == "÷" { want.push(text.len()) } else if word != "×" { std.text.push_scalar(mut text, hex(word)) }
+        }
+        let ok = true
+        let at: u64 = 0
+        for i in 1..want.len() {
+            at = std.text.next_grapheme_bytes(text, at)
+            if at != want[i] { ok = false; break }
+        }
+        t.add(ok, raw)?
+    }
+    t
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
+    let dir = std.os.args()[0].clone()
+    let a = line_breaks(dir)?
+    std.sys.Stdio.write_out("LineBreakTest: ${a.cases} cases, ${a.failed} failed\n")?
+    let b = bidi_classes(dir)?
+    std.sys.Stdio.write_out("BidiTest: ${b.cases} cases, ${b.failed} failed\n")?
+    let c = bidi_characters(dir)?
+    std.sys.Stdio.write_out("BidiCharacterTest: ${c.cases} cases, ${c.failed} failed\n")?
+    let d = graphemes(dir)?
+    std.sys.Stdio.write_out("GraphemeBreakTest: ${d.cases} cases, ${d.failed} failed\n")?
+}

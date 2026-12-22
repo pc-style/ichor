@@ -1,0 +1,325 @@
+namespace ichor.text
+
+/// The shaping engine: plans it has made and working memory. It shapes scripts whose letters stay in
+/// the order they are typed: Latin, Greek, Cyrillic, Hebrew, Arabic and its relatives, Thai, CJK,
+/// Hangul and emoji. Scripts that reorder letters, such as Devanagari, need another engine that
+/// fills the same `ShapeBuffer`; here they come out in typing order.
+pub struct Shaper {
+    priv plans: Vec<Plan>
+    priv last: u64
+    priv buffer: ShapeBuffer
+}
+
+pub fn Shaper.new() -> Shaper { Shaper { plans: [], last: 0, buffer: ShapeBuffer.new() } }
+
+/// The stretch of a paragraph to shape: characters `from..to` in one script and direction.
+@derive(Copy)
+priv struct ShapeRequest {
+    priv font: FontId
+    priv from: u64
+    priv to: u64
+    priv script: u8
+    priv rtl: bool
+    priv features: Features
+}
+
+/// Forgets every plan. Call it when a font id starts to mean another face.
+priv fn Shaper.forget(mut s: Shaper) {
+    s.plans.clear()
+    s.last = 0
+}
+
+priv fn Shaper.plan(mut s: Shaper, f: Face, r: ShapeRequest, joins: bool) -> u64 {
+    if s.last < s.plans.len() && plan_fits(s.plans[s.last], r, joins) { return s.last }
+    for i in 0..s.plans.len() {
+        if plan_fits(s.plans[i], r, joins) {
+            s.last = i
+            return i
+        }
+    }
+    s.plans.push(build_plan(f, r.font, r.script, r.rtl, joins, r.features))
+    s.last = s.plans.len() - 1
+    s.last
+}
+
+@inline
+priv fn plan_fits(p: Plan, r: ShapeRequest, joins: bool) -> bool {
+    p.font == r.font && p.script == r.script && p.rtl == r.rtl && p.joins == joins && p.features == r.features
+}
+
+/// Shapes `scalars[r.from..r.to]`. The glyphs are left in the buffer in visual order, left to right.
+priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
+    s.buffer.slots.clear()
+    s.buffer.ligatures = 0
+    s.buffer.rtl = r.rtl
+    let joins = read_characters(f, mut s.buffer, scalars, r)
+    if joins { join_letters(mut s.buffer, scalars, r) }
+    let p = s.plan(f, r, joins)
+    run_lookups(f, s.plans[p].gsub, mut s.buffer, false)
+    compact(mut s.buffer)
+    for slot in mut s.buffer.slots {
+        slot.advance = if slot.glyph < f.glyph_count { f.advances[slot.glyph].to_i32() } else { 0 }
+    }
+    run_lookups(f, s.plans[p].gpos, mut s.buffer, true)
+    if !s.plans[p].kerns && f.kern.len > 0 && r.features.has(Features.KERN) { apply_kern_table(f, mut s.buffer) }
+    for slot in mut s.buffer.slots {
+        if (slot.info & SLOT_MARK) != 0 { slot.advance = 0 }
+        if (slot.info & SLOT_IGNORABLE) != 0 {
+            slot.advance = 0
+            slot.x = 0
+            slot.y = 0
+        }
+    }
+    settle_attachments(mut s.buffer)
+    if r.rtl { s.buffer.slots.reverse() }
+}
+
+/// Maps characters to glyphs and returns whether any letter joins its neighbors.
+priv fn read_characters(f: Face, mut b: ShapeBuffer, scalars: [u32], r: ShapeRequest) -> bool {
+    let joins: u32 = 0
+    let marks = false
+    let next = if r.from < r.to { properties(scalars[r.from]) } else { 0 }
+    for i in r.from..r.to {
+        let c = scalars[i]
+        let props = next
+        if i + 1 < r.to { next = properties(scalars[i + 1]) }
+        let joining = joining_type(props)
+        if joining == JOIN_D || joining == JOIN_R || joining == JOIN_L { joins += 1 }
+        let info: u32 = 0
+        if (props & PROP_IGNORABLE) != 0 {
+            info = SLOT_IGNORABLE | (if c == 0x200C { SLOT_ZWNJ } else if c == 0x200D { SLOT_ZWJ } else { 0 })
+        }
+        let mark = (props & PROP_MARK) != 0
+        if mark {
+            info |= SLOT_UNICODE_MARK
+            marks = true
+        }
+        // A mark after an accented letter may belong under the accent, so take the letter apart.
+        if mark || (i + 1 < r.to && (next & PROP_MARK) != 0) {
+            if split_character(f, mut b, c, i.to_u32(), info) { continue }
+        }
+        if (c == 0xE33 || c == 0xEB3) && split_sara_am(f, mut b, c, i.to_u32()) { continue }
+        push_character(f, mut b, if r.rtl { mirrored(c) } else { c }, i.to_u32(), info)
+    }
+    if marks { normalize_marks(f, mut b) }
+    joins > 0
+}
+
+/// The Thai and Lao vowel AM is a ring over the letter, below any tone mark, and a long A after it.
+priv fn split_sara_am(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32) -> bool {
+    let ring = c + 0x1A
+    if f.glyph(ring) == 0 || f.glyph(c - 1) == 0 { return false }
+    push_glyph(f, mut b, ring, f.glyph(ring), cluster, SLOT_UNICODE_MARK)
+    let k = b.slots.len() - 1
+    while k > 0 {
+        // The marks that sit above the letter, in Thai or 0x80 further on in Lao.
+        let over = b.slots[k - 1].char & ~0x80
+        if over != 0xE31 && over != 0xE3B && !(over >= 0xE34 && over <= 0xE37) && !(over >= 0xE47 && over <= 0xE4E) { break }
+        let moving = b.slots[k]
+        b.slots[k] = b.slots[k - 1]
+        b.slots[k - 1] = moving
+        k -= 1
+    }
+    push_glyph(f, mut b, c - 1, f.glyph(c - 1), cluster, 0)
+    true
+}
+
+/// Adds a character's canonical parts if it has any and the face has them all.
+priv fn split_character(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32, info: u32) -> bool {
+    let .Some((base, mark)) = decompose(c) else { return false }
+    if mark != 0 && f.glyph(mark) == 0 { return false }
+    if !split_character(f, mut b, base, cluster, info) {
+        if f.glyph(base) == 0 { return false }
+        push_glyph(f, mut b, base, f.glyph(base), cluster, info)
+    }
+    if mark != 0 { push_glyph(f, mut b, mark, f.glyph(mark), cluster, info | SLOT_UNICODE_MARK) }
+    true
+}
+
+/// Adds a character's glyph. One the face lacks is taken apart if the face has the parts.
+priv fn push_character(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32, info: u32) {
+    let glyph = f.glyph(c)
+    if glyph == 0 && (info & SLOT_IGNORABLE) == 0 {
+        if split_character(f, mut b, c, cluster, info) { return }
+        // Faces seldom have every space and hyphen.
+        let stand_in: u32 = if c == 0x2011 { 0x2010 } else if c == 0x2010 { '-' } else if c == 0x202F { ' ' } else { 0 }
+        if stand_in != 0 && f.glyph(stand_in) != 0 {
+            push_character(f, mut b, stand_in, cluster, info)
+            return
+        }
+    }
+    push_glyph(f, mut b, c, glyph, cluster, info)
+}
+
+priv fn push_glyph(f: Face, mut b: ShapeBuffer, c: u32, glyph: u32, cluster: u32, info: u32) {
+    let class = if (info & SLOT_IGNORABLE) != 0 && glyph == 0 { 0 } else {
+        glyph_class(f, glyph, (info & SLOT_UNICODE_MARK) != 0)
+    }
+    b.slots.push(Slot {
+        glyph, char: c, cluster, mask: MASK_ALL, info: info | class, ligature: 0, component: 0, advance: 0, x: 0, y: 0, chain: 0,
+    })
+}
+
+/// The order fonts expect marks in. Hebrew points and Arabic vowels differ from Unicode's own order,
+/// in the way HarfBuzz established.
+priv const MARK_ORDER: [u8; 26] = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26, 28, 29, 30, 31, 32, 33, 27, 34, 35]
+
+priv fn mark_order(c: u32) -> u32 {
+    // Thai's phinthu goes after the vowels below the letter.
+    if c == 0xE3A { return 14 }
+    let class = combining_class(properties(c))
+    if class >= 10 && class <= 35 { MARK_ORDER[class - 10].to_u32() } else if class == 103 { 3 } else { class }
+}
+
+/// The Arabic marks that modify the letter itself and go before its vowels (UTR 53).
+priv fn modifies_letter(c: u32) -> bool {
+    if c < 0x8CA { return c == 0x654 || c == 0x655 || c == 0x658 || c == 0x6DC || c == 0x6E3 || c == 0x6E7 || c == 0x6E8 }
+    c <= 0x8CB || (c >= 0x8CD && c <= 0x8CF) || c == 0x8D3 || c == 0x8F3
+}
+
+/// Moves the letter-modifying marks of one combining class to the front of `b.slots[from..end]`, if
+/// they come first in their class.
+priv fn move_modifiers(mut b: ShapeBuffer, from: u64, end: u64, class: u32) -> u64 {
+    let i = from
+    while i < end && mark_order(b.slots[i].char) < class { i += 1 }
+    let to = from
+    while i < end && mark_order(b.slots[i].char) == class && modifies_letter(b.slots[i].char) {
+        let moving = b.slots[i]
+        let j = i
+        while j > to {
+            b.slots[j] = b.slots[j - 1]
+            j -= 1
+        }
+        b.slots[to] = moving
+        to += 1
+        i += 1
+    }
+    to
+}
+
+/// Hebrew writes a meteg between a patah or qamats and the sheva or hiriq after it.
+priv fn place_meteg(mut b: ShapeBuffer, from: u64, end: u64) {
+    for i in from + 2..end {
+        let first = mark_order(b.slots[i - 2].char)
+        let second = mark_order(b.slots[i - 1].char)
+        let third = mark_order(b.slots[i].char)
+        if (first == 20 || first == 21) && (second == 22 || second == 23) && (third == 25 || third == 220) {
+            let moving = b.slots[i]
+            b.slots[i] = b.slots[i - 1]
+            b.slots[i - 1] = moving
+            return
+        }
+    }
+}
+
+/// Puts each letter's marks in order, then joins letter and mark where the face has a single glyph.
+priv fn normalize_marks(f: Face, mut b: ShapeBuffer) {
+    let i: u64 = 0
+    while i < b.slots.len() {
+        if (b.slots[i].info & SLOT_UNICODE_MARK) == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < b.slots.len() && (b.slots[end].info & SLOT_UNICODE_MARK) != 0 { end += 1 }
+        // Insertion sort: few marks, and equal classes must keep their order.
+        for k in i + 1..end {
+            let moving = b.slots[k]
+            let order = mark_order(moving.char)
+            if order == 0 { continue }
+            let j = k
+            while j > i && mark_order(b.slots[j - 1].char) > order {
+                b.slots[j] = b.slots[j - 1]
+                j -= 1
+            }
+            b.slots[j] = moving
+        }
+        let below = i
+        let above = i
+        let c = b.slots[i].char
+        if c >= 0x610 && c <= 0x8FF {
+            below = move_modifiers(mut b, i, end, 220)
+            above = move_modifiers(mut b, below, end, 230)
+        } else if c >= 0x591 && c <= 0x5C7 {
+            place_meteg(mut b, i, end)
+        }
+        if i > 0 {
+            let base = b.slots[i - 1].char
+            let from = b.slots[i - 1].cluster
+            let kept = i
+            let blocked: u32 = 0
+            // A mark of class 0, such as the grapheme joiner, keeps later ones from the letter.
+            let sealed = false
+            for k in i..end {
+                let mark = b.slots[k].char
+                let class = if k < below { 1 } else if k < above { 2 } else { mark_order(mark) }
+                let whole: u32 = if !sealed && (kept == i || blocked < class) { compose(base, mark) ?? 0 } else { 0 }
+                let glyph = if whole != 0 { f.glyph(whole) } else { 0 }
+                if glyph != 0 {
+                    base = whole
+                    b.slots[i - 1].char = whole
+                    replace_glyph(f, mut b, i - 1, glyph)
+                    continue
+                }
+                blocked = class
+                if class == 0 { sealed = true }
+                b.slots[kept] = b.slots[k]
+                kept += 1
+            }
+            if kept < end {
+                let gap = end - kept
+                for k in end..b.slots.len() { b.slots[k - gap] = b.slots[k] }
+                b.slots.truncate(b.slots.len() - gap)
+                end = kept
+            }
+            for k in i..end { b.slots[k].cluster = std.num.max(b.slots[k].cluster, from) }
+        }
+        i = end
+    }
+}
+
+/// Chooses the joining form of each letter (isolated, initial, medial or final) from its neighbors,
+/// looking past the ends of the run, so that a color or font change does not cut a word's strokes.
+priv fn join_letters(mut b: ShapeBuffer, scalars: [u32], r: ShapeRequest) {
+    let before: u32 = JOIN_U
+    let i = r.from
+    while i > 0 {
+        i -= 1
+        let t = joining_type(properties(scalars[i]))
+        if t != JOIN_T {
+            before = t
+            break
+        }
+    }
+    let previous: u64 = NO_SLOT
+    let previous_type = before
+    for k in 0..b.slots.len() {
+        let t = joining_type(properties(b.slots[k].char))
+        if t == JOIN_T { continue }
+        let joined = connects_after(previous_type) && connects_before(t)
+        if joined && previous != NO_SLOT { set_form(mut b.slots[previous], true) }
+        // A letter that never joins has no forms to choose from.
+        b.slots[k].mask = MASK_ALL | (if joined { MASK_FINA } else if t == JOIN_U { 0 } else { MASK_ISOL })
+        previous = k
+        previous_type = t
+    }
+    if previous == NO_SLOT { return }
+    for k in r.to..scalars.len() {
+        let t = joining_type(properties(scalars[k]))
+        if t == JOIN_T { continue }
+        if connects_after(previous_type) && connects_before(t) { set_form(mut b.slots[previous], true) }
+        break
+    }
+}
+
+/// A letter that turns out to join the next one becomes initial or medial.
+priv fn set_form(mut s: Slot, joins_next: bool) {
+    if !joins_next { return }
+    s.mask = MASK_ALL | (if (s.mask & MASK_FINA) != 0 { MASK_MEDI } else { MASK_INIT })
+}
+
+@inline
+priv fn connects_after(t: u32) -> bool { t == JOIN_D || t == JOIN_L || t == JOIN_C }
+
+@inline
+priv fn connects_before(t: u32) -> bool { t == JOIN_D || t == JOIN_R || t == JOIN_C }
