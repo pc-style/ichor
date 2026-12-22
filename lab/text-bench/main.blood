@@ -1,0 +1,109 @@
+namespace lab.text_bench
+
+const LINES: u64 = 10000
+/// Lines an editor window shows.
+const SHOWN: u64 = 60
+
+struct Bench {
+    lines: Vec<str>
+    fonts: ichor.text.Fonts
+    style: ichor.text.Style
+}
+
+fn span(b: Bench, text: str) -> [ichor.text.Span; 1] { [ichor.text.Span { end: text.len().to_u32(), style: b.style }] }
+
+/// Shapes and wraps every line, each into the memory of the one before.
+fn all_lines(b: Bench, mut e: ichor.text.TextEngine, options: ichor.text.LineOptions, mut shaped: ichor.text.Shaped, mut lines: ichor.text.Lines, wrap: bool) -> u64 {
+    let n: u64 = 0
+    for text in b.lines {
+        e.shape(b.fonts, text, span(b, text), .Auto, mut shaped)
+        n += shaped.clusters.len()
+        if wrap {
+            e.wrap(shaped, options, mut lines)
+            n += lines.lines.len()
+        }
+    }
+    n
+}
+
+/// Asks the cache for lines `first..first + count` at one width.
+fn ask(b: Bench, mut c: ichor.text.TextCache, first: u64, count: u64, options: ichor.text.LineOptions) -> f32 {
+    let height: f32 = 0.0
+    for i in first..first + count {
+        let id = c.text(b.fonts, b.lines[i], span(b, b.lines[i]), .Auto)
+        height += c.size(ichor.text.SizeRequest { text: id, options }).size.h
+    }
+    height
+}
+
+fn report(name: str, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${ns / 1000}.${(ns % 1000) / 100} us\t$name\n")?
+}
+
+/// `FILE FONT REPEATS`: prints the fastest of the repeats of each case. The file needs 5,060 lines.
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, ichor.text.FontError } {
+    let args = std.os.args()
+    let repeats = std.num.parse_u64(args[2])?
+    let fonts = ichor.text.Fonts.new()
+    let font = fonts.add(std.sys.Fs.read(args[1])?, 0)?
+    let b = Bench { lines: [], fonts: move fonts, style: ichor.text.Style { font, size: 14.0 } }
+    let bytes: u64 = 0
+    for line in std.sys.Fs.read_text(args[0])?.lines() {
+        if b.lines.len() == LINES { break }
+        bytes += line.len()
+        b.lines.push(line.clone())
+    }
+    let wide = ichor.text.LineOptions { width: 8.4 * 80.0, line_height: 21.0 }
+    let narrow = ichor.text.LineOptions { width: 8.4 * 60.0, line_height: 21.0 }
+    let best: [u64; 7] = [std.u64.MAX; 7]
+    let sum: u64 = 0
+    let total: f32 = 0.0
+    for r in 0..repeats {
+        // A new engine has no plans and no memory.
+        let e = ichor.text.TextEngine.new()
+        let shaped = ichor.text.Shaped.new()
+        let lines = ichor.text.Lines.new()
+        let t0 = std.perf.now_ns()
+        sum += all_lines(b, mut e, wide, mut shaped, mut lines, false)
+        let t1 = std.perf.now_ns()
+        sum += all_lines(b, mut e, wide, mut shaped, mut lines, true)
+        let t2 = std.perf.now_ns()
+        let c = ichor.text.TextCache.new()
+        c.begin_frame()
+        total += ask(b, mut c, 0, b.lines.len(), wide)
+        let t3 = std.perf.now_ns()
+        c.begin_frame()
+        total += ask(b, mut c, 0, b.lines.len(), wide)
+        let t4 = std.perf.now_ns()
+        c.begin_frame()
+        total += ask(b, mut c, 0, b.lines.len(), narrow)
+        let t5 = std.perf.now_ns()
+        // A window of lines, one of them edited, in a cache that holds just the window.
+        let w = ichor.text.TextCache.new()
+        for _ in 0..4 {
+            w.begin_frame()
+            total += ask(b, mut w, 5000, SHOWN, wide)
+        }
+        let kept = b.lines[5030].clone()
+        let t6 = std.perf.now_ns()
+        w.begin_frame()
+        total += ask(b, mut w, 5000, SHOWN, wide)
+        let t7 = std.perf.now_ns()
+        b.lines[5030].push("x${r}")
+        let t8 = std.perf.now_ns()
+        w.begin_frame()
+        total += ask(b, mut w, 5000, SHOWN, wide)
+        let t9 = std.perf.now_ns()
+        b.lines[5030] = kept
+        let took = [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t7 - t6, t9 - t8]
+        for i in 0..7 { if took[i] < best[i] { best[i] = took[i] } }
+    }
+    std.sys.Stdio.write_out("${b.lines.len()} lines, $bytes bytes, checksum $sum ${total.to_f64()}\n")?
+    report("shape every line, new engine", best[0])?
+    report("shape and wrap every line, warm engine", best[1])?
+    report("cache: every line cold", best[2])?
+    report("cache: every line again", best[3])?
+    report("cache: every line at a new width, no shaping", best[4])?
+    report("cache: 60 lines on screen, nothing changed", best[5])?
+    report("cache: 60 lines on screen, one edited", best[6])?
+}

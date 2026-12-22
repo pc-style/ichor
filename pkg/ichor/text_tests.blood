@@ -1,0 +1,108 @@
+namespace ichor.tests
+
+priv fn font(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/text/fonts/$name-Regular.ttf")?
+}
+
+struct Page { size: f32 = 10.0, color: ichor.scene.Color = ichor.scene.Color.hex(0x112233), rows: u64 = 0, scale: f32 = 0.0 }
+
+fn page(mut ui: ichor.Ui, mut me: Page) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true, text_size: me.size, color: me.color) { ui =>
+        ui.text("outer")
+        ui.row() { ui =>
+            ui.text("inner")
+            ui.text("own", text_size: 30.0, line_height: 1.0)
+        }
+        for i in 0..me.rows { ui.keyed(i) { ui => ui.text("row $i") } }
+    }
+}
+
+priv fn sized(ui: ichor.Ui, name: str) -> ichor.core.Size {
+    let r = ui.rect(ui.find(.Text, name) ?? ui.tree.root())
+    ichor.core.Size { w: r.w, h: r.h }
+}
+
+test "text looks like its parent says, until it says otherwise" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Page {}
+    ui.build(mut me, page)
+    // Without a font, a character is a block half as wide as the text size, in a line 1.5 times as tall.
+    assert sized(ui, "outer") == ichor.core.Size { w: 25.0, h: 15.0 } && sized(ui, "inner") == sized(ui, "outer")
+    assert sized(ui, "own").w == 45.0
+    me.size = 20.0
+    ui.build(mut me, page)
+    assert sized(ui, "outer").w == 50.0 && sized(ui, "inner").w == 50.0 && sized(ui, "own").w == 45.0
+    // A new color reaches the texts, which did not change themselves.
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    me.color = ichor.scene.Color.hex(0x445566)
+    ui.build(mut me, page)
+    assert ui.dirty && ui.changed.len() == 5
+    ui.paint(mut scene)
+    for q in scene.quads { assert q.fill == .Solid(me.color) }
+}
+
+test "with a font, labels have the size and the glyphs of real text" {
+    provide { std.sys.Host } {
+        let ui = ichor.Ui.new(WINDOW, 2.0)
+        let me = Page {}
+        ui.build(mut me, page)
+        let blocks = sized(ui, "outer")
+        ui.add_font(.Sans, 400, font("Inter")?)?
+        // Adding the font measured everything again.
+        let real = sized(ui, "outer")
+        assert real.w != blocks.w && real.h == 15.0 && sized(ui, "inner").h == 15.0
+        assert sized(ui, "own").h == 30.0
+        let scene = ichor.scene.Scene.new(WINDOW)
+        ui.paint(mut scene)
+        // outer, inner, own: 13 letters, drawn 2 pixels to a point.
+        assert scene.quads.is_empty() && scene.glyphs.len() == 13
+        for g in scene.glyphs { assert g.texel == 0.5 && g.color == me.color }
+        assert !ui.textures.changes.is_empty()
+        // The next frame finds every glyph where it is.
+        ui.textures.clear()
+        ui.paint(mut scene)
+        assert ui.textures.changes.is_empty() && scene.glyphs.len() == 13
+    }
+}
+
+test "a style gets the nearest weight of its family, and Sans when the family has no font" {
+    provide { std.sys.Host } {
+        let ui = ichor.Ui.new(ichor.core.Size { w: 900.0, h: 900.0 })
+        ui.add_font(.Sans, 400, font("Inter")?)?
+        ui.add_font(.Sans, 700, font("JetBrainsMono")?)?
+        ui.add_font(.Mono, 400, font("JetBrainsMono")?)?
+        ui.build(mut 0u64, weights)
+        // The bold face here is monospaced: every letter is 8.4 points wide, and an i in Inter about 3.
+        for (name, wide) in [("iiiii a", false), ("iiiii b", false), ("iiiii c", true), ("iiiii d", true), ("iiiii e", true), ("iiiii f", false)] {
+            assert ((sized(ui, name).w - 7.0 * 8.4).abs() < 0.1) == wide
+        }
+    }
+}
+
+fn weights(mut ui: ichor.Ui, mut _n: u64) {
+    ui.text("iiiii a")
+    ui.text("iiiii b", weight: 500)
+    ui.text("iiiii c", weight: 600)
+    ui.text("iiiii d", weight: 900)
+    ui.text("iiiii e", font: .Mono)
+    ui.text("iiiii f", font: .Custom(3))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_warm(mut ui: ichor.Ui, mut scene: ichor.scene.Scene) { for _ in 0..3 { ui.paint(mut scene) } }
+
+test "text out of sight draws nothing, and painting allocates nothing once warm" {
+    provide { std.sys.Host } {
+        let ui = ichor.Ui.new(WINDOW, 2.0)
+        ui.add_font(.Sans, 400, font("Inter")?)?
+        let me = Page { rows: 500 }
+        ui.build(mut me, page)
+        let scene = ichor.scene.Scene.new(WINDOW)
+        for _ in 0..4 { ui.paint(mut scene) }
+        assert scene.glyphs.len() > 13 && scene.glyphs.len() < 100
+        ui.textures.clear()
+        paint_warm(mut ui, mut scene)
+        assert ui.textures.changes.is_empty()
+    }
+}

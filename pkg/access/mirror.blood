@@ -1,0 +1,224 @@
+/// The platform's side: the copy of the interface that it answers a tool from. A tool asks whenever it
+/// likes, also while the program is busy, so the answers cannot come from the program.
+namespace ichor.access
+
+/// What a platform tells the tool after `Mirror.apply`. A node that is new has no notice of its own.
+@derive(Copy, Eq)
+pub enum Notice {
+    Named(ichor.core.NodeId)
+    Valued(ichor.core.NodeId)
+    Selected(ichor.core.NodeId)
+    Expanded(ichor.core.NodeId)
+    /// Nodes came, went or moved.
+    Arranged
+    Focused(ichor.core.NodeId)
+}
+
+pub struct Mirror {
+    /// What the last `apply` changed.
+    pub notices: Vec<Notice>
+    priv focus: ichor.core.NodeId
+    /// By slot. An entry whose slot is not live is stale.
+    priv gens: Vec<u32>
+    priv live: Vec<bool>
+    priv entries: Vec<Entry>
+    priv places: Vec<Place>
+    priv parents: Vec<u32>
+    priv first: Vec<u32>
+    priv next: Vec<u32>
+}
+
+priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
+
+/// A copy that holds nothing. It has a root after the first `apply`.
+pub fn Mirror.new() -> Mirror {
+    Mirror { notices: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: [] }
+}
+
+/// Brings the copy up to date and lists in `notices` what differs.
+pub fn Mirror.apply(mut m: Mirror, c: Changes) {
+    m.notices.clear()
+    let arranged = false
+    for id in c.gone {
+        if m.contains(id) {
+            m.live[id.slot] = false
+            arranged = true
+        }
+    }
+    for d in c.entries {
+        if m.claim(d.id) { arranged = true } else {
+            let shown = m.is_shown(d.id.slot)
+            m.compare(d.id, d.entry)
+            if shown != d.entry.is_shown(d.id.slot) { arranged = true }
+        }
+        if m.entries[d.id.slot] != d.entry { m.entries[d.id.slot] = d.entry.clone() }
+    }
+    for p in c.places {
+        if m.places[p.id.slot] != p.place {
+            m.places[p.id.slot] = p.place
+            arranged = true
+        }
+    }
+    let from: u64 = 0
+    for l in c.lists {
+        m.fill(l.parent.slot, c.children.view_of()[from..from + l.count.to_u64()])
+        from += l.count.to_u64()
+        arranged = true
+    }
+    if arranged { m.notices.push(.Arranged) }
+    if c.focus is .Some(id) && id != m.focus {
+        m.focus = id
+        m.notices.push(.Focused(id))
+    }
+}
+
+/// Whether `id` still names a node.
+pub fn Mirror.contains(m: Mirror, id: ichor.core.NodeId) -> bool {
+    id.slot.to_u64() < m.gens.len() && m.live[id.slot] && m.gens[id.slot] == id.gen
+}
+
+/// The root, which stands for the content of the window.
+pub fn Mirror.root(m: Mirror) -> ichor.core.NodeId { ROOT }
+
+pub fn Mirror.entry(m: Mirror, id: ichor.core.NodeId) -> view Entry requires m.contains(id) { m.entries[id.slot] }
+
+/// The node that has the focus, or the root.
+pub fn Mirror.focused(m: Mirror) -> ichor.core.NodeId { if m.contains(m.focus) { m.focus } else { ROOT } }
+
+/// The node that a tool finds `id` in. The root is its own parent.
+pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requires m.contains(id) {
+    let up = m.parents[id.slot]
+    while up != ichor.tree.NONE && !m.is_shown(up) { up = m.parents[up] }
+    if up == ichor.tree.NONE { ROOT } else { m.id_at(up) }
+}
+
+/// Fills `out` with what a tool finds in `id`, in reading order. What is in a group that only serves
+/// layout counts as being in `id`.
+pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
+    out.clear()
+    let at = m.first[id.slot]
+    while at != ichor.tree.NONE {
+        let shown = m.is_shown(at)
+        if shown { out.push(m.id_at(at)) }
+        at = m.after(at, id.slot, !shown)
+    }
+}
+
+/// The node's box in the window, in points. It is not cut to what a scrolling node shows of it.
+pub fn Mirror.frame(m: Mirror, id: ichor.core.NodeId) -> ichor.core.Rect requires m.contains(id) {
+    let box = m.places[id.slot].box
+    let up = m.parents[id.slot]
+    while up != ichor.tree.NONE {
+        let p = m.places[up]
+        box.x += p.box.x - p.scroll.x
+        box.y += p.box.y - p.scroll.y
+        up = m.parents[up]
+    }
+    box
+}
+
+/// The topmost node that shows at a point of the window, or the root.
+pub fn Mirror.hit(m: Mirror, at: ichor.core.Point) -> ichor.core.NodeId requires m.contains(ROOT) {
+    let found: u32 = 0
+    // Where the content of each node around the current one starts.
+    let origins: Vec<ichor.core.Point> = [ichor.core.Point {}]
+    let slot: u32 = 0
+    while slot != ichor.tree.NONE {
+        let from = origins[origins.len() - 1]
+        let p = m.places[slot]
+        let box = ichor.core.Rect { x: from.x + p.box.x, y: from.y + p.box.y, w: p.box.w, h: p.box.h }
+        let inside = box.contains(at)
+        if inside && m.is_shown(slot) { found = slot }
+        if m.first[slot] != ichor.tree.NONE && (inside || !m.entries[slot].clips) {
+            origins.push(ichor.core.Point { x: box.x - p.scroll.x, y: box.y - p.scroll.y })
+            slot = m.first[slot]
+            continue
+        }
+        while slot != ichor.tree.NONE && m.next[slot] == ichor.tree.NONE {
+            origins.truncate(origins.len() - 1)
+            slot = m.parents[slot]
+        }
+        if slot != ichor.tree.NONE { slot = m.next[slot] }
+    }
+    m.id_at(found)
+}
+
+/// What to deliver to the program when the tool asks for `action`, or `.None` when the node is gone
+/// or does not take it.
+pub fn Mirror.act(m: Mirror, id: ichor.core.NodeId, move action: Action) -> Option<Ask> {
+    if !m.contains(id) || !m.takes(id, action) { return .None }
+    .Some(.Act { node: id, action: move action })
+}
+
+/// Whether the node takes the action now.
+pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool requires m.contains(id) {
+    let can = m.entries[id.slot].can
+    let enabled = !m.entries[id.slot].disabled
+    match action {
+        .Press => can.press && enabled
+        .Focus => can.focus && enabled
+        .Write(_) => can.edit && enabled
+        .Reveal => true
+    }
+}
+
+/// Whether a tool hears of the node, and not only of what is in it.
+priv fn Entry.is_shown(e: Entry, slot: u32) -> bool {
+    slot == 0 || !(e.role is .Group) || !e.name.is_empty() || e.can.press || e.can.focus
+}
+
+priv fn Mirror.is_shown(m: Mirror, slot: u32) -> bool { m.entries[slot].is_shown(slot) }
+
+priv fn Mirror.id_at(m: Mirror, slot: u32) -> ichor.core.NodeId { ichor.core.NodeId { slot, gen: m.gens[slot] } }
+
+/// The next node below `top` in reading order. Without `enter` it skips what is in `slot`.
+priv fn Mirror.after(m: Mirror, slot: u32, top: u32, enter: bool) -> u32 {
+    if enter && m.first[slot] != ichor.tree.NONE { return m.first[slot] }
+    let at = slot
+    while at != top {
+        if m.next[at] != ichor.tree.NONE { return m.next[at] }
+        at = m.parents[at]
+    }
+    ichor.tree.NONE
+}
+
+/// Makes room for `id`. Returns whether it is new.
+priv fn Mirror.claim(mut m: Mirror, id: ichor.core.NodeId) -> bool {
+    if m.contains(id) { return false }
+    while m.gens.len() <= id.slot.to_u64() {
+        m.gens.push(0)
+        m.live.push(false)
+        m.entries.push(Entry {})
+        m.places.push(Place {})
+        m.parents.push(ichor.tree.NONE)
+        m.first.push(ichor.tree.NONE)
+        m.next.push(ichor.tree.NONE)
+    }
+    m.gens[id.slot] = id.gen
+    m.live[id.slot] = true
+    m.parents[id.slot] = ichor.tree.NONE
+    m.first[id.slot] = ichor.tree.NONE
+    m.next[id.slot] = ichor.tree.NONE
+    true
+}
+
+/// Puts `children` into `parent`, in place of what it had.
+priv fn Mirror.fill(mut m: Mirror, parent: u32, children: [ichor.core.NodeId]) {
+    let last = ichor.tree.NONE
+    m.first[parent] = ichor.tree.NONE
+    for c in children {
+        if last == ichor.tree.NONE { m.first[parent] = c.slot } else { m.next[last] = c.slot }
+        m.parents[c.slot] = parent
+        m.next[c.slot] = ichor.tree.NONE
+        last = c.slot
+    }
+}
+
+/// Lists what is about to change in an entry that the tool already knows.
+priv fn Mirror.compare(mut m: Mirror, id: ichor.core.NodeId, now: Entry) {
+    let i = id.slot
+    if m.entries[i].name != now.name { m.notices.push(.Named(id)) }
+    if m.entries[i].value != now.value { m.notices.push(.Valued(id)) }
+    if m.entries[i].selected != now.selected { m.notices.push(.Selected(id)) }
+    if m.entries[i].expanded != now.expanded { m.notices.push(.Expanded(id)) }
+}

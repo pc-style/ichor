@@ -19,7 +19,7 @@ pub struct Tile {
     pub top: i16
 }
 
-/// A page the renderer has to create before it applies the rectangles that name it.
+/// A page of zeros the renderer has to create before it applies the rectangles that name it.
 @derive(Copy, Eq)
 pub struct AtlasPage {
     pub page: u16
@@ -42,8 +42,10 @@ pub struct AtlasRect {
 }
 
 /// Everything one frame changed in the atlas: plain data for the thread that owns the GPU. Apply
-/// it in that frame's command buffer, before its draws.
+/// `gone`, then `pages`, then `rects`, in that frame's command buffer and before its draws.
 pub struct AtlasUpdates {
+    /// Pages to free. Their numbers can come back in `pages`.
+    pub gone: Vec<AtlasPage>
     pub pages: Vec<AtlasPage>
     pub rects: Vec<AtlasRect>
     pub bytes: Vec<u8>
@@ -52,4 +54,203 @@ pub struct AtlasUpdates {
     /// during a frame adds a page. So a cached scene piece that finds its epoch current keeps its
     /// tiles for the whole frame, and one that does not looks its glyphs up again.
     pub epoch: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GlyphKey {
+    priv font: u32
+    priv glyph: u32
+    /// The bits of the em size in device pixels.
+    priv pixels: u32
+    priv phase: u32
+}
+
+/// A row of glyphs of about one height.
+@derive(Copy)
+priv struct Shelf {
+    priv y: u32
+    priv h: u32
+    /// Where its free part starts.
+    priv x: u32
+}
+
+priv struct PageRoom {
+    priv kind: TileKind
+    /// A page that was given up keeps its number for the next one.
+    priv live: bool
+    priv w: u32
+    priv h: u32
+    priv shelves: Vec<Shelf>
+    /// The top of what no shelf has taken.
+    priv free: u32
+    priv keys: Vec<GlyphKey>
+    /// The last frame that looked up one of its glyphs.
+    priv used: u64
+}
+
+/// Glyph bitmaps, packed into pages. It draws each glyph once and leaves its bytes in `updates` for
+/// the thread that owns the GPU.
+///
+/// Call `begin_frame` before painting anything. Only there does it give up pages, and only then does
+/// `epoch` change, so a scene piece that finds its epoch current keeps its tiles for the whole frame.
+/// A frame that runs out of room adds a page.
+pub struct Atlas {
+    priv slots: Map<GlyphKey, Tile>
+    priv pages: Vec<PageRoom>
+    priv frame: u64
+    priv epoch: u32
+    /// How many pages to keep between frames.
+    priv budget: u64
+    /// The frame that last gave up a page, or 0.
+    priv trimmed: u64
+    priv raster: Rasterizer
+    priv bitmap: Bitmap
+    /// What the renderer has to do before it draws this frame. Clear it once the frame is handed over.
+    pub updates: AtlasUpdates
+}
+
+/// The side of a page in texels. A larger glyph gets a page of its own size.
+pub const ATLAS_SIDE: u32 = 1024
+/// An atlas that is over its budget again this many frames after a trim needs the room.
+priv const SETTLED_FRAMES: u64 = 120
+
+/// An atlas that keeps `budget` pages between frames, of one megabyte each for coverage and four for
+/// color.
+pub fn Atlas.new(budget: u64) -> Atlas requires budget > 0 {
+    Atlas {
+        slots: Map.new(), pages: [], frame: 0, epoch: 0, budget, trimmed: 0, raster: Rasterizer.new(), bitmap: Bitmap.new(),
+        updates: AtlasUpdates { gone: [], pages: [], rects: [], bytes: [], epoch: 0 },
+    }
+}
+
+pub fn Atlas.epoch(a: Atlas) -> u32 { a.epoch }
+
+/// How many pages exist.
+pub fn Atlas.page_count(a: Atlas) -> u64 {
+    let n: u64 = 0
+    for page in a.pages { if page.live { n += 1 } }
+    n
+}
+
+/// Starts a frame, and gives up the pages that went unused longest if there are too many.
+pub fn Atlas.begin_frame(mut a: Atlas) {
+    a.frame += 1
+    let count = a.page_count()
+    if count <= a.budget { return }
+    if a.trimmed > 0 && a.frame - a.trimmed < SETTLED_FRAMES {
+        // What is on screen does not fit the budget. Trimming again would draw it all over again.
+        a.budget = count
+        return
+    }
+    a.trimmed = a.frame
+    a.epoch += 1
+    a.updates.epoch = a.epoch
+    while count > a.budget {
+        let oldest: u64 = 0
+        let used = std.u64.MAX
+        for i in 0..a.pages.len() {
+            if a.pages[i].live && a.pages[i].used < used {
+                oldest = i
+                used = a.pages[i].used
+            }
+        }
+        drop_page(mut a, oldest)
+        count -= 1
+    }
+}
+
+priv fn drop_page(mut a: Atlas, i: u64) {
+    for k in 0..a.pages[i].keys.len() { let _ = a.slots.remove(a.pages[i].keys[k]) }
+    a.pages[i].keys.clear()
+    a.pages[i].shelves.clear()
+    a.pages[i].live = false
+    let number = i.to_u16()
+    // A frame that was never drawn may have left work for the page.
+    a.updates.pages.retain { p => p.page != number }
+    a.updates.rects.retain { r => r.page != number }
+    a.updates.gone.push(AtlasPage { page: number, kind: a.pages[i].kind, w: a.pages[i].w.to_u16(), h: a.pages[i].h.to_u16() })
+}
+
+/// Forgets the changes and keeps the memory. Call it once the renderer has taken the frame.
+pub fn AtlasUpdates.clear(mut u: AtlasUpdates) {
+    u.gone.clear()
+    u.pages.clear()
+    u.rects.clear()
+    u.bytes.clear()
+}
+
+/// The bitmap of a glyph at `pixels` device pixels to the em, `phase` quarters of a pixel to the
+/// right. The first call draws it.
+pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels: f32, phase: u32) -> Tile {
+    let key = GlyphKey { font: font.index, glyph, pixels: pixels.to_bits(), phase }
+    if a.slots.lookup(key) is .Some(found) {
+        if found.w > 0 { a.pages[found.page].used = a.frame }
+        return found
+    }
+    a.raster.glyph(fonts.face(font), glyph, pixels, phase, mut a.bitmap)
+    let w = a.bitmap.w
+    let h = a.bitmap.h
+    let made = Tile {
+        kind: a.bitmap.kind, page: 0, x: 0, y: 0, w: w.to_u16(), h: h.to_u16(), left: a.bitmap.left.to_i16(),
+        top: a.bitmap.top.to_i16(),
+    }
+    if w > 0 {
+        let (page, x, y) = find_room(mut a, a.bitmap.kind, w, h)
+        made.page = page.to_u16()
+        made.x = x.to_u16()
+        made.y = y.to_u16()
+        a.updates.rects.push(AtlasRect {
+            page: made.page, kind: made.kind, x: made.x, y: made.y, w: made.w, h: made.h, offset: a.updates.bytes.len().to_u32(),
+        })
+        a.updates.bytes.push_bytes(a.bitmap.bytes)
+        a.pages[page].keys.push(key)
+        a.pages[page].used = a.frame
+    }
+    a.slots.insert(key, made)
+    made
+}
+
+/// Finds a place for a `w` by `h` bitmap with an empty texel on every side, so that filtering does not
+/// pick up a neighbor.
+priv fn find_room(mut a: Atlas, kind: TileKind, w: u32, h: u32) -> (u64, u32, u32) {
+    for i in 0..a.pages.len() {
+        if !a.pages[i].live || a.pages[i].kind != kind { continue }
+        if place_on(mut a.pages[i], w, h) is .Some((x, y)) { return (i, x, y) }
+    }
+    let number = a.pages.len()
+    for i in 0..a.pages.len() { if !a.pages[i].live && i < number { number = i } }
+    let page = PageRoom {
+        kind, live: true, w: std.num.max(ATLAS_SIDE, w + 2), h: std.num.max(ATLAS_SIDE, h + 6), shelves: [], free: 1, keys: [],
+        used: a.frame,
+    }
+    a.updates.pages.push(AtlasPage { page: number.to_u16(), kind, w: page.w.to_u16(), h: page.h.to_u16() })
+    let at = place_on(mut page, w, h) ?? (1, 1)
+    if number == a.pages.len() { a.pages.push(move page) } else { a.pages[number] = move page }
+    (number, at.0, at.1)
+}
+
+/// Puts a bitmap on the lowest shelf it fits, or on a new one if that would waste less.
+priv fn place_on(mut p: PageRoom, w: u32, h: u32) -> Option<(u32, u32)> {
+    let best: Option<u64> = .None
+    let height = std.u32.MAX
+    for i in 0..p.shelves.len() {
+        let s = p.shelves[i]
+        if s.h >= h && s.h < height && s.x + w + 1 <= p.w {
+            best = .Some(i)
+            height = s.h
+        }
+    }
+    // Heights in steps of four let glyphs of nearly one size share a shelf.
+    let own = (h + 3) & ~3
+    let opens = p.free + own + 1 <= p.h && w + 2 <= p.w
+    if best.is_none() || (opens && height > h + h / 2 + 4) {
+        if !opens { return .None }
+        p.shelves.push(Shelf { y: p.free, h: own, x: 1 })
+        p.free += own + 1
+        best = .Some(p.shelves.len() - 1)
+    }
+    let .Some(i) = best else { return .None }
+    let at = (p.shelves[i].x, p.shelves[i].y)
+    p.shelves[i].x += w + 1
+    .Some(at)
 }
