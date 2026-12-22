@@ -1,0 +1,299 @@
+namespace lab.text_ucd
+
+const LAST: u64 = 0x110000
+
+const LINE_CLASSES: str = "AL CM BK CR LF NL SP ZW ZWJ WJ GL BA HH HY BB B2 CB CL CP EX IN NS OP QU IS NU PO PR SY AK AP AS VF VI EB EM H2 H3 HL ID JL JV JT RI"
+const BIDI_CLASSES: str = "L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO RLE RLO PDF LRI RLI FSI PDI"
+const JOINING: str = "U R D C L T"
+
+struct Row { lo: u64, hi: u64, fields: Vec<str> }
+
+fn hex(s: str) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes {
+        let d: u8 = if b >= 'a' { b - 'a' + 10 } else if b >= 'A' { b - 'A' + 10 } else { b - '0' }
+        n = n * 16 + d.to_u64()
+    }
+    n
+}
+
+/// The data rows of a UCD file: a code point or range, then the fields after it.
+fn rows(dir: str, name: str) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Row> = []
+    for raw in std.sys.Fs.read_text("$dir/$name")?.lines() {
+        let body = raw.split("#")[0].trim()
+        if body.is_empty() { continue }
+        let parts = body.split(";")
+        let range = parts[0].trim().split("..")
+        out.push(Row {
+            lo: hex(range[0]),
+            hi: hex(range[range.len() - 1]),
+            fields: [p.trim() for p in parts.view_of()[1..]],
+        })
+    }
+    out
+}
+
+fn index_of(names: Vec<str>, name: str) -> u8 fails { std.NotFound } {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_u8() }
+    }
+    fail std.NotFound {}
+}
+
+fn fill(mut to: Vec<u8>, lo: u64, hi: u64, value: u8) {
+    for c in lo..hi + 1 { to[c] = value }
+}
+
+/// Splits `values` into blocks of 256, keeps each distinct block once, and writes both stages.
+fn push_trie(mut out: std.bytes.Bytes, name: str, values: Vec<u8>) {
+    let seen: Map<Vec<u8>, u8> = Map.new()
+    let first: Vec<u8> = []
+    let second: Vec<u8> = []
+    let at: u64 = 0
+    while at < LAST {
+        let block = values.slice(at, at + 256)
+        let id: u64 = if seen.lookup(block) is .Some(old) { old.to_u64() } else {
+            let fresh = seen.len()
+            assert fresh < 256
+            second.push_bytes(block)
+            seen.insert(move block, fresh.to_u8())
+            fresh
+        }
+        first.push(id.to_u8())
+        at += 256
+    }
+    push_bytes_const(mut out, "${name}_BLOCKS", first)
+    push_bytes_const(mut out, "${name}_VALUES", second)
+}
+
+fn push_bytes_const(mut out: std.bytes.Bytes, name: str, values: Vec<u8>) {
+    out.push_str("priv const $name: [u8; ${values.len()}] = b\"")
+    for v in values {
+        if v >= 32 && v < 127 && v != '"' && v != '\\' {
+            out.push_byte(v)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_lower(v.to_u64() & 15))
+        }
+    }
+    out.push_str("\"\n")
+}
+
+fn push_u32_const(mut out: std.bytes.Bytes, name: str, values: Vec<u32>) {
+    out.push_str("priv const $name: [u32; ${values.len()}] = [")
+    for i in 0..values.len() {
+        if i % 24 == 0 { out.push_str("\n    ") }
+        out.push_u64(values[i].to_u64())
+        out.push_str(",")
+    }
+    out.push_str("\n]\n")
+}
+
+/// The OpenType script tag for an ISO 15924 code. Most are the code in lower case.
+fn script_tag(iso: str) -> u32 {
+    let old = match iso {
+        "Hira" | "Hrkt" => "kana",
+        "Laoo" => "lao ",
+        "Yiii" => "yi  ",
+        "Nkoo" => "nko ",
+        "Vaii" => "vai ",
+        "Zyyy" | "Zinh" | "Zzzz" => "DFLT",
+        _ => iso,
+    }
+    let tag: u32 = 0
+    let bytes: [u8] = old
+    for b in bytes {
+        let low: u8 = if old != "DFLT" && b < 'a' && b >= 'A' { b + 32 } else { b }
+        tag = (tag << 8) | low.to_u32()
+    }
+    tag
+}
+
+@derive(Copy)
+struct Decomposition { c: u32, a: u32, b: u32, composes: bool }
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let args = std.os.args()
+    let dir = args[0].clone()
+    let line_names = LINE_CLASSES.split(" ")
+    let bidi_names = BIDI_CLASSES.split(" ")
+    let join_names = JOINING.split(" ")
+
+    // 0 other, 1 Mn/Mc/Me, 2 Pi, 3 Pf, 4 Cn.
+    let category: Vec<u8> = Vec.filled(LAST, 4)
+    let marks: Vec<u8> = Vec.filled(LAST, 0)
+    let ccc: Vec<u8> = Vec.filled(LAST, 0)
+    let excluded: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "DerivedNormalizationProps.txt")? {
+        if r.fields[0] == "Full_Composition_Exclusion" { fill(mut excluded, r.lo, r.hi, 1) }
+    }
+    let decomps: Vec<Decomposition> = []
+    let first: u64 = 0
+    for r in rows(dir, "UnicodeData.txt")? {
+        let lo = if r.fields[0].ends_with("Last>") { first } else { r.lo }
+        first = r.lo
+        let general = r.fields[1].clone()
+        let kind: u8 = match general {
+            "Mn" | "Mc" | "Me" => 1,
+            "Pi" => 2,
+            "Pf" => 3,
+            _ => 0,
+        }
+        fill(mut category, lo, r.lo, kind)
+        if general == "Mn" || general == "Mc" { fill(mut marks, lo, r.lo, 1) }
+        ccc[r.lo] = std.num.parse_u8(r.fields[2])?
+        let d = r.fields[4].clone()
+        if !d.is_empty() && !d.starts_with("<") {
+            let parts = d.split(" ")
+            decomps.push(Decomposition {
+                c: r.lo.to_u32(),
+                a: hex(parts[0]).to_u32(),
+                b: if parts.len() > 1 { hex(parts[1]).to_u32() } else { 0 },
+                composes: parts.len() > 1 && excluded[r.lo] == 0,
+            })
+        }
+    }
+
+    let line: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "LineBreak.txt")? {
+        // LB1: AI, SG and XX read as AL, CJ as NS, and SA as CM for a mark or AL for a letter.
+        let name = r.fields[0].clone()
+        if name == "SA" {
+            for c in r.lo..r.hi + 1 { line[c] = if marks[c] == 1 { 1 } else { 0 } }
+            continue
+        }
+        let id = match name {
+            "AI" | "SG" | "XX" => 0,
+            "CJ" => index_of(line_names, "NS")?,
+            _ => index_of(line_names, name)?,
+        }
+        fill(mut line, r.lo, r.hi, id)
+    }
+
+    let bidi: Vec<u8> = Vec.filled(LAST, 0)
+    for raw in std.sys.Fs.read_text("$dir/DerivedBidiClass.txt")?.lines() {
+        if !raw.starts_with("# @missing: ") { continue }
+        let parts = raw.replace("# @missing: ", "").split(";")
+        let range = parts[0].split("..")
+        let id: u8 = match parts[1].trim() {
+            "Right_To_Left" => 1,
+            "Arabic_Letter" => 2,
+            "European_Terminator" => 5,
+            _ => 0,
+        }
+        fill(mut bidi, hex(range[0]), hex(range[1]), id)
+    }
+    for r in rows(dir, "DerivedBidiClass.txt")? {
+        fill(mut bidi, r.lo, r.hi, index_of(bidi_names, r.fields[0])?)
+    }
+
+    let joining: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "DerivedJoiningType.txt")? {
+        fill(mut joining, r.lo, r.hi, index_of(join_names, r.fields[0])?)
+    }
+    let wide: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "EastAsianWidth.txt")? {
+        if r.fields[0] == "F" || r.fields[0] == "W" || r.fields[0] == "H" { fill(mut wide, r.lo, r.hi, 1) }
+    }
+    let pictographic: Vec<u8> = Vec.filled(LAST, 0)
+    let presentation: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "emoji-data.txt")? {
+        if r.fields[0] == "Extended_Pictographic" { fill(mut pictographic, r.lo, r.hi, 1) }
+        if r.fields[0] == "Emoji_Presentation" { fill(mut presentation, r.lo, r.hi, 1) }
+    }
+    let ignorable: Vec<u8> = Vec.filled(LAST, 0)
+    for r in rows(dir, "DerivedCoreProperties.txt")? {
+        if r.fields[0] == "Default_Ignorable_Code_Point" { fill(mut ignorable, r.lo, r.hi, 1) }
+    }
+
+    let known: Map<u32, u8> = Map.new()
+    let records: Vec<u32> = []
+    let values: Vec<u8> = Vec.with_capacity(LAST)
+    for c in 0..LAST {
+        let quote = line[c] == 23
+        let r: u32 = line[c].to_u32()
+            | (bidi[c].to_u32() << 6)
+            | (joining[c].to_u32() << 11)
+            | (wide[c].to_u32() << 14)
+            | ((if quote && category[c] == 2 { 1u32 } else { 0u32 }) << 15)
+            | ((if quote && category[c] == 3 { 1u32 } else { 0u32 }) << 16)
+            | ((if pictographic[c] == 1 && category[c] == 4 { 1u32 } else { 0u32 }) << 17)
+            | (presentation[c].to_u32() << 18)
+            | (pictographic[c].to_u32() << 19)
+            | (ignorable[c].to_u32() << 20)
+            | ((if category[c] == 1 { 1u32 } else { 0u32 }) << 21)
+            | (ccc[c].to_u32() << 24)
+        let id: u8 = if known.lookup(r) is .Some(old) { old } else {
+            let fresh = records.len()
+            assert fresh < 256
+            records.push(r)
+            known.insert(r, fresh.to_u8())
+            fresh.to_u8()
+        }
+        values.push(id)
+    }
+
+    // Scripts are numbered in the order PropertyValueAliases.txt lists their long names, after
+    // 0 Common, 1 Inherited and 2 Unknown.
+    let script_names: Vec<str> = ["Common", "Inherited", "Unknown"]
+    let tags: Vec<u32> = [script_tag("Zyyy"), script_tag("Zinh"), script_tag("Zzzz")]
+    for raw in std.sys.Fs.read_text("$dir/PropertyValueAliases.txt")?.lines() {
+        if !raw.starts_with("sc ;") { continue }
+        let parts = raw.split(";")
+        let iso = parts[1].trim()
+        let name = parts[2].split("#")[0].trim()
+        if name == "Common" || name == "Inherited" || name == "Unknown" { continue }
+        script_names.push(name)
+        tags.push(script_tag(iso))
+    }
+    let scripts: Vec<u8> = Vec.filled(LAST, 2)
+    for r in rows(dir, "Scripts.txt")? { fill(mut scripts, r.lo, r.hi, index_of(script_names, r.fields[0])?) }
+
+    let mirrors: Vec<u32> = []
+    for r in rows(dir, "BidiMirroring.txt")? {
+        mirrors.push(r.lo.to_u32())
+        mirrors.push(hex(r.fields[0]).to_u32())
+    }
+    // The pair's code point and, in the top bit, whether this side closes it.
+    let brackets: Vec<u32> = []
+    for r in rows(dir, "BidiBrackets.txt")? {
+        brackets.push(r.lo.to_u32())
+        brackets.push(hex(r.fields[0]).to_u32() | (if r.fields[1] == "c" { 0x8000_0000 } else { 0 }))
+    }
+    decomps.sort_by { x, y => x.c.cmp(y.c) }
+    let split: Vec<u32> = []
+    for d in decomps {
+        split.push(d.c)
+        split.push(d.a)
+        split.push(d.b)
+    }
+    decomps.retain { d => d.composes }
+    decomps.sort_by { x, y => if x.a == y.a { x.b.cmp(y.b) } else { x.a.cmp(y.a) } }
+    let join: Vec<u32> = []
+    for d in decomps {
+        join.push(d.a)
+        join.push(d.b)
+        join.push(d.c)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("/// Generated by `lab/text-ucd` from the Unicode Character Database 18.0.0. Do not edit.\n")
+    out.push_str("/// Copyright (c) 1991-2026 Unicode, Inc. Unicode License v3, https://www.unicode.org/license.txt\n")
+    out.push_str("namespace ichor.text\n\n")
+    out.push_str("/// Line break class (bits 0-5), bidi class (6-10), joining type (11-13), East Asian width F, W or H\n")
+    out.push_str("/// (14), initial (15) or final (16) quotation, unassigned pictographic (17), emoji presentation\n")
+    out.push_str("/// (18), Extended_Pictographic (19), default ignorable (20), mark (21), combining class (24-31).\n")
+    push_u32_const(mut out, "PROPERTIES", records)
+    push_trie(mut out, "PROPERTY", values)
+    push_u32_const(mut out, "SCRIPT_TAGS", tags)
+    push_trie(mut out, "SCRIPT", scripts)
+    push_u32_const(mut out, "MIRRORS", mirrors)
+    push_u32_const(mut out, "BRACKETS", brackets)
+    push_u32_const(mut out, "DECOMPOSITIONS", split)
+    push_u32_const(mut out, "COMPOSITIONS", join)
+    std.sys.Fs.write(args[1], out.into_vec())?
+    std.sys.Stdio.write_out("${records.len()} records, ${tags.len()} scripts, ${split.len() / 3} decompositions\n")?
+}
