@@ -1,10 +1,10 @@
 /// From a built interface to boxes in the window, and from boxes to a scene.
 namespace ichor
 
-/// Works out where every node goes in a window of `size` points. Call it after `build`.
-pub fn Ui.arrange(mut ui: Ui, size: ichor.core.Size) {
+/// Works out where every node goes.
+fn Ui.arrange(mut ui: Ui) {
     loop {
-        match ui.layout.advance(ui.tree, size) {
+        match ui.layout.advance(ui.tree, ui.size) {
             .Widths => for k in 0..ui.layout.width_asks.len() {
                 let slot = ui.layout.width_asks[k].slot.to_u64()
                 ui.layout.answer_width(k, block_width(ui.labels[slot], ui.nodes[slot].style.text_size))
@@ -20,15 +20,20 @@ pub fn Ui.arrange(mut ui: Ui, size: ichor.core.Size) {
     ui.place()
 }
 
-/// The node's box in the window, as of the last `arrange`.
+/// The node's box in the window.
 pub fn Ui.rect(ui: Ui, id: ichor.core.NodeId) -> ichor.core.Rect requires ui.tree.contains(id) {
     ui.boxes[id.slot.to_u64()]
 }
 
-/// Moves the content of a scrolling node. The next `arrange` stops it at the ends of what the node
-/// then holds, so new content can be scrolled to before its size is known.
+/// Moves the content of a scrolling node, and stops at its ends. In a view it takes effect once the
+/// view is done, so it can reach content that the same run adds.
 pub fn Ui.scroll_to(mut ui: Ui, id: ichor.core.NodeId, x: f32, y: f32) requires ui.tree.contains(id) {
     ui.scrolls[id.slot.to_u64()] = ichor.core.Point { x, y }
+    ui.dirty = true
+    if ui.pass is .Idle {
+        ui.place()
+        ui.settle()
+    }
 }
 
 /// How far the content of a scrolling node is moved to the left and up.
@@ -36,8 +41,10 @@ pub fn Ui.scroll(ui: Ui, id: ichor.core.NodeId) -> ichor.core.Point requires ui.
     ui.scrolls[id.slot.to_u64()]
 }
 
-/// Draws the interface as `arrange` left it.
+/// Fills `scene` with the interface.
 pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
+    ui.dirty = false
+    scene.begin(ui.size)
     let slot: u32 = 0
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
@@ -45,6 +52,7 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
         let scope = if up == ichor.tree.NONE { ichor.scene.ScopeId.window() } else { ui.scopes[up.to_u64()] }
         let box = ui.boxes[i]
         let style = ui.nodes[i].style
+        style.fill = ui.fill_now(slot)
         if !style.fill.is_clear() || style.border > 0.0 {
             scene.quad(scope, ichor.scene.Quad {
                 radii: ichor.scene.Corners.all(style.radius)
@@ -60,9 +68,22 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene) {
     }
 }
 
-/// Turns boxes relative to a parent into boxes in the window. A parent comes before its children in
-/// reading order, so one walk is enough.
-priv fn Ui.place(mut ui: Ui) {
+/// The node's fill, which can follow the pointer.
+priv fn Ui.fill_now(ui: Ui, slot: u32) -> ichor.scene.Color {
+    let node = ui.nodes[slot.to_u64()]
+    if node.disabled { return node.style.fill }
+    let id = ui.tree.id_at(slot)
+    if node.style.pressed is .Some(c) && ui.input.presses(id) { return c }
+    if node.style.hover is .Some(c) && ui.input.hovers(id) { return c }
+    node.style.fill
+}
+
+/// Turns boxes relative to a parent into boxes in the window, and lists where nodes can be hit. A
+/// parent comes before its children in reading order, which is also the order of painting, so one
+/// walk is enough.
+fn Ui.place(mut ui: Ui) {
+    let clip = ichor.core.Rect { w: ui.size.w, h: ui.size.h }
+    ui.targets.begin_regions()
     let slot: u32 = 0
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
@@ -74,14 +95,24 @@ priv fn Ui.place(mut ui: Ui) {
             let moved = ui.scrolls[up.to_u64()]
             box.x += from.x - moved.x
             box.y += from.y - moved.y
+            clip = ui.clips[up.to_u64()]
         }
         ui.boxes[i] = box
+        let node = ui.nodes[i]
+        ui.clips[i] = if node.style.scroll_x || node.style.scroll_y { box.intersect(clip) } else { clip }
+        if node.can_be_hit() { ui.targets.region(id, box, clip) }
         if ui.scrolls[i].x != 0.0 || ui.scrolls[i].y != 0.0 { ui.scrolls[i] = ui.within_ends(id, ui.scrolls[i]) }
         slot = ui.after(slot)
     }
 }
 
-priv fn Ui.within_ends(ui: Ui, id: ichor.core.NodeId, to: ichor.core.Point) -> ichor.core.Point {
+/// Whether the pointer stops at the node. It passes through what draws nothing and does nothing.
+priv fn Node.can_be_hit(n: Node) -> bool {
+    n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || n.style.scroll_x || n.style.scroll_y
+}
+
+/// `to`, kept between the ends of what the node can show.
+fn Ui.within_ends(ui: Ui, id: ichor.core.NodeId, to: ichor.core.Point) -> ichor.core.Point {
     let style = ui.nodes[id.slot.to_u64()].style
     let box = ui.layout.rect(id)
     let content = ui.layout.content_size(id)
