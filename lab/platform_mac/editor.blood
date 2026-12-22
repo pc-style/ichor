@@ -1,0 +1,96 @@
+/// A line of text that a user can type into, compose in, copy and paste. It says on stderr what it
+/// was told, and runs the same on macOS and from a recording.
+namespace lab.platform_mac
+
+pub struct Editor {
+    pub open: bool = true
+    pub text: str = ""
+    pub composing: str = ""
+    pub metrics: ichor.event.Metrics
+    /// Frames still to draw without being asked.
+    pub animate: u32 = 0
+    pub frames: u32 = 0
+    pub live: u32 = 0
+    pub first: u64 = 0
+    pub last: u64 = 0
+    /// The longest time between two frames of the animation.
+    pub worst: u64 = 0
+    pub clicks: u32 = 0
+}
+
+priv const CURSORS: [ichor.platform.Cursor; 12] = [
+    .Hand, .Text, .Crosshair, .Grab, .Grabbing, .NotAllowed, .ResizeX, .ResizeY, .ResizeDown, .ResizeUp, .Hidden, .Arrow
+]
+
+/// Runs the editor until the user closes it, and answers what is left in it.
+pub fn edit(title: str, animate: u32) -> Editor needs { ichor.platform.Platform, Draw, std.sys.Stdio } fails { ichor.platform.Refused } {
+    let options = ichor.platform.WindowOptions { title: title.clone(), size: ichor.core.Size { w: 480.0, h: 320.0 }, min_size: ichor.core.Size { w: 200.0, h: 120.0 } }
+    let (w, s) = ichor.platform.Platform.open(options)?
+    Draw.attach(s)
+    let ed = Editor { metrics: ichor.platform.Platform.metrics(w), animate }
+    ichor.platform.Platform.set_text_input(w, .Some(caret(ed)))
+    ichor.platform.Platform.request_frame(w)
+    while ed.open { ichor.platform.Platform.pump(ichor.platform.NEVER, { e => handle(mut ed, w, e) }) }
+    ichor.platform.Platform.close(move w, move s)
+    ed
+}
+
+priv fn caret(ed: Editor) -> ichor.platform.TextInput {
+    ichor.platform.TextInput { caret: ichor.core.Rect { x: 20.0 + ed.text.len().to_f32() * 8.0, y: 40.0, w: 1.0, h: 18.0 } }
+}
+
+priv fn handle(mut ed: Editor, w: ichor.platform.Window, e: ichor.event.Event) needs { ichor.platform.Platform, Draw, std.sys.Stdio } {
+    match e {
+        .App { what, .. } => {
+            std.sys.Stdio.eprintln("app ${std.json.encode(what)}")
+            if what is .QuitRequested { ed.open = false }
+        }
+        .Window { what, .. } => {
+            if what is .Frame(f) { return draw(mut ed, w, f) }
+            std.sys.Stdio.eprintln(std.json.encode(what))
+            match what {
+                .Resized(m) => { ed.metrics = m }
+                .CloseRequested => { ed.open = false }
+                .Pointer(p) => if p.kind is .Down { .. } {
+                    ichor.platform.Platform.set_cursor(w, CURSORS[ed.clicks % 12])
+                    ed.clicks += 1
+                }
+                .Key(k) => { if k.down { press(mut ed, k) } }
+                .Compose(c) => { ed.composing = c.text.clone() }
+                .Commit(t) => {
+                    ed.composing = ""
+                    ed.text.push(t)
+                }
+                _ => {}
+            }
+            if what is .Key(_) | .Compose(_) | .Commit(_) {
+                std.sys.Stdio.eprintln("text [${ed.text}] composing [${ed.composing}]")
+                ichor.platform.Platform.set_text_input(w, .Some(caret(ed)))
+            }
+            ichor.platform.Platform.request_frame(w)
+        }
+    }
+}
+
+priv fn press(mut ed: Editor, k: ichor.event.Key) needs { ichor.platform.Platform } {
+    if k.mods.meta {
+        if k.base == "c" { ichor.platform.Platform.set_clipboard(ed.text) }
+        if k.base == "v" { ed.text.push(ichor.platform.Platform.clipboard() ?? "") }
+        if k.base == "q" || k.base == "w" { ed.open = false }
+        return
+    }
+    if k.name is .Backspace { ed.text = "" } else { ed.text.push(k.text) }
+}
+
+priv fn draw(mut ed: Editor, w: ichor.platform.Window, f: ichor.event.Frame) needs { ichor.platform.Platform, Draw } {
+    if f.live { ed.live += 1 }
+    if ed.first == 0 { ed.first = f.target } else if f.target - ed.last > ed.worst { ed.worst = f.target - ed.last }
+    ed.last = f.target
+    ed.frames += 1
+    let phase = (f.target / 4_000_000 % 512).to_f32() / 256.0
+    Draw.frame(ed.metrics, f.live, if phase > 1.0 { 2.0 - phase } else { phase })
+    if ed.animate > 0 {
+        ed.animate -= 1
+        if ed.animate > 0 { ichor.platform.Platform.request_frame(w) }
+    }
+}
