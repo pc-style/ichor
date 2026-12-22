@@ -315,8 +315,8 @@ fn Ui.is_pointed(ui: Ui, id: ichor.core.NodeId) -> bool {
 
 /// Whether the pointer and the wheel go no further than this node. Keys do, so that what a menu does
 /// not know reaches the view that opened it.
-fn Ui.ends_pointer(ui: Ui, node: ichor.core.NodeId, what: ichor.event.WindowEvent) -> bool {
-    what is .Pointer(_) | .Wheel(_) && ui.tree.contains(node) && ui.nodes[node.slot.to_u64()].layer.starts()
+fn Ui.ends_pointer(ui: Ui, node: ichor.core.NodeId) -> bool {
+    ui.tree.contains(node) && ui.nodes[node.slot.to_u64()].layer.starts()
 }
 
 /// Whether the layer that starts at `slot` is left out of the picture.
@@ -366,10 +366,13 @@ fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
 /// the one that it hits, the newest first. On what a modal dims it dismisses the modal, but only when
 /// nothing above it had to go. Returns whether the press is used up: one that closed a menu does
 /// nothing else, unless it lands in the menu that opened it.
-fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) -> bool {
+fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) -> bool {
     if ui.above.layers.is_empty() { return false }
     let .Pointer(p) = what else { return false }
     if !(p.kind is .Down { .. }) { return false }
+    // Keys that wait for the rest of a chord were typed before the press, so they are meant for the
+    // layers that are open now.
+    if ui.deadline() is .Some(due) { ui.wake(mut state, due, view) }
     let hit = ui.targets.hit(p.at) ?? ui.tree.root()
     let under = ui.tree.id_at(ui.layer_of(hit.slot))
     let closed = false
@@ -386,23 +389,31 @@ fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event
         if layer is .Modal && !closed && hit == under { closed = ui.dismiss(mut state, under, view) }
     }
     // Input still learns where the pointer is. The release that follows finds no button held.
-    if closed { ui.input.start(.Pointer(ichor.event.Pointer { kind: .Move, ..p })) }
+    if closed { ui.input.start(at, .Pointer(ichor.event.Pointer { kind: .Move, ..p })) }
     closed
 }
 
-/// Escape dismisses the layer on top before a node outside that layer hears of it. Nodes inside hear
-/// it first. Returns whether the key is used up.
-fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) -> bool {
-    if !(k.name is .Escape) || !k.down || k.repeat || k.mods != (ichor.event.Mods {}) { return false }
+/// Dismisses the layer on top with Escape. The key comes here once no node did an action for it.
+fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) {
+    if !(k.name is .Escape) || !k.down || k.repeat || k.mods != (ichor.event.Mods {}) { return }
     let n = ui.above.layers.len()
     while n > 0 {
         n -= 1
         let id = ui.above.layers[n]
-        if ui.can_dismiss(id) { return !ui.holds(id.slot, node.slot) && ui.dismiss(mut state, id, view) }
-        // A modal that has to be answered also keeps Escape from what is behind it.
-        if ui.nodes[id.slot.to_u64()].layer is .Modal { return false }
+        if ui.can_dismiss(id) {
+            let _ = ui.dismiss(mut state, id, view)
+            return
+        }
+        // One that has to be answered also keeps Escape from the layers behind it.
+        if ui.nodes[id.slot.to_u64()].layer is .Modal { return }
     }
-    false
+}
+
+/// Whether a binding is for Escape alone, which belongs to the layer on top.
+fn is_escape(b: ichor.input.Binding<ActionCode>) -> bool {
+    if b.chord.len() != 1 || b.chord[0].mods != (ichor.event.Mods {}) { return false }
+    // 0x29 is the key itself, whatever it means on this keyboard.
+    match b.chord[0].key { .Name(n) => n is .Escape, .Code(c) => c == 0x29, .Char(_) => false }
 }
 
 /// Whether the user can see the layer and its view can close it.
@@ -414,15 +425,16 @@ priv fn Ui.dismiss<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.Nod
     ui.can_dismiss(id) && ui.deliver(mut state, id, .Dismiss, view)
 }
 
-/// Whether a modal keeps the user from the node.
-fn Ui.is_blocked(ui: Ui, id: ichor.core.NodeId) -> bool {
+/// Whether a layer keeps the user from a node behind it. A modal does so in every way, and a layer that
+/// can be dismissed does so for Escape.
+fn Ui.is_blocked(ui: Ui, id: ichor.core.NodeId, escape: bool = false) -> bool {
     let k = ui.above.layers.len()
     let own = ui.layer_of(id.slot)
     while k > 0 {
         k -= 1
         let layer = ui.above.layers[k]
         if layer.slot == own { return false }
-        if ui.nodes[layer.slot.to_u64()].layer is .Modal { return true }
+        if ui.nodes[layer.slot.to_u64()].layer is .Modal || escape && ui.can_dismiss(layer) { return true }
     }
     false
 }
