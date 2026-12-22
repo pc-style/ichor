@@ -44,6 +44,8 @@ pub struct Ui {
     pub changed: Vec<u32>
     /// The interface looks different from what `paint` drew last. `paint` clears it.
     pub dirty: bool
+    /// Glyphs drawn since the renderer last took them. Apply these before drawing the scene, then clear.
+    pub textures: ichor.scene.TextureUpdates
     priv size: ichor.core.Size
     /// Boxes, clips or hit regions may differ from what `place` left, for a reason that layout does
     /// not know about.
@@ -51,12 +53,15 @@ pub struct Ui {
     priv layout: ichor.layout.Layout
     priv targets: ichor.input.Targets
     priv input: ichor.input.Input
+    /// What an assistive tool has not heard yet.
+    priv watch: ichor.access.Watch
     /// By slot: the box in the window, how far the content is scrolled, and the part of the window
     /// and the scope that children show in.
     priv boxes: Vec<ichor.core.Rect>
     priv scrolls: Vec<ichor.core.Point>
     priv clips: Vec<ichor.core.Rect>
     priv scopes: Vec<ichor.scene.ScopeId>
+    priv letters: Typesetter
     /// The controls have to be listed again: one came, went, moved or was disabled.
     priv relist: bool
     priv pass: Pass
@@ -75,8 +80,8 @@ pub struct Ui {
     priv salt: u64
 }
 
-/// An empty interface for a window of `size` points.
-pub fn Ui.new(size: ichor.core.Size) -> Ui {
+/// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
+pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
     require_sites()
     let ui = Ui {
         tree: ichor.tree.Tree.new()
@@ -84,15 +89,18 @@ pub fn Ui.new(size: ichor.core.Size) -> Ui {
         labels: [""]
         changed: []
         dirty: true
+        textures: ichor.scene.TextureUpdates.new()
         size: size
         unplaced: true
         layout: ichor.layout.Layout.new()
         targets: ichor.input.Targets.new()
         input: ichor.input.Input.new()
+        watch: ichor.access.Watch.new()
         boxes: [ichor.core.Rect {}]
         scrolls: [ichor.core.Point {}]
         clips: [ichor.core.Rect {}]
         scopes: [ichor.scene.ScopeId.window()]
+        letters: new_typesetter(scale)
         relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
@@ -118,16 +126,19 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
     if what is .Resized(m) {
         ui.size = m.size
+        ui.letters.scale = m.scale
         ui.dirty = true
         ui.unplaced = true
         ui.arrange()
     }
+    if what is .Access(ask) { ui.answer(mut state, ask, view) }
     ui.input.start(what)
     while ui.input.next(ui.targets) is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
             .Focus { to, .. } => {
                 ui.dirty = true
+                ui.watch.focused(to ?? ui.tree.root())
                 if to is .Some(id) && ui.input.state.keyboard { ui.reveal(id) }
             }
             .Event => {
@@ -158,7 +169,10 @@ pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.No
 
 /// Brings hover up to date after nodes moved. No event is open, so there is nothing to deliver.
 fn Ui.settle(mut ui: Ui) {
-    while ui.input.next(ui.targets) is .Some(_) { ui.dirty = true }
+    while ui.input.next(ui.targets) is .Some(step) {
+        ui.dirty = true
+        if step is .Focus { to, .. } { ui.watch.focused(to ?? ui.tree.root()) }
+    }
 }
 
 /// Whether a click on the node does something.
@@ -168,7 +182,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 
 /// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
 /// middle of an event.
-priv fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.is_clickable(target) && ui.deliver(mut state, target, view)
 }
 
@@ -196,6 +210,7 @@ priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, 
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
     ui.finish_run()
+    ui.watch.changed(ui.changed)
     ui.arrange()
 }
 
@@ -209,6 +224,7 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.tree.finish()
     ui.pass = .Idle
     ui.layout.sync(ui.tree)
+    ui.watch.follow(ui.tree)
     for id in ui.tree.removed { ui.targets.unlink(id) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
     let moved = ui.has_moved()
@@ -331,13 +347,14 @@ pub fn Ui.on_click(mut ui: Ui, act: () -> ()) fails { Done } {
 @derive(Copy)
 pub struct Done {}
 
-/// Notes whether a click on the node runs a handler. Tab stops and the regions that take the pointer
-/// follow from it.
+/// Notes whether a click on the node runs a handler. Tab stops, the regions that take the pointer and
+/// what assistive tools offer follow from it.
 fn Ui.set_clickable(mut ui: Ui, id: ichor.core.NodeId, on: bool) {
     let i = id.slot.to_u64()
     if on != (ui.clicks[i] != 0) {
         ui.relist = true
         ui.unplaced = true
+        ui.watch.changed([id.slot])
     }
     ui.clicks[i] = if on { ui.run } else { 0 }
 }
@@ -389,6 +406,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let found = ui.tree.open(ichor.tree.key_of(site.raw, ui.salt))
     if ui.pass is .Input && !found.fresh { return found.id }
     let i = found.id.slot.to_u64()
+    let text = node.style.text_in(ui.letters.styles[ui.tree.parent_of(found.id.slot).to_u64()])
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
@@ -397,6 +415,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
         ui.clips.push(ichor.core.Rect {})
         ui.scopes.push(ichor.scene.ScopeId.window())
         ui.clicks.push(0)
+        ui.letters.styles.push(text)
         ui.layout.set_style(found.id, node.style.layout(node.flow))
         return found.id
     }
@@ -405,18 +424,23 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let restyled = found.fresh || ui.nodes[i] != node
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
-        let resized = ui.nodes[i].style.text_size != node.style.text_size
         if !ui.nodes[i].places_like(node) { ui.unplaced = true }
         ui.nodes[i] = node
         ui.layout.set_style(found.id, node.style.layout(node.flow))
-        if resized && node.flow is .Measured { ui.layout.content_changed(found.id) }
+    }
+    // An ancestor can change how text looks here.
+    let was = ui.letters.styles[i]
+    let retyped = was != text
+    if retyped {
+        ui.letters.styles[i] = text
+        if node.flow is .Measured && (TextStyle { color: text.color, ..was }) != text { ui.layout.content_changed(found.id) }
     }
     if relabeled {
         ui.labels[i].clear()
         ui.labels[i].push(label)
         if node.flow is .Measured { ui.layout.content_changed(found.id) }
     }
-    if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled { ui.changed.push(found.id.slot) }
+    if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled || retyped { ui.changed.push(found.id.slot) }
     found.id
 }
 

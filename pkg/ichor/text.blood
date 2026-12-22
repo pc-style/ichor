@@ -1,0 +1,219 @@
+/// Text in the interface: which face a style means, how large a label is, and its glyphs in a scene.
+/// A `Ui` without fonts draws the blocks of `blocks.blood` instead.
+namespace ichor
+
+/// Which family text is set in. A program says what `Sans` and `Mono` are with `Ui.add_font`, so a view
+/// needs no handle to ask for them.
+@derive(Copy, Eq, Show)
+pub enum Font { Inherit, Sans, Mono, Custom(u32) }
+
+/// How text looks, with everything it inherits filled in. The defaults are those of the window.
+@derive(Copy, Eq)
+pub struct TextStyle {
+    pub font: Font = .Sans
+    pub size: f32 = 14.0
+    pub weight: u32 = 400
+    /// A multiple of `size`.
+    pub line_height: f32 = 1.5
+    pub color: ichor.scene.Color = ichor.scene.Color.hex(0xe6e6e6)
+}
+
+@derive(Copy)
+priv struct FontFace {
+    font: Font
+    weight: u32
+    id: ichor.text.FontId
+}
+
+/// Fonts, the texts laid out with them, and the glyphs drawn from them.
+priv struct Typesetter {
+    fonts: ichor.text.Fonts
+    faces: Vec<FontFace>
+    cache: ichor.text.TextCache
+    atlas: ichor.text.Atlas
+    /// Device pixels to a point.
+    scale: f32
+    /// By slot of the tree.
+    styles: Vec<TextStyle>
+    asks: Vec<ichor.text.SizeRequest>
+    widths: Vec<ichor.text.NaturalWidth>
+    sizes: Vec<ichor.text.TextSize>
+    run: Vec<ichor.scene.Glyph>
+}
+
+/// Pages of the glyph atlas to keep between frames.
+priv const ATLAS_PAGES: u64 = 4
+
+fn new_typesetter(scale: f32) -> Typesetter {
+    Typesetter {
+        fonts: ichor.text.Fonts.new(), faces: [], cache: ichor.text.TextCache.new(), atlas: ichor.text.Atlas.new(ATLAS_PAGES)
+        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], run: []
+    }
+}
+
+/// The text style of a node inside one whose text looks like `from`.
+fn Style.text_in(s: Style, from: TextStyle) -> TextStyle {
+    TextStyle {
+        font: if s.font is .Inherit { from.font } else { s.font }
+        size: if s.text_size > 0.0 { s.text_size } else { from.size }
+        weight: if s.weight > 0 { s.weight } else { from.weight }
+        line_height: if s.line_height > 0.0 { s.line_height } else { from.line_height }
+        color: if s.color.is_clear() { from.color } else { s.color }
+    }
+}
+
+/// Loads a font file and uses it for `font` at `weight`, where 400 is regular and 700 is bold. Every
+/// font also stands in for characters that the ones asked for lack, in the order they were added.
+/// Until the first one is here, text shows as blocks. Call it between builds.
+pub fn Ui.add_font(mut ui: Ui, font: Font, weight: u32, move data: Vec<u8>) fails { ichor.text.FontError } {
+    let id = ui.letters.fonts.add(move data, 0)?
+    ui.letters.fonts.add_fallback(id)
+    ui.letters.faces.push(FontFace { font, weight, id })
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.nodes[slot.to_u64()].flow is .Measured { ui.layout.content_changed(ui.tree.id_at(slot)) }
+        slot = ui.after(slot)
+    }
+    ui.dirty = true
+    ui.arrange()
+    ui.settle()
+}
+
+/// The face for a style: its family's nearest weight, else that of `Sans`, else the first font.
+priv fn Typesetter.face(t: Typesetter, style: TextStyle) -> ichor.text.FontId {
+    for font in [style.font, Font.Sans] {
+        let best: Option<ichor.text.FontId> = .None
+        let off = std.u32.MAX
+        for f in t.faces {
+            let away = if f.weight > style.weight { f.weight - style.weight } else { style.weight - f.weight }
+            if f.font == font && away < off {
+                best = .Some(f.id)
+                off = away
+            }
+        }
+        if best is .Some(id) { return id }
+    }
+    t.faces[0].id
+}
+
+priv fn Typesetter.request(mut t: Typesetter, text: str, style: TextStyle, width: f32) -> ichor.text.SizeRequest {
+    let look = ichor.text.Style { font: t.face(style), size: style.size }
+    let spans = [ichor.text.Span { end: text.len().to_u32(), style: look }]
+    ichor.text.SizeRequest {
+        text: t.cache.text(t.fonts, text, spans, .Auto)
+        options: ichor.text.LineOptions { width: width, line_height: style.line_height * style.size }
+    }
+}
+
+/// Answers how wide each label would like to be.
+fn Ui.answer_widths(mut ui: Ui) {
+    let plain = ui.letters.faces.is_empty()
+    ui.letters.asks.clear()
+    ui.letters.widths.clear()
+    for k in 0..ui.layout.width_asks.len() {
+        let slot = ui.layout.width_asks[k].slot.to_u64()
+        let style = ui.letters.styles[slot]
+        if plain { ui.layout.answer_width(k, block_width(ui.labels[slot], style.size)) } else {
+            let ask = ui.letters.request(ui.labels[slot], style, std.f32.INFINITY)
+            ui.letters.asks.push(ask)
+        }
+    }
+    ui.letters.cache.natural_widths(ui.letters.asks, mut ui.letters.widths)
+    for k in 0..ui.letters.widths.len() { ui.layout.answer_width(k, ui.letters.widths[k].max) }
+}
+
+/// Answers how tall each label is at the width it was given.
+fn Ui.answer_heights(mut ui: Ui) {
+    let plain = ui.letters.faces.is_empty()
+    ui.letters.asks.clear()
+    ui.letters.sizes.clear()
+    for k in 0..ui.layout.height_asks.len() {
+        let ask = ui.layout.height_asks[k]
+        let slot = ask.id.slot.to_u64()
+        let style = ui.letters.styles[slot]
+        if plain { ui.layout.answer_height(k, block_height(ui.labels[slot], style.size, ask.width)) } else {
+            let request = ui.letters.request(ui.labels[slot], style, ask.width)
+            ui.letters.asks.push(request)
+        }
+    }
+    ui.letters.cache.sizes(ui.letters.asks, mut ui.letters.sizes)
+    for k in 0..ui.letters.sizes.len() {
+        let s = ui.letters.sizes[k]
+        ui.layout.answer_height(k, ichor.layout.Height {
+            height: s.size.h, baseline: .Some(s.baseline), same_from: s.same_from, same_to: s.same_to
+        })
+    }
+}
+
+/// Draws the label of a node in `box`, the part of the node inside its padding.
+fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u64, box: ichor.core.Rect) {
+    let style = ui.letters.styles[slot]
+    if ui.letters.faces.is_empty() {
+        paint_blocks(mut scene, scope, box, ui.labels[slot], style)
+        return
+    }
+    // Letters can reach a little out of their box, but not by more than their size.
+    let reach = ichor.core.Rect {
+        x: box.x - style.size, y: box.y - style.size, w: box.w + style.size * 2.0, h: box.h + style.size * 2.0
+    }
+    if reach.intersect(ui.clips[slot]).is_empty() { return }
+    let ask = ui.letters.request(ui.labels[slot], style, box.w)
+    let lines = ui.letters.cache.size(ask).lines
+    ui.letters.set_glyphs(lines, box.x, box.y, style.color)
+    scene.glyph_run(scope, ichor.core.Point { x: box.x, y: box.y }, ui.letters.run)
+}
+
+/// Fills `run` with a paragraph's glyphs, counted from its corner at (`x`, `y`) in the window. They land
+/// on quarter pixels across and whole pixels down, so scrolling by whole pixels needs no new glyphs.
+priv fn Typesetter.set_glyphs(mut t: Typesetter, lines: ichor.text.LinesId, x: f32, y: f32, color: ichor.scene.Color) {
+    t.run.clear()
+    let texel = 1.0 / t.scale
+    let p = t.cache.paragraph(lines)
+    for line in p.lines.lines {
+        let base = nearest((y + line.baseline) * t.scale)
+        for i in line.piece_start..line.piece_end {
+            let piece = p.lines.pieces[i]
+            let run = p.shaped.runs[piece.run]
+            for g in piece.glyph_start..piece.glyph_end {
+                let glyph = p.shaped.glyphs[g]
+                let quarter = nearest((x + piece.x + glyph.x) * t.scale * 4.0)
+                let tile = t.atlas.glyph(t.fonts, run.font, glyph.id, run.size * t.scale, (quarter & 3).to_u32())
+                if tile.w == 0 { continue }
+                let left = (quarter >> 2) + tile.left.to_i32()
+                let top = base + nearest(glyph.y * t.scale) - tile.top.to_i32()
+                t.run.push(ichor.scene.Glyph {
+                    x: left.to_f32() * texel - x, y: top.to_f32() * texel - y
+                    tile: ichor.scene.Tile { u: tile.x, v: tile.y, w: tile.w, h: tile.h }
+                    texel: texel, texture: page_texture(tile.kind, tile.page), color: color
+                })
+            }
+        }
+    }
+}
+
+priv fn nearest(x: f32) -> i32 { std.f32.floor(x + 0.5).to_i32() }
+
+priv fn page_texture(kind: ichor.text.TileKind, page: u16) -> ichor.scene.TextureId {
+    match kind {
+        .Mask => ichor.scene.TextureId.mask_page(page.to_u32())
+        .Color => ichor.scene.TextureId.color_page(page.to_u32())
+    }
+}
+
+fn Ui.begin_glyphs(mut ui: Ui) {
+    ui.letters.cache.begin_frame()
+    ui.letters.atlas.begin_frame()
+}
+
+/// Hands what the atlas drew in this frame to `Ui.textures`.
+fn Ui.end_glyphs(mut ui: Ui) {
+    for p in ui.letters.atlas.updates.gone { ui.textures.remove(page_texture(p.kind, p.page)) }
+    for p in ui.letters.atlas.updates.pages { ui.textures.create(page_texture(p.kind, p.page), p.w.to_u32(), p.h.to_u32()) }
+    for r in ui.letters.atlas.updates.rects {
+        let id = page_texture(r.kind, r.page)
+        let from = r.offset.to_u64()
+        let to = from + r.w.to_u64() * r.h.to_u64() * id.kind().texel_bytes()
+        ui.textures.write(id, ichor.scene.Tile { u: r.x, v: r.y, w: r.w, h: r.h }, ui.letters.atlas.updates.bytes[from..to])
+    }
+    ui.letters.atlas.updates.clear()
+}
