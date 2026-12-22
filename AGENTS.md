@@ -19,6 +19,15 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Commit tests for behavior callers rely on. Delete scratch experiments, or keep them in `lab/` when a report cites them.
 - Follow `~/ref/blood/docs/blood-style.md`: `pub` on exports, `priv` on helpers, a `///` doc on each public item.
 
+## Hot loops
+
+Measured in `research/12-performance.md`, section 1.
+
+- Put `@inline` on every helper that takes a closure. In a large program the call is otherwise not inlined and costs about 8 times as much.
+- Put integer math that runs for each element in a small `@overflow(wrap)` function. Overflow checks stop vectorization.
+- Bind views of a table's arrays before the loop. Read with `v[i]` or `get_view`, never `v.get(i)`, which clones.
+- Compare instruction counts (`valgrind --tool=cachegrind`), not times: the same binary varies by up to 2 times here. `blood bench --compare` does not catch regressions on our machines.
+
 ## Layout
 
 | Path | Holds |

@@ -53,7 +53,7 @@ The last row is a guarantee other frameworks lack. A view is passed as a `fn` va
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
 - Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
 
-**Skipping unchanged parts is open, and matters most.** Rune spends 9.9 ms re-running an unchanged view of 5,283 nodes, almost none of it in layout, and skips work only where an author remembered to ask. We have to find out how large a view can be before a full run is too slow, and make skipping automatic beyond that.
+**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. A component that costs more, or a long list that is not virtualized, can be marked with one derive and is then skipped when its parameters are equal (thread 07 is building it). State reaches such a component only through its parameters.
 
 ## Text, layout and rendering contract
 
@@ -68,5 +68,4 @@ The last row is a guarantee other frameworks lack. A view is passed as a `fn` va
 ## Open
 
 - How handlers are written: changing state in place, as above, or returning events.
-- Which state changes re-run which parts of the view.
 - Which thread owns the GPU, and how frames follow the display.
