@@ -14,6 +14,7 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
 - Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
 - Layout resolves widths, then heights, and visits each node at most once in each of four passes (`research/06-layout.md`). A width never depends on a height.
+- A layout change costs about 30 ns for each direct child of the edited parent. A list of tens of thousands of rows is therefore virtual, and we do not add block sums to layout for it.
 - A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong. Refilling and planning 10,000 quads and 20,000 glyphs takes 1.4 to 2.6 ms on our Linux machines (`lab/render_cost`).
 - Draw calls keep painter's order only between items that share a pixel. The rest is sorted by kind and texture.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
@@ -68,7 +69,7 @@ Handlers are not stored. Blood can keep a named function beside a payload, but r
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
 - Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
 
-**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. A component that costs more, or a long list that is not virtualized, can be marked with one derive and is then skipped when its parameters are equal (thread 07 is building it). State reaches such a component only through its parameters.
+**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. An editor and a chat with virtual lists take 30 and 21 us (`research/07-state.md`). A component that costs much more than that can be skipped while its input is unchanged: `ui.part(mut row, (on, theme), draw_row)`, built on `ichor.state`. Its view is a `fn` value, so it cannot read anything it did not list and go stale. `Ui` does not offer it yet.
 
 ## Text, layout and rendering contract
 
