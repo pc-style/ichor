@@ -73,6 +73,34 @@ Shaders usually take the width of a pixel from `fwidth`, which compares neighbor
 
 Verified in `pkg/render/shape_tests.blood`: thin lines are exact to 1e-6, and a circle of radius 10, plain or squeezed to an ellipse, covers its true area within one pixel.
 
+## Metal draws what the CPU renderer draws
+
+The tolerance is **1 of 255 in every channel of every pixel**, and every compared picture is within it. Verified with `lab/render_metal` on macOS 27.3, on the virtual M6 GPU of a Mac satellite:
+
+| Picture | Size | Largest difference | Pixels that differ |
+|---|---|---|---|
+| Gallery at 2x | 1440 x 1120 | 1 | 1.3% |
+| Gallery at 1x | 720 x 560 | 1 | 1.3% |
+| Gallery at 1.5x | 1080 x 840 | 1 | 1.4% |
+| A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
+| `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
+| An empty scene | 128 x 64 | 0 | 0 |
+
+Mistakes planted in the shader show that the tolerance is tight. Moving the edge of an arc by 0.02 pixels gives a difference of 5 to 7, and one shadow weight that is 1% off gives 2. Ignoring clips, borders, the opacity of groups or Oklab gives 129 to 255. Two plants stayed within 1: texel weights rounded to 1/256, as a sampler does it, and glyphs rounded to pixels at exactly one half. So the pictures do not prove those two choices necessary.
+
+Warm frames at 3200 x 2000, best of 60, with no allocation in planning or encoding:
+
+| Scene | Plan | Encode | GPU | Draw calls |
+|---|---|---|---|---|
+| 10,000 quads in a grid | 0.13 ms | 0.02 ms | 5.2 ms | 1 |
+| 10,000 quads in a pile | 0.23 ms | 0.02 ms | 6.2 ms | 1 |
+| Grid and 20,000 glyphs | 0.26 ms | 0.05 ms | 5.3 ms | 2 |
+| Cards with shadow, icon, text and menus | 0.34 ms | 0.03 ms | 5.0 ms | 14 |
+
+The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. So nothing has checked our shaders for reads outside a buffer.
+
+Not verified: `MetalRenderer.present`, which draws into a window, has never run.
+
 ## Shadows: exact except at the corners
 
 A Gaussian blur of a rectangle has a closed form. Rounded corners do not, and the usual shaders approximate. We compared them with the blur integrated over 600 rows, on 6,000 random points, most of them near a corner. Errors are in steps of 1/255 for an opaque shadow. Verified, `lab/render_shadow`:
