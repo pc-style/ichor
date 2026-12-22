@@ -132,10 +132,11 @@ One point goes to messages here: they can write `for item in me.items`. The chos
 
 ### Extracting a component
 
-Move the lines into a function, add `fails { ichor.Done }`, and put `?` on the call. State goes in as `mut`, down to one field: `stepper(mut ui, mut line.count)?`. Nothing is registered and no type changes. Three cases need more:
+Move the lines into a function, add `fails { ichor.Done }`, and put `?` on the call. State goes in as `mut`, down to one field: `stepper(mut ui, mut line.count)?`. Nothing is registered and no type changes. Four cases need more:
 
 - **It reports to its parent:** it takes a block. `confirm(mut ui, "Clear?") { me.items.clear() }?`
 - **It takes two blocks that change the same state:** it has to be `@inline`, or the call is refused with `call_aliases`. If one block only reads the state and the other changes it, `@inline` did not help, and the state has to be passed through to the blocks.
+- **It edits an item and can also remove it:** it takes the whole list and the index, `item(mut ui, mut me, i)?`. Blood refuses to lend it `mut me.items[i]` together with a block that changes `me.items`, with or without `@inline`. This ties the component to its list.
 - **It wraps content that may hold buttons:** it cannot hand that content to `ui.column() { .. }`, because Blood refuses to call a block that may fail inside another block. It uses the open form instead. The token is `linear`, so a missing `close` does not compile.
 
 ```blood
@@ -222,7 +223,7 @@ Today `hover` and `pressed` change only the fill. `lab/api_kit/style.blood` has 
 
 - The virtualized list, command palette, animated modal, drawing surface and multi-window app are not written in any of the forms. Threads 07 and 06 are building the list and the modal in `pkg/ichor`.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
-- A large application. The longest one here has 28 lines.
+- A large application. The longest one in the comparison has 28 lines. `lab/api_examples/cart.blood` is the first on `pkg/ichor`: a cart with shared state, state of its own in each item, and a card that wraps content.
 - Requests on real threads in this form.
 - A custom drawing surface. Nothing here says how a view paints its own shapes.
 
