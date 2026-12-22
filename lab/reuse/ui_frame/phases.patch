@@ -1,0 +1,196 @@
+diff --git a/pkg/ui/host/layout.blood b/pkg/ui/host/layout.blood
+index 74ae273..666b729 100644
+--- a/pkg/ui/host/layout.blood
++++ b/pkg/ui/host/layout.blood
+@@ -242,16 +242,20 @@ pub fn Scene.step_outline_with<A, Msg: std.Storable, S: ui.engine.Backend>(
+ ) -> ui.engine.FrameKind {
+     w.slab.laid.begin_outline(text)
+     defer w.slab.laid.end_host()
++    w.prof_last = std.perf.now_ns()
+     prepare_headless_measure(mut w)
+     let ctx = step_begin(mut w, mut shell)
+     if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+         let drawn = false
++        w.lap(0)
+         swap_draw_target(mut w)
+         defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+         draw(app, mut w.draft)
++        w.lap(1)
+         swap_draw_target(mut w)
+         drawn = true
+         step_end_draw(mut w, ctx.kind)
++        w.lap(2)
+     }
+     step_finish(mut w, mut shell, text, ctx)
+ }
+diff --git a/pkg/ui/slab/memo.blood b/pkg/ui/slab/memo.blood
+index 9a76e4e..699bc82 100644
+--- a/pkg/ui/slab/memo.blood
++++ b/pkg/ui/slab/memo.blood
+@@ -85,6 +85,7 @@ struct MemoBook<Msg> {
+     buckets_cap: u64 = 0u64
+     runs_cap: u64 = 0u64
+     serial: u64 = 0
++    pub replays: u64 = 0
+ }
+ 
+ @derive(Copy)
+@@ -710,6 +711,7 @@ priv fn View.begin_memo_slot<Msg: std.Clone>(mut v: View<Msg>, parent: u32, i: u
+         }
+         v.edit_gen = v.edit_gen.wrapping_add(1u64)
+         v.memo.note_run(i, first, v.decl.len())
++        v.memo.replays += 1
+         return .None
+     }
+     v.memo.entries[i].ready = false
+diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
+index 903f08e..8273c7a 100644
+--- a/pkg/ui/step.blood
++++ b/pkg/ui/step.blood
+@@ -197,6 +197,8 @@ pub struct Scene<Msg> {
+     priv last_commit_sidecars: ui.engine.SidecarCaps = ui.engine.SidecarCaps {}
+     /// `frames` at the end of the latest `step_finish_ops` (invalidates after synchronous live resize).
+     priv last_step_frames: u64 = 0u64
++    prof: Vec<u64> = []
++    prof_last: u64 = 0u64
+     /// `slab.v.edit_gen` recorded at the latest full commit (catches `View.*` mutations).
+     priv last_commit_edit_gen: u64 = 0u64
+     /// `slab.v.decl.styles.len()` recorded at the latest full commit.
+@@ -988,16 +990,20 @@ pub fn Scene.step_with<A, Msg: std.Storable, S: ui.engine.Backend, T: ui.engine.
+     text: T,
+     draw: |A, mut ui.View<Msg>| -> () from { draw },
+ ) -> ui.engine.FrameKind {
++    w.prof_last = std.perf.now_ns()
+     prepare_headless_measure(mut w)
+     let ctx = step_begin(mut w, mut shell)
+     if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+         let drawn = false
++        w.lap(0)
+         swap_draw_target(mut w)
+         defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+         draw(app, mut w.draft)
++        w.lap(1)
+         swap_draw_target(mut w)
+         drawn = true
+         step_end_draw(mut w, ctx.kind)
++        w.lap(2)
+     }
+     step_finish(mut w, mut shell, text, ctx)
+ }
+@@ -1221,6 +1227,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+         }
+         w.slab.ran.push(ui.engine.Phase.Layout)
+     }
++    w.lap(3)
+     w.surfaces_dirty = false
+     if paint {
+         let projects_paint = S.projects_paint()
+@@ -1262,6 +1269,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+             w.slab.swap_shown()
+             w.prev_pose_gen = old_shown_gen
+             ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
++            w.lap(4)
+             w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
+             let focus_before = w.eph.focus
+             let vis_before = w.slab.shown.focus_visible
+@@ -1281,7 +1289,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+             // Whatever moved on its own may have left the pointer, or come under it.
+             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
+             let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
++            w.lap(5)
+             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
++            w.lap(6)
+             let picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+                 w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, repick, w.eph.pointer_x, w.eph.pointer_y,
+                 w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
+@@ -1327,7 +1337,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+                     w.sync_pending_input_leave(picked_hover)
+                 }
+             }
++            w.lap(7)
+             w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
++            w.lap(8)
+             let preserved_pose = quiescent_same_pose
+                 && !w.surfaces_dirty
+                 && !released_occluded
+@@ -1361,7 +1373,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+             w.last_projects_paint = projects_paint
+         }
+         w.slab.ran.push(ui.engine.Phase.Paint)
++        w.lap(9)
+         ui.engine.Backend.present(mut shell, w.slab.v.decl, w.slab.shown, w.slab.out, kind)
++        w.lap(10)
+         w.eph.cancel_ime = false
+         if w.auto_confirm {
+             let prev_stamp = w.latch.routes().stamp
+@@ -1383,12 +1397,19 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+         w.slab.ran.push(ui.engine.Phase.Present)
+         w.motion.sweep(w.now_ns)
+         w.shown_ns = w.now_ns
++        w.lap(11)
+     }
+     w.frames = w.frames + 1
+     w.last_step_frames = w.frames
+     kind
+ }
+ 
++pub fn Scene.lap<Msg>(mut w: ui.Scene<Msg>, i: u64) {
++    let t = std.perf.now_ns()
++    if i < w.prof.len() { w.prof[i] = w.prof[i] + (t - w.prof_last) }
++    w.prof_last = t
++}
++
+ @budget(max_heap_allocs: 0)
+ fn paint_if(moved: bool) -> ui.engine.FrameKind {
+     if moved { ui.engine.FrameKind.Paint } else { ui.engine.FrameKind.Idle }
+--- a/pkg/ui_frame/main.blood
++++ b/pkg/ui_frame/main.blood
+@@ -175,6 +175,14 @@
+     std.sys.Stdio.eprintln("${name}: median ${ns[n / 2] / 1000} us, p95 ${ns[n * 95 / 100] / 1000} us, min ${ns[0] / 1000} us, of which input ${change_ns[change_ns.len() / 2] / 1000} us; ${allocs} allocs in ${n} frames, ${nodes} nodes, ${quads} quads, ${runs} runs")
+ }
+ 
++/// Mean time of each phase, from the timers `phases.patch` adds to `Scene`.
++priv fn phases(prof: Vec<u64>, replays: u64) needs { std.sys.Stdio } {
++    let names: Vec<str> = ["begin", "view body", "controls", "layout", "commit", "fields", "project", "routes", "a11y", "signatures", "present", "sweep"]
++    let line = "    ${replays / FRAMES} memo hits a frame;"
++    for i in 0..prof.len() { line = "${line} ${names[i]} ${prof[i] / FRAMES / 1000}" }
++    std.sys.Stdio.eprintln(line)
++}
++
+ /// Frames through `Window.headless`, which runs the GPU encoder into memory.
+ priv fn encoded(name: str, memo: Memo, change: Change) needs { std.sys.Clock, std.sys.Stdio } {
+     let app = app_new(memo)
+@@ -187,6 +195,8 @@
+     }
+     let ns = Vec.with_capacity<u64>(FRAMES)
+     let change_ns = Vec.with_capacity<u64>(FRAMES)
++    for _ in 0..12u64 { w.prof.push(0) }
++    let r0 = w.slab.v.memo.replays
+     let a0 = std.perf.heap_allocs()
+     for k in 0..FRAMES {
+         let t0 = std.sys.Clock.now()
+@@ -195,6 +205,7 @@
+         let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, draw)
+         ns.push(std.sys.Clock.now() - t0)
+     }
++    phases(w.prof, w.slab.v.memo.replays - r0)
+     report(name, mut ns, mut change_ns, std.perf.heap_allocs() - a0, w.slab.v.decl.len(), sh.core.fb.quads.len(), sh.core.fb.runs.len())
+ }
+ 
+@@ -210,6 +221,8 @@
+     }
+     let ns = Vec.with_capacity<u64>(FRAMES)
+     let change_ns = Vec.with_capacity<u64>(FRAMES)
++    for _ in 0..12u64 { w.prof.push(0) }
++    let r0 = w.slab.v.memo.replays
+     let a0 = std.perf.heap_allocs()
+     for k in 0..FRAMES {
+         let t0 = std.sys.Clock.now()
+@@ -218,6 +231,7 @@
+         let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, draw)
+         ns.push(std.sys.Clock.now() - t0)
+     }
++    phases(w.prof, w.slab.v.memo.replays - r0)
+     report(name, mut ns, mut change_ns, std.perf.heap_allocs() - a0, w.slab.v.decl.len(), 0, 0)
+ }
+ 

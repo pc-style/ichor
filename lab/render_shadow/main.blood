@@ -1,0 +1,133 @@
+namespace lab.render_shadow
+
+@derive(Copy)
+priv struct Case { x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, sigma: f32 }
+
+/// How far corner `r` pulls the side in at depth `v`.
+priv fn indent(r: f64, v: f64) -> f64 { if v >= r { 0.0 } else { r - std.f64.sqrt(std.f64.max(v * (2.0 * r - v), 0.0)) } }
+
+/// The error function by its Taylor series, right to about 1e-7 where it is not already 1.
+priv fn erf(x: f64) -> f64 {
+    if x > 4.5 { return 1.0 }
+    if x < -4.5 { return -1.0 }
+    let term = x
+    let sum = x
+    for n in 1..90u64 {
+        term *= -x * x / n.to_f64()
+        sum += term / (2 * n + 1).to_f64()
+    }
+    sum * 1.1283791670955126
+}
+
+/// One row at `v`, blurred along x exactly.
+priv fn row(c: Case, v: f64, exact: bool) -> f64 {
+    let left = std.f64.max(indent(c.r.tl.to_f64(), v), indent(c.r.bl.to_f64(), c.h.to_f64() - v))
+    let right = c.w.to_f64() - std.f64.max(indent(c.r.tr.to_f64(), v), indent(c.r.br.to_f64(), c.h.to_f64() - v))
+    let k = 0.7071067811865476 / c.sigma.to_f64()
+    let a = (c.x.to_f64() - left) * k
+    let b = (c.x.to_f64() - right) * k
+    if exact { 0.5 * (erf(a) - erf(b)) } else { 0.5 * (ichor.render.erf(a.to_f32()) - ichor.render.erf(b.to_f32())).to_f64() }
+}
+
+/// The blur summed over `rows` rows within `reach` standard deviations. 600 rows are the exact answer
+/// here, and 4 rows within 3 are Evan Wallace's shader, which Rune uses.
+priv fn by_rows(c: Case, rows: u32, reach: f64, exact: bool) -> f64 {
+    let s = c.sigma.to_f64()
+    let from = std.f64.max(0.0, c.y.to_f64() - reach * s)
+    let to = std.f64.min(c.h.to_f64(), c.y.to_f64() + reach * s)
+    if from >= to { return 0.0 }
+    let step = (to - from) / rows.to_f64()
+    let sum: f64 = 0.0
+    for i in 0..rows {
+        let v = from + (i.to_f64() + 0.5) * step
+        let d = (c.y.to_f64() - v) / s
+        sum += std.f64.exp(-0.5 * d * d) * row(c, v, exact)
+    }
+    sum * step / (s * 2.5066282746310002)
+}
+
+priv fn erf7(v: f32) -> f32 {
+    let x = std.f32.min(std.f32.max(v, -10.0), 10.0) * 1.1283792
+    let xx = x * x
+    let y = x + (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx)
+    y / std.f32.sqrt(1.0 + y * y)
+}
+
+/// Raph Levien's closed form as GPUI ships it (`gpui_renderer_metal/src/shaders.metal:504-553`).
+priv fn levien(c: Case) -> f64 {
+    let s = std.f32.max(c.sigma * 1.4142135, 1e-6)
+    let left = c.x < c.w * 0.5
+    let radius = if c.y < c.h * 0.5 { if left { c.r.tl } else { c.r.tr } } else { if left { c.r.bl } else { c.r.br } }
+    let min_edge = std.f32.min(c.w, c.h)
+    let r0 = std.f32.min(std.f32.sqrt(radius * radius + 1.3225 * s * s), 0.5 * min_edge)
+    let r1 = std.f32.min(std.f32.sqrt(radius * radius + 4.0 * s * s), 0.5 * min_edge)
+    let hx = 0.5 * c.w / s
+    let hy = 0.5 * c.h / s
+    let delta = 1.25 * s * (std.f32.exp(-hx * hx) - std.f32.exp(-hy * hy))
+    let w = c.w + std.f32.min(delta, 0.0)
+    let h = c.h - std.f32.max(delta, 0.0)
+    let scale = 0.5 * erf7(0.5 / s * (std.f32.max(w, h) - 0.5 * radius))
+    let e = 2.0 * r1 / r0
+    let px = std.f32.abs(c.x - c.w * 0.5) - (0.5 * w - r1)
+    let py = std.f32.abs(c.y - c.h * 0.5) - (0.5 * h - r1)
+    let qx = std.f32.max(px, 0.0)
+    let qy = std.f32.max(py, 0.0)
+    let far = if qx > 0.0 && qy > 0.0 { std.f32.pow(std.f32.pow(qx, e) + std.f32.pow(qy, e), 1.0 / e) } else { qx + qy }
+    let d = far + std.f32.min(std.f32.max(px, py), 0.0) - r1
+    (scale * (erf7((min_edge + d) / s) - erf7(d / s))).to_f64()
+}
+
+@derive(Copy)
+priv struct Tally { sum: f64 = 0.0, worst: f64 = 0.0 }
+priv fn Tally.add(mut t: Tally, got: f64, want: f64) {
+    let e = std.f64.abs(got - want) * 255.0
+    t.sum += e
+    t.worst = std.f64.max(t.worst, e)
+}
+priv fn show(name: str, t: Tally, n: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("  $name: mean ${(t.sum / n.to_f64() * 100.0).to_u64()}/100, worst ${(t.worst * 100.0).to_u64()}/100\n")?
+}
+
+priv fn roll(mut state: u32, low: f32, high: f32) -> f32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    low + (high - low) * (state % 65536).to_f32() / 65536.0
+}
+
+/// Compares the three on `n` random points, most of them near a corner. Errors are in steps of 1/255.
+priv fn compare(name: str, equal: bool, n: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state: u32 = 2463534242
+    let ours = Tally {}
+    let wallace = Tally {}
+    let gpui = Tally {}
+    let sigmas: [f32; 7] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    // Fine enough that a pixel's own width does not matter: this compares the blur alone.
+    let l = ichor.render.lens(ichor.scene.Transform.identity(), 1000.0)
+    for _ in 0..n {
+        let w = roll(mut state, 20.0, 300.0)
+        let h = roll(mut state, 20.0, 200.0)
+        let m = std.f32.min(w, h) * 0.5
+        let a = roll(mut state, 0.0, m)
+        let r = if equal { ichor.scene.Corners.all(a) }
+            else { ichor.scene.Corners { tl: a, tr: roll(mut state, 0.0, m), br: roll(mut state, 0.0, m), bl: roll(mut state, 0.0, m) } }
+        let sigma = sigmas[roll(mut state, 0.0, 6.999).to_u64()]
+        let corner = roll(mut state, 0.0, 1.0) < 0.6
+        let x = roll(mut state, -2.0 * sigma, if corner { a } else { w + 2.0 * sigma })
+        let y = roll(mut state, -2.0 * sigma, if corner { a } else { h + 2.0 * sigma })
+        let c = Case { x, y, w, h, r, sigma }
+        let want = by_rows(c, 600, 6.0, true)
+        ours.add(ichor.render.blurred(l, x, y, w, h, r, sigma).to_f64(), want)
+        wallace.add(by_rows(c, 4, 3.0, false), want)
+        gpui.add(levien(c), want)
+    }
+    std.sys.Stdio.write_out("$name, $n points, error in steps of 1/255\n")?
+    show("ichor.render", ours, n)?
+    show("four rows (Wallace, Rune)", wallace, n)?
+    show("closed form (Levien, GPUI)", gpui, n)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    compare("equal radii", true, 3000)?
+    compare("four radii", false, 3000)?
+}

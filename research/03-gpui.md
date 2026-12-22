@@ -84,7 +84,7 @@ Tab stops sort by a path of group indices, and `next` and `prev` wrap at the end
 
 **Problem:** views refer to each other in cycles and change each other. **Because of Rust:** yes, almost entirely. `App` owns every entity as `Box<dyn Any>`. `update` moves one out so that the callback can borrow both it and `App` (`app/entity_map.rs:166`), and touching it again inside panics (`double_lease_panic`, line 311). [code]
 
-**Blood:** lending an item and its table together is a compile error, `aliased_call_arguments`. Taking the item out, editing it beside the table and putting it back works with `std.mem.take`. [ran] So the panic becomes either a compile error or an `Option` that the code must look at. If H1 holds, state is passed as `mut` parameters and no entity table is needed.
+**Blood:** lending an item and its table together is a compile error, `aliased_call_arguments`. Taking the item out, editing it beside the table and putting it back works with `std.mem.take`. [ran] So the panic becomes either a compile error or an `Option` that the code must look at. Ichor passes state as `mut` parameters, so it needs no entity table.
 
 ### `notify` and observation
 
@@ -92,7 +92,7 @@ Tab stops sort by a path of group indices, and `next` and `prev` wrap at the end
 
 The author must remember to call `notify`. A forgotten call is a stale view, not an error.
 
-**Ichor:** H1's fourth question covers this. GPUI adds one fact: marking ancestors is affordable. A change in one of three cached siblings ran 2 of 4 views. [ran]
+**Ichor:** the whole view runs after each input, so there is no such call to forget. The one place where the risk returns is a component marked to be skipped: it compares its parameters, and a value it reads in any other way would go stale.
 
 ### The three phases, and what is cached
 
