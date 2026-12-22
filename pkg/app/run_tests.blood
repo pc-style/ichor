@@ -16,12 +16,16 @@ priv fn pointer(kind: ichor.event.PointerKind, x: f32, y: f32) needs { ichor.pla
     ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x, y } }) })
 }
 
+/// What one picture held.
+@derive(Eq, Show)
+struct Shown { boxes: u64, glyphs: u64, new_textures: u64, new_glyphs: u64 }
+
 /// Runs the counter. Once it is drawn, the pointer wanders outside the button and then may click it.
-/// Returns the count and how many boxes each picture had.
-priv fn session(click: bool) -> (u64, Vec<u64>) needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused } {
-    let shown: Vec<u64> = []
+/// Returns the count and what each picture held.
+priv fn session(click: bool, move fonts: Vec<ichor.app.FontFile>) -> (u64, Vec<Shown>) needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let shown: Vec<Shown> = []
     let options = ichor.platform.WindowOptions { title: "Counter", size: ichor.core.Size { w: 200.0, h: 100.0 } }
-    let n = ichor.app.run(options, 9u64, counter) { _, scene, _, _ =>
+    let n = ichor.app.run(options, 9u64, counter, move fonts) { _, scene, textures, _, _ =>
         if shown.is_empty() {
             for i in 0..4 { pointer(.Move, 150.0, 80.0 + i.to_f32()) }
             if click {
@@ -29,7 +33,12 @@ priv fn session(click: bool) -> (u64, Vec<u64>) needs { ichor.platform.Platform,
                 pointer(.Up { button: .Left }, 10.0, 10.0)
             }
         }
-        shown.push(scene.quads.len())
+        let now = Shown { boxes: scene.quads.len(), glyphs: scene.glyphs.len(), new_textures: 0, new_glyphs: 0 }
+        for c in textures.changes {
+            if c is .Create { .. } { now.new_textures += 1 }
+            if c is .Write { .. } { now.new_glyphs += 1 }
+        }
+        shown.push(now)
     }?
     (n, shown)
 }
@@ -37,11 +46,37 @@ priv fn session(click: bool) -> (u64, Vec<u64>) needs { ichor.platform.Platform,
 test "a window draws again only when something changed, and gives the state back" {
     provide { ichor.platform.Platform.Headless(10) } {
         // The button, its three letters and the digit.
-        assert session(false)? == (9, [5])
+        assert session(false, [])? == (9, [blocks(5)])
         assert ichor.platform.HeadlessControl.open_count() == 0
     }
     provide { ichor.platform.Platform.Headless(10) } {
         // Two digits now.
-        assert session(true)? == (10, [5, 6])
+        assert session(true, [])? == (10, [blocks(5), blocks(6)])
+    }
+}
+
+priv fn blocks(n: u64) -> Shown { Shown { boxes: n, glyphs: 0, new_textures: 0, new_glyphs: 0 } }
+
+test "a window with a font shows letters, and hands each letter over once" {
+    provide { std.sys.Host, ichor.platform.Platform.Headless(10) } {
+        let data = std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?
+        let (n, shown) = session(true, [ichor.app.FontFile { data: move data }])?
+        // First A, d, d and 9: the two d's start at different quarters of a pixel, so each has its own
+        // bitmap. The second picture only adds 1 and 0.
+        assert n == 10 && shown == [
+            Shown { boxes: 1, glyphs: 4, new_textures: 1, new_glyphs: 4 }
+            Shown { boxes: 1, glyphs: 5, new_textures: 0, new_glyphs: 2 }
+        ]
+    }
+}
+
+test "a bad font is refused before a window opens" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let refused = try { session(false, [ichor.app.FontFile { data: [1, 2, 3] }])?; false } catch {
+            ichor.text.FontError.NotAFont => true
+            _ => false
+        }
+        assert refused
+        assert ichor.platform.HeadlessControl.open_count() == 0
     }
 }
