@@ -1,0 +1,74 @@
+/// Does work on other threads go on while the main thread waits in AppKit, and does it end the wait?
+namespace lab.platform_work
+
+priv struct Seen { wakes: u32, frames: u32, others: u32 }
+
+priv fn note(mut s: Seen, w: ichor.platform.Window, e: ichor.event.Event) needs { ichor.platform.Platform } {
+    match e {
+        .App { what, .. } => { if what is .Wake { s.wakes += 1 } else { s.others += 1 } }
+        .Window { what, .. } => {
+            if what is .Frame(_) {
+                s.frames += 1
+                ichor.platform.Platform.request_frame(w)
+            } else { s.others += 1 }
+        }
+    }
+}
+
+/// Counts for `span` ns, then wakes the main thread and says how far it came.
+priv fn job(span: u64) -> u64 needs { std.sys.Clock, ichor.platform.Waker } {
+    let start = std.sys.Clock.now()
+    let n: u64 = 0
+    while std.sys.Clock.now() - start < span { n += 1 }
+    ichor.platform.Waker.wake()
+    n
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { ichor.platform.Mac } {
+        run() catch { ichor.platform.Refused { .. } => return 1 }
+        0
+    } }
+}
+
+priv fn run() needs { ichor.platform.Platform, ichor.platform.Waker, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ichor.platform.Refused } {
+    let options = ichor.platform.WindowOptions { title: "Work", size: ichor.core.Size { w: 200.0, h: 100.0 } }
+    let (w, s) = ichor.platform.Platform.open(options)?
+    let seen = Seen { wakes: 0, frames: 0, others: 0 }
+    // Settle: focus and visibility arrive first.
+    let t0 = ichor.platform.Platform.now()
+    while ichor.platform.Platform.now() < t0 + 500 * MS { ichor.platform.Platform.pump(t0 + 500 * MS, { e => note(mut seen, w, e) }) }
+    say("settled: ${seen.others} events, ${seen.wakes} wakes from deadlines, after ${(ichor.platform.Platform.now() - t0) / MS} ms")
+
+    scope {
+        seen = Seen { wakes: 0, frames: 0, others: 0 }
+        let start = ichor.platform.Platform.now()
+        let a = fork { job(200 * MS) }
+        // The guard ends the wait when the wake never comes.
+        while seen.wakes == 0 { ichor.platform.Platform.pump(start + 3000 * MS, { e => note(mut seen, w, e) }) }
+        let took = (ichor.platform.Platform.now() - start) / MS
+        say("fork: pump returned after $took ms with ${seen.wakes} wake")
+        say("fork: counted to ${a.join_ok()}")
+    }
+
+    // A deadline that has passed: does the pump still give frames and return at once?
+    seen = Seen { wakes: 0, frames: 0, others: 0 }
+    let start = ichor.platform.Platform.now()
+    let turns: u64 = 0
+    let longest: u64 = 0
+    ichor.platform.Platform.request_frame(w)
+    while ichor.platform.Platform.now() < start + 1000 * MS {
+        let before = ichor.platform.Platform.now()
+        ichor.platform.Platform.pump(before, { e => note(mut seen, w, e) })
+        let took = ichor.platform.Platform.now() - before
+        if took > longest { longest = took }
+        turns += 1
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    say("deadline passed: $turns pumps, ${seen.frames} frames, ${seen.wakes} wakes, ${seen.others} others, longest ${longest / 1000} us")
+    ichor.platform.Platform.close(move w, move s)
+}
