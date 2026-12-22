@@ -35,6 +35,10 @@ pub struct Node {
 @derive(Copy, Eq)
 priv enum Pass { Idle, Build, Input }
 
+/// What an input pass delivers to its target.
+@derive(Copy, Eq)
+enum Delivery { Click, Action }
+
 pub struct Ui {
     pub tree: ichor.tree.Tree
     /// By slot. An entry whose slot is not in use is stale.
@@ -66,6 +70,13 @@ pub struct Ui {
     priv relist: bool
     priv pass: Pass
     priv target: ichor.core.NodeId
+    priv delivers: Delivery
+    /// The keys and what they mean. `bind` adds to it. A binding without an action turns a chord off.
+    pub keymap: ichor.input.Keymap<ActionCode>
+    /// Which node has a handler for which action, as of the last build.
+    priv answers: Vec<Answer>
+    /// The action that the pass delivers.
+    priv action: Option<ActionCode>
     /// A handler ran in this pass.
     priv handled: bool
     /// Handlers do not end the pass. Only `probe` sets this.
@@ -111,6 +122,10 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
+        delivers: .Click
+        keymap: ichor.input.Keymap.new()
+        answers: []
+        action: .None
         handled: false
         through: false
         clicks: [0]
@@ -133,8 +148,9 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
     ui.settle()
 }
 
-/// Takes in one event of the window and brings the interface up to date with it.
-pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+/// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
+/// it.
+pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -143,8 +159,14 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
         ui.arrange()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
-    ui.input.start(what)
-    while ui.input.next(ui.targets) is .Some(step) {
+    ui.input.start(at, what)
+    let wheel: Option<ichor.event.Wheel> = match what { .Wheel(w) => .Some(w), _ => .None }
+    ui.follow(mut state, wheel, view)
+}
+
+/// Takes all steps of an event. `wheel` is the event itself if it is one of the wheel.
+fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, wheel: Option<ichor.event.Wheel>, view: fn(mut Ui, mut S) -> ()) {
+    while ui.input.next(ui.targets, ui.keymap) is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
             .Focus { to, .. } => {
@@ -152,19 +174,18 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
                 ui.watch.focused(to ?? ui.tree.root())
                 if to is .Some(id) && ui.input.state.keyboard { ui.reveal(id) }
             }
-            .Event => {
-                let took = false
-                while ui.input.visit() is .Some(v) {
-                    if v.phase is .Capture { continue }
-                    took = match what {
-                        .Pointer(_) => ui.input.clicks(v.node) && ui.activate(mut state, v.node, view)
-                        .Wheel(w) => ui.scroll_by(v.node, w)
-                        .Key(k) => presses_control(k) && ui.activate(mut state, v.node, view)
-                        _ => false
-                    }
-                    if took { ui.input.stop() }
-                }
-                if !took && what is .Key(k) && moves_focus(k) { ui.input.tab(k.mods.shift) }
+            .Event => while ui.input.visit() is .Some(v) {
+                if v.phase is .Capture { continue }
+                let took = if wheel is .Some(w) { ui.scroll_by(v.node, w) } else { ui.input.clicks(v.node) && ui.activate(mut state, v.node, view) }
+                if took { ui.input.stop() }
+            }
+            .Action { binding, .. } => while ui.input.visit() is .Some(v) {
+                if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
+            }
+            .Key(k) => {
+                // Enter and Space press the focused node itself and not a container around it.
+                if presses_control(k) && ui.focused() is .Some(id) { let _ = ui.activate(mut state, id, view) }
+                if moves_focus(k) { ui.input.tab(k.mods.shift) }
             }
         }
     }
@@ -180,7 +201,7 @@ pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.No
 
 /// Brings hover up to date after nodes moved. No event is open, so there is nothing to deliver.
 fn Ui.settle(mut ui: Ui) {
-    while ui.input.next(ui.targets) is .Some(step) {
+    while ui.input.settle(ui.targets) is .Some(step) {
         ui.dirty = true
         if step is .Focus { to, .. } { ui.watch.focused(to ?? ui.tree.root()) }
     }
@@ -194,14 +215,15 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
-    ui.is_clickable(target) && ui.deliver(mut state, target, view)
+    ui.is_clickable(target) && ui.deliver(mut state, target, .Click, view)
 }
 
 /// Runs the view so that a handler for `target` can change the state, and builds. Returns whether one
 /// ran.
-fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, what: Delivery, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.pass = .Input
     ui.target = target
+    ui.delivers = what
     ui.handled = false
     ui.begin_run()
     view(mut ui, mut state)
@@ -217,6 +239,8 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
 priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.pass = .Build
     ui.changed.clear()
+    ui.answers.clear()
+    ui.targets.begin_tags()
     if ui.checks_keys {
         ui.twin = .None
         ui.turns.clear()
@@ -369,7 +393,7 @@ pub fn Ui.write(mut ui: Ui, style: Style = Style {}, body: (mut str) -> (), @cal
 pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, act: () -> (), @caller site: std.Site) fails { Done } {
     let id = ui.leaf(site, Node { role: .Button, flow: .Measured, disabled: options.disabled, style: options.style }, label)
     if ui.pass is .Build { ui.set_clickable(id, !options.disabled) }
-    if ui.is_clicked(id) {
+    if ui.hears(id, .Click) {
         act()
         ui.done()?
     }
@@ -381,7 +405,7 @@ pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions 
 pub fn Ui.on_click(mut ui: Ui, act: () -> ()) fails { Done } {
     let id = ui.tree.current()
     if ui.pass is .Build { ui.set_clickable(id, true) }
-    if ui.is_clicked(id) {
+    if ui.hears(id, .Click) {
         act()
         ui.done()?
     }
@@ -404,7 +428,10 @@ fn Ui.set_clickable(mut ui: Ui, id: ichor.core.NodeId, on: bool) {
     ui.clicks[i] = if on { ui.run } else { 0 }
 }
 
-fn Ui.is_clicked(ui: Ui, id: ichor.core.NodeId) -> bool { ui.pass is .Input && !ui.handled && id == ui.target }
+/// Whether this pass delivers `what` to the node.
+fn Ui.hears(ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
+    ui.pass is .Input && !ui.handled && ui.delivers == what && id == ui.target
+}
 
 /// Ends the pass after a handler.
 fn Ui.done(mut ui: Ui) fails { Done } {
