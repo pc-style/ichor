@@ -1,0 +1,279 @@
+namespace ichor.tests
+
+priv const T0: u64 = 1_000_000_000
+priv const TICK: u64 = 10_000_000
+priv const RED: ichor.scene.Color = ichor.scene.Color { rgba: 0xff0000ff }
+priv const GRAY: ichor.scene.Color = ichor.scene.Color { rgba: 0xff808080 }
+
+/// One of the boxes of a `Shelf`.
+struct Slab { id: u64, w: f32 = 100.0, rows: Vec<u64> = [] }
+
+/// A column of slabs that slide out to the right. Slab `id` is filled with the color `id`.
+struct Shelf { slabs: Vec<Slab> = [], top: f32 = 0.0, moves: bool = false, fade: f32 = 0.0, paint: ichor.scene.Color = GRAY }
+
+priv const SLIDE: ichor.motion.Look = ichor.motion.Look { offset: ichor.core.Point { x: 150.0, y: 0.0 } }
+priv const VANISH: ichor.motion.Look = ichor.motion.Look { scale: 0.5, opacity: 0.0 }
+
+fn named(id: u64) -> ichor.scene.Color { ichor.scene.Color { rgba: 0xff000000 | id.to_u32() } }
+
+fn shelf(mut ui: ichor.Ui, mut me: Shelf) {
+    ui.column(width: .Fill(1.0), pad: ichor.layout.Edges { top: me.top }, fill: me.paint, fade: me.fade) { ui =>
+        for s in me.slabs {
+            ui.keyed(s.id) { ui =>
+                ui.column(width: .Fixed(s.w), fill: named(s.id)) { ui =>
+                    ui.animate(enter: .Some(SLIDE), exit: .Some(SLIDE), moves: me.moves)
+                    if ui.button("press ${s.id}", style: ichor.Style { height: .Fixed(20.0) }) { me.paint = RED }
+                    for r in s.rows {
+                        ui.keyed(r) { ui =>
+                            ui.row(width: .Fixed(30.0), height: .Fixed(10.0), fill: named(r)) { ui =>
+                                ui.animate(exit: .Some(VANISH), moves: me.moves)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where the last picture shows the box filled with `color`, or `.None` when it does not.
+priv fn seen(scene: ichor.scene.Scene, color: ichor.scene.Color) -> Option<ichor.core.Rect> {
+    for q in scene.quads {
+        if q.fill != .Solid(color) { continue }
+        let t = scene.scopes[q.scope.raw].transform
+        return .Some(ichor.core.Rect { x: t.a * q.x + t.tx, y: t.d * q.y + t.ty, w: t.a * q.w, h: t.d * q.h })
+    }
+    .None
+}
+
+priv struct Show { ui: ichor.Ui, me: Shelf, scene: ichor.scene.Scene, now: u64 }
+
+priv fn show(move me: Shelf) -> Show {
+    let s = Show { ui: ichor.Ui.new(WINDOW), me: move me, scene: ichor.scene.Scene.new(WINDOW), now: T0 }
+    s.ui.build(mut s.me, shelf)
+    s
+}
+
+priv fn build(mut s: Show) { s.ui.build(mut s.me, shelf) }
+
+/// Paints the next frame and returns where slab `id` is in it.
+priv fn picture(mut s: Show, id: u64) -> Option<ichor.core.Rect> {
+    s.ui.paint(mut s.scene, .Some(s.now))
+    s.now += TICK
+    seen(s.scene, named(id))
+}
+
+/// Paints frames until none is asked for, and returns how many that took.
+priv fn rest(mut s: Show) -> u64 {
+    let n: u64 = 0
+    s.ui.dirty = true
+    while s.ui.dirty && n < 1000 {
+        let _ = picture(mut s, 0)
+        n += 1
+    }
+    n
+}
+
+test "a panel slides in, and an interface at rest asks for no more frames" {
+    let s = show(Shelf { slabs: [Slab { id: 1 }] })
+    assert picture(mut s, 1) == .Some(box(150.0, 0.0, 100.0, 20.0))
+    let last: f32 = 150.0
+    let n: u64 = 1
+    while s.ui.dirty {
+        let x = (picture(mut s, 1) ?? box(999.0, 0.0, 0.0, 0.0)).x
+        assert x < last || x == 0.0
+        last = x
+        n += 1
+    }
+    assert last == 0.0 && n > 20 && n < 100
+}
+
+test "a panel that leaves is drawn until it is out, and nothing else sees it" {
+    let s = show(Shelf { slabs: [Slab { id: 1 }, Slab { id: 2 }] })
+    let _ = rest(mut s)
+    let count = s.ui.tree.len()
+    let button = s.ui.find(.Button, "press 1") ?? s.ui.tree.root()
+    let on = ichor.core.Point { x: 5.0, y: 5.0 }
+    s.ui.handle(mut s.me, .Pointer(ichor.event.Pointer { kind: .Move, at: on }), shelf)
+    s.ui.handle(mut s.me, .Key(ichor.event.Key { name: .Tab, down: true }), shelf)
+    assert s.ui.input.hovers(button) && s.ui.focused() == .Some(button)
+    s.ui.handle(mut s.me, .Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at: on }), shelf)
+    assert s.ui.input.state.press.contains(button)
+
+    let _ = try s.me.slabs.remove(0)
+    build(mut s)
+    // The next slab has taken its place, and with it the pointer. What leaves has lost the press and
+    // the focus.
+    assert s.ui.find(.Button, "press 1") is .None
+    assert !s.ui.input.state.press.contains(button)
+    s.ui.handle(mut s.me, .Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at: on }), shelf)
+    assert !s.ui.input.hovers(button) && s.ui.input.hovers(s.ui.find(.Button, "press 2") ?? button)
+    assert s.ui.focused() != .Some(button)
+    assert !s.ui.click(mut s.me, button, shelf) && s.me.paint == GRAY
+    assert picture(mut s, 1) == .Some(box(0.0, 0.0, 100.0, 20.0))
+    for _ in 0..5 { let _ = picture(mut s, 1) }
+    let half = picture(mut s, 1) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert half.x > 15.0 && half.x < 135.0 && s.ui.dirty
+    let _ = rest(mut s)
+    assert seen(s.scene, named(1)) is .None && !s.ui.tree.contains(button)
+    // The slab, its button, and nothing more.
+    assert s.ui.tree.len() == count - 2
+}
+
+test "a panel that comes back turns around where it is" {
+    let s = show(Shelf { slabs: [Slab { id: 1 }] })
+    let _ = rest(mut s)
+    let id = s.ui.find(.Button, "press 1")
+    let slab = try s.me.slabs.remove(0)
+    build(mut s)
+    let out: f32 = 0.0
+    for _ in 0..7 { out = (picture(mut s, 1) ?? box(0.0, 0.0, 0.0, 0.0)).x }
+    if slab is .Ok(it) { s.me.slabs.push(Slab { id: it.id }) }
+    build(mut s)
+    assert s.ui.find(.Button, "press 1") == id
+    // The pointer finds it, and everything around it too.
+    s.ui.handle(mut s.me, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.core.Point { x: 5.0, y: 5.0 } }), shelf)
+    assert s.ui.input.hovers(id ?? s.ui.tree.root()) && s.ui.input.hovers(s.ui.tree.root())
+    let turned = (picture(mut s, 1) ?? box(0.0, 0.0, 0.0, 0.0)).x
+    assert turned > out && turned < out + 40.0
+    let _ = rest(mut s)
+    assert seen(s.scene, named(1)) == .Some(box(0.0, 0.0, 100.0, 20.0))
+}
+
+test "what a slab leaves behind travels, but not when the window changes size" {
+    let s = show(Shelf { slabs: [Slab { id: 1 }, Slab { id: 2 }], moves: true })
+    let _ = rest(mut s)
+    s.me.slabs[1].w = 60.0
+    let _ = try s.me.slabs.remove(0)
+    build(mut s)
+    assert picture(mut s, 2) == .Some(box(0.0, 20.0, 100.0, 20.0))
+    for _ in 0..5 { let _ = picture(mut s, 2) }
+    let half = picture(mut s, 2) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert half.y > 1.0 && half.y < 19.0 && half.w > 61.0 && half.w < 99.0
+    let _ = rest(mut s)
+    assert seen(s.scene, named(2)) == .Some(box(0.0, 0.0, 60.0, 20.0))
+
+    // The slab is 60 wide or as wide as the window, whichever is less.
+    s.ui.handle(mut s.me, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 40.0, h: 100.0 } }), shelf)
+    let now = picture(mut s, 2)
+    assert !s.ui.dirty && now == seen(s.scene, named(2)) && (now ?? box(0.0, 0.0, 0.0, 0.0)).w == s.ui.rect(s.ui.tree.id_at(s.ui.tree.first_child(s.ui.tree.first_child(0)))).w
+}
+
+test "a fill fades through the color halfway" {
+    let s = show(Shelf { slabs: [], top: 10.0, fade: 0.2, paint: ichor.scene.Color.hex(0x000000) })
+    let _ = rest(mut s)
+    s.me.paint = ichor.scene.Color.hex(0xc80000)
+    build(mut s)
+    let last: u32 = 0
+    let between: u64 = 0
+    s.ui.dirty = true
+    while s.ui.dirty {
+        let _ = picture(mut s, 0)
+        let red = match s.scene.quads[0].fill { .Solid(c) => c.rgba & 0xff, _ => 0 }
+        assert red >= last
+        if red > 0 && red < 200 { between += 1 }
+        last = red
+    }
+    assert last == 200 && between > 10 && between < 20
+}
+
+/// Whether both pictures show the same boxes in the same places.
+priv fn same_picture(a: ichor.scene.Scene, b: ichor.scene.Scene) -> bool {
+    if a.quads.len() != b.quads.len() || !a.groups.is_empty() { return false }
+    for i in 0..a.quads.len() {
+        let p = a.quads[i]
+        let q = b.quads[i]
+        if p.x != q.x || p.y != q.y || p.w != q.w || p.h != q.h || p.fill != q.fill { return false }
+        if a.scopes[p.scope.raw].transform != ichor.scene.Transform.identity() { return false }
+    }
+    true
+}
+
+priv fn shuffle(mut t: std.Tape, mut me: Shelf) {
+    for _ in 0..t.pick(4) {
+        let id = t.pick(5) + 1
+        let at = me.slabs.find_index({ s => s.id == id })
+        match t.pick(5) {
+            0 | 1 => if at is .Some(i) { let _ = try me.slabs.remove(i) } else { me.slabs.push(Slab { id }) }
+            2 => if at is .Some(i) {
+                let row = 100 + id * 10 + t.pick(3)
+                let old = me.slabs[i].rows.find_index({ r => r == row })
+                if old is .Some(k) { let _ = try me.slabs[i].rows.remove(k) } else { me.slabs[i].rows.push(row) }
+            }
+            3 => if at is .Some(i) { me.slabs[i].w = 20.0 + t.pick(100).to_f32() }
+            _ => me.top = t.pick(30).to_f32()
+        }
+    }
+    me.paint = if t.pick(2) == 0 { RED } else { GRAY }
+}
+
+test "whatever changes in between, the interface comes to rest as if it had been built that way" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t =>
+        let s = show(Shelf { moves: t.pick(2) == 0, fade: if t.pick(2) == 0 { 0.0 } else { 0.1 } })
+        let ok = true
+        for _ in 0..10 {
+            shuffle(mut t, mut s.me)
+            build(mut s)
+            for _ in 0..t.pick(4) {
+                s.now += t.uint_span(0, 100_000_000)
+                let _ = picture(mut s, 0)
+            }
+            if t.pick(3) != 0 { continue }
+            // Either enough frames, one that is late, or a still picture.
+            match t.pick(3) {
+                0 => { if rest(mut s) == 1000 { ok = false } }
+                1 => {
+                    s.ui.paint(mut s.scene, .Some(s.now))
+                    s.now += 5 * T0
+                    s.ui.paint(mut s.scene, .Some(s.now))
+                }
+                _ => s.ui.paint(mut s.scene)
+            }
+            if s.ui.dirty { ok = false }
+            let fresh = show(Shelf { slabs: s.me.slabs.clone(), top: s.me.top, moves: s.me.moves, fade: s.me.fade, paint: s.me.paint })
+            fresh.ui.paint(mut fresh.scene)
+            if !same_picture(s.scene, fresh.scene) || s.ui.tree.len() != fresh.ui.tree.len() { ok = false }
+        }
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pictures(mut s: Show, n: u64) { for _ in 0..n { let _ = picture(mut s, 0) } }
+
+test "a frame in which everything moves allocates nothing" {
+    let slabs: Vec<Slab> = []
+    for i in 0..200 { slabs.push(Slab { id: i + 1, rows: [1000 + i] }) }
+    let s = show(Shelf { slabs: move slabs, moves: true, fade: 0.2 })
+    let _ = rest(mut s)
+    for i in 0..200 { s.me.slabs[i].rows.clear() }
+    s.me.slabs.reverse()
+    s.me.paint = RED
+    build(mut s)
+    for _ in 0..3 { let _ = picture(mut s, 0) }
+    pictures(mut s, 10)
+    assert s.ui.dirty && s.scene.groups.len() > 0
+}
+
+test "with reduced motion nothing travels, and what fades does so briefly" {
+    let s = show(Shelf { slabs: [Slab { id: 1 }, Slab { id: 2 }, Slab { id: 3, rows: [9] }], moves: true })
+    s.ui.reduce_motion(true)
+    assert picture(mut s, 3) == .Some(box(0.0, 40.0, 100.0, 30.0)) && !s.ui.dirty
+    let _ = try s.me.slabs.remove(0)
+    s.me.slabs[1].rows.clear()
+    build(mut s)
+    assert picture(mut s, 3) == .Some(box(0.0, 20.0, 100.0, 20.0)) && seen(s.scene, named(1)) is .None
+    assert seen(s.scene, named(9)) == .Some(box(0.0, 40.0, 30.0, 10.0))
+    assert rest(mut s) < 40 && seen(s.scene, named(9)) is .None
+}
+
+test "what comes and goes between two pictures is never drawn" {
+    let s = show(Shelf {})
+    let _ = rest(mut s)
+    let count = s.ui.tree.len()
+    s.me.slabs.push(Slab { id: 1 })
+    build(mut s)
+    s.me.slabs.clear()
+    build(mut s)
+    assert picture(mut s, 1) is .None && !s.ui.dirty && s.ui.tree.len() == count
+}
