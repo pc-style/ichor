@@ -1,0 +1,122 @@
+# 05. Rendering
+
+`ichor.scene` describes a frame as flat arrays, `DrawList` turns it into draw calls, and `ichor.render` turns those into pixels: on the CPU as the reference, and through Metal. This says what we chose, against what, and why.
+
+**Verified** means an experiment or a test in this repository shows it, and names it. **Read** means it comes from the source of another project. **Unverified** means neither.
+
+## Decisions
+
+| Question | Choice |
+|---|---|
+| Instance format | One struct per kind, plus a 16-byte slot that every kind shares |
+| Order and batching | Overlap grid and levels, with no limit on either |
+| Rounded clips | A chain of clips evaluated in the fragment shader |
+| Antialiasing | Analytic coverage without screen derivatives |
+| Shadows | Closed form between the corners, six-point quadrature at the corners |
+| Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
+| Frame buffers | Three sets, reused when a shared event says the GPU is done |
+| Shaders | Structs generated from Blood, functions by hand |
+| Paths | Coverage tiles from the glyph rasterizer first. Not built yet |
+
+## One struct per kind keeps glyphs small
+
+Rune draws everything from one 128-byte instance (read, `rune-paint/src/instance.rs:328`), and later had to add a 24-byte glyph format beside it. The uber instance saves pipeline changes, but text is most of a screen: 20,000 glyphs at 128 bytes are 2.6 MB a frame.
+
+Our kinds are 64 bytes for a quad, 44 for a shadow, 60 for an image and 32 for a glyph (verified, `pkg/scene/scene_tests.blood`). Sorting by kind already brings the pipeline changes down to a handful, so the uber instance has little left to save.
+
+A draw call reads `Slot { index, opacity, pixels }`. The slot points into the array of its kind, so sorting moves 16 bytes and not the primitive. `pixels` is the box to fill, worked out once on the CPU, so **all kinds share one vertex function** and both renderers visit exactly the same pixels.
+
+## Batching: levels from an overlap grid
+
+An item must be drawn after everything it covers. Items that share no pixel may trade places. `DrawList.build` gives each item a key of level, kind and texture that is at least the highest key below it, and draws in key order.
+
+| | Finds overlap with | Limit |
+|---|---|---|
+| GPUI (read, `gpui/src/scene/bounds_tree.rs`) | A paged R-tree in three size tiers | None |
+| `pkg/ui` (read, `ui/gpu/encode.blood:489-560`) | 16 boxes per layer | 255 bands, after which overlapping draws can swap |
+| Rune (read, `draw/runs/hoist.rs:23`) | Disjoint runs among the next 8 | Misses anything further away |
+| Ichor | A grid of at most 64 by 64 cells | None |
+
+GPUI's rule for sharing a level is the same as ours. The difference is the search: a grid cell lists what touches it, needs no balancing, and is emptied by clearing two arrays. A cell with more than 48 items stops listing them and treats all of them as covering it, which can cost a draw call and never the order.
+
+Verified in `pkg/scene/draw_list_tests.blood`: on 59 random scenes, no two items that share a pixel change places. The test fails for each of three bugs planted in the planner. In `pkg/render/cpu_tests.blood`, 25 random scenes drawn sorted and unsorted differ by at most 1 of 255, and only through groups that are faded item by item.
+
+Costs of a warm frame, verified with `lab/render_cost` (best of 60, 2.6 GHz Xeon orb, times vary between runs):
+
+| Scene | Fill | Plan | Draw calls | In painter's order | Allocations |
+|---|---|---|---|---|---|
+| 10,000 quads in a grid | 0.13 ms | 0.45 ms | 1 | 1 | 0 |
+| 10,000 quads in a pile | 0.17 ms | 0.88 ms | 1 | 1 | 0 |
+| Grid and 20,000 glyphs | 0.46 ms | 0.80 ms | 2 | 2 | 0 |
+| Pile and 20,000 glyphs | 0.51 ms | 1.92 ms | 2 | 2 | 0 |
+| Cards with shadow, icon, text and menus | 0.46 ms | 0.96 ms | **14** | **3,300** | 0 |
+
+The last row is the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about half a millisecond, so a frame can be rebuilt and nothing has to be replayed.
+
+## Clips: a chain in the shader
+
+A stencil buffer marks pixels as in or out, so a rounded corner has jagged edges unless the whole target is multisampled. Each change of clip also needs draws of its own, which ends a batch.
+
+Instead, every primitive names a scope, a scope names a clip, and a clip names its parent. The shader multiplies the coverage of each clip on the way up. **A clip never breaks a batch.** Its price is one more shape test per pixel and level, which `Scene.clipped` keeps low: it folds nested rectangles into one and drops a rounded clip that does not cut the inner one (verified, `scene_tests.blood`).
+
+GPUI clips primitives to a rectangle only (read, `content_mask` in `shaders.metal`). Ours can be rounded, nested, and turned against each other (verified, the fifth row of the gallery).
+
+One known flaw: a child that ends exactly on its parent's rounded edge is faded twice there, once by its own edge and once by the clip. Browsers show the same thin line.
+
+## Antialiasing without derivatives
+
+Shaders usually take the width of a pixel from `fwidth`, which compares neighboring pixels. The CPU has no such neighbors, and the result is wrong where a formula has a kink. We work out the slope from the transform instead, so CPU and GPU evaluate one formula at one point.
+
+- A straight edge covers the exact share of the pixel, also for a line thinner than a pixel. A distance field alone gets thin lines wrong: a quarter-pixel line would show at 62%.
+- An arc uses the distance to a circle, or a first-order estimate for the ellipses that uneven borders and uneven scales produce.
+- A border's share is `1 - inner / outer`, so a side of zero width shows none of the border color, even between two pixels.
+
+Verified in `pkg/render/shape_tests.blood`: thin lines are exact to 1e-6, and a circle of radius 10, plain or squeezed to an ellipse, covers its true area within one pixel.
+
+## Shadows: exact except at the corners
+
+A Gaussian blur of a rectangle has a closed form. Rounded corners do not, and the usual shaders approximate. We compared them with the blur integrated over 600 rows, on 6,000 random points, most of them near a corner. Errors are in steps of 1/255 for an opaque shadow. Verified, `lab/render_shadow`:
+
+| Method | Mean | Worst |
+|---|---|---|
+| Ichor | 0.2 | **1.5** |
+| Four rows, Wallace's method as in Rune | 0.6 | 17 |
+| Levien's closed form as in GPUI | 1.0 | 19 |
+
+We use the closed form between the corners and six Gauss-Legendre rows in each band that holds corners. Those rows are taken along the axis on which the nearest arc is steeper. Near the top of a wide arc one row differs a lot from the next, and a trial without that step was off by up to 19 (unverified here: the script was not kept).
+
+Each corner may have its own radius. The cost is up to 12 rows a pixel against Wallace's 4.
+
+## Color
+
+The target is 8-bit sRGB, and blending mixes the encoded values. That is physically wrong and also what GPUI does (read), and browsers and design tools as far as we know (unverified), so a translucent color from a design file looks as it did there. Blending linear light would change every such color.
+
+Gradients are the exception. Encoded sRGB passes through gray between two hues, so a gradient can mix in Oklab instead (verified, the second row of the gallery). Stops are premultiplied, so a fade to transparent does not darken.
+
+The CPU renderer rounds to 8 bits after every blend, because the GPU does.
+
+Not done: Display P3, dithering of long gradients, and contrast adjustment for text.
+
+## `pkg/shader` cannot generate our shaders, `abi` can generate their structs
+
+`pkg/shader` allows one struct called `Params` and no textures or arrays (read, `shader/README.md:107`), and our shaders need arrays of structs and glyph pages.
+
+`@derive(abi.Metal)` writes the Metal spelling of a Blood struct with a `static_assert` for its size and every offset. A layout that differs would not compile, so **the layouts cannot drift**. The functions are written by hand in `pkg/render/shader.blood`, named like their Blood twins.
+
+## Frame buffers
+
+Each of three frames in flight has one buffer per array. A frame signals an `MTLSharedEvent` with its number, and the CPU waits for that number before it writes to the same set again. Nothing needs a completion handler, which would call into Blood from a thread of Metal's.
+
+GPUI returns buffers to a shared pool from a completion handler (read, `metal_renderer.rs:588`). Texture changes are copied by the frame's own command buffer before its draws, so an earlier frame never sees a texel change.
+
+## Groups
+
+Fading a group as one picture needs an offscreen texture only where its items overlap. The planner knows whether they do, and fades the items one by one otherwise. Passes for groups come first, so no pass is interrupted and resumed, which on a tile-based GPU would write the whole target to memory and read it back.
+
+## Paths: provisional, not built
+
+- **Triangles** need multisampling for smooth edges and have to be cut again when the scale changes.
+- **Curves evaluated per pixel**, as GPUI does with tiles (read, `shaders.metal:778-900`) and Slug does, stay sharp at any scale. They cost the most per pixel and are the most code.
+- **Coverage tiles** rasterized on the CPU into the glyph atlas cost nothing new on the GPU, and `ichor.text` needs that rasterizer anyway. They must be redrawn when the scale changes.
+
+Icons are small, still, and drawn at one size, so coverage tiles come first. Curves are the candidate for large or animated paths. Blood's `svg` package is still to be measured against this.
