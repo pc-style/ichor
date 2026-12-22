@@ -1,0 +1,136 @@
+/// Driving an app: time, dragging, failed requests, answers in the wrong order, goldens and replay.
+namespace lab.testing_toy.tests
+
+fn open_search(flawed: bool) -> ichor.testing.Screen<lab.testing_toy.Toy<lab.testing_toy.Search>, lab.testing_toy.World<lab.testing_toy.Search>> needs { std.test.Asserts } {
+    ichor.testing.open(lab.testing_toy.search_app(), lab.testing_toy.search_with(flawed))
+}
+
+test "a search waits for 300 ms of quiet, fails, and is tried again" {
+    let s = open_search(false)
+    s.click(.TextField, "Query")
+    s.type_text("ca")
+    s.wait(299)
+    assert s.now().pending.is_empty()
+    s.type_text("t")
+    s.wait(299)
+    assert s.now().pending.is_empty()
+    s.wait(1)
+    s.finish("search cat", .Failed("No network"))
+    s.see(.Alert, "No network")
+    s.click(.Button, "Try again")
+    s.gone(.Alert, "No network")
+    s.finish("search cat", .Done("Cats"))
+    s.see(.Text, "Cats", within: "Results")
+}
+
+test "a drag moves a slider by as much as the pointer" {
+    let s = open_search(false)
+    s.drag(.Slider, "Size", 25, 0)
+    assert s.find(.Slider, "Size").value == "75"
+    s.drag(.Slider, "Size", 60, 0)
+    assert s.find(.Slider, "Size").value == "100"
+    s.drag(.Slider, "Size", -7, 40)
+    assert s.find(.Slider, "Size").value == "93"
+}
+
+fn results_match_the_query(before: ichor.testing.Snapshot, step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    let .Finish { what, .. } = step else { return .None }
+    let .Some(field) = before.find(role: .TextField, name: "Query") else { return .None }
+    let query = before.nodes[field].value.clone()
+    if what == "search $query" || before.nodes == after.nodes { return .None }
+    .Some("the answer to \"$what\" changed the results of \"$query\"")
+}
+
+fn search_rules() -> Vec<ichor.testing.Rule> {
+    let rules = ichor.testing.basics()
+    rules.push(ichor.testing.Rule { name: "results match the query", check: results_match_the_query })
+    rules
+}
+
+test "exploring finds answers that arrive in the wrong order" {
+    let found = ichor.testing.try_explore(lab.testing_toy.search_app(), lab.testing_toy.search_with(true), search_rules())
+    let .Broken(b) = found else { return assert false }
+    assert b.rule == "results match the query" && b.shortest
+    assert b.steps.len() == 5
+}
+
+fn session(flawed: bool) -> ichor.testing.Session needs { std.test.Asserts } {
+    let s = open_search(flawed)
+    s.click(.TextField, "Query")
+    s.type_text("a")
+    s.wait(300)
+    s.drag(.Slider, "Size", 10, 0)
+    s.click(.TextField, "Query")
+    s.type_text("b")
+    s.wait(300)
+    s.finish("search ab", .Done("Abbey"))
+    s.finish("search a", .Done("Apple"))
+    s.session().to_owned()
+}
+
+test "a session saved as JSON replays to the same frames" {
+    let saved = std.json.encode(session(false))
+    let again = std.json.decode<ichor.testing.Session>(saved)?
+    // Three for a click, two for a key, one for a timer, seven for a drag and one for an answer.
+    assert again.inputs.len() == 3 + 2 + 1 + 7 + 3 + 2 + 1 + 2
+    assert ichor.testing.replay(lab.testing_toy.search_app(), lab.testing_toy.search_with(false), again) is .None
+    // The late answer is the last input, and only the flawed app shows it.
+    let other = ichor.testing.replay(lab.testing_toy.search_app(), lab.testing_toy.search_with(true), again)
+    assert other == .Some(20)
+}
+
+test "the tree and the layout read as text" {
+    let s = open_search(false)
+    s.click(.TextField, "Query")
+    s.type_text("a")
+    s.wait(300)
+    s.finish("search a", .Failed("Offline"))
+    ichor.testing.golden(s.now().text(.Tree), """
+        window "Search"
+          textfield "Query" = "a" focused
+          slider "Size" = "50"
+          alert "Offline"
+          button "Try again"
+          list "Results"
+        """)
+    ichor.testing.golden(s.now().text(.Layout), """
+        window "Search" 0,0 320x240
+          textfield "Query" = "a" focused 8,8 160x24
+          slider "Size" = "50" 8,40 160x24
+          alert "Offline" 8,72 56x20
+          button "Try again" 8,100 88x24
+          list "Results" 8,132 0x0
+        """)
+}
+
+test "the scene reads as text" {
+    let s = open_search(false)
+    s.click(.TextField, "Query")
+    s.type_text("a")
+    ichor.testing.golden(s.scene(), """
+        scene 320x240
+          quad 0,0 320x240 #ffffff
+          quad 8,8 160x24 radius 4 #ddf4ff border 2 #0969da
+          1 glyphs in 16,12 8x16 #1f2328
+          quad 8,40 160x24 radius 4 #ddf4ff
+          4 glyphs in 16,44 32x16 #1f2328
+        """)
+}
+
+test "a step that cannot be done says why" {
+    let s = open_search(false)
+    let button: ichor.testing.Target = .{ role: .Button, name: "Serch" }
+    assert s.try_step(.Click(button)) == .Some("no button \"Serch\"; there is no button at all")
+    let slider: ichor.testing.Target = .{ role: .Slider, name: "Sise" }
+    assert s.try_step(.Click(slider)) == .Some("no slider \"Sise\"; there is \"Size\"")
+    assert s.try_step(.Finish { what: "search a", nth: 0, reply: .Done("") }) == .Some("the app is not waiting for \"search a\"")
+    let n = open_notes(.None)
+    let rename: ichor.testing.Target = .{ role: .Button, name: "Rename" }
+    assert n.try_step(.Click(rename.clone())) == .Some("2 controls match button \"Rename\": add `within:` or `nth:`")
+    assert n.try_step(.ClickBehind(.{ nth: 1, ..rename.clone() })) == .Some("nothing is in front of button \"Rename\"")
+    assert n.try_step(.Click(.{ nth: 2, ..rename.clone() })) is .None
+    let add: ichor.testing.Target = .{ role: .Button, name: "Add" }
+    assert n.try_step(.Click(add)) == .Some("button \"Add\" is behind dialog \"Rename\"")
+    let save: ichor.testing.Target = .{ role: .Button, name: "Save" }
+    assert n.try_step(.Click(save)) == .Some("button \"Save\" is disabled")
+}
