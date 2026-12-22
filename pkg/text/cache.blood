@@ -1,0 +1,283 @@
+namespace ichor.text
+
+priv const NO_ENTRY: u32 = 0xFFFF_FFFF
+
+priv struct TextEntry {
+    priv gen: u32
+    priv live: bool
+    /// The last frame that asked for it.
+    priv used: u64
+    priv hash: u64
+    /// The next entry in its bucket.
+    priv next: u32
+    priv spans: Vec<Span>
+    priv direction: Direction
+    priv shaped: Shaped
+    /// Its line breaks at different widths, as a list through `LinesEntry.next`.
+    priv first: u32
+}
+
+priv struct LinesEntry {
+    priv gen: u32
+    priv live: bool
+    priv used: u64
+    priv text: u32
+    priv next: u32
+    priv options: LineOptions
+    priv lines: Lines
+}
+
+/// Shaped texts and their lines, found by what they say and how they look. What a frame uses is there
+/// in the next one, so asking for the same text again shapes nothing and a new width only breaks lines.
+/// What two frames in a row leave out makes room.
+///
+/// An id is good for the frame that asked for it and the two after.
+pub struct TextCache {
+    priv engine: TextEngine
+    priv texts: Vec<TextEntry>
+    priv lines: Vec<LinesEntry>
+    priv free_texts: Vec<u32>
+    priv free_lines: Vec<u32>
+    /// The first entry for each value of the hash's low bits. Its length is a power of two.
+    priv buckets: Vec<u32>
+    priv live: u64
+    priv frame: u64
+    priv revision: u32
+    priv shaped: u64
+    priv wrapped: u64
+}
+
+pub fn TextCache.new() -> TextCache {
+    TextCache {
+        engine: TextEngine.new(), texts: [], lines: [], free_texts: [], free_lines: [], buckets: [], live: 0, frame: 0,
+        revision: 0, shaped: 0, wrapped: 0,
+    }
+}
+
+/// How many times a text was shaped, and how many times one was broken into lines.
+pub fn TextCache.work(c: TextCache) -> (u64, u64) { (c.shaped, c.wrapped) }
+
+/// The characters that no loaded font could draw. See `TextEngine.missing`.
+pub fn TextCache.missing(c: TextCache) -> [u32] { c.engine.missing }
+
+/// Starts a frame, and lets go of what the last two did not use.
+pub fn TextCache.begin_frame(mut c: TextCache) {
+    c.frame += 1
+    for i in 0..c.texts.len() {
+        if !c.texts[i].live { continue }
+        if c.texts[i].used + 2 < c.frame {
+            free_text(mut c, i.to_u32())
+            continue
+        }
+        let before = NO_ENTRY
+        let at = c.texts[i].first
+        while at != NO_ENTRY {
+            let next = c.lines[at].next
+            if c.lines[at].used + 2 < c.frame {
+                if before == NO_ENTRY { c.texts[i].first = next } else { c.lines[before].next = next }
+                free_line_entry(mut c, at)
+            } else {
+                before = at
+            }
+            at = next
+        }
+    }
+}
+
+priv fn free_line_entry(mut c: TextCache, at: u32) {
+    c.lines[at].live = false
+    c.lines[at].gen += 1
+    c.free_lines.push(at)
+}
+
+priv fn free_text(mut c: TextCache, i: u32) {
+    let at = c.texts[i].first
+    while at != NO_ENTRY {
+        let next = c.lines[at].next
+        free_line_entry(mut c, at)
+        at = next
+    }
+    let bucket = c.texts[i].hash & (c.buckets.len() - 1)
+    if c.buckets[bucket] == i {
+        c.buckets[bucket] = c.texts[i].next
+    } else {
+        let before = c.buckets[bucket]
+        while c.texts[before].next != i { before = c.texts[before].next }
+        c.texts[before].next = c.texts[i].next
+    }
+    c.texts[i].live = false
+    c.texts[i].gen += 1
+    c.free_texts.push(i)
+    c.live -= 1
+}
+
+@inline
+priv fn stir(mut hash: u64, value: u64) {
+    hash = (hash ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    hash = hash ^ (hash >> 32)
+}
+
+priv fn hash_text(bytes: [u8], spans: [Span], direction: Direction) -> u64 {
+    let hash = bytes.len()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let word: u64 = 0
+        let end = std.num.min(i + 8, bytes.len())
+        while i < end {
+            word = (word << 8) | bytes[i].to_u64()
+            i += 1
+        }
+        stir(mut hash, word)
+    }
+    for s in spans {
+        stir(mut hash, (s.end.to_u64() << 32) | s.style.font.index.to_u64())
+        stir(mut hash, (s.style.size.to_bits().to_u64() << 32) | s.style.letter_spacing.to_bits().to_u64())
+        stir(mut hash, s.style.features.bits.to_u64())
+    }
+    stir(mut hash, match direction { .Auto => 0, .Ltr => 1, .Rtl => 2 })
+    hash
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn same_spans(a: [Span], b: [Span]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Finds a text, or shapes it. `spans` cover it in order, and an empty text still needs one.
+pub fn TextCache.text(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], direction: Direction) -> TextId
+    requires spans.len() > 0 {
+    if c.revision != fonts.revision() {
+        // A new face can change which font draws a character.
+        for i in 0..c.texts.len() { if c.texts[i].live { free_text(mut c, i.to_u32()) } }
+        c.revision = fonts.revision()
+        c.engine.clear_missing()
+    }
+    let bytes: [u8] = text
+    let hash = hash_text(bytes, spans, direction)
+    if c.buckets.len() > 0 {
+        let at = c.buckets[hash & (c.buckets.len() - 1)]
+        while at != NO_ENTRY {
+            if c.texts[at].hash == hash && c.texts[at].direction == direction && same_spans(c.texts[at].spans, spans)
+                && same_bytes(c.texts[at].shaped.text, bytes) {
+                c.texts[at].used = c.frame
+                return TextId { slot: at, gen: c.texts[at].gen }
+            }
+            at = c.texts[at].next
+        }
+    }
+    if c.live >= c.buckets.len() { grow_buckets(mut c) }
+    let slot = if c.free_texts.len() > 0 { take_last(mut c.free_texts) } else {
+        c.texts.push(TextEntry {
+            gen: 0, live: false, used: 0, hash: 0, next: NO_ENTRY, spans: [], direction, shaped: Shaped.new(), first: NO_ENTRY,
+        })
+        (c.texts.len() - 1).to_u32()
+    }
+    let bucket = hash & (c.buckets.len() - 1)
+    c.engine.shape(fonts, text, spans, direction, mut c.texts[slot].shaped)
+    c.shaped += 1
+    c.texts[slot].live = true
+    c.texts[slot].used = c.frame
+    c.texts[slot].hash = hash
+    c.texts[slot].direction = direction
+    c.texts[slot].first = NO_ENTRY
+    c.texts[slot].spans.clear()
+    for s in spans { c.texts[slot].spans.push(s) }
+    c.texts[slot].next = c.buckets[bucket]
+    c.buckets[bucket] = slot
+    c.live += 1
+    TextId { slot, gen: c.texts[slot].gen }
+}
+
+priv fn take_last(mut v: Vec<u32>) -> u32 {
+    let last = v[v.len() - 1]
+    v.truncate(v.len() - 1)
+    last
+}
+
+priv fn grow_buckets(mut c: TextCache) {
+    let count = std.num.max(c.buckets.len() * 2, 64)
+    c.buckets.clear()
+    for _ in 0..count { c.buckets.push(NO_ENTRY) }
+    for i in 0..c.texts.len() {
+        if !c.texts[i].live { continue }
+        let bucket = c.texts[i].hash & (count - 1)
+        c.texts[i].next = c.buckets[bucket]
+        c.buckets[bucket] = i.to_u32()
+    }
+}
+
+/// Whether an id still names what it was made for.
+pub fn TextCache.holds(c: TextCache, id: TextId) -> bool {
+    id.slot.to_u64() < c.texts.len() && c.texts[id.slot].live && c.texts[id.slot].gen == id.gen
+}
+
+/// Answers how wide each text would like to be. `options.width` is not read.
+pub fn TextCache.natural_widths(mut c: TextCache, asks: [SizeRequest], mut out: Vec<NaturalWidth>) {
+    for ask in asks { out.push(natural_of_entry(mut c, ask)) }
+}
+
+priv fn natural_of_entry(mut c: TextCache, ask: SizeRequest) -> NaturalWidth requires c.holds(ask.text) {
+    c.texts[ask.text.slot].used = c.frame
+    c.texts[ask.text.slot].shaped.natural_width(ask.options)
+}
+
+/// Answers how large each text is at a width. One text can be asked about at several widths, and
+/// all the answers stay good.
+pub fn TextCache.sizes(mut c: TextCache, asks: [SizeRequest], mut out: Vec<TextSize>) {
+    for ask in asks { out.push(c.size(ask)) }
+}
+
+/// Answers one size request, breaking lines only if no earlier answer covers it.
+pub fn TextCache.size(mut c: TextCache, ask: SizeRequest) -> TextSize requires c.holds(ask.text) {
+    let t = ask.text.slot
+    c.texts[t].used = c.frame
+    let at = c.texts[t].first
+    while at != NO_ENTRY {
+        if c.lines[at].answers(ask.options, c.texts[t].shaped.level) { break }
+        at = c.lines[at].next
+    }
+    if at == NO_ENTRY {
+        at = if c.free_lines.len() > 0 { take_last(mut c.free_lines) } else {
+            c.lines.push(LinesEntry {
+                gen: 0, live: false, used: 0, text: 0, next: NO_ENTRY, options: LineOptions {}, lines: Lines.new(),
+            })
+            (c.lines.len() - 1).to_u32()
+        }
+        c.engine.wrap(c.texts[t].shaped, ask.options, mut c.lines[at].lines)
+        c.wrapped += 1
+        c.lines[at].live = true
+        c.lines[at].text = t
+        c.lines[at].options = ask.options
+        c.lines[at].next = c.texts[t].first
+        c.texts[t].first = at
+    }
+    c.lines[at].used = c.frame
+    let l = c.lines[at].lines
+    TextSize {
+        lines: LinesId { slot: at, gen: c.lines[at].gen }, size: l.size, baseline: l.lines[0].baseline, same_from: l.same_from,
+        same_to: l.same_to,
+    }
+}
+
+/// Whether lines made for one width are right for another. Lines that start at the left edge do not
+/// move, so any width with the same breaks will do. Others have to be placed again.
+priv fn LinesEntry.answers(e: LinesEntry, want: LineOptions, level: u8) -> bool {
+    if e.options == want { return true }
+    if (LineOptions { width: want.width, ..e.options }) != want { return false }
+    let rtl = (level & 1) == 1
+    let left = want.align is .Left || (want.align is .Start && !rtl) || (want.align is .End && rtl)
+    left && want.width >= e.lines.same_from && want.width < e.lines.same_to
+}
+
+/// The laid-out text behind a size, for painting and hit testing.
+pub fn TextCache.paragraph(c: TextCache, id: LinesId) -> Paragraph from { c }
+    requires c.lines[id.slot].live && c.lines[id.slot].gen == id.gen {
+    Paragraph { shaped: c.texts[c.lines[id.slot].text].shaped, lines: c.lines[id.slot].lines }
+}

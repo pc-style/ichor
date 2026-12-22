@@ -1,0 +1,264 @@
+namespace ichor.tree.tests
+
+priv const NO_ID: ichor.core.NodeId = ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
+
+priv const NO_KEY: u64 = std.u64.MAX
+
+/// What a plain model expects of one node.
+priv struct Known {
+    key: u64
+    id: ichor.core.NodeId
+    leaving: bool = false
+    below: Vec<Known> = []
+}
+
+/// What a run or a release should report.
+priv struct Report {
+    added: Vec<ichor.core.NodeId> = []
+    removed: Vec<ichor.core.NodeId> = []
+    left: Vec<ichor.core.NodeId> = []
+    returned: Vec<ichor.core.NodeId> = []
+}
+
+priv fn same_ids(a: Vec<ichor.core.NodeId>, b: Vec<ichor.core.NodeId>) -> bool {
+    if a.len() != b.len() { return false }
+    let seen: Set<ichor.core.NodeId> = Set.new()
+    for x in a { if !seen.insert(x) || !b.contains(x) { return false } }
+    true
+}
+
+priv fn reported(t: ichor.tree.Tree, want: Report) -> bool {
+    same_ids(t.added, want.added) && same_ids(t.removed, want.removed) && same_ids(t.left, want.left) && same_ids(t.returned, want.returned)
+}
+
+/// Odd keys linger.
+priv fn lingers(key: u64) -> bool { key % 2 == 1 }
+
+priv fn size_of_model(known: Vec<Known>) -> u64 {
+    let n: u64 = 0
+    for k in known { n += 1 + size_of_model(k.below) }
+    n
+}
+
+priv fn all_of(k: Known, mut out: Vec<ichor.core.NodeId>) {
+    out.push(k.id)
+    for c in k.below { all_of(c, mut out) }
+}
+
+/// Whether the children of `slot` are the model's, which holds them in paint order.
+priv fn agrees(t: ichor.tree.Tree, slot: u32, known: Vec<Known>) -> bool {
+    let at = t.first_drawn(slot)
+    let stay = t.first_child(slot)
+    let last = ichor.tree.NONE
+    for k in known {
+        if at == ichor.tree.NONE || t.id_at(at) != k.id || !t.contains(k.id) { return false }
+        if t.parent_of(at) != slot || t.is_leaving(at) != k.leaving { return false }
+        if !k.leaving {
+            if stay != at { return false }
+            last = at
+            stay = t.next_sibling(at)
+        }
+        at = t.next_drawn(at)
+    }
+    at == ichor.tree.NONE && stay == ichor.tree.NONE && t.last_child(slot) == last
+}
+
+/// The same for everything below `slot`.
+priv fn all_agree(t: ichor.tree.Tree, slot: u32, known: Vec<Known>) -> bool {
+    if !agrees(t, slot, known) { return false }
+    for k in known { if !all_agree(t, k.id.slot, k.below) { return false } }
+    true
+}
+
+priv fn pick_keys(mut tape: std.Tape, from: u64) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for _ in 0..tape.pick(9) {
+        let k = from + tape.pick(10)
+        if !keys.contains(k) { keys.push(k) }
+    }
+    keys
+}
+
+/// Updates the model for a run that opened `ids` for `keys`, and notes what the tree should report.
+/// Returns whether each node that was known kept its id.
+priv fn expect(mut known: Vec<Known>, keys: Vec<u64>, ids: Vec<ichor.core.NodeId>, mut want: Report) -> bool {
+    let ok = true
+    // Each leaving node goes behind the last node before it that stays.
+    let behind: Vec<u64> = []
+    let leaving: Vec<Known> = []
+    let staying: Vec<Known> = []
+    let after = NO_KEY
+    for k in known {
+        if keys.contains(k.key) {
+            if k.leaving { want.returned.push(k.id) }
+            after = k.key
+            staying.push(Known { key: k.key, id: k.id, below: k.below.clone() })
+        } else if k.leaving || lingers(k.key) {
+            if !k.leaving { want.left.push(k.id) }
+            behind.push(after)
+            leaving.push(Known { key: k.key, id: k.id, leaving: true, below: k.below.clone() })
+        } else { all_of(k, mut want.removed) }
+    }
+    known.clear()
+    for i in 0..behind.len() { if behind[i] == NO_KEY { known.push(leaving[i].clone()) } }
+    for n in 0..keys.len() {
+        let old = staying.find_index({ k => k.key == keys[n] })
+        if old is .Some(i) {
+            if staying[i].id != ids[n] { ok = false }
+            known.push(staying[i].clone())
+        } else {
+            want.added.push(ids[n])
+            known.push(Known { key: keys[n], id: ids[n] })
+        }
+        for i in 0..behind.len() { if behind[i] == keys[n] { known.push(leaving[i].clone()) } }
+    }
+    ok
+}
+
+/// Picks nodes to let go of, and takes those that are leaving out of the model.
+priv fn let_go(mut tape: std.Tape, mut known: Vec<Known>, mut gone: Vec<ichor.core.NodeId>, mut removed: Vec<ichor.core.NodeId>) {
+    let i: u64 = 0
+    while i < known.len() {
+        // A cell may be asked for along with the row it is in, before or after it.
+        let first = tape.pick(2) == 0
+        if first { let_go(mut tape, mut known[i].below, mut gone, mut removed) }
+        let go = tape.pick(3) == 0
+        if go { gone.push(known[i].id) }
+        if go && known[i].leaving {
+            all_of(known[i], mut removed)
+            for c in known[i].below { if tape.pick(3) == 0 { gone.push(c.id) } }
+            let _ = try known.remove(i)
+            continue
+        }
+        if !first { let_go(mut tape, mut known[i].below, mut gone, mut removed) }
+        i += 1
+    }
+}
+
+test "nodes leave, return and go as a plain model says" (seed: u64) {
+    verify.property(seed: seed, trials: 150) { mut tape =>
+        let t = ichor.tree.Tree.new()
+        let known: Vec<Known> = []
+        let ok = true
+        for _ in 0..8 {
+            // Rows with cells in them. Both come and go, and a row may leave while cells of it do.
+            let keys = pick_keys(mut tape, 10)
+            let cells: Vec<Vec<u64>> = []
+            let ids: Vec<ichor.core.NodeId> = []
+            let cell_ids: Vec<Vec<ichor.core.NodeId>> = []
+            t.begin()
+            for k in keys {
+                let row = t.open(k).id
+                t.set_linger(row.slot, lingers(k))
+                ids.push(row)
+                let own = pick_keys(mut tape, 100)
+                let own_ids: Vec<ichor.core.NodeId> = []
+                for c in own {
+                    let cell = t.open(c).id
+                    t.set_linger(cell.slot, lingers(c))
+                    own_ids.push(cell)
+                    t.close()
+                }
+                t.close()
+                cells.push(move own)
+                cell_ids.push(move own_ids)
+            }
+            t.finish()
+            let want = Report {}
+            if !expect(mut known, keys, ids, mut want) { ok = false }
+            for k in mut known {
+                for n in 0..keys.len() {
+                    if keys[n] == k.key && !expect(mut k.below, cells[n], cell_ids[n], mut want) { ok = false }
+                }
+            }
+            if !reported(t, want) || !all_agree(t, 0, known) || t.len().to_u64() != 1 + size_of_model(known) { ok = false }
+
+            // Asking for a node that has not left does nothing.
+            let gone: Vec<ichor.core.NodeId> = []
+            let after = Report {}
+            let_go(mut tape, mut known, mut gone, mut after.removed)
+            t.release(gone)
+            if !reported(t, after) || !all_agree(t, 0, known) || t.len().to_u64() != 1 + size_of_model(known) { ok = false }
+            for id in after.removed { if t.contains(id) { ok = false } }
+        }
+        ok
+    }
+}
+
+/// One run over the root's children. Every node lingers.
+priv fn run_flat(mut t: ichor.tree.Tree, keys: Vec<u64>) -> Vec<ichor.core.NodeId> {
+    let ids: Vec<ichor.core.NodeId> = []
+    t.begin()
+    for k in keys {
+        let id = t.open(k).id
+        t.set_linger(id.slot, true)
+        ids.push(id)
+        t.close()
+    }
+    t.finish()
+    ids
+}
+
+priv fn drawn(t: ichor.tree.Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = t.first_drawn(0)
+    while at != ichor.tree.NONE {
+        out.push(at)
+        at = t.next_drawn(at)
+    }
+    out
+}
+
+test "a leaving node is drawn where it was, and a node that replaces it is drawn on top" {
+    let t = ichor.tree.Tree.new()
+    let a = run_flat(mut t, [1, 2, 3])
+    let b = run_flat(mut t, [1, 9, 3])
+    assert t.left == [a[1]]
+    assert drawn(t) == [a[0].slot, a[1].slot, b[1].slot, a[2].slot]
+    // It is reported once.
+    let _ = run_flat(mut t, [1, 9, 3])
+    assert t.left.is_empty() && t.reshaped.is_empty()
+    let c = run_flat(mut t, [1, 2, 3])
+    assert c == a
+    assert t.returned == [a[1]] && t.left == [b[1]] && t.added.is_empty()
+    // One that need not leave slowly any more goes at once.
+    t.set_linger(a[1].slot, false)
+    let _ = run_flat(mut t, [1, 3])
+    assert t.removed == [a[1]] && t.left.is_empty()
+}
+
+test "of several leaving nodes with one key, the first returns first" {
+    let t = ichor.tree.Tree.new()
+    let a = run_flat(mut t, [5, 5, 5, 5, 5])
+    let _ = run_flat(mut t, [5, 5, 5, 5])
+    let _ = run_flat(mut t, [5])
+    // The third one goes for good, and the others still return in order.
+    t.release([a[2]])
+    assert t.removed == [a[2]]
+    let b = run_flat(mut t, [5, 5, 5, 5])
+    assert b == [a[0], a[1], a[3], a[4]]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_flat(mut t: ichor.tree.Tree, n: u64) {
+    t.begin()
+    for i in 0..n {
+        let _ = t.open(ichor.tree.key_of(3, i))
+        t.close()
+    }
+    t.finish()
+}
+
+test "a repeated run allocates nothing and reports nothing while nodes are leaving" {
+    let t = ichor.tree.Tree.new()
+    let keys: Vec<u64> = []
+    for i in 0..1000 { keys.push(ichor.tree.key_of(3, i)) }
+    let _ = run_flat(mut t, keys)
+    let half: Vec<u64> = []
+    for i in 0..500 { half.push(keys[i]) }
+    let _ = run_flat(mut t, half)
+    assert t.left.len() == 500
+    warm_flat(mut t, 500)
+    assert t.left.is_empty() && t.returned.is_empty() && t.reshaped.is_empty() && t.removed.is_empty()
+    assert t.len() == 1001
+}

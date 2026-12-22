@@ -36,7 +36,11 @@ The runtime calls the same function in two kinds of pass. A build pass matches i
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
-`ichor.app.run` opens the window, delivers events and asks for a frame only while `dirty` is set. The program keeps its state and passes it in one line, `{ mut window, e => window.show(mut state, e, view) }`. Blood refuses a value of a generic type in a closure given to a service operation, so `run` cannot hold a state of any type itself. We tried bounds, `move`, a wrapper function and `from {}`.
+`ichor.app.run(options, state, view, fonts) { surface, scene, textures, metrics, frame => .. }` loads the fonts, opens the window, owns the state, delivers events and asks for a frame only while `dirty` is set. `textures` holds the glyphs that are new since the last picture. It returns the state at the end. Every generic function that such a loop reaches with the state needs the bound `S: std.Storable`, or the compiler refuses to capture it (`view_escapes`). The price is that a state cannot hold borrows, closures or `fn` values.
+
+**Component state** will be kept as plain cells, a number, a text or a request ticket each, and lent out by `ui.local<Field>() { ui, field => .. }` (`lab/language_local`). It costs 3 to 20 ns for each call and can be cloned and compared without knowing the type, which replay and tests need. The type needs a derive, and cannot hold a list or an enum whose variants have fields: those belong in the application's state.
+
+**Work off the main thread** starts from data as well. A handler records a job, the loop hands it to a worker, and the answer lands by ticket (`lab/language_work`). Asking again or removing the component cancels the job. The main thread never joins a running task, because Blood then runs that task on the main thread.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
