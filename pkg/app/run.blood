@@ -28,6 +28,31 @@ pub fn run<S: std.Storable>(
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> ()
 ) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
     let state = move state
+    let shell = open(options, mut state, view, move fonts)?
+    while shell.open { shell.turn(mut state, view, ichor.platform.NEVER, draw) }
+    Shell.close(move shell)
+    state
+}
+
+/// A window and the interface in it.
+priv linear struct Shell {
+    window: ichor.platform.Window
+    surface: ichor.platform.Surface
+    metrics: ichor.event.Metrics
+    ui: ichor.Ui
+    scene: ichor.scene.Scene
+    /// A frame was requested and has not come yet. One request is enough.
+    asked: bool
+    /// Nobody asked the window to close.
+    open: bool
+}
+
+priv fn open<S: std.Storable>(
+    options: ichor.platform.WindowOptions
+    mut state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
+    move fonts: Vec<FontFile>
+) -> Shell needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
     // Before the window opens, so that a bad font leaves no window behind.
     let ui = ichor.Ui.new(options.size)
     for f in move fonts {
@@ -36,35 +61,43 @@ pub fn run<S: std.Storable>(
     }
     let (window, surface) = ichor.platform.Platform.open(options)?
     let metrics = ichor.platform.Platform.metrics(window)
-    let scene = ichor.scene.Scene.new(metrics.size)
     ui.handle(mut state, .Resized(metrics), view)
     ui.build(mut state, view)
-    let open = true
-    // A request that was not answered yet. One is enough.
-    let asked = false
-    while open {
-        if ui.dirty && !asked {
-            ichor.platform.Platform.request_frame(window)
-            asked = true
-        }
-        ichor.platform.Platform.pump(ichor.platform.NEVER, { e =>
-            match e {
-                .App { what, .. } => { if what is .QuitRequested { open = false } }
-                .Window { what, .. } => {
-                    if what is .CloseRequested { open = false }
-                    if what is .Resized(m) { metrics = m }
-                    if what is .Frame(frame) {
-                        asked = false
-                        ui.paint(mut scene)
-                        draw(surface, scene, ui.textures, metrics, frame)
-                        ui.textures.clear()
-                    } else {
-                        ui.handle(mut state, what, view)
-                    }
+    Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), asked: false, open: true }
+}
+
+/// Waits for events until `until` at the latest, and brings the interface up to date with them.
+priv fn Shell.turn<S: std.Storable>(
+    mut sh: Shell
+    mut state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
+    until: u64
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> ()
+) needs { ichor.platform.Platform } {
+    if sh.ui.dirty && !sh.asked {
+        ichor.platform.Platform.request_frame(sh.window)
+        sh.asked = true
+    }
+    ichor.platform.Platform.pump(until, { e =>
+        match e {
+            .App { what, .. } => { if what is .QuitRequested { sh.open = false } }
+            .Window { what, .. } => {
+                if what is .CloseRequested { sh.open = false }
+                if what is .Resized(m) { sh.metrics = m }
+                if what is .Frame(frame) {
+                    sh.asked = false
+                    sh.ui.paint(mut sh.scene)
+                    draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame)
+                    sh.ui.textures.clear()
+                } else {
+                    sh.ui.handle(mut state, what, view)
                 }
             }
-        })
-    }
+        }
+    })
+}
+
+priv fn Shell.close(move sh: Shell) needs { ichor.platform.Platform } {
+    let Shell { window, surface, .. } = move sh
     ichor.platform.Platform.close(move window, move surface)
-    state
 }
