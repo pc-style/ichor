@@ -35,6 +35,8 @@ The runtime calls the same function in two kinds of pass. A build pass matches i
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
+`ichor.app.run` opens the window, delivers events and asks for a frame only while `dirty` is set. The program keeps its state and passes it in one line, `{ mut window, e => window.show(mut state, e, view) }`. Blood refuses a value of a generic type in a closure given to a service operation, so `run` cannot hold a state of any type itself. We tried bounds, `move`, a wrapper function and `from {}`.
+
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
 `Ui` is one concrete, owned struct. An earlier plan (H1, in `lab/h1` and `lab/api_h1`) made it a service. Passing it explicitly won on every point we measured, in `lab/explicit` and `lab/language_cost`:
