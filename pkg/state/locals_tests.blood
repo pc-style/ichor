@@ -1,0 +1,220 @@
+namespace ichor.state.tests
+
+/// The calls that a `Ui` makes, and nothing else.
+struct Kept { tree: ichor.tree.Tree, locals: ichor.state.Locals }
+fn Kept.new() -> Kept { Kept { tree: ichor.tree.Tree.new(), locals: ichor.state.Locals.new() } }
+
+/// A handler ran, so the rest of the pass is left out.
+struct Done {}
+
+/// Runs one pass. A handler can end it early.
+@inline
+fn Kept.pass(mut k: Kept, body: (mut Kept) -> () fails E) fails E {
+    k.tree.begin()
+    k.locals.begin()
+    defer k.finish()
+    errdefer k.tree.keep()
+    body(mut k)?
+    k.locals.close(k.tree.root())
+}
+fn Kept.finish(mut k: Kept) {
+    k.tree.finish()
+    for id in k.tree.removed { k.locals.remove(id) }
+}
+fn done() fails { Done } { fail Done {} }
+
+@inline
+fn Kept.node(mut k: Kept, key: u64, body: (mut Kept) -> () fails E) fails E {
+    let _ = k.tree.open(key)
+    defer k.tree.close()
+    errdefer k.tree.keep()
+    body(mut k)?
+    k.locals.close(k.tree.current())
+}
+
+@inline
+fn Kept.local<T: ichor.state.Local + std.Default>(mut k: Kept, key: u64, body: (mut Kept, mut T) -> () fails E) fails E {
+    let (at, value) = k.locals.take<T>(k.tree.current(), key)
+    defer k.locals.put<T>(at, mut value)
+    body(mut k, mut value)?
+}
+
+@derive(Default, Eq, ichor.state.Local)
+struct Field { text: str, caret: u64, tab: Tab, mark: Option<u32>, zoom: f32 }
+
+@derive(Copy, Eq, ichor.state.Local)
+enum Tab { Files, Search, Problems }
+impl std.Default for Tab { fn default() -> Tab { .Files } }
+
+test "a struct and an enum come back as they were" {
+    let k = Kept.new()
+    k.pass() { k =>
+        k.local<Field>(1) { _, f =>
+            assert f == Field { text: "", caret: 0, tab: .Files, mark: .None, zoom: 0.0 }
+            f = Field { text: "main.blood", caret: 7, tab: .Problems, mark: .Some(3), zoom: 1.25 }
+        }
+        k.local<Tab>(2) { _, t => t = .Search }
+    }
+    k.pass() { k =>
+        k.local<Field>(1) { _, f => assert f == Field { text: "main.blood", caret: 7, tab: .Problems, mark: .Some(3), zoom: 1.25 } }
+        k.local<Tab>(2) { _, t => assert t == .Search }
+    }
+}
+
+/// The handler sits two closures deep, and the pass leaves through both.
+fn click(mut k: Kept) fails { Done } {
+    k.pass() { k =>
+        k.local<str>(1) { _, s =>
+            s.push("b")
+            done()?
+        }
+        assert false
+    }
+}
+
+test "a handler that ends the pass keeps what it changed" {
+    let k = Kept.new()
+    k.pass() { k => k.local<str>(1) { _, s => s.push("a") } }
+    let ended: Option<()> = try click(mut k)
+    assert ended is .None
+    k.pass() { k => k.local<str>(1) { _, s => assert s == "ab" } }
+}
+
+fn rows(mut k: Kept, ids: Vec<u64>, mut seen: Vec<u64>) {
+    k.pass() { k =>
+        for i in 0..ids.len() {
+            k.node(ids[i]) { k =>
+                k.local<u64>(1) { _, n => n += 1; seen.push(n) }
+            }
+        }
+    }
+}
+
+test "state follows its node when rows move, and starts again after the row was gone" {
+    let k = Kept.new()
+    let seen: Vec<u64> = []
+    rows(mut k, [10, 20, 30], mut seen)
+    rows(mut k, [30, 10], mut seen)
+    rows(mut k, [30, 10, 10], mut seen)
+    rows(mut k, [20, 30], mut seen)
+    assert seen == [1, 1, 1, 2, 2, 3, 3, 1, 1, 4]
+    assert k.locals.len() == 2
+}
+
+test "calls with one key under one node match in order, and a type never reads another's cells" {
+    let k = Kept.new()
+    k.pass() { k =>
+        for i in 0..3u64 { k.local<u64>(1) { _, n => n = i + 5 } }
+    }
+    k.pass() { k =>
+        for i in 0..2u64 { k.local<u64>(1) { _, n => assert n == i + 5 } }
+        k.local<str>(1) { _, s => assert s == "" }
+    }
+    assert k.locals.len() == 3
+}
+
+fn first(mut k: Kept) fails { Done } { k.pass() { k => k.local<u64>(1) { _, _ => done()? } } }
+
+test "a call that a whole build leaves out loses its state, and one in an ended pass does not" {
+    let k = Kept.new()
+    k.pass() { k => k.local<u64>(1) { _, n => n = 1 }; k.local<u64>(2) { _, n => n = 2 } }
+    let _: Option<()> = try first(mut k)
+    assert k.locals.len() == 2
+    k.pass() { k => k.local<u64>(2) { _, n => assert n == 2 } }
+    k.pass() { k => k.local<u64>(1) { _, n => assert n == 0 }; k.local<u64>(2) { _, n => assert n == 2 } }
+}
+
+test "a part that is skipped keeps its state" {
+    let k = Kept.new()
+    let show = true
+    let last: u64 = 0
+    for _ in 0..3u64 {
+        k.pass() { k =>
+            let _ = k.tree.open(9)
+            if show {
+                k.node(1) { k => k.local<u64>(1) { _, n => n += 1; last = n } }
+                k.locals.close(k.tree.current())
+            } else {
+                k.tree.keep()
+            }
+            k.tree.close()
+        }
+        show = !show
+    }
+    assert last == 2
+}
+
+/// What a component keeps while a question of its own is open.
+@derive(Default)
+struct Waits { on: Option<ichor.state.Ticket> = .None }
+impl ichor.state.Local for Waits {
+    fn cell_count() -> u64 { 1 }
+    fn cell_shape() -> u64 { 77 }
+    fn cell_save(mut v: Waits, mut out: Vec<ichor.state.Cell>, at: u64) { out[at] = match v.on { .Some(t) => .Ask(t), .None => .Empty } }
+    fn cell_load(mut from: Vec<ichor.state.Cell>, at: u64) -> Waits { match from[at] { .Ask(t) => Waits { on: .Some(t) }, _ => Waits {} } }
+}
+
+test "an open question outlives its component only as an orphan" {
+    let k = Kept.new()
+    k.pass() { k =>
+        for i in 1..=3u64 { k.node(i) { k => k.local<Waits>(1) { _, w => w.on = .Some(ichor.state.Ticket { id: i }) } } }
+    }
+    // The second row is gone, and the third stays but no longer asks for its state.
+    k.pass() { k =>
+        k.node(1) { k => k.local<Waits>(1) { _, w => assert w.on is .Some(_) } }
+        k.node(3) { _ => }
+    }
+    let ids = k.locals.orphans.map { t => t.id }
+    ids.sort()
+    assert ids == [2, 3] && k.locals.len() == 1
+}
+
+fn set(mut l: ichor.state.Locals, id: ichor.core.NodeId, v: u64) {
+    let (at, n) = l.take<u64>(id, 1)
+    n = v
+    l.put<u64>(at, mut n)
+}
+
+test "two stores are equal when they keep the same values, wherever the cells ended up" {
+    let (a, b) = (Kept.new(), Kept.new())
+    let seen: Vec<u64> = []
+    rows(mut a, [1, 2, 3], mut seen)
+    rows(mut a, [3], mut seen)
+    rows(mut b, [3], mut seen)
+    rows(mut b, [3], mut seen)
+    let (x, y) = (ichor.state.Locals.new(), ichor.state.Locals.new())
+    let one = ichor.core.NodeId { slot: 4, gen: 1 }
+    let two = ichor.core.NodeId { slot: 2, gen: 0 }
+    x.begin()
+    set(mut x, one, 1)
+    set(mut x, two, 2)
+    y.begin()
+    y.begin()
+    set(mut y, two, 2)
+    set(mut y, one, 1)
+    assert x == y && Hash.hash(x) == Hash.hash(y)
+    y.begin()
+    set(mut y, one, 3)
+    assert x != y
+}
+
+fn warm(mut k: Kept, mut total: u64) {
+    k.pass() { k =>
+        for i in 0..50u64 {
+            k.node(i) { k => k.local<Field>(1) { _, f => f.caret += 1; total += f.caret + f.text.len() } }
+        }
+    }
+}
+@budget(max_heap_allocs: 0)
+fn warm_free(mut k: Kept, mut total: u64) { warm(mut k, mut total) }
+
+test "a warm pass allocates nothing" {
+    let k = Kept.new()
+    let total: u64 = 0
+    k.pass() { k =>
+        for i in 0..50u64 { k.node(i) { k => k.local<Field>(1) { _, f => f.text.push("a text too long to be kept in place") } } }
+    }
+    warm(mut k, mut total)
+    warm_free(mut k, mut total)
+    assert total == 50 * (1 + 2) + 100 * 35
+}

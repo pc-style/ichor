@@ -1,0 +1,130 @@
+namespace ichor.tests
+
+@derive(Hash)
+struct Picker { names: Vec<str>, picked: str = "", open: bool = true }
+
+/// Every line after a handler here would stop the program if it saw the shorter list.
+fn picker(mut ui: ichor.Ui, mut me: Picker) {
+    try {
+        ui.column() { ui =>
+            for i in 0..me.names.len() {
+                ui.keyed(me.names[i]) { ui =>
+                    ui.row() { ui =>
+                        ui.text(me.names[i])
+                        ui.button("Remove ${me.names[i]}") { let _ = try me.names.remove(i) }?
+                        if me.open { ui.on_click() { me.picked = me.names[i].clone() }? }
+                    }
+                }
+            }
+            if me.names.is_empty() { return }
+            let last = me.names.len() - 1
+            ui.button("Pop") { let _ = try me.names.pop() }?
+            ui.text("last ${me.names[last]}")
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn names() -> Picker { Picker { names: ["ash", "birch", "cedar"] } }
+
+/// The row around a name.
+priv fn row_of(ui: ichor.Ui, name: str) -> ichor.core.NodeId {
+    match ui.find(.Text, name) { .Some(id) => ui.tree.id_at(ui.tree.parent_of(id.slot)), .None => ui.tree.root() }
+}
+
+priv fn hit(mut ui: ichor.Ui, mut me: Picker, node: ichor.core.NodeId) {
+    let r = ui.rect(node)
+    let at = ichor.core.Point { x: r.x + r.w - 2.0, y: r.y + r.h / 2.0 }
+    ui.handle(mut me, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), picker)
+    ui.handle(mut me, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), picker)
+}
+
+test "an index and a length from before a handler are safe after it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = names()
+    ui.build(mut me, picker)
+    for name in ["Remove ash", "Pop", "Remove birch"] {
+        assert ui.click(mut me, ui.find(.Button, name) ?? ui.tree.root(), picker)
+    }
+    assert me.names.is_empty()
+}
+
+test "a clickable row leaves a click on its button to the button" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = names()
+    ui.build(mut me, picker)
+    let text = ui.find(.Text, "birch") ?? ui.tree.root()
+    hit(mut ui, mut me, text)
+    assert me.picked == "birch" && me.names.len() == 3
+    let button = ui.find(.Button, "Remove ash") ?? ui.tree.root()
+    hit(mut ui, mut me, button)
+    assert me.picked == "birch" && me.names == ["birch", "cedar"]
+}
+
+test "a row is a tab stop, and a tool can press it, only while it has a handler" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Picker { names: ["ash"] }
+    let tool = ichor.access.Mirror.new()
+    ui.handle(mut me, .Access(.Listen), picker)
+    for (open, stops) in [(true, 3u64), (false, 2u64), (true, 3u64)] {
+        me.open = open
+        ui.build(mut me, picker)
+        let row = row_of(ui, "ash")
+        let _ = hear(mut ui, mut tool)
+        assert tool.entry(row).can.press == open
+        assert ui.click(mut me, row, picker) == open
+        let seen: Vec<ichor.core.NodeId> = []
+        for _ in 0..4 {
+            ui.handle(mut me, .Key(TAB.clone()), picker)
+            if ui.focused() is .Some(id) && !seen.contains(id) { seen.push(id) }
+        }
+        assert seen.len() == stops
+    }
+}
+
+fn status(mut ui: ichor.Ui, mut n: u64) {
+    ui.write(text_size: 10.0) { t =>
+        t.push("line ")
+        t.push_u64(n)
+        t.push(" of a document that is long")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick(mut ui: ichor.Ui, mut n: u64) { ui.build(mut n, status) }
+
+test "long text that changes in every frame allocates nothing when it is written in pieces" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 100
+    ui.build(mut n, status)
+    n = 101
+    ui.build(mut n, status)
+    n = 102
+    tick(mut ui, mut n)
+    assert ui.find(.Text, "line 102 of a document that is long").is_some()
+}
+
+/// Wraps content that it is given, which may hold buttons.
+@inline
+fn card(mut ui: ichor.Ui, title: str, body: (mut ichor.Ui) -> () fails E) fails E {
+    let box = ui.open(.Column, gap: 4.0)
+    defer ui.close(move box)
+    ui.text(title)
+    body(mut ui)?
+}
+
+fn cards(mut ui: ichor.Ui, mut me: Picker) {
+    try {
+        card(mut ui, "Trees") { ui =>
+            card(mut ui, "Names") { ui => ui.button("Pop") { let _ = try me.names.pop() }? }
+            ui.button("Pick") { me.picked = "ash" }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a component passes on the content it is given, with the handlers in it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = names()
+    ui.build(mut me, cards)
+    for name in ["Pop", "Pick"] { assert ui.click(mut me, ui.find(.Button, name) ?? ui.tree.root(), cards) }
+    assert me.names.len() == 2 && me.picked == "ash"
+}
