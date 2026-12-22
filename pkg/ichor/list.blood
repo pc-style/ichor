@@ -1,0 +1,967 @@
+/// A list of any length that draws only the rows near the viewport. Rows may have any height, and
+/// nobody has to know it in advance.
+///
+/// A list keeps no table of heights and no distance from its first row. It remembers one row that is
+/// in view and where that row sits in the viewport, and lays out the others from there. So nothing
+/// that happens to rows further up can move what is in view, and `f32` stays exact in a list of any
+/// length.
+///
+/// Which rows to draw follows from the layout before. When the rows that were drawn do not fill the
+/// viewport, the view runs again before anyone sees the result.
+namespace ichor
+
+/// How a list looks and where it starts.
+pub struct ListOptions {
+    /// It always scrolls up and down. One that hugs its rows is never taller than the window.
+    pub style: Style = Style { width: .Fill(1.0), height: .Fill(1.0) }
+    /// Starts at the end, and stays there while rows are added or grow, until the user scrolls away.
+    /// For a chat or a log.
+    pub follow: bool = false
+    /// The row to bring into view.
+    pub show: ListTarget = ListTarget {}
+}
+
+/// Asks a list to bring a row into view. Keep one in the state, give it to the list as `show`, and call
+/// `row` or `key` in a handler. The list moves once for each call, just far enough, and the user can
+/// scroll away again.
+@derive(Copy, Eq, Hash)
+pub struct ListTarget {
+    priv calls: u64 = 0
+    priv keyed: bool = false
+    priv at: u64 = 0
+}
+
+/// Asks for nothing yet.
+pub fn ListTarget.new() -> ListTarget { ListTarget {} }
+
+/// Shows the row at `index`, or the last one if there are fewer.
+pub fn ListTarget.row(mut t: ListTarget, index: u64) { t = ListTarget { calls: t.calls + 1, keyed: false, at: index } }
+
+/// Shows the row with `key`, wherever it is. This asks for the key of every row in the worst case.
+pub fn ListTarget.key(mut t: ListTarget, key: u64) { t = ListTarget { calls: t.calls + 1, keyed: true, at: key } }
+
+/// How far rows are drawn beyond each edge, as a share of the viewport. More of them make each run of
+/// the view dearer, and runs while scrolling rarer.
+priv const SPARE: f32 = 0.25
+/// Up to this many viewports away the list draws every row on the way, so that it scrolls exactly as
+/// far as it was told. Beyond that it goes by the average height.
+priv const EXACT: f32 = 4.0
+/// The height assumed for rows before any was laid out.
+priv const GUESS: f32 = 32.0
+/// Runs of the view after one change, in case rows keep turning out shorter than those before them.
+priv const RUNS: u64 = 12
+/// How far above such a row to look for the held one.
+priv const LOOK: u64 = 1024
+/// Rows that are drawn to connect the focused row with those in view.
+priv const BRIDGE: u64 = 256
+/// Pages without a control that Tab looks through.
+priv const PAGES: u64 = 32
+
+priv const ROW: Style = Style { width: .Fill(1.0) }
+
+@derive(Copy)
+priv struct Drawn {
+    key: u64
+    index: u64
+    id: ichor.core.NodeId
+    /// Its top in the viewport.
+    y: f32
+    /// The focused row, drawn away from its place because it is out of view.
+    apart: bool
+}
+
+/// What stays where it is when rows change.
+@derive(Copy)
+priv enum Hold {
+    /// The top of this row at `y`. Without a key the index is right as it is.
+    Top { index: u64, key: Option<u64>, y: f32 }
+    /// The bottom of this row at the bottom of the viewport.
+    Bottom { index: u64 }
+    /// The beginning or the end of the list.
+    Start
+    End
+    /// All rows that are drawn lie just above the viewport, or just below it.
+    Above
+    Below
+}
+
+@derive(Copy)
+priv struct Plan {
+    hold: Hold = .Start
+    /// The rows that are drawn side by side.
+    first: u64 = 0
+    last: u64 = 0
+    /// A row that is moved into view once it has a place.
+    reveal: Option<u64> = .None
+}
+
+/// What a run is looking for among the keys.
+@derive(Copy)
+priv enum Seek {
+    /// The row that was clicked, then the one that is held.
+    Clicked
+    Held
+    /// The held row is not where it was, but `row` from below it is at `to` now. Looks above that for
+    /// the held one, or for one that was nearer to it.
+    Moved { row: Drawn, to: u64 }
+    Focused
+    Target
+    Shown
+    /// Nothing more. The rows are drawn.
+    Draw
+}
+
+/// The place of a control that is gone.
+@derive(Copy)
+priv struct Gap {
+    /// The row it was in if that is still there, and otherwise the first row after it.
+    index: u64
+    inside: bool
+}
+
+priv struct List {
+    id: ichor.core.NodeId
+    count: u64 = 0
+    rows: Vec<Drawn> = []
+    /// What the next run draws, in the indices of the last one.
+    plan: Plan = Plan {}
+    at_end: bool = true
+    follow: bool = false
+    /// Calls of the `ListTarget` that were answered.
+    shown: u64 = 0
+    /// The average height of a row, with the gap after it.
+    stride: f32 = GUESS
+    /// A handler ran in this row, so it stays in place.
+    clicked: Option<Drawn> = .None
+    /// The row that had the focus in the last run.
+    had: Option<u64> = .None
+    /// Where Tab goes on after the focus vanished together with its control.
+    lost: Option<Gap> = .None
+
+    // The run under way. An input pass leaves no trace in the fields above.
+    drawing: bool = false
+    now: Plan = Plan {}
+    size: u64 = 0
+    show: ListTarget = ListTarget {}
+    seek: Seek = .Draw
+    /// The key looked for, two places where it probably is, and how many were tried.
+    want: u64 = 0
+    from: u64 = 0
+    other: u64 = 0
+    step: u64 = 0
+    /// Where the held row was, and where it is now.
+    was: u64 = 0
+    is_now: u64 = 0
+    /// The nearest row above the held one that was met while looking for it: where it was, and is.
+    above: Option<(u64, u64)> = .None
+    focused: Option<Drawn> = .None
+    target: Option<Drawn> = .None
+    focus_at: Option<u64> = .None
+    target_at: Option<u64> = .None
+    order: Vec<u64> = []
+    turn: u64 = 0
+    next: Vec<Drawn> = []
+}
+
+/// Draws the rows of a list that are in view, `count` in all. `state` goes in once and comes back to
+/// each row, so that a handler in a row can change the list:
+///
+/// ```text
+/// ui.list(mut me, me.rows.len(), { me, i => me.rows[i].id }) { ui, me, i =>
+///     ui.text(me.rows[i].name)
+///     ui.button("Remove") { let _ = try me.rows.remove(i) }?
+/// }
+/// ```
+///
+/// `key` names a row, whatever its index. No two rows share one. What a row keeps in the interface goes
+/// when it is out of view, except for the row that has the focus.
+@inline
+pub fn Ui.list<S>(mut ui: Ui, mut state: S, count: u64, key: (S, u64) -> u64, options: ListOptions = ListOptions {}, body: (mut Ui, mut S, u64) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_list(site, count, options)
+    defer ui.close_list(move box)
+    while ui.next_row() is .Some(i) {
+        if ui.take_row(site, key(state, i)) {
+            let row = ui.open_row(site)
+            defer ui.close(move row)
+            body(mut ui, mut state, i)?
+        }
+    }
+}
+
+// ---- A run of the view
+
+fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) -> Open {
+    let style = Style { scroll_y: true, ..options.style }
+    if style.height is .Hug && !(style.max_height < ui.size.h) { style.max_height = ui.size.h }
+    let box = ui.open(.Column, style, site)
+    let id = ui.tree.current()
+    let k = ui.list_at(id) ?? ui.lists.len()
+    if k == ui.lists.len() { ui.lists.push(List { id }) }
+    ui.open_lists.push(k)
+    let focused = ui.drawn_around(k, ui.input.focused())
+    let input = ui.pass is .Input
+    let target = if input { ui.drawn_around(k, .Some(ui.target)) } else { Option<Drawn>.None }
+    ui.lists[k].begin(count, options, !input, focused, target, ui.size.h)
+    box
+}
+
+fn Ui.close_list(mut ui: Ui, move box: Open) {
+    let k = ui.open_lists[ui.open_lists.len() - 1]
+    ui.open_lists.truncate(ui.open_lists.len() - 1)
+    if ui.lists[k].drawing {
+        ui.lists[k].commit()
+    } else if ui.handled && ui.lists[k].target is .Some(r) && ui.is_in_view(k, r) {
+        ui.lists[k].clicked = .Some(r)
+    }
+    ui.close(move box)
+}
+
+/// The row whose key the list needs next, to draw it or to find out where it is.
+fn Ui.next_row(mut ui: Ui) -> Option<u64> { ui.lists[ui.open_lists[ui.open_lists.len() - 1]].ask() }
+
+/// Tells the list the key it asked for. Returns whether to draw the row now.
+fn Ui.take_row(mut ui: Ui, site: std.Site, key: u64) -> bool {
+    let k = ui.open_lists[ui.open_lists.len() - 1]
+    if !(ui.lists[k].seek is .Draw) {
+        ui.lists[k].hear(key)
+        return false
+    }
+    let index = ui.lists[k].order[ui.lists[k].turn]
+    ui.lists[k].turn += 1
+    ui.salt = ichor.tree.key_of(0, key)
+    ui.lists[k].next.push(Drawn { key, index, id: ui.tree.root(), y: 0.0, apart: index < ui.lists[k].now.first || index >= ui.lists[k].now.last })
+    if ui.pass is .Build || ui.lists[k].target_at == .Some(index) { return true }
+    // An input pass has no business in the other rows.
+    let row = ui.open_row(site)
+    ui.tree.keep()
+    ui.close(move row)
+    false
+}
+
+fn Ui.open_row(mut ui: Ui, @caller site: std.Site) -> Open {
+    let row = ui.open(.Column, ROW, site)
+    let k = ui.open_lists[ui.open_lists.len() - 1]
+    let n = ui.lists[k].next.len()
+    ui.lists[k].next[n - 1].id = ui.tree.current()
+    row
+}
+
+/// The list that `id` is, by position in `lists`.
+fn Ui.list_at(ui: Ui, id: ichor.core.NodeId) -> Option<u64> {
+    for k in 0..ui.lists.len() { if ui.lists[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// The row of list `k` that `node` is in.
+fn Ui.drawn_around(ui: Ui, k: u64, node: Option<ichor.core.NodeId>) -> Option<Drawn> {
+    let .Some(id) = node else { return .None }
+    if !ui.tree.contains(id) { return .None }
+    let at = id.slot
+    while at != ichor.tree.NONE {
+        let up = ui.tree.parent_of(at)
+        if up == ui.lists[k].id.slot {
+            for r in ui.lists[k].rows { if r.id == ui.tree.id_at(at) { return .Some(r) } }
+            return .None
+        }
+        at = up
+    }
+    .None
+}
+
+priv fn Ui.is_in_view(ui: Ui, k: u64, r: Drawn) -> bool {
+    !r.apart && r.y < ui.layout.rect(ui.lists[k].id).h && r.y + ui.layout.rect(r.id).h > 0.0
+}
+
+/// Whether a list draws a row away from its place that no longer has the focus. Tab would take it for
+/// a neighbour of the rows in view.
+fn Ui.keeps_left_row(ui: Ui) -> bool {
+    for k in 0..ui.lists.len() {
+        let focused = ui.drawn_around(k, ui.input.focused())
+        for r in ui.lists[k].rows {
+            if r.apart && !(focused is .Some(f) && f.id == r.id) { return true }
+        }
+    }
+    false
+}
+
+/// Drops the lists whose nodes are gone.
+fn Ui.sweep_lists(mut ui: Ui) {
+    if ui.tree.removed.is_empty() { return }
+    let k: u64 = 0
+    while k < ui.lists.len() {
+        if ui.tree.contains(ui.lists[k].id) { k += 1 } else { let _ = ui.lists.swap_remove(k) ?? return }
+    }
+}
+
+priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool, focused: Option<Drawn>, target: Option<Drawn>, window: f32) {
+    l.drawing = drawing
+    l.size = count
+    l.now = l.plan
+    l.follow = options.follow
+    l.show = options.show
+    l.focused = focused
+    l.target = target
+    l.focus_at = .None
+    l.target_at = .None
+    l.was = 0
+    l.is_now = 0
+    l.above = .None
+    l.next.clear()
+    if l.rows.is_empty() {
+        let n = std.num.min(rows_in(window, l.stride) + 1, count)
+        l.now = if l.follow { Plan { hold: .End, first: count - n, last: count } } else { Plan { hold: .Start, first: 0, last: n } }
+        l.look_for(.Shown)
+        return
+    }
+    if l.now.hold is .End { l.shift_to(count) }
+    l.look_for(.Clicked)
+}
+
+/// Starts to look for a row, or for the next one if there is no need.
+priv fn List.look_for(mut l: List, what: Seek) {
+    l.seek = what
+    l.step = 0
+    match what {
+        .Clicked => match l.clicked {
+            .Some(r) => if l.now.hold is .End { l.look_for(.Focused) } else { l.look_near(r) }
+            .None => l.look_for(.Held)
+        }
+        .Held => match l.now.hold {
+            .Top { index, key, .. } => {
+                let .Some(k) = key else {
+                    l.shift_to(l.now.last)
+                    return l.look_for(.Focused)
+                }
+                l.want = k
+                l.from = index
+                l.other = l.grown(index)
+            }
+            _ => {
+                l.shift_to(l.now.last)
+                l.look_for(.Focused)
+            }
+        }
+        .Moved { .. } => {}
+        .Focused => match l.focused { .Some(r) => l.look_near(r), .None => l.look_for(.Target) }
+        .Target => match l.target { .Some(r) => l.look_near(r), .None => l.look_for(.Shown) }
+        .Shown => {
+            if !l.drawing || l.show.calls == l.shown || l.size == 0 { return l.look_for(.Draw) }
+            if !l.show.keyed {
+                l.aim(std.num.min(l.show.at, l.size - 1))
+                return l.look_for(.Draw)
+            }
+            l.want = l.show.at
+            l.from = l.now.first
+            l.other = l.now.first
+        }
+        .Draw => l.line_up()
+    }
+}
+
+/// Looks for a row where it was, as far as the held row tells.
+priv fn List.look_near(mut l: List, r: Drawn) {
+    l.want = r.key
+    l.from = moved_by(r.index, l.was, l.is_now)
+    l.other = l.grown(r.index)
+}
+
+/// Where a row is now if all that changed is the number of rows above it.
+priv fn List.grown(l: List, index: u64) -> u64 { moved_by(index, l.count, l.size) }
+
+/// `index` moved as far as `a` is from `b`, or a place past every list.
+priv fn moved_by(index: u64, a: u64, b: u64) -> u64 { if index + b >= a { index + b - a } else { std.u64.MAX } }
+
+priv fn List.ask(mut l: List) -> Option<u64> {
+    loop {
+        if l.seek is .Draw { return if l.turn < l.order.len() { .Some(l.order[l.turn]) } else { .None } }
+        if l.try_next() is .Some(i) { return .Some(i) }
+        l.found(.None)
+    }
+}
+
+/// The next place to look: the two likely ones, then outward from the first, one after another on both
+/// sides.
+priv fn List.try_next(mut l: List) -> Option<u64> {
+    if l.seek is .Moved { to, .. } { return if l.step < to && l.step < LOOK { .Some(to - 1 - l.step) } else { .None } }
+    if l.step == 0 {
+        if l.from < l.size { return .Some(l.from) }
+        l.step = 1
+    }
+    if l.step == 1 {
+        if l.other < l.size && l.other != l.from { return .Some(l.other) }
+        l.step = 2
+    }
+    let center = std.num.min(l.from, l.size)
+    loop {
+        let far = l.step / 2
+        if far > center && center + far >= l.size { return .None }
+        if l.step % 2 == 0 { if far <= center && far > 0 { return .Some(center - far) } } else if center + far < l.size { return .Some(center + far) }
+        l.step += 1
+    }
+}
+
+/// Takes the key of the row that `try_next` named.
+priv fn List.hear(mut l: List, key: u64) {
+    let .Some(at) = l.try_next() else { return }
+    l.step += 1
+    if key == l.want { return l.found(.Some(at)) }
+    match l.seek {
+        .Held => if l.drawn_with(key) is .Some(r) && l.now.hold is .Top { index, .. } {
+            if r.index > index { l.look_for(.Moved { row: r, to: at }) } else if l.above is .None || r.index > (l.above ?? (0, 0)).0 { l.above = .Some((r.index, at)) }
+        }
+        .Moved { row, to } => {
+            let .Some(r) = l.drawn_with(key) else { return }
+            let .Top { index, .. } = l.now.hold else { return }
+            if r.index < index { l.settle_on(row, to) } else if r.index < row.index { l.look_for(.Moved { row: r, to: at }) }
+        }
+        // Rows were removed, and the next one has closed up. Do not go through the whole list.
+        .Clicked | .Focused | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
+        .Shown | .Draw => {}
+    }
+}
+
+/// The row of the last run with `key`, if it was among those in view.
+priv fn List.drawn_with(l: List, key: u64) -> Option<Drawn> {
+    for r in l.rows { if !r.apart && r.key == key { return .Some(r) } }
+    .None
+}
+
+/// Whether `at` is where the row looked for should be, and the one behind it is there, or the one before
+/// it is the last now.
+priv fn List.closed_up(l: List, key: u64, at: u64) -> bool {
+    for i in 1..l.rows.len() {
+        if l.rows[i].key == key && l.rows[i - 1].key == l.want { return at == l.from }
+        if l.rows[i - 1].key == key && l.rows[i].key == l.want { return at + 1 == l.size && l.from >= l.size }
+    }
+    false
+}
+
+/// Goes on with the next search once this one has its answer.
+priv fn List.found(mut l: List, at: Option<u64>) {
+    match l.seek {
+        .Clicked => {
+            let .Some(i) = at else { return l.look_for(.Held) }
+            let .Some(r) = l.clicked else { return }
+            l.hold_at(r.index, i, .Some(r.key), r.y)
+            l.look_for(.Focused)
+        }
+        .Held | .Moved { .. } => {
+            if at is .None && l.seek is .Moved { row, to } { return l.settle_on(row, to) }
+            let .Top { index, y, .. } = l.now.hold else { return }
+            // When it is gone with all that were drawn below it, the rest closes up to the one above, or to
+            // where the rows began when none of them is left.
+            let i = at ?? (match l.above { .Some(r) => r.1 + 1, .None => l.plan.first })
+            if i >= l.size {
+                l.now.hold = .End
+                l.shift_to(l.size)
+                return l.look_for(.Focused)
+            }
+            l.hold_at(index, i, if at.is_some() { .Some(l.want) } else { Option<u64>.None }, y)
+            l.look_for(.Focused)
+        }
+        .Focused => {
+            l.focus_at = at
+            l.look_for(.Target)
+        }
+        .Target => {
+            l.target_at = at
+            l.look_for(.Shown)
+        }
+        .Shown => {
+            if at is .Some(i) { l.aim(i) }
+            l.look_for(.Draw)
+        }
+        .Draw => {}
+    }
+}
+
+/// Holds a row in place of the one that is gone, which was the next one above it.
+priv fn List.settle_on(mut l: List, row: Drawn, to: u64) {
+    let .Top { index, y, .. } = l.now.hold else { return }
+    l.hold_at(index, to, .Some(row.key), y)
+    l.look_for(.Focused)
+}
+
+/// Holds the row that is at `to` now, and moves the rows to draw along with it.
+priv fn List.hold_at(mut l: List, was: u64, to: u64, key: Option<u64>, y: f32) {
+    l.now.hold = .Top { index: to, key, y }
+    l.was = was
+    l.is_now = to
+    l.shift_to(moved_by(l.now.last, was, to))
+    if to < l.now.first || to >= l.now.last {
+        let n = l.now.last - l.now.first
+        l.now.first = to
+        l.now.last = to + 1
+        l.shift_to(to + n)
+    }
+}
+
+/// Moves the rows to draw so that `last` ends them, inside the list.
+priv fn List.shift_to(mut l: List, last: u64) {
+    let n = std.num.min(l.now.last - l.now.first, l.size)
+    let end = if last == std.u64.MAX { n } else { std.num.clamp(last, n, l.size) }
+    l.now.first = end - n
+    l.now.last = end
+}
+
+/// Has row `i` brought into view, just far enough.
+priv fn List.aim(mut l: List, i: u64) {
+    if l.follow && i + 1 == l.size {
+        l.now.hold = .End
+        return l.shift_to(l.size)
+    }
+    if i >= l.now.first && i < l.now.last {
+        l.now.reveal = .Some(i)
+        return
+    }
+    let some = (l.now.last - l.now.first) / 4
+    if i < l.now.first {
+        l.now.hold = .Top { index: i, key: .None, y: 0.0 }
+        l.shift_to((if i > some { i - some } else { 0 }) + l.now.last - l.now.first)
+    } else {
+        l.now.hold = .Bottom { index: i }
+        l.shift_to(i + 1 + some)
+    }
+}
+
+/// Lists the rows of this run from top to bottom.
+priv fn List.line_up(mut l: List) {
+    l.order.clear()
+    l.turn = 0
+    let (a, b) = match (l.focus_at, l.target_at) {
+        (.Some(f), .Some(t)) => if f == t { (l.focus_at, Option<u64>.None) } else if f < t { (l.focus_at, l.target_at) } else { (l.target_at, l.focus_at) }
+        (_, .None) => (l.focus_at, Option<u64>.None)
+        (.None, _) => (l.target_at, Option<u64>.None)
+    }
+    for i in [a, b] { if i is .Some(at) && at < l.now.first { l.order.push(at) } }
+    for i in l.now.first..l.now.last { l.order.push(i) }
+    for i in [a, b] { if i is .Some(at) && at >= l.now.last { l.order.push(at) } }
+}
+
+/// Makes a build what the next run starts from.
+priv fn List.commit(mut l: List) {
+    l.plan = l.now
+    l.count = l.size
+    l.shown = l.show.calls
+    l.clicked = .None
+    std.mem.swap(mut l.rows, mut l.next)
+    l.had = l.focus_at
+    if l.focused is .Some(r) && l.focus_at is .None { l.lost = .Some(Gap { index: r.index, inside: false }) }
+    if l.lost is .Some(g) { l.lost = .Some(l.follow_gap(g)) }
+}
+
+/// Where a gap among the rows of the last run is among those of this one.
+priv fn List.follow_gap(l: List, g: Gap) -> Gap {
+    let at: Option<u64> = .None
+    // `next` holds the rows of the last run now, from top to bottom.
+    for was in l.next {
+        for r in l.rows {
+            if r.key != was.key { continue }
+            if g.inside && was.index == g.index { return Gap { index: r.index, inside: true } }
+            if was.index < g.index { at = .Some(r.index + 1) } else if at is .None { at = .Some(r.index) }
+        }
+    }
+    Gap { index: at ?? moved_by(g.index, l.was, l.is_now), inside: false }
+}
+
+// ---- After layout
+
+/// Scrolls each list so that what it holds is where it was.
+fn Ui.seat_lists(mut ui: Ui) {
+    for k in 0..ui.lists.len() {
+        let id = ui.lists[k].id
+        let box = ui.layout.rect(id)
+        let y = match ui.lists[k].plan.hold {
+            .Top { index, y, .. } => match ui.row_rect(k, index) { .Some(r) => r.y - y, .None => 0.0 }
+            .Bottom { index } => match ui.row_rect(k, index) { .Some(r) => if r.h > box.h { r.y } else { r.y + r.h - box.h }, .None => 0.0 }
+            .Start => 0.0
+            .End => std.f32.INFINITY
+            .Above => ui.layout.content_size(id).h
+            .Below => 0.0 - box.h
+        }
+        if ui.lists[k].plan.reveal is .Some(i) {
+            ui.lists[k].plan.reveal = .None
+            y = ui.within_ends(id, ichor.core.Point { x: 0.0, y }).y
+            if ui.row_rect(k, i) is .Some(r) { y += distance_into(r.y - y, r.h, 0.0, box.h) }
+        }
+        let i = id.slot.to_u64()
+        let to = ui.within_ends(id, ichor.core.Point { x: ui.scrolls[i].x, y })
+        if to != ui.scrolls[i] {
+            ui.scrolls[i] = to
+            ui.unplaced = true
+            ui.dirty = true
+        }
+    }
+}
+
+/// The box of a row that is drawn, relative to the list.
+priv fn Ui.row_rect(ui: Ui, k: u64, index: u64) -> Option<ichor.core.Rect> {
+    for r in ui.lists[k].rows { if r.index == index { return .Some(ui.layout.rect(r.id)) } }
+    .None
+}
+
+/// Between which offsets list `k` can scroll. There is no end where rows are left to draw. The other end
+/// follows from the last row: the last few can be shorter than the viewport, while the content that
+/// layout reports is never shorter.
+fn Ui.list_ends(ui: Ui, k: u64) -> (f32, f32) {
+    let l = ui.lists[k].plan
+    let low: f32 = if l.first == 0 { 0.0 } else { -std.f32.INFINITY }
+    if l.last < ui.lists[k].count { return (low, std.f32.INFINITY) }
+    let .Some(z) = ui.row_rect(k, minus(l.last, 1)) else { return (low, 0.0) }
+    let id = ui.lists[k].id
+    let high = z.y + z.h + ui.nodes[id.slot.to_u64()].style.pad.bottom - ui.layout.rect(id).h
+    (low, if high > low { high } else { low })
+}
+
+/// Scroll offsets of a list are whole units of layout. Positions then add up exactly, and a list that
+/// nothing happens to never creeps.
+fn whole_units(x: f32) -> f32 { std.f32.floor(x * 64.0 + 0.5) / 64.0 }
+
+/// Notes where the rows of each list are and which one to hold from here on.
+fn Ui.note_lists(mut ui: Ui) {
+    for k in 0..ui.lists.len() {
+        let id = ui.lists[k].id
+        let view = ui.layout.rect(id).h
+        let scroll = ui.scrolls[id.slot.to_u64()].y
+        let l = ui.lists[k].plan
+        let held: Option<Drawn> = .None
+        let top: f32 = 0.0
+        let bottom: f32 = 0.0
+        for j in 0..ui.lists[k].rows.len() {
+            let r = ui.lists[k].rows[j]
+            let box = ui.layout.rect(r.id)
+            r.y = box.y - scroll
+            ui.lists[k].rows[j].y = r.y
+            if r.apart { continue }
+            if r.index == l.first { top = r.y }
+            bottom = r.y + box.h
+            // The first row whose top is in view. Failing that, the last one that begins above.
+            let better = match held { .None => true, .Some(h) => h.y < 0.0 && r.y < view }
+            if better { held = .Some(r) }
+        }
+        let .Some(h) = held else { continue }
+        ui.lists[k].at_end = scroll >= ui.list_ends(k).1 - 0.5
+        ui.lists[k].plan.hold = if ui.lists[k].follow && ui.lists[k].at_end { .End } else { .Top { index: h.index, key: .Some(h.key), y: h.y } }
+        let gap = ui.nodes[id.slot.to_u64()].style.gap
+        let stride = (bottom - top + gap) / (l.last - l.first).to_f32()
+        ui.lists[k].stride = if stride > 1.0 { stride } else { 1.0 }
+    }
+}
+
+/// Whether a list has to draw other rows than it did. Then its next run does.
+fn Ui.fit_lists(mut ui: Ui) -> bool {
+    let again = false
+    for k in 0..ui.lists.len() {
+        let view = ui.layout.rect(ui.lists[k].id).h
+        if ui.fit(k, view) { again = true }
+    }
+    again
+}
+
+priv fn Ui.fit(mut ui: Ui, k: u64, view: f32) -> bool {
+    let l = ui.lists[k].plan
+    let count = ui.lists[k].count
+    let stride = ui.lists[k].stride
+    let .Some(a) = ui.row_rect(k, l.first) else { return false }
+    let .Some(z) = ui.row_rect(k, l.last - 1) else { return false }
+    let scroll = ui.scrolls[ui.lists[k].id.slot.to_u64()].y
+    let top = a.y - scroll
+    let bottom = z.y + z.h - scroll
+    let spare = view * SPARE
+    let short = (l.first > 0 && top > 0.0) || (l.last < count && bottom <= view)
+    let long = l.last - l.first > 1 && (top + a.h < 0.0 - view - spare || bottom - z.h > view * 2.0 + spare)
+    if !short && !long { return false }
+    // Rows without any height never fill the viewport.
+    if !long && (l.last - l.first).to_f32() > view * (EXACT + 2.0) + 64.0 { return false }
+    let low = 0.0 - spare
+    let high = view + spare
+    let next = l
+    if bottom < low - view * EXACT && l.last < count {
+        let skip = ((low - bottom) / stride).to_u64()
+        next.first = std.num.min(l.last + skip, count - 1)
+        next.last = std.num.min(next.first + rows_in(high - low, stride) + 1, count)
+        next.hold = .Top { index: next.first, key: .None, y: bottom + (next.first - l.last).to_f32() * stride }
+    } else if top > high + view * EXACT && l.first > 0 {
+        let skip = std.num.min(((top - high) / stride).to_u64(), l.first - 1)
+        next.last = l.first - skip
+        next.first = minus(next.last, rows_in(high - low, stride) + 1)
+        next.hold = .Top { index: next.last - 1, key: .None, y: top - (skip + 1).to_f32() * stride }
+    } else {
+        if top > low {
+            next.first = minus(l.first, rows_in(top - low, stride))
+        } else {
+            next.first = l.last - 1
+            for r in ui.lists[k].rows { if !r.apart && r.y + ui.layout.rect(r.id).h > low { next.first = r.index; break } }
+        }
+        if bottom < high {
+            next.last = std.num.min(l.last + rows_in(high - bottom, stride), count)
+        } else {
+            next.last = l.first + 1
+            for r in ui.lists[k].rows { if !r.apart && r.y < high { next.last = r.index + 1 } }
+        }
+    }
+    if next.first == l.first && next.last == l.last { return false }
+    ui.lists[k].plan = next
+    true
+}
+
+/// How many rows it takes to fill `room`.
+priv fn rows_in(room: f32, stride: f32) -> u64 { std.f32.ceil(room / stride).to_u64() }
+
+priv fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+// ---- Tab
+
+/// Moves the focus to the next control, or to the one before when `back`, as if every row of a list was
+/// drawn. Returns the direction for `after_tab`, which may have to go on, or `.None` if that is settled.
+fn Ui.press_tab<S: std.Storable>(mut ui: Ui, mut state: S, back: bool, view: fn(mut Ui, mut S) -> ()) -> Option<bool> {
+    if !ui.lists.is_empty() {
+        let near = false
+        if ui.focused() is .Some(id) {
+            let up = ui.tree.parent_of(id.slot)
+            while up != ichor.tree.NONE && !near {
+                near = ui.list_at(ui.tree.id_at(up)).is_some() && ui.look_ahead(mut state, ui.tree.id_at(up), id, back, view)
+                up = ui.tree.parent_of(up)
+            }
+            if !near && ui.enter_bare(mut state, ui.way_from(id, back), .None, back, view) { return .None }
+        } else {
+            match ui.tab_from_gap(mut state, back, view) {
+                .Asked => return .None
+                .Open => if ui.enter_bare(mut state, ui.input.state.place, .None, back, view) { return .None }
+                .Left(list) => {
+                    let way = ui.way_from(list, back)
+                    if ui.enter_bare(mut state, way, .Some(list), back, view) { return .None }
+                    ui.list_controls()
+                    if ui.control_at(way, back) is .Some(to) && ui.input.focus(ui.targets, .Some(to)) { return .Some(back) }
+                }
+            }
+        }
+    }
+    ui.list_controls()
+    ui.input.tab(back)
+    .Some(back)
+}
+
+/// What came of Tab after the control with the focus vanished.
+@derive(Copy)
+priv enum Way {
+    /// The focus is on its way.
+    Asked
+    /// Input chooses.
+    Open
+    /// There is nothing further in this list.
+    Left(ichor.core.NodeId)
+}
+
+/// Goes on from the place of a control that vanished from a list with the focus on it. If that place is
+/// out of view, it goes on from the rows in view.
+priv fn Ui.tab_from_gap<S: std.Storable>(mut ui: Ui, mut state: S, back: bool, view: fn(mut Ui, mut S) -> ()) -> Way {
+    let at: u64 = 0
+    while at < ui.lists.len() && ui.lists[at].lost is .None { at += 1 }
+    if at == ui.lists.len() { return .Open }
+    let list = ui.lists[at].id
+    for _ in 0..PAGES {
+        let .Some(k) = ui.list_at(list) else { return .Open }
+        let .Some(gap) = ui.lists[k].lost else { return .Open }
+        let l = ui.lists[k].plan
+        let from = std.num.clamp(gap.index, l.first, l.last)
+        let found: Option<ichor.core.NodeId> = .None
+        for r in ui.lists[k].rows {
+            if r.apart { continue }
+            let control = ui.control_in(r.id, back)
+            if control is .None { continue }
+            // Input knows which controls of the same row come after the one that vanished.
+            if gap.inside && r.index == gap.index { return .Open }
+            if if back { r.index < from } else { r.index >= from && found is .None } { found = control }
+        }
+        if found is .Some(_) {
+            ui.list_controls()
+            return if ui.input.focus(ui.targets, found) { .Asked } else { .Open }
+        }
+        if if back { l.first == 0 } else { l.last == ui.lists[k].count } { break }
+        let page = std.num.min(l.last - l.first, BRIDGE)
+        if back { ui.lists[k].plan.first = minus(l.first, page) } else { ui.lists[k].plan.last = std.num.min(l.last + page, ui.lists[k].count) }
+        ui.run_view(mut state, view)
+    }
+    if ui.list_at(list) is .Some(k) { ui.lists[k].lost = .None }
+    .Left(list)
+}
+
+/// The first control of a row, or the last.
+priv fn Ui.control_in(ui: Ui, row: ichor.core.NodeId, last: bool) -> Option<ichor.core.NodeId> {
+    let itself: Option<ichor.core.NodeId> = if ui.is_clickable(row) { .Some(row) } else { .None }
+    if !last && itself.is_some() { return itself }
+    let inside = if last { ui.last_control(row) } else { ui.first_control(row, .None) }
+    if inside.is_some() { inside } else { itself }
+}
+
+/// Notes where the focus is lost, or forgets it once the focus is somewhere.
+fn Ui.focus_went(mut ui: Ui, to: Option<ichor.core.NodeId>) {
+    for k in 0..ui.lists.len() {
+        if to is .Some(_) { ui.lists[k].lost = .None } else if ui.lists[k].lost is .None && ui.lists[k].had is .Some(i) {
+            ui.lists[k].lost = .Some(Gap { index: i, inside: true })
+        }
+    }
+}
+
+/// How many controls come before the way that leads out of `node`: forward behind all it holds, or
+/// `back` in front of it.
+priv fn Ui.way_from(ui: Ui, node: ichor.core.NodeId, back: bool) -> u64 {
+    let n: u64 = 0
+    let slot: u32 = 0
+    while slot != node.slot {
+        if ui.is_clickable(ui.tree.id_at(slot)) { n += 1 }
+        slot = ui.after(slot)
+    }
+    if back { return n }
+    if ui.is_clickable(node) { n += 1 }
+    let at = ui.control_after(node.slot, node)
+    while at is .Some(id) {
+        n += 1
+        at = ui.control_after(id.slot, node)
+    }
+    n
+}
+
+/// The control after the first `n`, or the one before it when `back`. It goes around at the ends.
+priv fn Ui.control_at(ui: Ui, n: u64, back: bool) -> Option<ichor.core.NodeId> {
+    let all = ui.way_from(ui.tree.root(), false)
+    if all == 0 { return .None }
+    let skip = (if back { n + all - 1 } else { n }) % all
+    let at = ui.control_after(0, ui.tree.root())
+    for _ in 0..skip { at = match at { .Some(id) => ui.control_after(id.slot, ui.tree.root()), .None => .None } }
+    at
+}
+
+/// Tab is about to pass a list that has no control in the rows it drew. If there is one in the others,
+/// the focus goes there. `here` counts the controls before the way ahead, and `left` is the list that Tab
+/// comes from, which has its turn only after all others.
+priv fn Ui.enter_bare<S: std.Storable>(mut ui: Ui, mut state: S, here: u64, left: Option<ichor.core.NodeId>, back: bool, view: fn(mut Ui, mut S) -> ()) -> bool {
+    // Each such list with the number of controls before it.
+    let bare: Vec<(ichor.core.NodeId, u64)> = []
+    let all: u64 = 0
+    // Those from `first` to before `end` lie ahead.
+    let first: u64 = 0
+    let end = std.u64.MAX
+    let slot: u32 = 0
+    while slot != ichor.tree.NONE {
+        let id = ui.tree.id_at(slot)
+        if back && left == .Some(id) { end = bare.len() }
+        if ui.list_at(id) is .Some(k) && (ui.lists[k].plan.first > 0 || ui.lists[k].plan.last < ui.lists[k].count) && ui.first_control(id, .None) is .None {
+            bare.push((id, all))
+        }
+        if !back && left == .Some(id) { first = bare.len() }
+        if ui.is_clickable(id) { all += 1 }
+        slot = ui.after(slot)
+    }
+    // At the end of all controls it goes on from the other end.
+    let around: u64 = if back { all } else { 0 }
+    for k in 0..bare.len() * 2 {
+        let n = k % bare.len()
+        let at = if back { bare.len() - 1 - n } else { n }
+        let (list, before) = bare[at]
+        let passed = if k < bare.len() { before == here && at >= first && at < end } else { before == around && here == all - around }
+        if passed && ui.go_to_edge(mut state, list, ui.focused() ?? ui.tree.root(), back, view) { return true }
+    }
+    false
+}
+
+/// Returns whether the list has a control after `id`, or before it when `back`.
+priv fn Ui.look_ahead<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.core.NodeId, id: ichor.core.NodeId, back: bool, view: fn(mut Ui, mut S) -> ()) -> bool {
+    // Where the rows go if they are not connected with those in view.
+    let side: Option<Hold> = .None
+    for _ in 0..PAGES {
+        let .Some(k) = ui.list_at(list) else { return false }
+        let .Some(r) = ui.drawn_around(k, .Some(id)) else { return false }
+        let l = ui.lists[k].plan
+        let page = l.last - l.first
+        if !r.apart {
+            let near = if back { ui.first_control(list, .Some(id)) } else { ui.control_after(id.slot, list) }
+            if near.is_some() { return true }
+            if if back { l.first == 0 } else { l.last == ui.lists[k].count } { return false }
+            page = std.num.min(page, BRIDGE)
+            if back { ui.lists[k].plan.first = minus(l.first, page) } else { ui.lists[k].plan.last = std.num.min(l.last + page, ui.lists[k].count) }
+        } else if (if r.index < l.first { l.first - r.index } else { r.index - l.last }) <= BRIDGE {
+            if r.index < l.first { ui.lists[k].plan.first = r.index } else { ui.lists[k].plan.last = r.index + 1 }
+        } else {
+            side = .Some(if r.index < l.first { .Above } else { .Below })
+            ui.lists[k].plan.first = if back { minus(r.index, page) } else { r.index }
+            ui.lists[k].plan.last = if back { r.index + 1 } else { std.num.min(r.index + page, ui.lists[k].count) }
+        }
+        if side is .Some(hold) { ui.lists[k].plan.hold = hold }
+        ui.run_view(mut state, view)
+    }
+    false
+}
+
+/// The focus moved to `id`, and `tab` says in which direction if that was Tab. If it came into a list
+/// from outside, or around from the other end, it belongs on the first control of the whole list, or on
+/// the last when it goes back. Returns whether the focus goes there instead.
+fn Ui.after_tab<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, tab: Option<bool>, view: fn(mut Ui, mut S) -> ()) -> bool {
+    let up = if tab.is_some() { ui.tree.parent_of(id.slot) } else { ichor.tree.NONE }
+    let back = tab ?? false
+    while up != ichor.tree.NONE {
+        let list = ui.tree.id_at(up)
+        if ui.list_at(list) is .Some(k) {
+            let l = ui.lists[k].plan
+            let all = if back { l.last == ui.lists[k].count } else { l.first == 0 }
+            let edge = if back { ui.control_after(id.slot, list) } else { ui.first_control(list, .Some(id)) }
+            if !all && ui.lists[k].lost is .None && edge is .None && ui.go_to_edge(mut state, list, id, back, view) { return true }
+        }
+        up = ui.tree.parent_of(up)
+    }
+    false
+}
+
+priv fn Ui.go_to_edge<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.core.NodeId, id: ichor.core.NodeId, back: bool, view: fn(mut Ui, mut S) -> ()) -> bool {
+    let rows: u64 = 0
+    let .Some(at) = ui.list_at(list) else { return false }
+    let plan = ui.lists[at].plan
+    for _ in 0..PAGES {
+        let .Some(k) = ui.list_at(list) else { return false }
+        let l = ui.lists[k].plan
+        let count = ui.lists[k].count
+        rows = std.num.min(rows + std.num.min(l.last - l.first, BRIDGE), count)
+        ui.lists[k].plan = if back { Plan { hold: .Below, first: count - rows, last: count } } else { Plan { hold: .Above, first: 0, last: rows } }
+        ui.run_view(mut state, view)
+        ui.list_controls()
+        let found = if back { ui.last_control(list) } else { ui.first_control(list, .None) }
+        if found is .Some(to) && to != id && ui.input.focus(ui.targets, .Some(to)) { return true }
+        if rows == count { break }
+    }
+    // Nothing there. The list goes back to where it was.
+    if ui.list_at(list) is .Some(k) { ui.lists[k].plan = plan }
+    ui.run_view(mut state, view)
+    false
+}
+
+/// The first control inside `root`, if it comes before `end`.
+priv fn Ui.first_control(ui: Ui, root: ichor.core.NodeId, end: Option<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {
+    let found = ui.control_after(root.slot, root)
+    if found == end { .None } else { found }
+}
+
+priv fn Ui.last_control(ui: Ui, root: ichor.core.NodeId) -> Option<ichor.core.NodeId> {
+    let last: Option<ichor.core.NodeId> = .None
+    let at = ui.control_after(root.slot, root)
+    while at is .Some(id) {
+        last = at
+        at = ui.control_after(id.slot, root)
+    }
+    last
+}
+
+/// The next control after `slot` in reading order that is still inside `root`.
+priv fn Ui.control_after(ui: Ui, slot: u32, root: ichor.core.NodeId) -> Option<ichor.core.NodeId> {
+    let at = slot
+    loop {
+        let next = ui.tree.first_child(at)
+        while next == ichor.tree.NONE {
+            if at == root.slot { return .None }
+            next = ui.tree.next_sibling(at)
+            if next == ichor.tree.NONE { at = ui.tree.parent_of(at) }
+        }
+        at = next
+        if ui.is_clickable(ui.tree.id_at(at)) { return .Some(ui.tree.id_at(at)) }
+    }
+}

@@ -78,6 +78,9 @@ pub struct Ui {
     priv scratch: str
     /// Separates the children of one parent that come from different turns of a loop.
     priv salt: u64
+    priv lists: Vec<List>
+    /// The lists that a run is inside of, by position in `lists`.
+    priv open_lists: Vec<u64>
 }
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
@@ -110,6 +113,8 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         run: 0
         scratch: ""
         salt: 0
+        lists: []
+        open_lists: []
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
     ui.targets.link(ui.tree.root(), .None)
@@ -120,6 +125,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
 pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.describe(mut state, view)
     ui.settle()
+    ui.drop_left_row(mut state, view)
 }
 
 /// Takes in one event of the window and brings the interface up to date with it.
@@ -133,11 +139,17 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
     ui.input.start(what)
+    // Set while Tab moves the focus and may have to go on: whether it goes back.
+    let tab: Option<bool> = .None
     while ui.input.next(ui.targets) is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
             .Focus { to, .. } => {
                 ui.dirty = true
+                let came = tab
+                tab = .None
+                if to is .Some(id) && ui.after_tab(mut state, id, came, view) { continue }
+                ui.focus_went(to)
                 ui.watch.focused(to ?? ui.tree.root())
                 if to is .Some(id) && ui.input.state.keyboard { ui.reveal(id) }
             }
@@ -153,10 +165,12 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
                     }
                     if took { ui.input.stop() }
                 }
-                if !took && what is .Key(k) && moves_focus(k) { ui.input.tab(k.mods.shift) }
+                if !took && what is .Key(k) && moves_focus(k) { tab = ui.press_tab(mut state, k.mods.shift, view) }
             }
         }
     }
+    // The event may have scrolled a list past the rows it drew, or taken the focus out of one.
+    if ui.fit_lists() || ui.keeps_left_row() { ui.build(mut state, view) }
 }
 
 /// Clicks `target`, as a pointer, a key or an assistive tool would, and builds again. Returns whether
@@ -164,6 +178,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, what: ichor.event.Wi
 pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     let took = ui.activate(mut state, target, view)
     ui.settle()
+    ui.drop_left_row(mut state, view)
     took
 }
 
@@ -171,8 +186,19 @@ pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.No
 fn Ui.settle(mut ui: Ui) {
     while ui.input.next(ui.targets) is .Some(step) {
         ui.dirty = true
-        if step is .Focus { to, .. } { ui.watch.focused(to ?? ui.tree.root()) }
+        if step is .Focus { to, .. } {
+            ui.focus_went(to)
+            ui.watch.focused(to ?? ui.tree.root())
+        }
     }
+}
+
+/// Runs the view once more if a list still draws a row only for a focus that has left it.
+priv fn Ui.drop_left_row<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    if !ui.keeps_left_row() { return }
+    ui.run_view(mut state, view)
+    ui.list_controls()
+    ui.settle()
 }
 
 /// Whether a click on the node does something.
@@ -203,9 +229,20 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
     took
 }
 
+/// Runs the view, and again while a list has to draw other rows than it did.
 priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
-    ui.pass = .Build
     ui.changed.clear()
+    ui.run_view(mut state, view)
+    let runs: u64 = 1
+    while runs < RUNS && ui.fit_lists() {
+        ui.run_view(mut state, view)
+        runs += 1
+    }
+    ui.list_controls()
+}
+
+fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.pass = .Build
     ui.begin_run()
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
@@ -227,11 +264,13 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.watch.follow(ui.tree)
     for id in ui.tree.removed { ui.targets.unlink(id) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
+    ui.sweep_lists()
     let moved = ui.has_moved()
     if moved || !ui.changed.is_empty() { ui.dirty = true }
-    if moved { ui.unplaced = true }
-    if moved || ui.relist { ui.list_controls() }
-    ui.relist = false
+    if moved {
+        ui.unplaced = true
+        ui.relist = true
+    }
 }
 
 /// Whether the last run added, removed or moved a node.
