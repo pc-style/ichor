@@ -1,0 +1,71 @@
+namespace ichor.platform.tests
+
+/// Everything a program learns goes into `seen`, so two runs that see the same end up equal.
+priv struct Witness { seen: Vec<str>, open: bool }
+
+priv fn watch(mut p: Witness, w: ichor.platform.Window, e: ichor.event.Event) needs { ichor.platform.Platform } {
+    p.seen.push(std.json.encode(e))
+    match e {
+        .App { what, .. } => { if what is .QuitRequested { p.open = false } }
+        .Window { what, .. } => match what {
+            .Frame(_) => p.seen.push("frame at ${ichor.platform.Platform.now()}")
+            .Key(k) => {
+                if k.mods.meta { p.seen.push(ichor.platform.Platform.clipboard() ?? "nothing") }
+                ichor.platform.Platform.request_frame(w)
+            }
+            .Resized(_) => p.seen.push(std.json.encode(ichor.platform.Platform.metrics(w)))
+            _ => {}
+        }
+    }
+}
+
+priv fn watching(title: str) -> Vec<str> needs { ichor.platform.Platform } {
+    let (w, s) = open(title)
+    let p = Witness { seen: [], open: true }
+    while p.open { ichor.platform.Platform.pump(ichor.platform.NEVER, { e => watch(mut p, w, e) }) }
+    ichor.platform.Platform.close(move w, move s)
+    p.seen.clone()
+}
+
+/// One event of every kind, with `f32` values that have no short decimal form and a negative zero.
+priv fn script(id: ichor.event.WindowId) -> Vec<ichor.event.Event> {
+    let third = ichor.core.Point { x: 1.0f32 / 3.0f32, y: 1.0e-45 }
+    let mods = ichor.event.Mods { meta: true, shift: true }
+    [
+        .Window { id, at: 1, what: .Focused(true) }
+        .Window { id, at: 2, what: .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 800.1, h: 16777217.0 }, scale: 1.7 }) }
+        .Window { id, at: 3, what: .Pointer(ichor.event.Pointer { kind: .Move, at: third }) }
+        .Window { id, at: 4, what: .Pointer(ichor.event.Pointer { kind: .Down { button: .Other(4), clicks: 2 }, at: third, mods }) }
+        .Window { id, at: 5, what: .Pointer(ichor.event.Pointer { kind: .Leave, at: third }) }
+        .Window { id, at: 6, what: .Wheel(ichor.event.Wheel { at: third, dx: -0.0, dy: 0.1, unit: .Points, phase: .MomentumMoved }) }
+        .Window { id, at: 7, what: .Key(ichor.event.Key { down: true, name: .Char, code: 25, base: "v", mods }) }
+        .Window { id, at: 8, what: .Key(ichor.event.Key { down: false, repeat: false, name: .Function(12), code: 69 }) }
+        .Window { id, at: 9, what: .Compose(ichor.event.Composition { text: "にほん\n\"\\", from: 3, to: 9 }) }
+        .Window { id, at: 10, what: .Commit("日本 👩‍🚀") }
+        .Window { id, at: 11, what: .Visible(false) }
+        .Window { id, at: 12, what: .CloseRequested }
+        .App { at: 13, what: .Appearance(.Dark) }
+        .App { at: std.u64.MAX - 100, what: .Wake }
+    ]
+}
+
+test "a session saved as JSON replays exactly, down to the sign of a zero" {
+    let first: Vec<str> = []
+    let saved: str = provide { ichor.platform.Platform.Headless(10) } {
+        ichor.platform.Platform.set_clipboard("pasted")
+        for e in script(ichor.event.WindowId { slot: 0, gen: 1 }) { ichor.platform.HeadlessControl.send(e) }
+        provide { ichor.platform.Platform.Record } {
+            first = watching("live")
+            std.json.encode(ichor.platform.Recording.steps())
+        }
+    }
+    let steps = std.json.decode<Vec<ichor.platform.Step>>(saved)?
+    let again: str = provide { ichor.platform.Platform.Replay(steps.clone()) } {
+        provide { ichor.platform.Platform.Record } {
+            assert watching("live") == first
+            std.json.encode(ichor.platform.Recording.steps())
+        }
+    }
+    assert again == saved
+    assert saved.contains("-0") && first.len() > 14
+}
