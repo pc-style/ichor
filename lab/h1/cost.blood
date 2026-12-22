@@ -1,0 +1,100 @@
+namespace lab.h1.cost
+
+/// What a retained layer would hold: plain arrays, no text.
+pub struct Tree {
+    pub kinds: Vec<u8>
+    pub parents: Vec<u32>
+    pub open: Vec<u32>
+}
+
+pub service Sink {
+    fn open(kind: u8) -> bool;
+    fn close();
+}
+
+pub layer Sink.Locked(tree: std.sync.Shared<std.sync.Mutex<Tree>>): Sink {
+    fn open(kind: u8) -> bool {
+        tree.with_mutex { mut t => push(mut t, kind) }
+        false
+    }
+    fn close() { tree.with_mutex { mut t => pop(mut t) } }
+}
+
+pub layer Sink.Count(n: std.cell.Cell<u64>): Sink {
+    fn open(_kind: u8) -> bool {
+        n.set(n.get() + 1)
+        false
+    }
+    fn close() {}
+}
+
+pub fn reset(mut t: Tree) {
+    t.kinds.clear()
+    t.parents.clear()
+    t.open.clear()
+}
+
+pub fn pop(mut t: Tree) {
+    let n = t.open.len()
+    t.open.truncate(n - 1)
+}
+
+pub fn push(mut t: Tree, kind: u8) {
+    let parent = if t.open.len() == 0 { 0u32 } else { t.open[t.open.len() - 1] }
+    let at = t.kinds.len().to_u32()
+    t.kinds.push(kind)
+    t.parents.push(parent)
+    t.open.push(at)
+}
+
+fn group(body: () -> ()) needs { Sink } {
+    let _ = Sink.open(1)
+    body()
+    Sink.close()
+}
+fn leaf(kind: u8) -> bool needs { Sink } {
+    let hit = Sink.open(kind)
+    Sink.close()
+    hit
+}
+
+/// 1 + rows * 5 nodes.
+pub fn view(rows: u64, mut clicks: u64) needs { Sink } {
+    group() {
+        for _ in 0..rows {
+            group() {
+                let _ = leaf(2)
+                if leaf(3) { clicks += 1 }
+                group() { let _ = leaf(2) }
+            }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let clicks: u64 = 0
+    let rows: u64 = 20_000
+    let t = Tree { kinds: Vec.with_capacity(rows * 5 + 1), parents: Vec.with_capacity(rows * 5 + 1), open: Vec.with_capacity(16) }
+    let cell = std.sync.Shared.new_mutex<Tree>(move t)
+    defer cell.release_mutex()
+    let best: u64 = std.u64.MAX
+    for _ in 0..50 {
+        cell.with_mutex { mut t => reset(mut t) }
+        let a = std.sys.Clock.now()
+        provide { Sink.Locked(cell) } { view(rows, mut clicks) }
+        let d = std.sys.Clock.now() - a
+        if d < best { best = d }
+    }
+    let nodes = rows * 5 + 1
+    std.sys.Stdio.write_out("locked tree: $nodes nodes in $best ns, ${best * 1000 / nodes} ps per node\n")?
+    let best2: u64 = std.u64.MAX
+    let total: u64 = 0
+    for _ in 0..50 {
+        let a = std.sys.Clock.now()
+        provide { Sink.Count(std.cell.Cell.new(0)) } { view(rows, mut clicks) }
+        let d = std.sys.Clock.now() - a
+        if d < best2 { best2 = d }
+        total += d
+    }
+    std.sys.Stdio.write_out("cell layer: $best2 ns, ${best2 * 1000 / nodes} ps per node, clicks $clicks, total $total\n")?
+}
