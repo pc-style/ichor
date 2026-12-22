@@ -1,0 +1,110 @@
+/// Times the round trip, and shows what cancelling does to a request whose peer never answers.
+namespace lab.language_work
+
+priv enum Job { Echo(u64), Recv(u16), Watch(u16) }
+
+/// Rings a channel that the loop sleeps on, as a platform's own wake call would.
+priv layer Bell(ring: std.sync.Channel<u8>): ichor.platform.Waker { fn wake() { let _ = ring.try_send(1) } }
+
+priv fn work(move job: Job, stop: std.tasks.CancelSource) -> u64 needs { std.sys.Net, std.tasks.Tasks } {
+    match move job {
+        .Echo(n) => n
+        .Recv(port) => { let r: Option<u64> = try blocking(port); r ?? 0 }
+        .Watch(port) => { let r: Option<u64> = try watched(port, stop); r ?? 0 }
+    }
+}
+
+/// Waits in the socket. Nothing but the peer can end this.
+priv fn blocking(port: u16) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let into = std.bytes.Bytes.new()
+    std.sys.Net.recv(fd, mut into)?
+}
+
+/// Waits on the cancellation and looks at the socket every 5 ms.
+priv fn watched(port: u16, stop: std.tasks.CancelSource) -> u64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let into = std.bytes.Bytes.new()
+    while !stop.token().wait_timeout(5_000_000) {
+        let n: Option<u64> = try std.sys.Net.recv(fd, mut into)
+        if n is .Some(k) { return k }
+    }
+    0
+}
+
+/// `sleep` false stands for a loop that waits in foreign code, which does not lend its thread.
+priv fn echo(rounds: u64, sleep: bool) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let ring = std.sync.Channel.unbounded<u8>()
+    let me: Fetch<u64> = .Idle
+    let n: u64 = 0
+    let a = std.sys.Clock.now()
+    ring_echo(ring, mut me, mut n, rounds, sleep)
+    let d = std.sys.Clock.now() - a
+    say("loop ${if sleep { "sleeps" } else { "spins" }}: $n answers, ${d / 1000 / (n + 1)} us each")
+    std.sync.Channel.release(move ring)
+}
+priv fn ring_echo(ring: std.sync.Channel<u8>, mut me: Fetch<u64>, mut n: u64, rounds: u64, sleep: bool) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    let asks: Asks<Job> = Asks.new()
+    let end = std.sys.Clock.now() + 500_000_000
+    provide { Bell(ring) } {
+        run<Job, u64>(2, { move job, stop => work(move job, stop) }, { move landed =>
+            for (t, v) in move landed { if me.land(t, v) { n += 1 } }
+            if !(me is .Waiting(_)) { me.ask(mut asks, Job.Echo(n)) }
+            else if sleep { let _ = ring.recv_timeout(100_000_000) }
+            if n < rounds && std.sys.Clock.now() < end { Option.Some(asks.flush()) } else { Option.None }
+        })
+    }
+}
+
+/// Leaves the loop 50 ms after asking a peer that hangs up only after a second.
+priv fn hang(watch: bool) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let ring = std.sync.Channel.unbounded<u8>()
+    let took: u64 = 0
+    scope {
+        let peer = fork { mute(l) }
+        took = leave(ring, if watch { Job.Watch(port) } else { Job.Recv(port) })
+        std.tasks.Task.join_ok(move peer)
+    }
+    say("${if watch { "wait on the token" } else { "wait in the socket" }}: left ${took / 1_000_000} ms after the cancel")
+    std.sync.Channel.release(move ring)
+}
+priv fn mute(l: std.os.Fd) needs { std.sys.Net } {
+    let c: Option<std.os.Fd> = try std.sys.Net.accept(l)
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(1_000_000_000)
+    nap.close()
+    if move c is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+priv fn leave(ring: std.sync.Channel<u8>, move job: Job) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    let asks: Asks<Job> = Asks.new()
+    let me: Fetch<u64> = .Idle
+    me.ask(mut asks, move job)
+    let turns: u64 = 0
+    let at: u64 = 0
+    provide { Bell(ring) } {
+        run<Job, u64>(2, { move job, stop => work(move job, stop) }, { move _landed =>
+            turns += 1
+            if turns == 2 { let _ = ring.recv_timeout(50_000_000); at = std.sys.Clock.now() }
+            if turns < 2 { Option.Some(asks.flush()) } else { Option.None }
+        })
+    }
+    std.sys.Clock.now() - at
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$s\n") }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        say("width ${std.tasks.Tasks.width()}")
+        echo(2000, true)
+        echo(2000, false)
+        hang(true)?
+        hang(false)?
+    }
+}

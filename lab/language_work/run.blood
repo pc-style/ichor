@@ -1,0 +1,120 @@
+/// The half `main` runs.
+namespace lab.language_work
+
+/// A request on its way to a worker, with the worker's own handle on its cancellation.
+priv struct Order<J> { ticket: lab.language_local.Ticket, job: J, stop: std.tasks.CancelSource }
+/// The main thread's handle.
+priv struct Open { ticket: lab.language_local.Ticket, stop: std.tasks.CancelSource }
+
+priv fn worker<J: std.Portable, R: std.Portable>(
+    orders: std.sync.Channel<Order<J>>, done: std.sync.Channel<(lab.language_local.Ticket, R)>, work: |move J, std.tasks.CancelSource| -> R from {},
+) needs { ichor.platform.Waker } {
+    loop {
+        match move (try orders.recv()) {
+            .Ok(order) => {
+                let Order { ticket, job, stop } = move order
+                if !stop.is_cancelled() {
+                    let answer = work(move job, stop)
+                    if !stop.is_cancelled() {
+                        let _ = done.try_send((ticket, move answer))
+                        ichor.platform.Waker.wake()
+                    }
+                }
+                stop.close()
+            }
+            .Err(_) => { return }
+        }
+    }
+}
+
+/// Forks one worker for each level and runs the loop at the innermost one, on the calling thread. A
+/// `for` loop of forks would be simpler, but 0.0.19 refuses to lower a function that forks in a loop
+/// and uses a second closure parameter after it.
+priv fn staffed<J: std.Portable, R: std.Portable>(
+    workers: u64, orders: std.sync.Channel<Order<J>>, done: std.sync.Channel<(lab.language_local.Ticket, R)>,
+    work: |move J, std.tasks.CancelSource| -> R from {}, step: |move Vec<(lab.language_local.Ticket, R)>| -> Option<Asks<J>>,
+) needs { std.tasks.Tasks, ichor.platform.Waker } {
+    if workers == 0 {
+        main_loop<J, R>(orders, done, step)
+        orders.close()
+        return
+    }
+    scope {
+        let one = fork { worker<J, R>(orders, done, work) }
+        staffed<J, R>(workers - 1, orders, done, work, step)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
+/// Runs a program until `step` answers `.None`. `step` waits for the next events, gives the program
+/// the answers that landed, and returns what the program asked for. `work` runs on `workers` other
+/// threads. It is a closure written in `main`, so it can use the shareable services provided there.
+pub fn run<J: std.Portable, R: std.Portable>(
+    workers: u64, work: |move J, std.tasks.CancelSource| -> R from {}, step: |move Vec<(lab.language_local.Ticket, R)>| -> Option<Asks<J>>,
+) needs { std.tasks.Tasks, ichor.platform.Waker } {
+    let orders = std.sync.Channel.unbounded<Order<J>>()
+    let done = std.sync.Channel.unbounded<(lab.language_local.Ticket, R)>()
+    staffed<J, R>(workers, orders, done, work, step)
+    std.sync.Channel.close_drain(move orders, { move o => let Order { stop, .. } = move o; stop.close() })
+    std.sync.Channel.release(move done)
+}
+
+priv fn main_loop<J: std.Portable, R: std.Portable>(
+    orders: std.sync.Channel<Order<J>>, done: std.sync.Channel<(lab.language_local.Ticket, R)>, step: |move Vec<(lab.language_local.Ticket, R)>| -> Option<Asks<J>>,
+) needs { std.tasks.Tasks } {
+    let open: Vec<Open> = []
+    loop {
+        let landed: Vec<(lab.language_local.Ticket, R)> = []
+        // With one thread, workers run only while this one waits in `std.sync`. A native event wait
+        // does not count, so without this no request would ever start.
+        if std.tasks.Tasks.width() == 1 && open.len() > 0 {
+            match move done.recv_timeout(1_000_000) {
+                .Ok(answer) => { if close_open(mut open, answer.0, false) { landed.push(move answer) } }
+                .Err(_) => {}
+            }
+        }
+        while true {
+            match move done.try_recv() {
+                .Ok(answer) => { if close_open(mut open, answer.0, false) { landed.push(move answer) } }
+                .Err(_) => { break }
+            }
+        }
+        match move step(move landed) {
+            .Some(asks) => {
+                let Asks { start, stop, .. } = move asks
+                for one in move start {
+                    let (ticket, job) = move one
+                    open.push(send(orders, ticket, move job))
+                }
+                // After the starts: a question can be asked and replaced in one pass.
+                for t in stop { let _ = close_open(mut open, t, true) }
+            }
+            .None => { break }
+        }
+    }
+    std.Vec.drain_with(move open, { move o => let Open { stop, .. } = move o; stop.cancel(); stop.close() })
+}
+
+priv fn send<J: std.Portable>(orders: std.sync.Channel<Order<J>>, ticket: lab.language_local.Ticket, move job: J) -> Open {
+    let mine = std.tasks.CancelSource.new()
+    match move orders.try_send(Order { ticket, job: move job, stop: mine.share() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => { let Order { stop, .. } = move item; stop.close() }
+        .Err(.Closed { item }) => { let Order { stop, .. } = move item; stop.close() }
+    }
+    Open { ticket, stop: move mine }
+}
+
+/// Forgets an open request. False when it was already forgotten, so its answer is dropped.
+priv fn close_open(mut open: Vec<Open>, ticket: lab.language_local.Ticket, cancel: bool) -> bool {
+    for i in 0..open.len() {
+        if open[i].ticket == ticket {
+            match move open.try_remove(i) {
+                .Some(o) => { let Open { stop, .. } = move o; if cancel { stop.cancel() }; stop.close() }
+                .None => {}
+            }
+            return true
+        }
+    }
+    false
+}
