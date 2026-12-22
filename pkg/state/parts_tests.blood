@@ -1,0 +1,80 @@
+namespace ichor.state.tests
+
+struct Ui { tree: ichor.tree.Tree, parts: ichor.state.Parts, ran: u64 }
+
+fn fresh() -> Ui { Ui { tree: ichor.tree.Tree.new(), parts: ichor.state.Parts.new(), ran: 0 } }
+
+/// Builds a view of one part for each of `rows` and counts the ones that ran.
+fn build<T: std.Hash, A: std.Copy + std.Hash>(mut ui: Ui, rows: [T], with: A) {
+    ui.ran = 0
+    ui.tree.begin()
+    for i in 0..rows.len() {
+        let at = ui.tree.open(i)
+        if ui.parts.enter(at.id, ichor.state.stamp(rows[i], with)) { ui.ran += 1 } else { ui.tree.keep() }
+        ui.tree.close()
+    }
+    ui.tree.finish()
+}
+
+@budget(max_heap_allocs: 0)
+fn build_warm(mut ui: Ui, rows: [u64], with: bool) { build(mut ui, rows, with) }
+
+test "one changed row out of a thousand runs one part and allocates nothing" {
+    let ui = fresh()
+    let rows: Vec<u64> = [i for i in 0..1000u64]
+    build(mut ui, rows, false)
+    assert ui.ran == 1000
+    build_warm(mut ui, rows, false)
+    assert ui.ran == 0
+    rows[500] = 7
+    build_warm(mut ui, rows, false)
+    assert ui.ran == 1
+    // What every row is given besides its own state counts too.
+    build_warm(mut ui, rows, true)
+    assert ui.ran == 1000
+}
+
+test "equal state and extras in swapped places are different input" {
+    assert ichor.state.stamp(1u64, 2u64) != ichor.state.stamp(2u64, 1u64)
+    assert ichor.state.stamp(3u64, 3u64) != ichor.state.stamp(4u64, 4u64)
+}
+
+test "a Rev counts as changed after an edit, and as another value when it is made again" {
+    let ui = fresh()
+    let docs: Vec<ichor.state.Rev<str>> = [ichor.state.Rev.new("one"), ichor.state.Rev.new("two")]
+    build(mut ui, docs, false)
+    build(mut ui, docs, false)
+    assert ui.ran == 0
+    docs[1].edit { mut s => s.push("!") }
+    build(mut ui, docs, false)
+    assert ui.ran == 1 && docs[1].value == "two!"
+    // Two edits of copies must not end on the same number.
+    let copy = docs[1].clone()
+    copy.edit { mut s => s.push("?") }
+    docs[1].edit { mut s => s.push("#") }
+    build(mut ui, docs, false)
+    docs[1] = move copy
+    build(mut ui, docs, false)
+    assert ui.ran == 1
+    docs[0] = ichor.state.Rev.new("other")
+    build(mut ui, docs, false)
+    assert ui.ran == 1
+}
+
+test "a part first opened by an input pass runs in the next build, also when it takes over a slot" {
+    let ui = fresh()
+    let one: Vec<u64> = [5]
+    let none: Vec<u64> = []
+    build(mut ui, one, false)
+    build(mut ui, none, false)
+    // An input pass over the reopened part. Nobody clicked in it, so its view does not run.
+    ui.tree.begin()
+    let at = ui.tree.open(0)
+    assert at.fresh && !ui.parts.is_awake(at.id)
+    ui.tree.keep()
+    ui.tree.close()
+    ui.tree.keep()
+    ui.tree.finish()
+    build(mut ui, one, false)
+    assert ui.ran == 1
+}

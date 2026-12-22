@@ -1,0 +1,172 @@
+namespace lab.state
+
+/// What a real toolkit keeps for one node: 72 bytes.
+@derive(Copy, Eq)
+pub struct Style {
+    pub background: u32 = 0
+    pub foreground: u32 = 0
+    pub border: u32 = 0
+    pub weight: u32 = 400
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub padding_x: f32 = 0.0
+    pub padding_y: f32 = 0.0
+    pub gap: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub size: f32 = 13.0
+    pub opacity: f32 = 1.0
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+    pub border_width: f32 = 0.0
+    pub line_height: f32 = 1.4
+    pub direction: u32 = 0
+    pub align: u32 = 0
+}
+
+/// The build side of a view run: the retained tree, and the style and text of each node by slot.
+pub struct Cx {
+    pub tree: ichor.tree.Tree
+    pub style: Vec<Style>
+    pub text: Vec<str>
+    pub stamp: Vec<u64>
+    pub spans: Vec<Vec<Span>>
+    pub parts: ichor.state.Parts
+    /// Slots whose style or text changed in this run: what layout and paint would look at.
+    pub changed: Vec<u32>
+    pub runs: u64
+    pub skips: u64
+}
+
+pub fn Cx.new() -> Cx {
+    Cx { tree: ichor.tree.Tree.new(), style: [], text: [], stamp: [], spans: [], parts: ichor.state.Parts.new(), changed: [], runs: 0, skips: 0 }
+}
+
+pub fn Cx.begin(mut cx: Cx) {
+    cx.changed.clear()
+    cx.runs = 0
+    cx.skips = 0
+    cx.tree.begin()
+}
+
+/// Opens a node and stores its style if it differs.
+pub fn Cx.open(mut cx: Cx, key: u64, style: Style) -> u64 {
+    let o = cx.tree.open(key)
+    let at = o.id.slot.to_u64()
+    if o.fresh { cx.make_room(at) }
+    if o.fresh || cx.style[at] != style {
+        cx.style[at] = style
+        cx.changed.push(o.id.slot)
+    }
+    at
+}
+
+pub fn Cx.make_room(mut cx: Cx, at: u64) {
+    while cx.style.len() <= at {
+        cx.style.push(Style {})
+        cx.text.push("")
+        cx.stamp.push(0)
+        cx.spans.push([])
+    }
+    cx.stamp[at] = 0
+    cx.style[at] = Style {}
+    cx.text[at] = ""
+    cx.spans[at].clear()
+}
+
+@inline
+pub fn Cx.group(mut cx: Cx, key: u64, style: Style, body: (mut Cx) -> ()) {
+    let _ = cx.open(key, style)
+    body(mut cx)
+    cx.tree.close()
+}
+
+/// A text leaf. The words are kept only when they differ from the retained ones.
+pub fn Cx.label(mut cx: Cx, key: u64, words: str, style: Style) {
+    let at = cx.open(key, style)
+    if cx.text[at] != words {
+        cx.text[at] = words.clone()
+        cx.changed.push(at.to_u32())
+    }
+    cx.tree.close()
+}
+
+/// A run of one color inside a text leaf.
+@derive(Copy, Eq)
+pub struct Span { pub from: u32, pub to: u32, pub color: u32 }
+
+/// A text leaf with colored runs.
+pub fn Cx.rich(mut cx: Cx, key: u64, words: str, spans: [Span], style: Style) {
+    let at = cx.open(key, style)
+    let same = cx.text[at] == words && cx.spans[at].len() == spans.len()
+    if same { for i in 0..spans.len() { if cx.spans[at][i] != spans[i] { same = false } } }
+    if !same {
+        cx.text[at] = words.clone()
+        cx.spans[at].clear()
+        for s in spans { cx.spans[at].push(s) }
+        cx.changed.push(at.to_u32())
+    }
+    cx.tree.close()
+}
+
+/// A part of the view that runs again only when `state` or `with` changed. The view is a `fn`
+/// value, so it cannot read anything else.
+@inline
+pub fn Cx.only<T: std.Hash, A: std.Hash>(mut cx: Cx, key: u64, mut state: T, move with: A, view: fn(mut Cx, mut T, move A) -> ()) {
+    let o = cx.tree.open(key)
+    if o.fresh { cx.make_room(o.id.slot.to_u64()) }
+    if cx.parts.enter(o.id, ichor.state.stamp(state, with)) {
+        cx.runs += 1
+        view(mut cx, mut state, move with)
+    } else {
+        cx.skips += 1
+        cx.tree.keep()
+    }
+    cx.tree.close()
+}
+
+/// A component boundary: runs `body` unless its arguments sum to the stamp they had last time.
+@inline
+pub fn Cx.part(mut cx: Cx, key: u64, stamp: u64, body: (mut Cx) -> ()) {
+    let o = cx.tree.open(key)
+    let at = o.id.slot.to_u64()
+    if o.fresh { cx.make_room(at) }
+    if !o.fresh && cx.stamp[at] == stamp {
+        cx.skips += 1
+        cx.tree.keep()
+    } else {
+        cx.stamp[at] = stamp
+        cx.runs += 1
+        body(mut cx)
+    }
+    cx.tree.close()
+}
+
+@derive(Copy, Hash)
+pub struct Theme { pub base: u32, pub accent: u32, pub ink: u32, pub faint: u32, pub scale: f32 }
+
+pub fn Theme.dark() -> Theme { Theme { base: 0x181A1FFF, accent: 0x3B82F6FF, ink: 0xE6E8EBFF, faint: 0x8A9099FF, scale: 1.0 } }
+
+/// Whether two runs retained the same nodes, styles and words under `x` and `y`.
+pub fn Cx.same(a: Cx, b: Cx, x: u32, y: u32) -> bool {
+    if a.style[x] != b.style[y] || a.text[x] != b.text[y] { return false }
+    let i = a.tree.first_child(x)
+    let j = b.tree.first_child(y)
+    while i != ichor.tree.NONE && j != ichor.tree.NONE {
+        if !a.same(b, i, j) { return false }
+        i = a.tree.next_sibling(i)
+        j = b.tree.next_sibling(j)
+    }
+    i == j
+}
+
+/// Mixes two RGBA colors, `t` in 256ths.
+pub fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0u32..4 {
+        let at = i * 8
+        let x = (a >> at) & 255
+        let y = (b >> at) & 255
+        out |= ((x * (256 - t) + y * t) >> 8) << at
+    }
+    out
+}

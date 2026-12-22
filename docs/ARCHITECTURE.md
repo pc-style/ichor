@@ -14,6 +14,7 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
 - Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
 - Layout resolves widths, then heights, and visits each node at most once in each of four passes (`research/06-layout.md`). A width never depends on a height.
+- A layout change costs about 30 ns for each direct child of the edited parent. A list of tens of thousands of rows is therefore virtual, and we do not add block sums to layout for it.
 - A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong. Refilling and planning 10,000 quads and 20,000 glyphs takes 1.4 to 2.6 ms on our Linux machines (`lab/render_cost`).
 - Draw calls keep painter's order only between items that share a pixel. The rest is sorted by kind and texture.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
@@ -51,15 +52,15 @@ Input is routed by `NodeId`, along the ancestors of the topmost region under the
 
 The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
-**After a handler runs, the rest of the input pass is left out.** Each container skips its content from then on, so most views never see a state that changed under them. This is not complete protection:
+**A handler is a block that ends the input pass.** `ui.button("Remove") { items.remove(i) }?` runs the block when the button is clicked and then leaves every view by way of `fails { Done }`. The build that follows is the first code to see the changed state, so a list that shrank or an index that went stale cannot stop the program. Thread 09 wrote five small applications in three forms (`lab/api_stop`, `lab/api_ui`):
 
-- `for row in mut rows` is safe. The compiler refuses to change the list inside the loop, so the view records what to remove and does it afterwards.
-- `for i in 0..rows.len()` with a removal inside can still stop the program. The arguments of later calls, such as `ui.keyed(rows[i].id)`, are evaluated before the container can skip.
-- Code after the handler in the same block still runs, as it would in any function.
+- Changing state in place after `if ui.button(..)` is as short, but stops the program in both of those cases.
+- Returning events is as safe, but took about 1.7 times as many lines.
+- The chosen form costs 141 instructions per node against 136. Forgetting the `?` is a compile error.
+
+Its weakness is quiet: code after a handler does not run in that pass. "Record what to remove, then remove it after the loop" compiles and does nothing, so remove inside the handler. `pkg/ichor` still has the `if` form and is being changed.
 
 Handlers are not stored. Blood can keep a named function beside a payload, but refuses any closure with captures (`lab/reuse/handlers`).
-
-Whether that is good enough, or views should only read state and return events, is being decided (thread 09).
 
 **Identity** is the parent, the call site and a key inside loops. `@caller site: std.Site` supplies the site. The compiler supports it but its `std` does not declare the types yet, so `ichor.site` does.
 
@@ -68,7 +69,7 @@ Whether that is good enough, or views should only read state and return events, 
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
 - Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
 
-**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. A component that costs more, or a long list that is not virtualized, can be marked with one derive and is then skipped when its parameters are equal (thread 07 is building it). State reaches such a component only through its parameters.
+**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. An editor and a chat with virtual lists take 30 and 21 us (`research/07-state.md`). A component that costs much more than that can be skipped while its input is unchanged: `ui.part(mut row, (on, theme), draw_row)`, built on `ichor.state`. Its view is a `fn` value, so it cannot read anything it did not list and go stale. `Ui` does not offer it yet.
 
 ## Text, layout and rendering contract
 
@@ -82,5 +83,4 @@ Whether that is good enough, or views should only read state and return events, 
 
 ## Open
 
-- How handlers are written: changing state in place, as above, or returning events.
 - Which thread owns the GPU, and how frames follow the display.

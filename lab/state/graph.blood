@@ -1,0 +1,158 @@
+namespace lab.state
+
+/// The live components, the values each one read when it last ran, and which of them must run again.
+///
+/// Every field is a cell, so a layer can record through a read borrow without a lock. The arrays
+/// have a fixed capacity, and a component
+/// that does not fit runs without being remembered, so running out of room costs extra runs and
+/// never a stale view.
+///
+/// Index 0 of each array is never handed out: it means "none".
+pub struct Graph {
+    priv scopes: Vec<Scope>
+    priv edges: Vec<Edge>
+    priv nodes: Vec<Node>
+    /// Open-addressed index from (parent, part, key, occurrence) to a scope. Its length is a power
+    /// of two and at least twice `scopes`.
+    priv index: Vec<std.cell.Cell<u32>>
+    priv free_scope: std.cell.Cell<u32>
+    priv free_edge: std.cell.Cell<u32>
+    priv free_node: std.cell.Cell<u32>
+    /// The innermost component being visited, or 0 outside a frame.
+    priv open: std.cell.Cell<u32>
+    /// Components open now that did not fit in `scopes`.
+    priv lost: std.cell.Cell<u32>
+    /// Numbers each visit, so a value read twice in one visit is recorded once.
+    priv visit: std.cell.Cell<u32>
+    priv dirty: std.cell.Cell<u32>
+    priv live: std.cell.Cell<u32>
+    /// How many slots the last frames asked for and did not get.
+    priv short: std.cell.Cell<u32>
+    priv hits: std.cell.Cell<u32>
+    priv runs: std.cell.Cell<u64>
+    priv passes: std.cell.Cell<u64>
+    priv skips: std.cell.Cell<u64>
+    priv duplicates: std.cell.Cell<u64>
+}
+
+/// One live component. Its children form a list in the order the last run visited them.
+priv struct Scope {
+    gen: std.cell.Cell<u32>
+    flags: std.cell.Cell<u32>
+    parent: std.cell.Cell<u32>
+    first: std.cell.Cell<u32>
+    last: std.cell.Cell<u32>
+    next: std.cell.Cell<u32>
+    prev: std.cell.Cell<u32>
+    /// The child the walk expects next while this scope is open.
+    cursor: std.cell.Cell<u32>
+    /// The visit of the parent that last saw this scope.
+    seen: std.cell.Cell<u32>
+    /// This scope's own last visit.
+    visit: std.cell.Cell<u32>
+    part: std.cell.Cell<u32>
+    occurrence: std.cell.Cell<u32>
+    key: std.cell.Cell<u64>
+    stamp: std.cell.Cell<u64>
+    deps: std.cell.Cell<u32>
+    /// The last dependency this run confirmed, or 0 before the first.
+    dep: std.cell.Cell<u32>
+}
+
+/// One component read one value.
+priv struct Edge {
+    scope: std.cell.Cell<u32>
+    node: std.cell.Cell<u32>
+    /// 0 for the whole value, else the one part of it that was read.
+    key: std.cell.Cell<u32>
+    next_dep: std.cell.Cell<u32>
+    next: std.cell.Cell<u32>
+    prev: std.cell.Cell<u32>
+}
+
+/// One value some component has read.
+priv struct Node {
+    readers: std.cell.Cell<u32>
+    /// The visit that last recorded a whole read of this value.
+    visit: std.cell.Cell<u32>
+}
+
+const DIRTY: u32 = 1
+/// A descendant is dirty.
+const BELOW: u32 = 2
+/// A derived value's computation: it has no parent, and views may not read it while it is dirty.
+const DERIVED: u32 = 4
+const LIVE: u32 = 8
+/// Its body is running now, as opposed to being passed through.
+const RUNNING: u32 = 16
+
+/// What a component boundary must do.
+@derive(Copy, Eq)
+pub enum Enter {
+    /// Nothing it depends on changed, here or below. There is no matching `leave`.
+    Skip
+    /// Only something below changed. Walk the body to reach it; its own output is unchanged.
+    Pass
+    Run
+}
+
+priv fn cell32() -> std.cell.Cell<u32> { std.cell.Cell.new<u32>(0) }
+priv fn cell64() -> std.cell.Cell<u64> { std.cell.Cell.new<u64>(0) }
+
+priv fn new_scope() -> Scope {
+    Scope {
+        gen: std.cell.Cell.new<u32>(1), flags: cell32(), parent: cell32(), first: cell32(), last: cell32()
+        next: cell32(), prev: cell32(), cursor: cell32(), seen: cell32(), visit: cell32(), part: cell32()
+        occurrence: cell32(), key: cell64(), stamp: cell64(), deps: cell32(), dep: cell32()
+    }
+}
+priv fn new_edge() -> Edge {
+    Edge { scope: cell32(), node: cell32(), key: cell32(), next_dep: cell32(), next: cell32(), prev: cell32() }
+}
+priv fn new_node() -> Node { Node { readers: cell32(), visit: cell32() } }
+
+/// A graph with room for `components` components before it has to grow.
+pub fn Graph.with_capacity(components: u64) -> Graph {
+    let g = Graph {
+        scopes: [], edges: [], nodes: [], index: []
+        free_scope: cell32(), free_edge: cell32(), free_node: cell32()
+        open: cell32(), lost: cell32(), visit: cell32()
+        dirty: cell32(), live: cell32(), short: cell32(), hits: cell32()
+        runs: cell64(), passes: cell64(), skips: cell64(), duplicates: cell64()
+    }
+    g.scopes.push(new_scope())
+    g.edges.push(new_edge())
+    g.nodes.push(new_node())
+    g.reserve(components)
+    g
+}
+
+/// Makes room for `more` further components, with four reads and four values for each.
+priv fn Graph.reserve(mut g: Graph, more: u64) {
+    for _ in 0..more {
+        let at = g.scopes.len().to_u32()
+        g.scopes.push(new_scope())
+        g.scopes[at].next.set(g.free_scope.get())
+        g.free_scope.set(at)
+    }
+    for _ in 0..more * 4 {
+        let at = g.edges.len().to_u32()
+        g.edges.push(new_edge())
+        g.edges[at].next_dep.set(g.free_edge.get())
+        g.free_edge.set(at)
+        let node = g.nodes.len().to_u32()
+        g.nodes.push(new_node())
+        g.nodes[node].readers.set(g.free_node.get())
+        g.free_node.set(node)
+    }
+    let want: u64 = 16
+    while want < g.scopes.len() * 2 { want *= 2 }
+    if want > g.index.len() {
+        g.index.clear()
+        for _ in 0..want { g.index.push(cell32()) }
+        for i in 1..g.scopes.len() {
+            let s: view Scope = g.scopes[i]
+            if s.flags.get() & (LIVE | DERIVED) == LIVE { index_put(g, i.to_u32()) }
+        }
+    }
+}
