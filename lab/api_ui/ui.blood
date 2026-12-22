@@ -1,0 +1,206 @@
+namespace ix
+
+pub const CONTROL: kit.Style = kit.Style {
+    pad: .S
+    radius: .M
+    bg: .Raised
+    hover: kit.Look { bg: .Line }
+    pressed: kit.Look { bg: .Accent, ink: .OnAccent }
+    focused: kit.Look { line: .Accent }
+}
+pub const PRIMARY: kit.Style = CONTROL.with(kit.Style { bg: .Accent, ink: .OnAccent })
+
+@derive(Copy, Eq)
+priv enum Pass { Build, Input }
+
+/// What a node shows. It sits beside the tree, at the node's slot.
+priv struct Shown { kind: kit.Kind, label: str, value: str, style: kit.Style }
+
+/// State the interface keeps for one component instance, in a box that checks its type.
+@derive(Copy)
+priv struct Kept { node: ichor.core.NodeId, key: u64, box: u64, drop: fn(u64) -> bool, seen: u32 }
+
+/// Everything one window's view talks to: an ordinary value, passed as `mut ui`.
+pub struct Ui {
+    priv tree: ichor.tree.Tree
+    priv shown: Vec<Shown>
+    /// By slot: the hash of a part's inputs, whether an event went into it, and the build it last ran in.
+    priv inputs: Vec<u64>
+    priv touched: Vec<bool>
+    priv ran: Vec<u32>
+    priv open: Vec<u32>
+    priv kept: Vec<Kept>
+    priv pass: Pass
+    priv build: u32
+    priv event: kit.Event
+    /// The node the event is for, then the nodes around it.
+    priv path: Vec<u32>
+    /// A handler ran in this pass. Containers leave their content out from then on.
+    priv handled: bool
+    priv asked: Vec<Asked>
+    priv landed: Option<(u64, u64)>
+    priv tickets: u64
+    priv faults: Vec<str>
+    priv drawn: u64
+    priv strict: bool
+}
+
+pub fn Ui.new() -> Ui {
+    Ui {
+        tree: ichor.tree.Tree.new(), shown: [], inputs: [], touched: [], ran: [], open: [], kept: []
+        pass: .Build, build: 0, event: .None, path: [], handled: false
+        asked: [], landed: .None, tickets: 0, faults: [], drawn: 0, strict: false
+    }
+}
+
+fn Ui.top(ui: Ui) -> u32 { if ui.open.len() == 0 { 0 } else { ui.open[ui.open.len() - 1] } }
+
+fn Ui.grow(mut ui: Ui) {
+    while ui.shown.len() < ui.tree.slots() {
+        ui.shown.push(Shown { kind: .Col, label: "", value: "", style: kit.PLAIN })
+        ui.inputs.push(0)
+        ui.touched.push(false)
+        ui.ran.push(0)
+    }
+}
+
+fn Ui.enter(mut ui: Ui, kind: kit.Kind, key: u64, label: str, value: str, style: kit.Style) -> bool {
+    let at = ui.tree.open(key)
+    ui.grow()
+    ui.open.push(at.id.slot)
+    if ui.pass is .Build {
+        let i = at.id.slot.to_u64()
+        ui.shown[i] = Shown { kind, label: label.clone(), value: value.clone(), style }
+        ui.ran[i] = ui.build
+        ui.drawn += 1
+    }
+    at.fresh
+}
+
+fn Ui.leave(mut ui: Ui) {
+    if ui.handled { ui.tree.keep() }
+    ui.tree.close()
+    ui.open.truncate(ui.open.len() - 1)
+}
+
+/// Whether the event is for the node just entered.
+fn Ui.aimed(ui: Ui) -> bool {
+    ui.pass is .Input && !ui.handled && ui.path.len() > 0 && ui.path[0] == ui.top() && !ui.shown[ui.top().to_u64()].style.disabled
+}
+
+@inline
+fn Ui.group(mut ui: Ui, kind: kit.Kind, key: u64, style: kit.Style, body: (mut Ui) -> ()) {
+    if ui.handled { return }
+    let _ = ui.enter(kind, key, "", "", style)
+    body(mut ui)
+    ui.leave()
+}
+
+/// Stacks its content top to bottom.
+@inline
+pub fn Ui.col(mut ui: Ui, style: kit.Style = kit.PLAIN, more: kit.Style = kit.PLAIN, body: (mut Ui) -> (), @caller site: std.Site) {
+    ui.group(.Col, site.raw, style.with(more)) { ui => body(mut ui) }
+}
+
+/// Lays its content out left to right.
+@inline
+pub fn Ui.row(mut ui: Ui, style: kit.Style = kit.PLAIN, more: kit.Style = kit.PLAIN, body: (mut Ui) -> (), @caller site: std.Site) {
+    ui.group(.Row, site.raw, style.with(more)) { ui => body(mut ui) }
+}
+
+/// A row with its own identity, wherever sorting or filtering puts it. A loop needs one around each
+/// of its rows.
+@inline
+pub fn Ui.keyed<K: Hash>(mut ui: Ui, key: K, style: kit.Style = kit.PLAIN, body: (mut Ui) -> (), @caller site: std.Site) {
+    ui.group(.Row, ichor.tree.key_of(site.raw, Hash.hash(key)), style) { ui => body(mut ui) }
+}
+
+/// Draws `count` rows, and stops as soon as a handler ran. A row may therefore change the list it
+/// is drawn from. A plain `for i in 0..n` would go on to the old length and read past the end.
+@inline
+pub fn Ui.rows(mut ui: Ui, count: u64, body: (mut Ui, u64) -> ()) {
+    for i in 0..count {
+        if ui.handled { return }
+        body(mut ui, i)
+    }
+}
+
+pub fn Ui.text(mut ui: Ui, s: str, style: kit.Style = kit.PLAIN, @caller site: std.Site) {
+    if ui.handled { return }
+    let _ = ui.enter(.Text, site.raw, s, "", style)
+    ui.leave()
+}
+
+/// Draws a button. `true` once, while a click on it is handled.
+pub fn Ui.button(mut ui: Ui, label: str, style: kit.Style = CONTROL, more: kit.Style = kit.PLAIN, @caller site: std.Site) -> bool {
+    if ui.handled { return false }
+    let _ = ui.enter(.Button, site.raw, label, "", style.with(more))
+    let hit = ui.aimed() && ui.event is .Click
+    ui.leave()
+    if hit { ui.handled = true }
+    hit
+}
+
+/// Draws a one-line text field. The new text, once, while an edit of it is handled.
+pub fn Ui.edited(mut ui: Ui, label: str, value: str, style: kit.Style = CONTROL, @caller site: std.Site) -> Option<str> {
+    if ui.handled { return .None }
+    let _ = ui.enter(.Field, site.raw, label, value, style)
+    let out: Option<str> = .None
+    if ui.aimed() && ui.event is .Edit(s) { out = .Some(s.clone()) }
+    ui.leave()
+    if out.is_some() { ui.handled = true }
+    out
+}
+
+/// Draws a one-line text field that edits `value` in place. `true` when it just did.
+pub fn Ui.field(mut ui: Ui, label: str, mut value: str, style: kit.Style = CONTROL, @caller site: std.Site) -> bool {
+    if move ui.edited(label, value, style, site) is .Some(s) {
+        value = move s
+        return true
+    }
+    false
+}
+
+/// Whether the container around this call was clicked, and nothing inside it took the click.
+pub fn Ui.clicked(mut ui: Ui) -> bool { ui.take(.Click) }
+
+/// Whether `key` was pressed with focus inside the container around this call. Before the
+/// container's content it wins over that content, after it, it gets what the content left.
+pub fn Ui.pressed(mut ui: Ui, key: kit.Key) -> bool { ui.take(.Press(key)) }
+
+/// Any key pressed with focus inside the container around this call.
+pub fn Ui.key(mut ui: Ui) -> Option<kit.Key> {
+    if !ui.here() { return .None }
+    let .Press(k) = ui.event else { return .None }
+    ui.handled = true
+    .Some(k)
+}
+
+/// Text typed with focus inside the container around this call.
+pub fn Ui.typed(mut ui: Ui) -> Option<str> {
+    if !ui.here() { return .None }
+    let out: Option<str> = .None
+    if ui.event is .Insert(s) { out = .Some(s.clone()) }
+    if out.is_some() { ui.handled = true }
+    out
+}
+
+fn Ui.here(ui: Ui) -> bool { ui.pass is .Input && !ui.handled && ui.path.contains(ui.top()) }
+
+fn Ui.take(mut ui: Ui, want: kit.Event) -> bool {
+    if !ui.here() || ui.event != want { return false }
+    ui.handled = true
+    true
+}
+
+/// State that belongs to this component instance. It starts as `start`, follows the container
+/// around this call, and goes when that container or this call does.
+@inline
+pub fn Ui.state<T: std.Storable>(mut ui: Ui, move start: T, body: (mut Ui, mut T) -> (), @caller site: std.Site) {
+    if ui.handled { return }
+    let at = ui.find_kept(site.raw)
+    let fresh = at == ui.kept.len()
+    let value: T = if fresh { move start } else { std.hot.box_take<T>(ui.kept[at].box) }
+    body(mut ui, mut value)
+    if fresh { ui.keep_new(site.raw, std.hot.box_new<T>(move value), std.hot.try_box_drop<T>) } else { std.hot.box_put<T>(ui.kept[at].box, move value) }
+}
