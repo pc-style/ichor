@@ -1,0 +1,118 @@
+namespace ichor.scene
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> ichor.core.Rect { ichor.core.Rect { x, y, w, h } }
+priv fn window() -> Scene { Scene.new(ichor.core.Size { w: 200.0, h: 100.0 }) }
+priv fn filled(x: f32, y: f32, w: f32, h: f32) -> Quad { Quad { fill: .Solid(Color.hex(0x336699)), ..Quad.at(rect(x, y, w, h)) } }
+
+test "a color keeps its channels in the order the GPU unpacks" {
+    assert Color.hex(0x112233) == Color.rgba8(0x11, 0x22, 0x33, 0xff)
+    assert Color.hex(0x112233).rgba == 0xff33_2211
+    assert Color.hex(0x112233).with_alpha(0.5) == Color.rgba8(0x11, 0x22, 0x33, 128)
+    assert Color.hex(0x112233).with_alpha(-3.0).is_clear()
+}
+
+test "an empty scene has no items" {
+    let s = window()
+    assert s.items.len() == 0
+    s.begin_group(0.5)
+    s.end_group()
+    assert s.items.len() == 0
+}
+
+test "what lies outside the window or its clip is not recorded" {
+    let s = window()
+    let root = ScopeId.window()
+    s.quad(root, filled(-20.0, 0.0, 20.0, 10.0))
+    s.quad(root, filled(0.0, 0.0, 0.0, 10.0))
+    let pane = s.clipped(root, rect(50.0, 0.0, 50.0, 50.0), Corners {})
+    s.quad(pane, filled(0.0, 0.0, 50.0, 50.0))
+    assert s.items.len() == 0
+    s.quad(pane, filled(40.0, 0.0, 20.0, 60.0))
+    assert s.items.len() == 1
+    assert s.items[0].bounds == Bounds { x0: 50.0, y0: 0.0, x1: 60.0, y1: 50.0 }
+}
+
+test "scopes compose their transforms from the outside in" {
+    let s = window()
+    let moved = s.translated(ScopeId.window(), 10.0, 20.0)
+    let zoomed = s.transformed(moved, Transform.scale(2.0))
+    s.quad(zoomed, filled(5.0, 5.0, 10.0, 10.0))
+    assert s.items[0].bounds == Bounds { x0: 20.0, y0: 30.0, x1: 40.0, y1: 50.0 }
+}
+
+test "an inverse undoes its transform" {
+    let t = Transform.translate(7.0, -3.0).concat(Transform.rotate(0.6)).concat(Transform { a: 2.0, d: 0.5 })
+    let p = ichor.core.Point { x: 11.0, y: 4.0 }
+    let q = (t.inverse() ?? Transform.identity()).apply(t.apply(p))
+    assert std.f32.abs(q.x - p.x) < 1e-4 && std.f32.abs(q.y - p.y) < 1e-4
+    assert Transform.scale(0.0).inverse() is .None
+}
+
+test "nested rectangular clips fold into one" {
+    let s = window()
+    let a = s.clipped(ScopeId.window(), rect(0.0, 0.0, 60.0, 60.0), Corners {})
+    let b = s.clipped(s.translated(a, 40.0, 10.0), rect(0.0, 0.0, 60.0, 20.0), Corners {})
+    let c = s.clips[s.scopes[b.raw].clip.raw]
+    assert c.parent.raw == 0
+    assert c.x == 40.0 && c.y == 10.0 && c.w == 20.0 && c.h == 20.0
+}
+
+test "a rounded clip stays in the chain only where it cuts" {
+    let s = window()
+    let card = s.clipped(ScopeId.window(), rect(0.0, 0.0, 100.0, 100.0), Corners.all(20.0))
+    let inside = s.clipped(card, rect(10.0, 10.0, 50.0, 50.0), Corners.all(4.0))
+    let corner = s.clipped(card, rect(0.0, 0.0, 50.0, 50.0), Corners {})
+    assert s.clips[s.scopes[inside.raw].clip.raw].parent.raw == 0
+    assert s.clips[s.scopes[corner.raw].clip.raw].parent == s.scopes[card.raw].clip
+}
+
+test "radii that do not fit shrink together" {
+    let c = Corners { tl: 30.0, tr: 10.0, br: 0.0, bl: 0.0 }.fit(20.0, 100.0)
+    assert c == Corners { tl: 15.0, tr: 5.0, br: 0.0, bl: 0.0 }
+}
+
+test "a run splits where its texture changes and drops hidden glyphs" {
+    let s = window()
+    let g = Glyph { x: 0.0, y: 0.0, tile: Tile { u: 0, v: 0, w: 16, h: 20 }, texel: 0.5, texture: TextureId.mask_page(0), color: Color.hex(0) }
+    let run: [Glyph; 4] = [g, Glyph { x: 10.0, ..g }, Glyph { x: 20.0, texture: TextureId.color_page(0), ..g }, Glyph { x: 500.0, ..g }]
+    s.glyph_run(ScopeId.window(), ichor.core.Point { x: 5.0, y: 6.0 }, run)
+    assert s.items.len() == 2
+    assert s.items[0].kind == .Glyphs(TextureId.mask_page(0)) && s.items[0].count == 2
+    assert s.items[0].bounds == Bounds { x0: 5.0, y0: 6.0, x1: 23.0, y1: 16.0 }
+    assert s.items[1].kind == .Glyphs(TextureId.color_page(0)) && s.items[1].count == 1
+}
+
+test "groups cover their content, and opaque or invisible ones leave no trace" {
+    let s = window()
+    let root = ScopeId.window()
+    s.begin_group(1.0)
+    s.quad(root, filled(0.0, 0.0, 10.0, 10.0))
+    s.end_group()
+    s.begin_group(0.0)
+    s.begin_group(0.5)
+    s.quad(root, filled(0.0, 0.0, 10.0, 10.0))
+    s.end_group()
+    s.end_group()
+    assert s.items.len() == 1
+    s.begin_group(0.5)
+    s.quad(root, filled(0.0, 0.0, 10.0, 10.0))
+    s.quad(root, filled(20.0, 30.0, 10.0, 10.0))
+    s.end_group()
+    assert s.items.len() == 5
+    assert s.items[1].kind == .Open && s.items[4].kind == .Close
+    assert s.groups[0].bounds == Bounds { x0: 0.0, y0: 0.0, x1: 30.0, y1: 40.0 }
+}
+
+test "a texture id carries its kind" {
+    assert TextureId.mask_page(3).kind() == .MaskPage && TextureId.mask_page(3).number() == 3
+    assert TextureId.color_page(3).kind() == .ColorPage && TextureId.color_page(3).number() == 3
+    assert TextureId.image(3).kind() == .Image && TextureId.image(3).number() == 3
+}
+
+test "GPU structs have the sizes the shaders assume" {
+    assert std.mem.size_of<Quad>() == 64
+    assert std.mem.size_of<Shadow>() == 44
+    assert std.mem.size_of<Glyph>() == 32
+    assert std.mem.size_of<Image>() == 60
+    assert std.mem.size_of<Clip>() == 60
+}

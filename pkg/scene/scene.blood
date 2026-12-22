@@ -1,0 +1,269 @@
+namespace ichor.scene
+
+/// What an item draws. The order here is also the order kinds are drawn in when nothing overlaps.
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    Shadow
+    Quad
+    Image { texture: TextureId }
+    Glyphs { texture: TextureId }
+    /// Starts the group `Scene.groups[first]`.
+    Open
+    /// Ends the group `Scene.groups[first]`.
+    Close
+}
+
+/// One step of painting: `count` neighbors in the array of their kind, starting at `first`.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub kind: ItemKind
+    pub first: u32
+    pub count: u32
+    /// The visible part in window points.
+    pub bounds: Bounds
+}
+
+/// Items that are drawn together and then faded as one picture, so what they cover does not show
+/// through where they overlap.
+@derive(Copy, Eq, Show)
+pub struct Group {
+    pub opacity: f32
+    pub bounds: Bounds = Bounds {}
+}
+
+/// `Scene.open` entries for groups that need no row: fully opaque, or invisible.
+priv const OPAQUE: u32 = 0xffff_ffff
+priv const HIDDEN: u32 = 0xffff_fffe
+
+/// Everything one frame draws. `items` is in painter's order: each item covers the ones before it.
+///
+/// A primitive is drawn under a scope, which holds a transform and a clip. Scopes are values: make one
+/// from its parent, pass it to whatever is drawn inside, and there is nothing to pop. `begin` keeps the
+/// arrays' memory, so a scene that is filled again allocates nothing once it has grown.
+pub struct Scene {
+    pub size: ichor.core.Size = ichor.core.Size {}
+    pub items: Vec<Item> = []
+    pub shadows: Vec<Shadow> = []
+    pub quads: Vec<Quad> = []
+    pub images: Vec<Image> = []
+    pub glyphs: Vec<Glyph> = []
+    pub gradients: Vec<Gradient> = []
+    pub stops: Vec<MixedStop> = []
+    pub scopes: Vec<Scope> = []
+    pub clips: Vec<Clip> = []
+    /// The part of the window each clip leaves visible, by `ClipId`.
+    pub clip_bounds: Vec<Bounds> = []
+    pub groups: Vec<Group> = []
+    priv open: Vec<u32> = []
+    priv hidden: u32 = 0
+}
+
+/// An empty scene for a window of `size` points.
+pub fn Scene.new(size: ichor.core.Size) -> Scene {
+    let s = Scene {}
+    s.begin(size)
+    s
+}
+
+/// Empties the scene and starts a frame for a window of `size` points.
+pub fn Scene.begin(mut s: Scene, size: ichor.core.Size) {
+    s.size = size
+    s.items.clear()
+    s.shadows.clear()
+    s.quads.clear()
+    s.images.clear()
+    s.glyphs.clear()
+    s.gradients.clear()
+    s.stops.clear()
+    s.scopes.clear()
+    s.clips.clear()
+    s.clip_bounds.clear()
+    s.groups.clear()
+    s.open.clear()
+    s.hidden = 0
+    s.scopes.push(Scope {})
+    s.clips.push(Clip { x: 0.0, y: 0.0, w: size.w, h: size.h, radii: Corners {}, to_local: Transform {}, parent: ClipId { raw: 0 } })
+    s.clip_bounds.push(Bounds { x1: size.w, y1: size.h })
+}
+
+/// A scope inside `parent` whose content is moved, scaled or turned by `t`.
+pub fn Scene.transformed(mut s: Scene, parent: ScopeId, t: Transform) -> ScopeId {
+    let at = s.scopes[parent.raw]
+    s.add_scope(Scope { transform: at.transform.concat(t), clip: at.clip })
+}
+
+/// A scope inside `parent` whose content is moved by `x` and `y`.
+pub fn Scene.translated(mut s: Scene, parent: ScopeId, x: f32, y: f32) -> ScopeId {
+    s.transformed(parent, Transform.translate(x, y))
+}
+
+/// A scope inside `parent` that hides what falls outside `r`.
+pub fn Scene.clipped(mut s: Scene, parent: ScopeId, r: ichor.core.Rect, radii: Corners) -> ScopeId {
+    let at = s.scopes[parent.raw]
+    let t = at.transform
+    let bounds = t.bounds(r.x, r.y, r.w, r.h).intersect(s.clip_bounds[at.clip.raw])
+    let fitted = radii.fit(r.w, r.h)
+    let row = Clip { x: r.x, y: r.y, w: r.w, h: r.h, radii: fitted, to_local: Transform {}, parent: at.clip }
+    if is_uniform(t) {
+        row.x = t.a * r.x + t.tx
+        row.y = t.a * r.y + t.ty
+        row.w = t.a * r.w
+        row.h = t.a * r.h
+        row.radii = Corners { tl: fitted.tl * t.a, tr: fitted.tr * t.a, br: fitted.br * t.a, bl: fitted.bl * t.a }
+        row = s.simplify(row)
+    } else if t.inverse() is .Some(back) {
+        row.to_local = back
+    }
+    let id = ClipId { raw: s.clips.len().to_u32() }
+    s.clips.push(row)
+    s.clip_bounds.push(bounds)
+    s.add_scope(Scope { transform: t, clip: id })
+}
+
+/// Drops the clips above a window-aligned `row` that it makes redundant, and folds plain rectangles
+/// into it, so nested scroll areas cost a renderer one test.
+priv fn Scene.simplify(s: Scene, row: Clip) -> Clip {
+    let out = row
+    while out.parent.raw != 0 {
+        let up = s.clips[out.parent.raw]
+        if up.to_local != Transform.identity() { break }
+        if !clip_covers(up, out) {
+            if !(up.radii.is_square() && out.radii.is_square()) { break }
+            let x = std.f32.max(out.x, up.x)
+            let y = std.f32.max(out.y, up.y)
+            out.w = std.f32.max(std.f32.min(out.x + out.w, up.x + up.w) - x, 0.0)
+            out.h = std.f32.max(std.f32.min(out.y + out.h, up.y + up.h) - y, 0.0)
+            out.x = x
+            out.y = y
+        }
+        out.parent = up.parent
+    }
+    out
+}
+
+priv fn Scene.add_scope(mut s: Scene, scope: Scope) -> ScopeId {
+    let id = ScopeId { raw: s.scopes.len().to_u32() }
+    s.scopes.push(scope)
+    id
+}
+
+/// Adds a gradient for `Paint.Gradient`. Give `stops` in ascending order.
+pub fn Scene.gradient(mut s: Scene, g: Gradient, stops: [Stop]) -> GradientId requires stops.len() > 0 {
+    let id = GradientId { raw: s.gradients.len().to_u32() }
+    s.gradients.push(Gradient { first_stop: s.stops.len().to_u32(), stop_count: stops.len().to_u32(), ..g })
+    for stop in stops { s.stops.push(mixed_stop(stop, g.mix)) }
+    id
+}
+
+/// Starts a group that fades as one picture. Pair it with `end_group`.
+pub fn Scene.begin_group(mut s: Scene, opacity: f32) {
+    if !(opacity > 0.0) {
+        s.open.push(HIDDEN)
+        s.hidden += 1
+        return
+    }
+    if opacity >= 1.0 || s.hidden > 0 {
+        s.open.push(OPAQUE)
+        return
+    }
+    let id = s.groups.len().to_u32()
+    s.open.push(id)
+    s.groups.push(Group { opacity })
+    s.items.push(Item { kind: .Open, first: id, count: 0, bounds: Bounds {} })
+}
+
+pub fn Scene.end_group(mut s: Scene) requires s.open.len() > 0 {
+    let last = s.open.len() - 1
+    let id = s.open[last]
+    s.open.truncate(last)
+    if id == HIDDEN { s.hidden -= 1 }
+    if id == HIDDEN || id == OPAQUE { return }
+    let bounds = s.groups[id].bounds
+    if bounds.is_empty() {
+        // Nothing visible was drawn since `begin_group`, so its item is still the last one.
+        s.items.truncate(s.items.len() - 1)
+        return
+    }
+    s.items.push(Item { kind: .Close, first: id, count: 0, bounds })
+    s.grow_group(bounds)
+}
+
+/// Draws the blur of a rounded rectangle.
+pub fn Scene.shadow(mut s: Scene, scope: ScopeId, it: Shadow) {
+    let r = it.reach()
+    let bounds = s.visible(scope, it.x - r, it.y - r, it.w + 2.0 * r, it.h + 2.0 * r)
+    if bounds.is_empty() || it.color.is_clear() || !(it.w > 0.0 && it.h > 0.0) { return }
+    s.record(.Shadow, s.shadows.len(), bounds)
+    s.shadows.push(Shadow { radii: it.radii.fit(it.w, it.h), scope, ..it })
+}
+
+pub fn Scene.quad(mut s: Scene, scope: ScopeId, it: Quad) {
+    let bounds = s.visible(scope, it.x, it.y, it.w, it.h)
+    if bounds.is_empty() { return }
+    s.record(.Quad, s.quads.len(), bounds)
+    s.quads.push(Quad { radii: it.radii.fit(it.w, it.h), scope, ..it })
+}
+
+pub fn Scene.image(mut s: Scene, scope: ScopeId, it: Image) {
+    let bounds = s.visible(scope, it.x, it.y, it.w, it.h)
+    if bounds.is_empty() || !(it.opacity > 0.0) { return }
+    s.record(.Image(it.texture), s.images.len(), bounds)
+    s.images.push(Image { radii: it.radii.fit(it.w, it.h), scope, ..it })
+}
+
+/// Draws a run of glyphs whose positions are relative to `at`, so text can keep a laid-out run and
+/// draw it wherever its node moves. A run is one step of painting: keep unrelated text in separate runs.
+pub fn Scene.glyph_run(mut s: Scene, scope: ScopeId, at: ichor.core.Point, run: [Glyph]) {
+    if s.hidden > 0 { return }
+    let t = s.scopes[scope.raw].transform
+    let clip = s.clip_bounds[s.scopes[scope.raw].clip.raw]
+    let first = s.glyphs.len()
+    let bounds = Bounds {}
+    let texture = TextureId { raw: 0 }
+    for g in run {
+        let x = at.x + g.x
+        let y = at.y + g.y
+        let seen = t.bounds(x, y, g.tile.w.to_f32() * g.texel, g.tile.h.to_f32() * g.texel).intersect(clip)
+        if seen.is_empty() { continue }
+        if g.texture != texture && s.glyphs.len() > first {
+            s.record_many(.Glyphs(texture), first, bounds)
+            first = s.glyphs.len()
+            bounds = Bounds {}
+        }
+        texture = g.texture
+        bounds = bounds.union(seen)
+        s.glyphs.push(Glyph { x, y, scope, ..g })
+    }
+    if s.glyphs.len() > first { s.record_many(.Glyphs(texture), first, bounds) }
+}
+
+/// The part of a rectangle that shows, or an empty box.
+priv fn Scene.visible(s: Scene, scope: ScopeId, x: f32, y: f32, w: f32, h: f32) -> Bounds {
+    if s.hidden > 0 { return Bounds {} }
+    let at = s.scopes[scope.raw]
+    at.transform.bounds(x, y, w, h).intersect(s.clip_bounds[at.clip.raw])
+}
+
+priv fn Scene.record(mut s: Scene, kind: ItemKind, first: u64, bounds: Bounds) {
+    s.items.push(Item { kind, first: first.to_u32(), count: 1, bounds })
+    s.grow_group(bounds)
+}
+
+/// Records the glyphs from `first` to the end of the array.
+priv fn Scene.record_many(mut s: Scene, kind: ItemKind, first: u64, bounds: Bounds) {
+    s.items.push(Item { kind, first: first.to_u32(), count: (s.glyphs.len() - first).to_u32(), bounds })
+    s.grow_group(bounds)
+}
+
+/// Extends the innermost open group that has a row.
+priv fn Scene.grow_group(mut s: Scene, bounds: Bounds) {
+    let i = s.open.len()
+    while i > 0 {
+        i -= 1
+        let id = s.open[i]
+        if id != OPAQUE && id != HIDDEN {
+            s.groups[id].bounds = s.groups[id].bounds.union(bounds)
+            return
+        }
+    }
+}
