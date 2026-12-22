@@ -1,0 +1,202 @@
+/// A view is a function of the interface and the application's state. `Ui.build` runs it to describe
+/// the interface. `Ui.click` runs it once more to let the control that was clicked change the state,
+/// and then builds again, so nothing is ever drawn from a state that is half changed.
+namespace ichor
+
+/// What a node is, for accessibility and for finding it in a test.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role { Group, Text, Button }
+
+@derive(Copy, Eq)
+pub struct Node {
+    pub role: Role = .Group
+    pub flow: ichor.layout.Flow = .Column
+    pub disabled: bool = false
+    pub style: Style = Style {}
+}
+
+@derive(Copy, Eq)
+priv enum Pass { Build, Input }
+
+pub struct Ui {
+    pub tree: ichor.tree.Tree
+    /// By slot. An entry whose slot is not in use is stale.
+    priv nodes: Vec<Node>
+    priv labels: Vec<str>
+    /// Slots whose style or label changed in the last build. A new node is not in here.
+    pub changed: Vec<u32>
+    priv pass: Pass
+    priv target: ichor.core.NodeId
+    /// A handler ran in this pass, so what follows is left out.
+    priv handled: bool
+    /// Separates the children of one parent that come from different turns of a loop.
+    priv salt: u64
+}
+
+pub fn Ui.new() -> Ui {
+    require_sites()
+    Ui {
+        tree: ichor.tree.Tree.new()
+        nodes: [Node {}]
+        labels: [""]
+        changed: []
+        pass: .Build
+        target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
+        handled: false
+        salt: 0
+    }
+}
+
+/// Runs `view` and matches what it describes with what is there.
+pub fn Ui.build<S>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.pass = .Build
+    ui.changed.clear()
+    ui.tree.begin()
+    view(mut ui, mut state)
+    ui.tree.finish()
+}
+
+/// Clicks `target` and builds again. Returns whether a control took the click: a node that is gone,
+/// disabled or not a control does not.
+pub fn Ui.click<S>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if !ui.tree.contains(target) { return false }
+    ui.pass = .Input
+    ui.target = target
+    ui.handled = false
+    ui.tree.begin()
+    view(mut ui, mut state)
+    // The pass may have stopped anywhere. What it did not reach is still there.
+    ui.tree.keep()
+    ui.tree.finish()
+    let took = ui.handled
+    ui.handled = false
+    ui.build(mut state, view)
+    took
+}
+
+/// Children from left to right.
+@inline
+pub fn Ui.row(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
+    if ui.handled { return }
+    let salt = ui.open(site, .Row, style)
+    body(mut ui)
+    ui.close(salt)
+}
+
+/// Children from top to bottom.
+@inline
+pub fn Ui.column(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
+    if ui.handled { return }
+    let salt = ui.open(site, .Column, style)
+    body(mut ui)
+    ui.close(salt)
+}
+
+/// Children on top of each other, the last one in front.
+@inline
+pub fn Ui.stack(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
+    if ui.handled { return }
+    let salt = ui.open(site, .Overlay, style)
+    body(mut ui)
+    ui.close(salt)
+}
+
+/// Gives what one turn of a loop draws an identity that follows `key` when the order changes. It adds
+/// no box.
+@inline
+pub fn Ui.keyed(mut ui: Ui, key: u64, body: (mut Ui) -> ()) {
+    if ui.handled { return }
+    let salt = ui.salt
+    ui.salt = ichor.tree.key_of(salt, key)
+    body(mut ui)
+    ui.salt = salt
+}
+
+pub fn Ui.text(mut ui: Ui, text: str, style: Style = Style {}, @caller site: std.Site) {
+    if ui.handled { return }
+    let _ = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, text)
+}
+
+/// Returns true once for each click, in the pass that delivers it.
+pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, @caller site: std.Site) -> bool {
+    if ui.handled { return false }
+    let id = ui.leaf(site, Node { role: .Button, flow: .Measured, disabled: options.disabled, style: options.style }, label)
+    if ui.pass is .Input && !options.disabled && id == ui.target {
+        ui.handled = true
+        return true
+    }
+    false
+}
+
+pub struct ButtonOptions {
+    pub style: Style = BUTTON
+    /// Shown, but takes no clicks and no focus.
+    pub disabled: bool = false
+}
+
+pub const BUTTON: Style = Style {
+    pad: ichor.layout.Edges { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 }
+    radius: 6.0
+    fill: ichor.scene.Color { rgba: 0xff3a3a3a }
+    hover: .Some(ichor.scene.Color { rgba: 0xff4a4a4a })
+    pressed: .Some(ichor.scene.Color { rgba: 0xff2e2e2e })
+}
+
+pub fn Ui.node(ui: Ui, slot: u32) -> Node { ui.nodes[slot.to_u64()] }
+
+/// The node's text or accessible name, borrowed.
+pub fn Ui.label(ui: Ui, slot: u32) -> view str { ui.labels[slot.to_u64()][0..] }
+
+/// Opens a container and returns the salt to give back to `close`.
+priv fn Ui.open(mut ui: Ui, site: std.Site, flow: ichor.layout.Flow, style: Style) -> u64 {
+    let salt = ui.salt
+    let id = ui.enter(site, Node { flow, style }, "")
+    let _ = id
+    ui.salt = 0
+    salt
+}
+
+priv fn Ui.close(mut ui: Ui, salt: u64) {
+    if ui.handled { ui.tree.keep() }
+    ui.tree.close()
+    ui.salt = salt
+}
+
+priv fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+    let id = ui.enter(site, node, label)
+    ui.tree.close()
+    id
+}
+
+/// Finds or creates the node for a call. Only a build records what the node looks like.
+priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+    let found = ui.tree.open(ichor.tree.key_of(site.raw, ui.salt))
+    if ui.pass is .Input { return found.id }
+    let i = found.id.slot.to_u64()
+    if i == ui.nodes.len() {
+        ui.nodes.push(node)
+        ui.labels.push(label.clone())
+        return found.id
+    }
+    let same = true
+    if ui.nodes[i] != node {
+        ui.nodes[i] = node
+        same = false
+    }
+    if ui.labels[i] != label {
+        ui.labels[i] = label.clone()
+        same = false
+    }
+    if !same && !found.fresh { ui.changed.push(found.id.slot) }
+    found.id
+}
+
+/// `blood build --strip-blame` gives every call the same site, and then nodes trade places without an
+/// error. Stop before that can happen.
+priv fn require_sites() {
+    let a = site_here()
+    let b = site_here()
+    sites_differ(a != b)
+}
+priv fn site_here(@caller site: std.Site) -> u64 { site.raw }
+priv fn sites_differ(ok: bool) requires ok {}

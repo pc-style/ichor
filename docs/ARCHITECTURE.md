@@ -44,7 +44,13 @@ The runtime calls the same function in two kinds of pass. A build pass matches i
 
 The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
-**After a handler runs, the rest of the input pass is left out.** Each container skips its content from then on. Without this, a view that removes a row by index while drawing the rows would read past the end and stop the program. The compiler already refuses to change a list during `for x in list`. Code after the handler in the same block still runs, as it would in any function.
+**After a handler runs, the rest of the input pass is left out.** Each container skips its content from then on, so most views never see a state that changed under them. This is not complete protection:
+
+- `for row in mut rows` is safe. The compiler refuses to change the list inside the loop, so the view records what to remove and does it afterwards.
+- `for i in 0..rows.len()` with a removal inside can still stop the program. The arguments of later calls, such as `ui.keyed(rows[i].id)`, are evaluated before the container can skip.
+- Code after the handler in the same block still runs, as it would in any function.
+
+Whether that is good enough, or views should only read state and return events, is being decided (thread 09).
 
 **Identity** is the parent, the call site and a key inside loops. `@caller site: std.Site` supplies the site. The compiler supports it but its `std` does not declare the types yet, so `ichor.site` does.
 
