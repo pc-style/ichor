@@ -1,0 +1,76 @@
+namespace lab.language_local
+
+/// Writes `Local` for a struct field by field, and for an enum without fields as its position.
+pub fn derive_local(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        if s.variants().len() > 0 { enum_plan(mut b, s)? } else { struct_plan(mut b, s)? }
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn plan(b: std.meta.Builder, bodies: [std.meta.Expr; 4]) -> std.meta.DerivePlan {
+    let names: [str; 4] = ["cell_width", "cell_shape", "cell_save", "cell_load"]
+    std.meta.emit(b, [std.meta.ImplFn { name: names[i].clone(), overflow: .Default, body: bodies[i] } for i in 0..4u64])
+}
+
+priv fn name_hash(s: std.meta.Schema) -> u64 { Hash.hash(std.meta.def_info(s, s.target).path) }
+
+priv fn struct_plan(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let tr = s.trait_def
+    let mix = std.meta.declared_use(s, "lab.language_local.mix_shape")?
+    let width = std.meta.u64_lit(mut b, 0)
+    let shape = std.meta.u64_lit(mut b, name_hash(s))
+    let v = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let save_at = std.meta.param(mut b, 2)
+    let from = std.meta.param(mut b, 0)
+    let load_at = std.meta.param(mut b, 1)
+    let saves: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in s.fields() {
+        let t = f.ty
+        let name = f.name.clone()
+        saves.push(quote { $tr.cell_save::<$(t)>(mut $v.$(name), mut $out, $save_at + $width) })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $tr.cell_load::<$(t)>(mut $from, $load_at + $width) } })
+        width = quote { $width + $tr.cell_width::<$(t)>() }
+        shape = quote { $(mix)($shape, $tr.cell_shape::<$(t)>()) }
+    }
+    let target = s.target
+    plan(b, [width, shape, quote { ..$saves; }, quote { $target { ..$inits } }])
+}
+
+priv fn enum_plan(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let tr = s.trait_def
+    let v = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let save_at = std.meta.param(mut b, 2)
+    let from = std.meta.param(mut b, 0)
+    let load_at = std.meta.param(mut b, 1)
+    let u = std.meta.u64_ty(mut b)
+    let position = std.meta.u64_lit(mut b, 0)
+    let first = s.variants()[0].name.clone()
+    let value = std.meta.enum_unit(mut b, s.target, first)
+    let read = quote { $tr.cell_load::<$(u)>(mut $from, $load_at) }
+    let at = std.meta.local(mut b, "at")
+    let i: u64 = 0
+    for one in s.variants() {
+        if one.fields.len() > 0 {
+            fail std.meta.Refused { field: one.name.clone(), reason: "a kept enum has no fields in its variants: use a struct with an `Option` field for each" }
+        }
+        if i > 0 {
+            let unit = std.meta.enum_unit(mut b, s.target, one.name)
+            let n = std.meta.u64_lit(mut b, i)
+            position = quote { if $v == $unit { $n } else { $position } }
+            value = quote { if $at == $n { $unit } else { $value } }
+        }
+        i += 1
+    }
+    let one = std.meta.u64_lit(mut b, 1)
+    let shape = std.meta.u64_lit(mut b, name_hash(s))
+    let n = std.meta.local(mut b, "n")
+    let store = quote { $tr.cell_save::<$(u)>(mut $n, mut $out, $save_at) }
+    let save = std.meta.let_expr(mut b, "n", u, position, store)
+    let load = std.meta.let_expr(mut b, "at", u, read, value)
+    plan(b, [one, shape, save, load])
+}

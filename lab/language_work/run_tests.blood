@@ -1,0 +1,140 @@
+namespace lab.language_work.tests
+
+/// What the application can ask for, and what comes back.
+enum Job { Load(str), Sum(Vec<u64>), Sleep(u64) }
+enum Reply { Body(str), Total(u64) }
+
+shareable service Net { fn get(url: str) -> str from {} }
+layer Net.Fake: Net { fn get(url: str) -> str { "body of $url" } }
+
+/// An ordinary application function with its own needs.
+fn work(move job: Job, stop: std.tasks.CancelSource, naps: std.sync.Atomic<u64>) -> Reply needs { Net, std.tasks.Tasks } {
+    match move job {
+        .Load(url) => .Body(Net.get(url))
+        .Sum(xs) => .Total(xs.fold(0, { a, x => a + x }))
+        .Sleep(ns) => {
+            let _ = naps.fetch_add(if stop.token().wait_timeout(ns) { 1 } else { 100 }, .AcqRel)
+            .Total(0)
+        }
+    }
+}
+
+struct App {
+    asks: lab.language_work.Asks<Job>
+    page: lab.language_work.Fetch<str>
+    sum: lab.language_work.Fetch<u64>
+}
+fn App.new() -> App { App { asks: lab.language_work.Asks.new(), page: .Idle, sum: .Idle } }
+
+fn land(mut me: App, move answer: (lab.language_local.Ticket, Reply)) {
+    match move answer {
+        (t, .Body(s)) => { let _ = me.page.land(t, move s) }
+        (t, .Total(n)) => { let _ = me.sum.land(t, n) }
+    }
+}
+
+/// Wakes a loop that has no window to wait on.
+layer Bell(flag: std.sync.Shared<std.sync.WaitFlag>): ichor.platform.Waker { fn wake() { flag.with { f => f.notify_all() } } }
+
+/// Drives an app until `step` says stop. `step` gets the number of the turn.
+fn drive(mut me: App, naps: std.sync.Atomic<u64>, turn: (mut App, u64) -> bool) needs { std.tasks.Tasks, Net } {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let n: u64 = 0
+        lab.language_work.run<Job, Reply>(2, { move job, stop => work(move job, stop, naps) }, { move landed =>
+            for a in move landed { land(mut me, move a) }
+            n += 1
+            if turn(mut me, n) { Option.Some(me.asks.flush()) } else { Option.None }
+        })
+    }
+}
+
+test "answers of different types land where they were asked" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } {
+        drive(mut me, naps) { mut me, n =>
+            if n == 1 { me.page.ask(mut me.asks, .Load("a")); me.sum.ask(mut me.asks, .Sum([1, 2, 3])) }
+            !(me.page is .Ready(_) && me.sum is .Ready(_))
+        }
+    }
+    assert me.page == .Ready("body of a") && me.sum == .Ready(6)
+}
+
+test "a new question cancels the old one, and only the new answer lands" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } {
+        drive(mut me, naps) { mut me, n =>
+            if n == 1 { me.sum.ask(mut me.asks, .Sleep(20_000_000_000)) }
+            if n == 1000 { me.sum.ask(mut me.asks, .Sum([4])) }
+            !(me.sum is .Ready(_))
+        }
+    }
+    assert me.sum == .Ready(4)
+    assert naps.load(.Acquire) <= 1
+}
+
+test "a question replaced in the same pass does not hold a worker" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } {
+        drive(mut me, naps) { mut me, n =>
+            if n == 1 {
+                for _ in 0..3 { me.sum.ask(mut me.asks, .Sleep(500_000_000)) }
+                me.sum.ask(mut me.asks, .Sum([4]))
+            }
+            !(me.sum is .Ready(_))
+        }
+    }
+    assert me.sum == .Ready(4)
+    // A nap that ran its full length counts 100.
+    assert naps.load(.Acquire) < 100
+}
+
+test "leaving the loop cancels what is still open" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } {
+        drive(mut me, naps) { mut me, n =>
+            if n == 1 { me.sum.ask(mut me.asks, .Sleep(20_000_000_000)); me.page.ask(mut me.asks, .Load("b")) }
+            !(me.page is .Ready(_))
+        }
+    }
+    assert me.sum is .Waiting(_)
+    assert naps.load(.Acquire) == 1
+}
+
+struct Rows { ids: Vec<u64>, asks: lab.language_work.Asks<Job>, landed: Vec<(lab.language_local.Ticket, Reply)>, shown: Vec<str> }
+
+/// A plain view. It asks for a page per row and keeps the answer in component state.
+fn rows(mut ui: lab.language_local.Ui, mut me: Rows) {
+    for i in 0..me.ids.len() {
+        ui.keyed(me.ids[i]) { ui =>
+            ui.local<lab.language_work.Fetch<str>>() { _ui, page =>
+                if page is .Idle { page.ask(mut me.asks, Job.Load("${me.ids[i]}")) }
+                page.collect(mut me.landed) { move r => match move r { .Body(s) => Option.Some(move s), _ => Option.None } }
+                if page is .Ready(s) { me.shown.push(s.clone()) }
+            }
+        }
+    }
+}
+
+test "a removed component gives up its request, and the others keep theirs" {
+    let ui = lab.language_local.Ui.new()
+    let me = Rows { ids: [1, 2, 3], asks: lab.language_work.Asks.new(), landed: [], shown: [] }
+    ui.run(mut me, rows)
+    let first = me.asks.flush()
+    assert first.started() == 3 && first.stopped() == 0
+    me.ids = [1, 3]
+    me.landed = [(first.ticket(2), Reply.Body("three"))]
+    ui.run(mut me, rows)
+    assert me.shown == ["three"] && me.landed.len() == 0
+    me.asks.drop_orphans(mut ui)
+    let second = me.asks.flush()
+    assert second.started() == 0 && second.stopped() == 1
+    // The row that got its answer owes nothing when it goes.
+    me.ids = [1]
+    ui.run(mut me, rows)
+    me.asks.drop_orphans(mut ui)
+    assert me.asks.flush().stopped() == 0
+}
