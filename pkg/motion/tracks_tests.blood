@@ -1,0 +1,414 @@
+namespace ichor.motion.tests
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MS: u64 = 1_000_000
+
+/// Twelve ids that share four slots, as ids do after slots are reused.
+priv fn node(k: u64) -> ichor.core.NodeId {
+    ichor.core.NodeId { slot: (k % 4).to_u32(), gen: (k / 4).to_u32() }
+}
+
+priv fn real(mut t: std.Tape, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * t.pick(100_001).to_f32() / 100_000.0 }
+
+priv fn draw_ease(mut t: std.Tape) -> motion.Ease {
+    match t.pick(5) {
+        0 => .Linear
+        1 => .CubicInOut
+        2 => .BackOut
+        3 => motion.Ease.snap()
+        _ => motion.Ease.whip()
+    }
+}
+
+priv fn draw_transition(mut t: std.Tape) -> ichor.motion.Transition {
+    let seconds = real(mut t, 0.1, 0.8)
+    if t.pick(3) == 0 { return ichor.motion.Transition.ease(draw_ease(mut t), seconds) }
+    let bounce = if t.pick(3) == 0 { 0.0 } else { real(mut t, -0.6, 0.8) }
+    ichor.motion.Transition.spring(motion.Spring { duration: seconds, bounce: bounce })
+}
+
+/// What a test expects of one node: the last target each property was sent to.
+@derive(Copy)
+priv struct Model {
+    place: ichor.core.Rect = ichor.core.Rect { w: 100.0, h: 40.0 }
+    offset: f32 = 0.0
+    opacity: f32 = 1.0
+    scale: f32 = 1.0
+    red: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Op {
+    gap: u64
+    kind: u64
+    node: u64
+    a: f32
+    b: f32
+    how: ichor.motion.Transition
+}
+
+/// Plays `ops`, drawing a frame every `period` in between, or none at all when it is 0. Returns
+/// what every node looks like after each op and halfway to the next.
+priv fn play(ops: Vec<Op>, period: u64) -> Vec<f32> {
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let seen: Vec<f32> = []
+    let nodes: Vec<Model> = []
+    for _ in 0..12 { nodes.push(Model {}) }
+    let now = SECOND
+    let frame = now
+    for op in ops {
+        for half in [op.gap / 2, op.gap - op.gap / 2] {
+            now += half
+            while period > 0 && frame <= now {
+                t.step(frame, mut out)
+                frame += period
+            }
+            for k in 0..12 {
+                let m = nodes[k]
+                let d = t.offset(node(k), now) ?? ichor.core.Point { x: m.offset }
+                let size = t.size(node(k), now) ?? ichor.core.Size { w: m.place.w, h: m.place.h }
+                let color = t.color(node(k), now) ?? ichor.motion.Color { r: m.red, a: 1.0 }
+                for x in [d.x, d.y, size.w, size.h, color.r, t.opacity(node(k), now) ?? m.opacity, t.scale(node(k), now) ?? m.scale] {
+                    seen.push(x)
+                }
+            }
+        }
+        let id = node(op.node)
+        let m = nodes[op.node]
+        let look = ichor.motion.Look { offset: ichor.core.Point { x: op.a }, scale: 0.5, opacity: 0.0 }
+        match op.kind {
+            0 => {
+                let place = ichor.core.Rect { x: op.a, y: op.b, w: 100.0 + op.b.abs(), h: 40.0 }
+                t.moved(id, m.place, place, op.how, now)
+                m.place = place
+                m.offset = 0.0
+            }
+            1 => {
+                let to = op.b.abs() / 400.0
+                t.animate(id, .Opacity { from: m.opacity, to: to }, op.how, now)
+                m.opacity = to
+            }
+            2 => {
+                let to = op.a.abs() / 400.0
+                t.animate(id, .Color { from: ichor.motion.Color { r: m.red, a: 1.0 }, to: ichor.motion.Color { r: to, a: 1.0 } }, op.how, now)
+                m.red = to
+            }
+            3 => {
+                t.enter(id, ichor.motion.Look { offset: ichor.core.Point { x: m.offset }, scale: m.scale, opacity: m.opacity }, op.how, now)
+                m = Model { place: m.place, red: m.red }
+            }
+            4 => {
+                t.exit(id, look, op.how, now)
+                m.offset = op.a
+                m.scale = 0.5
+                m.opacity = 0.0
+            }
+            _ => t.remove(id)
+        }
+        nodes[op.node] = m
+    }
+    seen
+}
+
+test "frames do not change where anything is" {
+    verify.property(seed: 4101, trials: 300) { mut t =>
+        let ops: Vec<Op> = t.vec(24) { mut t =>
+            Op {
+                gap: t.uint_span(0, 500 * MS)
+                kind: t.pick(6)
+                node: t.pick(12)
+                a: real(mut t, -400.0, 400.0)
+                b: real(mut t, -400.0, 400.0)
+                how: draw_transition(mut t).after(if t.pick(3) == 0 { real(mut t, 0.0, 0.3) } else { 0.0 })
+            }
+        }
+        let none = play(ops, 0)
+        play(ops, t.uint_span(3 * MS, 40 * MS)) == none && play(ops, SECOND / 7) == none
+    }
+}
+
+priv fn x_at(t: ichor.motion.Tracks, id: ichor.core.NodeId, at: u64) -> f32 {
+    (t.offset(id, at) ?? ichor.core.Point {}).x
+}
+
+priv fn slide(from: f32, to: f32) -> ichor.motion.Change {
+    .Offset { from: ichor.core.Point { x: from }, to: ichor.core.Point { x: to } }
+}
+
+test "a turn in flight keeps position and velocity" {
+    verify.property(seed: 4102, trials: 2000) { mut t =>
+        let id = node(5)
+        let far = real(mut t, 50.0, 800.0)
+        let tracks = ichor.motion.Tracks.new()
+        tracks.animate(id, slide(far, 0.0), draw_transition(mut t), SECOND)
+        let turn = SECOND + t.uint_span(20 * MS, 90 * MS)
+        // The old motion, as it would have gone on.
+        let old = tracks.clone()
+        let to = real(mut t, -800.0, 800.0)
+        tracks.animate(id, slide(9999.0, to), draw_transition(mut t).after(real(mut t, 0.0, 0.2)), turn)
+
+        let h = 100_000u64
+        let twice: f32 = 0.0002
+        let was = (x_at(old, id, turn + h) - x_at(old, id, turn - h)) / twice
+        let is_now = (4.0 * x_at(tracks, id, turn + h) - 3.0 * x_at(tracks, id, turn) - x_at(tracks, id, turn + 2 * h)) / twice
+        // Speeds here reach far / 0.1 s, and the differences above are off by well under 1% of that.
+        x_at(tracks, id, turn) == x_at(old, id, turn) && (is_now - was).abs() < 0.1 * (far + to.abs()) + 1.0
+    }
+}
+
+test "every spring lands where nobody can see it land, and frees its track" {
+    verify.property(seed: 4103, trials: 1000) { mut t =>
+        let id = node(t.pick(12))
+        // Most tokens have no bounce at all, and that spring has a formula of its own.
+        let bounce = if t.pick(3) == 0 { 0.0 } else { real(mut t, -0.95, 0.99) }
+        let spring = motion.Spring { duration: real(mut t, 0.02, 3.0), bounce: bounce }
+        let far = real(mut t, 0.5, 2000.0)
+        let tracks = ichor.motion.Tracks.new()
+        let out = ichor.motion.Snapshot {}
+        tracks.animate(id, slide(far, 0.0), ichor.motion.Transition.spring(spring), SECOND)
+
+        // Bisect for the first frame that frees the track.
+        let lo = SECOND
+        let hi = SECOND + 4 * SECOND
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2
+            let probe = tracks.clone()
+            probe.step(mid, mut out)
+            if probe.len() == 0 { hi = mid } else { lo = mid }
+        }
+        let took = (hi - SECOND).to_f32() / 1.0e9
+        // The spring itself, from Blood's `motion`, must stay this close from then on.
+        let seen: f32 = 1.05 / 256.0
+        let quiet = true
+        for i in 0..200 {
+            if motion.sample(spring, far, 0.0, 0.0, took + i.to_f32() * 0.01).x.abs() > seen { quiet = false }
+        }
+        // Landing late would keep the window drawing frames that show nothing new. The quick bound in
+        // use is up to 8% late, for a spring just past critical that moves half a point.
+        let tight = motion.settle_within(motion.segment(spring, far, 0.0, 0.0), 1.0 / 256.0, 1.0e9)
+        tracks.step(hi, mut out)
+        quiet && x_at(tracks, id, hi - 1).abs() <= seen && took <= tight * 1.1 + 0.001 && tracks.len() == 0
+            && tracks.wake(hi) == .Idle && out.offset.len() == 1 && out.offset[0].value.x == 0.0
+    }
+}
+
+test "a snapshot holds what single reads return" {
+    let t = ichor.motion.Tracks.new()
+    let how = ichor.motion.Transition.spring(motion.MORPH.enter)
+    let red = ichor.motion.Color { r: 1.0, a: 1.0 }
+    for k in 0..12 {
+        t.enter(node(k), ichor.motion.Look { offset: ichor.core.Point { x: k.to_f32(), y: 9.0 }, scale: 0.5, opacity: 0.0 }, how, k * MS)
+        t.moved(node(k), ichor.core.Rect { w: k.to_f32() }, ichor.core.Rect { x: 5.0, w: 90.0, h: 7.0 }, how, (k + 20) * MS)
+        t.animate(node(k), .Color { from: ichor.motion.Color {}, to: red }, how, k * MS)
+    }
+    let out = ichor.motion.Snapshot {}
+    let at = 50 * MS
+    t.sample(at, mut out)
+    assert out.at == at
+    assert out.offset.len() + out.size.len() + out.opacity.len() + out.color.len() + out.scale.len() == t.len()
+    assert t.len() == 60
+    for s in out.offset { assert t.offset(s.node, at) == .Some(s.value) }
+    for s in out.size { assert t.size(s.node, at) == .Some(s.value) }
+    for s in out.opacity { assert t.opacity(s.node, at) == .Some(s.value) }
+    for s in out.color { assert t.color(s.node, at) == .Some(s.value) }
+    for s in out.scale { assert t.scale(s.node, at) == .Some(s.value) }
+}
+
+test "a view that repeats its target restarts nothing" {
+    let id = node(0)
+    let t = ichor.motion.Tracks.new()
+    let how = ichor.motion.Transition.ease(motion.Ease.snap(), 0.3).after(0.125)
+    t.animate(id, slide(100.0, 0.0), how, SECOND)
+    let once = t.clone()
+    for frame in 1..40 { t.animate(id, slide(100.0, 0.0), how, SECOND + frame * 8 * MS) }
+    for frame in 0..60 { assert x_at(t, id, SECOND + frame * 8 * MS) == x_at(once, id, SECOND + frame * 8 * MS) }
+}
+
+test "a layout change moves a node from where it was drawn" {
+    let id = node(3)
+    let t = ichor.motion.Tracks.new()
+    let how = ichor.motion.Transition.spring(motion.REFLOW.enter)
+    let a = ichor.core.Rect { x: 10.0, y: 20.0, w: 100.0, h: 40.0 }
+    let b = ichor.core.Rect { x: 310.0, y: 20.0, w: 60.0, h: 80.0 }
+    let c = ichor.core.Rect { x: 110.0, y: 220.0, w: 60.0, h: 80.0 }
+    t.moved(id, a, b, how, SECOND)
+    assert b.x + x_at(t, id, SECOND) == a.x
+    assert t.size(id, SECOND) == .Some(ichor.core.Size { w: 100.0, h: 40.0 })
+    let at = SECOND + 100 * MS
+    let drawn = b.x + x_at(t, id, at)
+    assert drawn > 100.0 && drawn < 250.0
+    t.moved(id, b, c, how, at)
+    assert (c.x + x_at(t, id, at) - drawn).abs() < 0.001
+    // It was heading right, away from its new place, and does not stop dead.
+    assert c.x + x_at(t, id, at + 4 * MS) > drawn
+    assert t.offset(id, at + 3 * SECOND) == .Some(ichor.core.Point {})
+}
+
+test "a node leaves whole, and is reported once" {
+    let id = node(1)
+    let next = node(5)
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let hidden = ichor.motion.Look { scale: 0.5, opacity: 0.0 }
+    // The bounce keeps the scale moving long after the fade is over.
+    let how = ichor.motion.Transition.spring(motion.Spring { duration: 0.3, bounce: 0.5 })
+    t.exit(id, hidden, how, SECOND)
+    // A new node takes over the slot while the old one is still on screen.
+    t.enter(next, hidden, how, SECOND + 500 * MS)
+    let frames: u64 = 0
+    let at = SECOND
+    while t.gone.is_empty() {
+        at += 8 * MS
+        if at > SECOND + 700 * MS { assert t.opacity(id, at) is .Some(o) && o < 0.002 }
+        t.step(at, mut out)
+        frames += 1
+        assert frames < 500
+    }
+    assert at > SECOND + 800 * MS
+    assert t.gone == [id]
+    assert t.opacity(id, at) == .None && t.scale(id, at) == .None
+    assert t.scale(next, at) is .Some(_)
+    t.step(at + 8 * MS, mut out)
+    assert t.gone.is_empty()
+}
+
+test "a node that leaves before it has arrived never shows" {
+    let id = node(7)
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let how = ichor.motion.Transition.spring(motion.SETTLE.enter)
+    t.enter(id, ichor.motion.Look { scale: 0.5, opacity: 0.0 }, how.after(0.5), SECOND)
+    let at = SECOND + 100 * MS
+    // It is still transparent, so only its scale has any way to go.
+    t.exit(id, ichor.motion.Look { scale: 0.8, opacity: 0.0 }, how, at)
+    let frames: u64 = 0
+    while t.gone.is_empty() {
+        at += 8 * MS
+        t.step(at, mut out)
+        for s in out.opacity { assert s.value == 0.0 }
+        assert out.opacity.len() == 1
+        frames += 1
+    }
+    assert frames > 10
+    assert t.len() == 0
+}
+
+test "a node can turn back while it leaves" {
+    let id = node(2)
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let hidden = ichor.motion.Look { offset: ichor.core.Point { y: 30.0 }, opacity: 0.0 }
+    let how = ichor.motion.Transition.spring(motion.SETTLE.exit)
+    t.exit(id, hidden, how, SECOND)
+    let turn = SECOND + 80 * MS
+    let o = t.opacity(id, turn) ?? 9.0
+    assert o > 0.1 && o < 0.9
+    t.enter(id, hidden, how, turn)
+    assert t.opacity(id, turn) == .Some(o)
+    for frame in 0..400 {
+        t.step(turn + frame * 8 * MS, mut out)
+        assert t.gone.is_empty()
+    }
+    assert t.len() == 0
+}
+
+test "a fade never flickers past its target" {
+    let id = node(6)
+    let t = ichor.motion.Tracks.new()
+    let how = ichor.motion.Transition.spring(motion.Spring { duration: 0.3, bounce: 0.6 })
+    t.animate(id, .Opacity { from: 0.0, to: 0.5 }, how, SECOND)
+    let last: f32 = 0.0
+    for frame in 1..200 {
+        let o = t.opacity(id, SECOND + frame * 8 * MS) ?? 9.0
+        assert o >= last && o <= 0.5
+        last = o
+    }
+    assert last == 0.5
+}
+
+test "a stagger sleeps until its first item starts" {
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let how = ichor.motion.Transition.spring(motion.CAMERA.enter)
+    assert t.wake(SECOND) == .Idle
+    for k in 0..12 {
+        t.enter(node(k), ichor.motion.Look { opacity: 0.0 }, how.after(0.25 + ichor.motion.stagger(k, 0.125, 0.5)), SECOND)
+    }
+    t.step(SECOND, mut out)
+    assert t.wake(SECOND) == .At(SECOND + 250 * MS)
+    let at = SECOND + 400 * MS
+    t.step(at, mut out)
+    assert t.wake(at) == .Now
+    // Items start in order, and the last eight start together.
+    let o: Vec<f32> = []
+    for k in 0..12 { o.push(t.opacity(node(k), SECOND + 800 * MS) ?? 1.0) }
+    assert o[0] > o[1] && o[1] > o[2] && o[2] > o[3] && o[3] > o[4] && o[4] > 0.0
+    for k in 5..12 { assert o[k] == o[4] }
+}
+
+test "reduced motion fades and never moves" {
+    let a = node(0)
+    let b = node(1)
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let how = ichor.motion.Transition.spring(motion.DRIFT.enter).after(0.25)
+    let hidden = ichor.motion.Look { offset: ichor.core.Point { x: 300.0 }, scale: 0.5, opacity: 0.0 }
+    t.enter(a, hidden, how, SECOND)
+    // Turning it on in flight lands what moves.
+    t.exit(b, ichor.motion.Look { offset: ichor.core.Point { x: 300.0 } }, how, SECOND)
+    t.set_reduced(true)
+    assert t.offset(a, SECOND) == .None && t.scale(a, SECOND) == .None
+    assert t.wake(SECOND) == .Now
+    t.step(SECOND, mut out)
+    assert t.gone == [b]
+
+    let c = node(2)
+    t.enter(c, hidden, how, SECOND)
+    t.moved(c, ichor.core.Rect { w: 10.0 }, ichor.core.Rect { x: 50.0, w: 90.0 }, how, SECOND)
+    assert t.offset(c, SECOND) == .None && t.size(c, SECOND) == .None && t.scale(c, SECOND) == .None
+    let o = t.opacity(c, SECOND + 50 * MS) ?? 9.0
+    assert o > 0.05 && o < 0.95
+    assert (t.opacity(c, SECOND + 300 * MS) ?? 1.0) > 0.99
+}
+
+priv fn send_far<T: std.Portable>(move x: T) -> T { x }
+
+test "tracks can be handed to another thread whole" {
+    let t = ichor.motion.Tracks.new()
+    t.animate(node(4), slide(100.0, 0.0), ichor.motion.Transition.spring(motion.GLIDE.enter), SECOND)
+    let copy = send_far(t.clone())
+    assert x_at(copy, node(4), SECOND + 90 * MS) == x_at(t, node(4), SECOND + 90 * MS)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dry(mut t: ichor.motion.Tracks, mut out: ichor.motion.Snapshot, from: u64) -> u64 {
+    let frames: u64 = 0
+    let at = from
+    while t.wake(at) != .Idle {
+        at += 8 * MS
+        t.step(at, mut out)
+        frames += 1
+    }
+    frames
+}
+
+test "10,000 tracks run to rest without allocating" {
+    let t = ichor.motion.Tracks.new()
+    let out = ichor.motion.Snapshot {}
+    let spring = ichor.motion.Transition.spring(motion.MORPH.enter)
+    let ease = ichor.motion.Transition.ease(motion.Ease.whip(), 0.4)
+    for k in 0..2000u32 {
+        let id = ichor.core.NodeId { slot: k, gen: 1 }
+        let how = (if k % 2 == 0 { spring } else { ease }).after(ichor.motion.stagger(k.to_u64(), 0.001, 0.5))
+        t.moved(id, ichor.core.Rect { w: 40.0 }, ichor.core.Rect { x: 90.0, w: 80.0 }, how, SECOND)
+        t.animate(id, .Color { from: ichor.motion.Color {}, to: ichor.motion.Color { r: 0.5, a: 1.0 } }, how, SECOND)
+        t.exit(id, ichor.motion.Look { scale: 0.5, opacity: 0.0 }, how, SECOND)
+    }
+    assert t.len() == 10_000
+    // The first frame makes room in `out`.
+    t.step(SECOND, mut out)
+    let frames = run_dry(mut t, mut out, SECOND)
+    assert frames > 100
+    assert t.len() == 0
+}
