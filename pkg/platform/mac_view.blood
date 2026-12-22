@@ -83,11 +83,15 @@ priv fn mac_resized(view: Obj, live: bool) needs { Cocoa } {
     let .Some((layer, changed)) = layer else { return }
     if !changed { return }
     Cocoa.set_contents_scale(layer, metrics.scale.to_f64())
-    if live {
-        Cocoa.set_presents_with_transaction(layer, true)
-        Cocoa.deliver(slot)
-        Cocoa.set_presents_with_transaction(layer, false)
-    }
+    if live { mac_deliver_live(slot, layer) }
+}
+
+/// Delivers a frame that has to reach the screen together with the window edge: the layer hands it to
+/// the transaction that also moves the edge.
+priv fn mac_deliver_live(slot: u64, layer: Obj) needs { Cocoa } {
+    Cocoa.set_presents_with_transaction(layer, true)
+    Cocoa.deliver(slot)
+    Cocoa.set_presents_with_transaction(layer, false)
 }
 
 /// Records the new size and queues what follows from it. The layer, and whether anything changed.
@@ -99,9 +103,10 @@ priv fn mac_set_metrics(mut s: MacState, view: Obj, metrics: ichor.event.Metrics
     let id = mac_id(s, i)
     queue_push(mut s.queue, .Window { id, at: now, what: .Resized(metrics) })
     if live && s.windows[i].visible {
-        s.windows[i].wants_frame = false
         let period = s.windows[i].period
-        queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target: now + period, period, live: true }) })
+        let target = next_refresh(s.windows[i].target, period, now)
+        s.windows[i].target = target
+        queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target, period, live: true }) })
     }
     .Some((layer, true))
 }
@@ -486,8 +491,15 @@ pub fn mac_tick(this: Obj, cmd: objc.ObjcSel, link: Obj) {
         let target = (Cocoa.target_time(link) * 1.0e9).to_u64()
         let shown = (Cocoa.time(link) * 1.0e9).to_u64()
         let now = mac_now()
-        let due = mac_with(slot) { mut s => mac_queue_frame(mut s, link, target, if target > shown { target - shown } else { 0 }, now) }
-        if due { Cocoa.deliver(slot) }
+        let found: Option<(Obj, Obj)> = mac_with(slot) { mut s =>
+            if mac_find_link(s, link) is .Some(i) && s.windows[i].wants_frame { .Some((s.windows[i].view, s.windows[i].layer)) } else { .None }
+        }
+        if found is .Some(w) {
+            // Presented on its own during a resize, this frame could land after a newer step.
+            let live = Cocoa.in_live_resize(w.0)
+            mac_with(slot) { mut s => mac_queue_frame(mut s, link, target, if target > shown { target - shown } else { 0 }, now, live) }
+            if live { mac_deliver_live(slot, w.1) } else { Cocoa.deliver(slot) }
+        }
         // An animation asked again while it drew. Otherwise nothing runs until the next request.
         let stop = mac_with(slot) { mut s =>
             if mac_find_link(s, link) is .Some(i) && !s.windows[i].wants_frame {
@@ -499,14 +511,13 @@ pub fn mac_tick(this: Obj, cmd: objc.ObjcSel, link: Obj) {
     }
 }
 
-priv fn mac_queue_frame(mut s: MacState, link: Obj, target: u64, period: u64, now: u64) -> bool {
-    let .Some(i) = mac_find_link(s, link) else { return false }
+priv fn mac_queue_frame(mut s: MacState, link: Obj, target: u64, period: u64, now: u64, live: bool) {
+    let .Some(i) = mac_find_link(s, link) else { return }
     if period > 0 { s.windows[i].period = period }
-    if !s.windows[i].wants_frame { return false }
-    s.windows[i].wants_frame = false
+    // A resize step may have drawn for this refresh already.
+    if target > s.windows[i].target { s.windows[i].target = target }
     let id = mac_id(s, i)
-    queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target, period: s.windows[i].period }) })
-    true
+    queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target: s.windows[i].target, period: s.windows[i].period, live }) })
 }
 
 @c_fn("ichor_mac_should_close")
