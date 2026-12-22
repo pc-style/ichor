@@ -1,0 +1,136 @@
+/// Keys on their way through the keymap. No key is lost: it becomes part of an action that a node
+/// took, is delivered as a key, or waits for the rest of a chord. The one exception is the repetition
+/// of a key that belongs to a chord.
+namespace ichor.input
+
+/// A key that has waited and is matched again, now without the keys before it.
+priv struct Fed {
+    key: ichor.event.Key
+    /// When it stops waiting, if a chord begins with it.
+    due: Option<u64>
+}
+
+/// The binding that the current step offers for the first `count` keys that wait.
+@derive(Copy)
+priv struct Offer {
+    count: u64
+    rank: u64
+}
+
+/// When to call `Input.wake`, or none while no key is held back. A chord that has typed nothing and
+/// means nothing alone waits for the next key without a limit.
+pub fn Input.deadline(i: Input) -> Option<u64> { i.state.deadline }
+
+/// Tells the time when no event does. Call `next` until `.None` afterwards.
+pub fn Input.wake(mut i: Input, now: u64) { i.now = now }
+
+/// Makes the stored time relative to `now`, so that states reached at different times compare equal.
+pub fn State.rebase(mut s: State, now: u64) {
+    if s.deadline is .Some(at) { s.deadline = .Some(if at > now { at - now } else { 0 }) }
+}
+
+/// Whether the key can be part of a chord. Releases and modifiers cannot, and they do not end one.
+priv fn is_stroke(k: ichor.event.Key) -> bool { k.down && !(k.name is .Shift | .Ctrl | .Alt | .Meta | .CapsLock) }
+
+/// Points the route at the focus, or at the modal or the root when nothing has it.
+priv fn aim_at_focus(mut i: Input, t: Targets) {
+    let to = i.focused()
+    if to is .None { to = i.trap() }
+    if to is .None { to = t.root }
+    path_to(t, to, mut i.route)
+}
+
+/// The next step that waiting keys call for, or none when they are dealt with or go on waiting.
+priv fn keys_step<A>(mut i: Input, t: Targets, m: Keymap<A>) -> Option<Step> {
+    if i.feed.is_empty() && i.state.waiting.is_empty() { return .None }
+    aim_at_focus(mut i, t)
+    if i.route.is_empty() {
+        // Without a root there is nobody to hear them.
+        i.feed.clear()
+        i.state.waiting.clear()
+        i.state.deadline = .None
+        return .None
+    }
+    i.placed.clear()
+    for d in 0..i.route.len() {
+        for g in t.tags { if g.node == i.route[d] { i.placed.push(Placed { tag: g.tag, depth: d.to_u32() + 1 }) } }
+    }
+    if i.offer is .Some(o) {
+        // No node took it.
+        i.offer = .None
+        return offer_from(mut i, m, o.count, o.rank)
+    }
+    while (try i.feed.pop()).ok() is .Some(fed) {
+        if press(mut i, m, move fed) is .Some(step) { return .Some(step) }
+    }
+    let late = i.state.deadline is .Some(at) && at <= i.now
+    if i.state.waiting.is_empty() || !(late || i.draining) { return .None }
+    offer_from(mut i, m, i.state.waiting.len(), std.u64.MAX)
+}
+
+/// Matches one more key.
+priv fn press<A>(mut i: Input, m: Keymap<A>, move fed: Fed) -> Option<Step> {
+    let repeat = fed.key.repeat
+    let waits = !i.state.waiting.is_empty()
+    if repeat && (i.state.spent || (waits && i.state.deadline is .None)) { return .None }
+    if repeat && waits {
+        // Holding down a key that also means something alone starts to repeat that instead.
+        i.feed.push(fed)
+        return offer_from(mut i, m, i.state.waiting.len(), std.u64.MAX)
+    }
+    i.state.spent = false
+    i.state.deadline = .Some(fed.due ?? (i.now + m.timeout))
+    i.state.waiting.push(fed.key)
+    let found = find(m, i.state.waiting, i.placed, std.u64.MAX)
+    let bound = is_bound(m, found.exact)
+    // A longer chord is worth waiting for only if it outranks what the keys mean now.
+    if !repeat && found.longer > (if bound { found.exact } else { 0 }) {
+        if !bound && !types(i.state.waiting) { i.state.deadline = .None }
+        return .None
+    }
+    offer_from(mut i, m, i.state.waiting.len(), std.u64.MAX)
+}
+
+/// Whether one of the keys types something, which must not stay invisible for long.
+priv fn types(keys: [ichor.event.Key]) -> bool {
+    for k in keys { if !k.text.is_empty() { return true } }
+    false
+}
+
+/// Offers the best binding for the first `count` waiting keys that ranks under `below`, or else one
+/// for fewer keys. When there is none, the first key is delivered as it is and the others are matched
+/// again.
+priv fn offer_from<A>(mut i: Input, m: Keymap<A>, count: u64, below: u64) -> Option<Step> {
+    i.reach = i.route.len() * 2
+    let n = count
+    let limit = below
+    while n > 0 {
+        let rank = find(m, i.state.waiting[0..n], i.placed, limit).exact
+        if is_bound(m, rank) {
+            i.offer = .Some(Offer { count: n, rank })
+            let depth = rank >> 32
+            return .Some(.Action { binding: rank_index(rank), node: i.route[if depth == 0 { 0 } else { depth - 1 }] })
+        }
+        n -= 1
+        limit = std.u64.MAX
+    }
+    feed_rest(mut i, 1)
+    if (try i.state.waiting.pop()).ok() is .Some(key) { return .Some(.Key(key)) }
+    .None
+}
+
+/// Lines up the waiting keys after the first `count` to be matched again, and ends the wait.
+priv fn feed_rest(mut i: Input, count: u64) {
+    while i.state.waiting.len() > count && (try i.state.waiting.pop()).ok() is .Some(key) { i.feed.push(Fed { key, due: i.state.deadline }) }
+    i.state.deadline = .None
+}
+
+/// Uses up the keys of an action that a node took in the last step.
+priv fn finish_offer(mut i: Input) {
+    let .Some(o) = i.offer else { return }
+    if !i.stopped { return }
+    i.offer = .None
+    i.state.spent = o.count > 1
+    feed_rest(mut i, o.count)
+    i.state.waiting.clear()
+}
