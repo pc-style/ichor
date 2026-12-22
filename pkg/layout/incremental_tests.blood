@@ -1,0 +1,269 @@
+/// Random trees and random edits. After every edit the retained layout must equal a layout of the
+/// same tree built from nothing, bit for bit.
+namespace ichor.layout.tests
+
+/// A node of the model tree that both layouts are built from.
+priv struct Plan {
+    key: u64
+    style: ichor.layout.Style
+    cells: u64 = 0
+    /// Whether its content changed since the last run.
+    fresh: bool = false
+    children: Vec<u64> = []
+    parent: u64 = 0
+}
+
+priv fn random_length(mut t: std.Tape) -> ichor.layout.Length {
+    match t.pick(8) {
+        0 | 1 | 2 => .Hug
+        3 => .Fixed(t.pick(90).to_f32())
+        4 => .Fixed(t.pick(900).to_f32() / 7.0)
+        5 => .Fill(t.pick(30).to_f32() / 7.0)
+        _ => .Fill(1.0)
+    }
+}
+
+priv fn random_align(mut t: std.Tape) -> ichor.layout.Align {
+    let all: Vec<ichor.layout.Align> = [.Start, .Center, .End, .Baseline, .Between, .Around, .Evenly]
+    all[t.pick(7)]
+}
+
+priv fn some_of(mut t: std.Tape, odds: u64, most: u64) -> f32 {
+    if t.pick(odds) == 0 { t.pick(most).to_f32() / 3.0 } else { 0.0 }
+}
+
+priv fn random_style(mut t: std.Tape, flows: Vec<ichor.layout.Flow>, tame: bool) -> ichor.layout.Style {
+    let flow = flows[t.pick(flows.len())]
+    let s = ichor.layout.Style {
+        flow: flow
+        width: random_length(mut t)
+        height: random_length(mut t)
+        gap: some_of(mut t, 3, 40)
+        align_x: random_align(mut t)
+        align_y: random_align(mut t)
+        padding: ichor.layout.Edges { left: some_of(mut t, 4, 40), top: some_of(mut t, 4, 40), right: some_of(mut t, 4, 40), bottom: some_of(mut t, 4, 40) }
+    }
+    if t.pick(4) == 0 { s.max_width = t.pick(200).to_f32() }
+    if t.pick(4) == 0 { s.max_height = t.pick(200).to_f32() }
+    if t.pick(5) == 0 { s.self_x = .Some(random_align(mut t)) }
+    if t.pick(5) == 0 { s.self_y = .Some(random_align(mut t)) }
+    if t.pick(5) == 0 { s.line_gap = .Some(t.pick(20).to_f32()) }
+    s.span = t.pick(4).to_u32()
+    if tame { return s }
+    s.min_width = some_of(mut t, 6, 300)
+    s.min_height = some_of(mut t, 6, 300)
+    s.scroll_x = t.pick(9) == 0
+    s.scroll_y = t.pick(6) == 0
+    if t.pick(6) == 0 { s.aspect = (t.pick(30) + 1).to_f32() / 10.0 }
+    if t.pick(9) == 0 {
+        let pin = ichor.layout.Pin {}
+        if t.pick(2) == 0 { pin.left = .Some(t.pick(50).to_f32() - 20.0) }
+        if t.pick(2) == 0 { pin.right = .Some(t.pick(50).to_f32() - 20.0) }
+        if t.pick(2) == 0 { pin.top = .Some(t.pick(50).to_f32() - 20.0) }
+        if t.pick(2) == 0 { pin.bottom = .Some(t.pick(50).to_f32() - 20.0) }
+        s.pin = .Some(pin)
+    }
+    s
+}
+
+/// Runs the plan through a stage and returns each planned node's id.
+priv fn run(mut s: Stage, mut plans: Vec<Plan>, all_fresh: bool, w: f32, h: f32) -> Vec<ichor.core.NodeId> {
+    let ids = Vec.filled(plans.len(), s.tree.root())
+    s.begin(plans[0].style)
+    // Each entry is a node and the next child of it to open.
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    while !stack.is_empty() {
+        let (n, k) = stack[stack.len() - 1]
+        if k == plans[n].children.len() {
+            stack.truncate(stack.len() - 1)
+            if n != 0 { s.tree.close() }
+            continue
+        }
+        stack[stack.len() - 1] = (n, k + 1)
+        let c = plans[n].children[k]
+        let opened = s.tree.open(plans[c].key)
+        ids[c] = opened.id
+        s.layout.set_style(opened.id, plans[c].style)
+        if plans[c].style.flow == .Measured {
+            s.cells.set(opened.id.slot, plans[c].cells)
+            if plans[c].fresh || all_fresh { s.layout.content_changed(opened.id) }
+        }
+        plans[c].fresh = false
+        stack.push((c, 0))
+    }
+    s.finish(w, h)
+    ids
+}
+
+priv fn grow(mut t: std.Tape, mut plans: Vec<Plan>, flows: Vec<ichor.layout.Flow>, tame: bool, parent: u64) {
+    let style = random_style(mut t, flows, tame)
+    let n = plans.len()
+    plans.push(Plan { key: n + 1, style, cells: t.pick(40), parent })
+    let at = t.pick(plans[parent].children.len() + 1)
+    let list: Vec<u64> = []
+    for k in 0..plans[parent].children.len() {
+        if k == at { list.push(n) }
+        list.push(plans[parent].children[k])
+    }
+    if list.len() == plans[parent].children.len() { list.push(n) }
+    plans[parent].children = move list
+}
+
+/// Some node that is still in the plan's tree and may have children.
+priv fn some_box(mut t: std.Tape, plans: Vec<Plan>) -> u64 {
+    let n = t.pick(plans.len())
+    while n != 0 && (plans[n].style.flow == .Measured || !attached(plans, n)) { n = plans[n].parent }
+    n
+}
+
+priv fn attached(plans: Vec<Plan>, n: u64) -> bool {
+    let at = n
+    while at != 0 {
+        if !plans[plans[at].parent].children.contains(at) { return false }
+        at = plans[at].parent
+    }
+    true
+}
+
+priv fn edit(mut t: std.Tape, mut plans: Vec<Plan>, flows: Vec<ichor.layout.Flow>, tame: bool) {
+    let n = t.pick(plans.len())
+    match t.pick(6) {
+        0 => {
+            let flow = plans[n].style.flow
+            let style = random_style(mut t, flows, tame)
+            // A box with children keeps being a box.
+            if !plans[n].children.is_empty() && style.flow == .Measured { style.flow = .Row }
+            if flow != style.flow { plans[n].fresh = true }
+            plans[n].style = style
+        }
+        1 => {
+            plans[n].cells = t.pick(40)
+            plans[n].fresh = true
+        }
+        2 => {
+            let p = some_box(mut t, plans)
+            for _ in 0..t.pick(4) + 1 { grow(mut t, mut plans, flows, tame, p) }
+        }
+        3 => {
+            let p = some_box(mut t, plans)
+            if !plans[p].children.is_empty() {
+                let gone = plans[p].children[t.pick(plans[p].children.len())]
+                plans[p].children = [c for c in plans[p].children if c != gone]
+            }
+        }
+        4 => {
+            let p = some_box(mut t, plans)
+            let count = plans[p].children.len()
+            if count > 1 {
+                plans[p].children.swap(t.pick(count), t.pick(count))
+            }
+        }
+        _ => {
+            // One number of a style, as an animation or a drag would change it.
+            plans[n].style.width = random_length(mut t)
+        }
+    }
+}
+
+/// Whether flow children stay inside their parent and do not overlap along a line, wherever no
+/// minimum, scroll axis or pin says otherwise.
+priv fn contained(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>) -> bool {
+    let stack: Vec<u64> = [0]
+    while !stack.is_empty() {
+        let n = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let box = s.layout.rect(ids[n])
+        let style = plans[n].style
+        let low_x = false
+        let low_y = false
+        for c in plans[n].children {
+            stack.push(c)
+            if plans[c].style.pin.is_some() { continue }
+            if plans[c].style.min_width > 0.0 { low_x = true }
+            if plans[c].style.min_height > 0.0 { low_y = true }
+        }
+        let end_x: f32 = 0.0
+        let end_y: f32 = 0.0
+        for c in plans[n].children {
+            if plans[c].style.pin.is_some() { continue }
+            let r = s.layout.rect(ids[c])
+            if r.x < 0.0 || r.y < 0.0 || r.w < 0.0 || r.h < 0.0 { return false }
+            if !style.scroll_x && !low_x && r.right() > box.w { return false }
+            if !style.scroll_y && !low_y && r.bottom() > box.h { return false }
+            if style.flow == .Row {
+                if r.x < end_x { return false }
+                end_x = r.right()
+            }
+            if style.flow == .Column {
+                if r.y < end_y { return false }
+                end_y = r.bottom()
+            }
+        }
+    }
+    true
+}
+
+priv fn same(a: Stage, b: Stage, plans: Vec<Plan>, left: Vec<ichor.core.NodeId>, right: Vec<ichor.core.NodeId>) -> bool {
+    for n in 0..plans.len() {
+        if !attached(plans, n) { continue }
+        if a.layout.rect(left[n]) != b.layout.rect(right[n]) { return false }
+        if a.layout.content_size(left[n]) != b.layout.content_size(right[n]) { return false }
+    }
+    true
+}
+
+/// Whether `changed` names exactly the nodes whose box is not what it was.
+priv fn reported(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, old_ids: Vec<ichor.core.NodeId>, old: Vec<ichor.core.Rect>) -> bool {
+    let named: Set<u32> = Set.new()
+    for slot in s.layout.changed() {
+        if !named.insert(slot) { return false }
+    }
+    for n in 0..plans.len() {
+        if !attached(plans, n) { continue }
+        let moved = n >= old.len() || old_ids[n] != ids[n] || old[n] != s.layout.rect(ids[n])
+        if moved != named.contains(ids[n].slot) { return false }
+    }
+    true
+}
+
+priv fn incremental_equals_full(mut t: std.Tape, flows: Vec<ichor.layout.Flow>, tame: bool) -> bool {
+    let plans: Vec<Plan> = [Plan { key: 0, style: random_style(mut t, flows, tame) }]
+    if plans[0].style.flow == .Measured { plans[0].style.flow = .Column }
+    plans[0].style.pin = .None
+    for _ in 0..t.pick(30) + 1 {
+        let p = some_box(mut t, plans)
+        grow(mut t, mut plans, flows, tame, p)
+    }
+    let kept = Stage.new()
+    let w = t.pick(600).to_f32()
+    let h = t.pick(600).to_f32()
+    let ids = run(mut kept, mut plans, true, w, h)
+    for _ in 0..8u64 {
+        let rects = [if kept.tree.contains(id) { kept.layout.rect(id) } else { ichor.core.Rect {} } for id in ids]
+        for _ in 0..t.pick(3) { edit(mut t, mut plans, flows, tame) }
+        if plans[0].style.flow == .Measured { plans[0].style.flow = .Column }
+        plans[0].style.pin = .None
+        if t.pick(4) == 0 { w = t.pick(600).to_f32() }
+        if t.pick(4) == 0 { h = t.pick(600).to_f32() }
+        let next = run(mut kept, mut plans, false, w, h)
+        let full = Stage.new()
+        let twins = run(mut full, mut plans, true, w, h)
+        if !same(kept, full, plans, next, twins) { return false }
+        if !contained(kept, plans, next) { return false }
+        if !reported(kept, plans, next, ids, rects) { return false }
+        ids = move next
+    }
+    true
+}
+
+test "after any edits, the kept layout equals one built from nothing" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        incremental_equals_full(mut t, [.Row, .Column, .Overlay, .Measured], false)
+    }
+}
+
+test "without minimums and pins, every child stays inside its parent" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        incremental_equals_full(mut t, [.Row, .Column, .Overlay, .Measured], true)
+    }
+}

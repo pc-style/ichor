@@ -1,0 +1,209 @@
+/// How a line of boxes, wrapped lines or grid tracks shares its room.
+namespace ichor.layout
+
+@derive(Copy, Eq)
+priv enum Want { Hug, Fixed, Fill }
+
+/// One box, line or track that wants part of the room.
+@derive(Copy)
+priv struct Claim {
+    want: Want
+    weight: f32 = 1.0
+    low: i32 = 0
+    high: i32 = LONGEST
+    /// What it needs so that nothing in it is cut, between `low` and `high`.
+    natural: i32 = 0
+    /// What it got, and where that starts. `share` and `line_up` set these.
+    length: i32 = 0
+    start: i32 = 0
+    /// The first baseline of a line of boxes.
+    ascent: i32 = 0
+}
+
+/// Raises a level a little before it is rounded down, to undo rounding in the division that
+/// found it. It is far less than one unit on the longest line.
+priv const NUDGE: f64 = 1.000_000_000_000_909_5
+
+/// The shortest room that gives every claim its natural length once `share` has divided it.
+priv fn natural_sum(claims: Vec<Claim>) -> i64 {
+    let sum: i64 = 0
+    let level: f64 = 0.0
+    for c in claims {
+        if c.want is .Fill {
+            if c.weight > 0.0 {
+                let need = c.natural.to_f64() / c.weight.to_f64()
+                if need > level { level = need }
+            }
+        } else {
+            sum += c.natural.to_i64()
+        }
+    }
+    for c in claims {
+        if c.want is .Fill {
+            let part = std.f64.ceil(level * c.weight.to_f64() / NUDGE)
+            sum += if part >= c.high.to_f64() { c.high } else if c.weight > 0.0 { longer(part.to_i32(), c.natural) } else { c.low }.to_i64()
+        }
+    }
+    sum
+}
+
+/// Gives each claim its length. When the room is short, `Fill` goes to its minimum first, then
+/// `Hug`, then `Fixed`. The sum is more than `room` only when the minimums are.
+priv fn share(mut claims: Vec<Claim>, room: i64) {
+    let fixed: i64 = 0
+    let hug: i64 = 0
+    let hug_low: i64 = 0
+    let fill_low: i64 = 0
+    let fills = false
+    for c in mut claims {
+        match c.want {
+            .Fixed => {
+                fixed += c.natural.to_i64()
+                c.length = c.natural
+            }
+            .Hug => {
+                hug += c.natural.to_i64()
+                hug_low += c.low.to_i64()
+                c.length = c.natural
+            }
+            .Fill => {
+                fill_low += c.low.to_i64()
+                c.length = c.low
+                fills = true
+            }
+        }
+    }
+    if fixed + hug + fill_low <= room {
+        if fills { level(mut claims, .Fill, room - fixed - hug) }
+    } else if fixed + hug_low + fill_low <= room {
+        level(mut claims, .Hug, room - fixed - fill_low)
+    } else {
+        for c in mut claims { if c.want is .Hug { c.length = c.low } }
+        level(mut claims, .Fixed, room - hug_low - fill_low)
+    }
+}
+
+/// The most a claim may get when its group is levelled. A claim that is not `Fill` never needs
+/// more than its natural length.
+priv fn ceiling(c: Claim) -> i32 {
+    if c.want is .Fill { if c.weight > 0.0 { c.high } else { c.low } } else { c.natural }
+}
+
+/// Raises one level under every claim in the group until they use the room: each gets
+/// `level * weight`, but at least its minimum and at most its ceiling. Like water in connected
+/// vessels, there is one such level.
+priv fn level(mut claims: Vec<Claim>, group: Want, room: i64) {
+    let low: i64 = 0
+    let high: i64 = 0
+    let weight: f64 = 0.0
+    for c in claims {
+        if c.want != group { continue }
+        low += c.low.to_i64()
+        high += ceiling(c).to_i64()
+        weight += c.weight.to_f64()
+    }
+    if room <= low || room >= high {
+        for c in mut claims {
+            if c.want == group { c.length = if room <= low { c.low } else { ceiling(c) } }
+        }
+        return
+    }
+    let at = find_level(claims, group, room.to_f64(), weight) * NUDGE
+    // Fractions carry over to the next claim, so the lengths add up to the room exactly.
+    let run: f64 = 0.0
+    for c in mut claims {
+        if c.want != group { continue }
+        let part = at * c.weight.to_f64()
+        c.length = if part <= c.low.to_f64() { c.low } else if part >= ceiling(c).to_f64() { ceiling(c) } else {
+            let before = std.f64.floor(run)
+            run += part
+            (std.f64.floor(run) - before).to_i32()
+        }
+    }
+}
+
+/// Finds the level by Newton's method, kept inside a bracket that halves when a step leaves it.
+/// One or two rounds are typical, and 64 are the limit.
+priv fn find_level(claims: Vec<Claim>, group: Want, goal: f64, weight: f64) -> f64 {
+    let close = goal * 0.000_000_000_000_06
+    let below: f64 = 0.0
+    let above = std.f64.INFINITY
+    let at = goal / weight
+    for _ in 0..64u64 {
+        let stuck: i64 = 0
+        let free: f64 = 0.0
+        // The nearest levels at which a stuck claim starts to move.
+        let up = std.f64.INFINITY
+        let down: f64 = 0.0
+        for c in claims {
+            if c.want != group { continue }
+            let w = c.weight.to_f64()
+            let part = at * w
+            let top = ceiling(c)
+            if part < c.low.to_f64() {
+                stuck += c.low.to_i64()
+                if w > 0.0 { up = std.f64.min(up, c.low.to_f64() / w) }
+            } else if part > top.to_f64() {
+                stuck += top.to_i64()
+                down = std.f64.max(down, top.to_f64() / w)
+            } else {
+                free += w
+            }
+        }
+        let off = stuck.to_f64() + free * at - goal
+        if std.f64.abs(off) <= close { return at }
+        if off < 0.0 { below = at } else { above = at }
+        let next = if free > 0.0 { (goal - stuck.to_f64()) / free } else if off < 0.0 { up } else { down }
+        if !(next > below && next < above) {
+            next = if above < std.f64.INFINITY { (below + above) * 0.5 } else { below * 2.0 }
+        }
+        if next == at { return at }
+        at = next
+    }
+    at
+}
+
+/// The offset that alignment adds to item `k` of `n` when `slack` units are left over.
+priv fn offset(align: Align, slack: i64, k: i64, n: i64) -> i64 {
+    if slack <= 0 { return 0 }
+    match align {
+        .Start | .Baseline => 0
+        .Center => slack / 2
+        .End => slack
+        .Between => if n > 1 { slack * k / (n - 1) } else { 0 }
+        .Around => slack * (2 * k + 1) / (2 * n)
+        .Evenly => slack * (k + 1) / (n + 1)
+    }
+}
+
+/// The gap that fits: `count` items never need more room for gaps than there is.
+priv fn fitting_gap(gap: i32, count: u64, room: i64) -> i64 {
+    if count < 2 { return 0 }
+    let between = (count - 1).to_i64()
+    if gap.to_i64() * between <= room { gap.to_i64() } else { room / between }
+}
+
+/// Room that gaps take in a natural length.
+priv fn gap_sum(gap: i32, count: u64) -> i64 {
+    if count < 2 { 0 } else { gap.to_i64() * (count - 1).to_i64() }
+}
+
+/// Shares `room` among the claims and sets where each starts, from 0.
+priv fn line_up(mut claims: Vec<Claim>, room: i64, gap: i32, align: Align) {
+    let count = claims.len()
+    let between = fitting_gap(gap, count, room)
+    let gaps = if count < 2 { 0 } else { between * (count - 1).to_i64() }
+    share(mut claims, room - gaps)
+    let slack: i64 = 0
+    if !(align is .Start | .Baseline) {
+        slack = room - gaps
+        for c in claims { slack -= c.length.to_i64() }
+    }
+    let at: i64 = 0
+    let k: i64 = 0
+    for c in mut claims {
+        c.start = capped(at + offset(align, slack, k, count.to_i64()))
+        at += c.length.to_i64() + between
+        k += 1
+    }
+}

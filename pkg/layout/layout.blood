@@ -1,0 +1,297 @@
+namespace ichor.layout
+
+/// What a node's style asks for along one axis, in units.
+@derive(Copy, Eq)
+priv struct Rule {
+    want: Want = .Hug
+    /// How children sit, and how this box sits in its parent when that differs.
+    align: Align = .Start
+    own: Option<Align> = .None
+    scroll: bool = false
+    pinned: bool = false
+    weight: f32 = 1.0
+    size: i32 = 0
+    low: i32 = 0
+    high: i32 = LONGEST
+    lead: i32 = 0
+    trail: i32 = 0
+    pin_lead: Option<i32> = .None
+    pin_trail: Option<i32> = .None
+}
+
+/// What layout found out about a node along one axis, in units.
+@derive(Copy)
+priv struct Side {
+    /// The length it wants, minimum and maximum applied.
+    natural: i32 = 0
+    /// Where it starts in its parent, and the length it got. A new node has no length yet.
+    start: i32 = 0
+    length: i32 = -1
+    /// Its padding and the room its children were given, which is longer than the box when it
+    /// scrolls.
+    content: i32 = 0
+}
+
+/// What the axes share.
+@derive(Copy, Eq)
+priv struct Shape {
+    flow: Flow = .Column
+    gap: i32 = 0
+    line_gap: i32 = 0
+    aspect: f32 = 0.0
+    span: u32 = 1
+}
+
+/// The answers for a `Measured` node. -1 stands for a question that is still open.
+@derive(Copy)
+priv struct Content {
+    width: i32 = -1
+    /// The widths, from `from` up to but not including `to`, that `height` and `base` hold for.
+    from: i32 = 0
+    to: i32 = 0
+    height: i32 = -1
+    base: i32 = 0
+}
+
+priv struct Axis {
+    rules: Vec<Rule> = []
+    sides: Vec<Side> = []
+    marks: Vec<u8> = []
+}
+
+/// Marks on one axis of a node, for work the current solve still has to do.
+priv const NATURAL: u8 = 1
+priv const PLACE: u8 = 2
+priv const RESIZED: u8 = 4
+
+/// Marks on a node as a whole.
+priv const TOUCHED: u8 = 1
+/// Its style changed, so its parent has to share its room again.
+priv const RESTYLED: u8 = 2
+priv const QUEUED: u8 = 4
+priv const CHANGED: u8 = 8
+/// It starts a new line of a `Wrap` or `Grid`.
+priv const BREAK: u8 = 16
+
+/// Storage that a solve reuses.
+priv struct Work {
+    marks: Vec<u8> = []
+    pending: Vec<u32> = []
+    /// Nodes to visit. A child always comes after its parent once widths are placed.
+    order: Vec<u32> = []
+    changed: Vec<u32> = []
+    claims: Vec<Claim> = []
+    steps: u64 = 0
+}
+
+/// The layout of one `ichor.tree`, held in arrays indexed by slot.
+///
+/// In a view run, call `set_style` for each node and `content_changed` for a measured node whose
+/// content changed. Call `sync` once after each run. Then `solve`, or `advance` until it is
+/// done, and read `rect`.
+pub struct Layout {
+    priv gens: Vec<u32>
+    priv live: Vec<bool>
+    priv shapes: Vec<Shape>
+    priv contents: Vec<Content>
+    /// First baselines from each box's top, at its natural height.
+    priv bases: Vec<i32>
+    priv x: Axis
+    priv y: Axis
+    priv work: Work
+    priv touched: Vec<u32>
+    priv stage: Step
+    priv window_x: i32
+    priv window_y: i32
+    /// Measured nodes whose natural width `advance` wants to know.
+    pub width_asks: Vec<ichor.core.NodeId>
+    /// Measured nodes whose height at a width `advance` wants to know.
+    pub height_asks: Vec<HeightAsk>
+}
+
+pub fn Layout.new() -> Layout {
+    Layout {
+        gens: []
+        live: []
+        shapes: []
+        contents: []
+        bases: []
+        x: Axis {}
+        y: Axis {}
+        work: Work {}
+        touched: []
+        stage: .Done
+        window_x: 0
+        window_y: 0
+        width_asks: []
+        height_asks: []
+    }
+}
+
+/// Sets how a node is laid out. Setting the style it already has costs a comparison.
+pub fn Layout.set_style(mut l: Layout, id: ichor.core.NodeId, style: Style) requires l.stage is .Done {
+    l.claim(id)
+    let at = id.slot
+    let x = rule_x(style)
+    let y = rule_y(style)
+    let shape = Shape {
+        flow: style.flow
+        gap: units(style.gap)
+        line_gap: units(style.line_gap ?? style.gap)
+        aspect: if style.aspect > 0.0 && std.f32.is_finite(style.aspect) { style.aspect } else { 0.0 }
+        span: if style.span == 0 { 1 } else { style.span }
+    }
+    if x == l.x.rules[at] && y == l.y.rules[at] && shape == l.shapes[at] { return }
+    if shape.flow != l.shapes[at].flow { l.contents[at] = Content {} }
+    l.x.rules[at] = x
+    l.y.rules[at] = y
+    l.shapes[at] = shape
+    l.work.marks[at] |= RESTYLED
+    touch(mut l, at)
+}
+
+/// Tells layout that a measured node's content changed, so its old answers no longer hold.
+pub fn Layout.content_changed(mut l: Layout, id: ichor.core.NodeId) requires l.stage is .Done {
+    l.claim(id)
+    l.contents[id.slot] = Content {}
+    touch(mut l, id.slot)
+}
+
+/// Takes in what the last run of `tree` added, removed and reordered. The tree reports one run
+/// at a time, so this has to follow every run. The cost follows the lists it reports.
+pub fn Layout.sync(mut l: Layout, tree: ichor.tree.Tree) requires l.stage is .Done {
+    for id in tree.removed {
+        if l.holds(id) { l.live[id.slot] = false }
+    }
+    if l.gens.is_empty() { l.claim(tree.root()) }
+    for id in tree.added { l.claim(id) }
+    for slot in tree.reshaped {
+        if !tree.contains(tree.id_at(slot)) { continue }
+        l.claim(tree.id_at(slot))
+        touch(mut l, slot)
+    }
+}
+
+/// Whether layout has data for this very node.
+priv fn Layout.holds(l: Layout, id: ichor.core.NodeId) -> bool {
+    id.slot.to_u64() < l.gens.len() && l.live[id.slot] && l.gens[id.slot] == id.gen
+}
+
+/// Makes room for `id` and, when it is new to its slot, starts it with an empty style.
+priv fn Layout.claim(mut l: Layout, id: ichor.core.NodeId) {
+    if l.holds(id) { return }
+    while l.gens.len() <= id.slot.to_u64() {
+        l.gens.push(0)
+        l.live.push(false)
+        l.shapes.push(Shape {})
+        l.contents.push(Content {})
+        l.bases.push(0)
+        l.x.rules.push(Rule {})
+        l.x.sides.push(Side {})
+        l.x.marks.push(0)
+        l.y.rules.push(Rule {})
+        l.y.sides.push(Side {})
+        l.y.marks.push(0)
+        l.work.marks.push(0)
+        l.work.pending.push(0)
+    }
+    let at = id.slot
+    l.gens[at] = id.gen
+    l.live[at] = true
+    l.shapes[at] = Shape {}
+    l.contents[at] = Content {}
+    l.bases[at] = 0
+    l.x.rules[at] = Rule {}
+    l.x.sides[at] = Side {}
+    l.y.rules[at] = Rule {}
+    l.y.sides[at] = Side {}
+    // An entry in `touched` for the slot's last owner stays valid, so that mark is kept.
+    l.work.marks[at] = l.work.marks[at] & TOUCHED | RESTYLED
+    touch(mut l, at)
+}
+
+/// Has the next solve look at everything about `slot`.
+priv fn touch(mut l: Layout, slot: u32) {
+    l.x.marks[slot] |= NATURAL | PLACE
+    l.y.marks[slot] |= NATURAL | PLACE
+    if l.work.marks[slot] & TOUCHED == 0 {
+        l.work.marks[slot] |= TOUCHED
+        l.touched.push(slot)
+    }
+}
+
+/// The node's box in points, relative to its parent's top left corner.
+pub fn Layout.rect(l: Layout, id: ichor.core.NodeId) -> ichor.core.Rect requires l.holds(id) {
+    let x = l.x.sides[id.slot]
+    let y = l.y.sides[id.slot]
+    ichor.core.Rect { x: points(x.start), y: points(y.start), w: points(x.length), h: points(y.length) }
+}
+
+/// How large the node is inside, with its padding: larger than its box along an axis that
+/// scrolls when its children need more room, and the same as its box otherwise.
+pub fn Layout.content_size(l: Layout, id: ichor.core.NodeId) -> ichor.core.Size requires l.holds(id) {
+    ichor.core.Size { w: points(l.x.sides[id.slot].content), h: points(l.y.sides[id.slot].content) }
+}
+
+/// Slots whose box moved or changed size in the last solve, each once, in no useful order. A box
+/// is relative to its parent, so nothing below a moved box is listed for that reason alone.
+pub fn Layout.changed(l: Layout) -> [u32] { l.work.changed.view_of() }
+
+/// How many lengths and arrangements the last solve worked out. A test or a profiler can see
+/// from it how far a change reached.
+pub fn Layout.steps(l: Layout) -> u64 { l.work.steps }
+
+priv fn rule(length: Length, low: f32, high: f32) -> Rule {
+    let least = units(low)
+    let most = longer(least, units(high))
+    let r = Rule { low: least, high: most }
+    match length {
+        .Hug => {}
+        .Fixed(n) => {
+            r.want = .Fixed
+            r.size = longer(least, shorter(most, units(n)))
+        }
+        .Fill(w) => {
+            r.want = .Fill
+            r.weight = if w > 0.0 && std.f32.is_finite(w) { w } else { 0.0 }
+        }
+    }
+    r
+}
+
+priv fn rule_x(s: Style) -> Rule {
+    let pin = s.pin ?? Pin {}
+    Rule {
+        align: s.align_x
+        own: s.self_x
+        scroll: s.scroll_x
+        lead: units(s.padding.left)
+        trail: units(s.padding.right)
+        pinned: s.pin.is_some()
+        pin_lead: distance(pin.left)
+        pin_trail: distance(pin.right)
+        ..rule(s.width, s.min_width, s.max_width)
+    }
+}
+
+priv fn rule_y(s: Style) -> Rule {
+    let pin = s.pin ?? Pin {}
+    Rule {
+        align: s.align_y
+        own: s.self_y
+        scroll: s.scroll_y
+        lead: units(s.padding.top)
+        trail: units(s.padding.bottom)
+        pinned: s.pin.is_some()
+        pin_lead: distance(pin.top)
+        pin_trail: distance(pin.bottom)
+        ..rule(s.height, s.min_height, s.max_height)
+    }
+}
+
+priv fn distance(d: Option<f32>) -> Option<i32> {
+    match d {
+        .Some(v) => .Some(signed_units(v))
+        .None => .None
+    }
+}
