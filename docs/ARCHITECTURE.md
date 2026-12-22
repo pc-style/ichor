@@ -14,6 +14,7 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
 - Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
 - Layout resolves widths, then heights, and visits each node at most once in each of four passes (`research/06-layout.md`). A width never depends on a height.
+- A layout change costs about 30 ns for each direct child of the edited parent. A list of tens of thousands of rows is therefore virtual, and we do not add block sums to layout for it.
 - A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong. Refilling and planning 10,000 quads and 20,000 glyphs takes 1.4 to 2.6 ms on our Linux machines (`lab/render_cost`).
 - Draw calls keep painter's order only between items that share a pixel. The rest is sorted by kind and texture.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
@@ -35,7 +36,11 @@ The runtime calls the same function in two kinds of pass. A build pass matches i
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
-`ichor.app.run` opens the window, delivers events and asks for a frame only while `dirty` is set. The program keeps its state and passes it in one line, `{ mut window, e => window.show(mut state, e, view) }`. Blood refuses a value of a generic type in a closure given to a service operation, so `run` cannot hold a state of any type itself. We tried bounds, `move`, a wrapper function and `from {}`.
+`ichor.app.run(options, state, view) { surface, scene, metrics, frame => .. }` opens the window, owns the state, delivers events and asks for a frame only while `dirty` is set. It returns the state at the end. Every generic function that such a loop reaches with the state needs the bound `S: std.Storable`, or the compiler refuses to capture it (`view_escapes`). The price is that a state cannot hold borrows, closures or `fn` values.
+
+**Component state** will be kept as plain cells, a number, a text or a request ticket each, and lent out by `ui.local<Field>() { ui, field => .. }` (`lab/language_local`). It costs 3 to 20 ns for each call and can be cloned and compared without knowing the type, which replay and tests need. The type needs a derive, and cannot hold a list or an enum whose variants have fields: those belong in the application's state.
+
+**Work off the main thread** starts from data as well. A handler records a job, the loop hands it to a worker, and the answer lands by ticket (`lab/language_work`). Asking again or removing the component cancels the job. The main thread never joins a running task, because Blood then runs that task on the main thread.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
@@ -68,7 +73,7 @@ Handlers are not stored. Blood can keep a named function beside a payload, but r
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
 - Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
 
-**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. A component that costs more, or a long list that is not virtualized, can be marked with one derive and is then skipped when its parameters are equal (thread 07 is building it). State reaches such a component only through its parameters.
+**The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. An editor and a chat with virtual lists take 30 and 21 us (`research/07-state.md`). A component that costs much more than that can be skipped while its input is unchanged: `ui.part(mut row, (on, theme), draw_row)`, built on `ichor.state`. Its view is a `fn` value, so it cannot read anything it did not list and go stale. `Ui` does not offer it yet.
 
 ## Text, layout and rendering contract
 
