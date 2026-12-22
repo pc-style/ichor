@@ -17,46 +17,43 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
 
-## Hypothesis H1: one view function, several interpreters
+## Views
 
-Blood closures are second-class: they cannot live in a field or a local. A retained tree of stored event handlers, as in GPUI, is therefore not available. Blood also resolves services (`needs { S }`) at compile time and lets `provide` replace them.
+A component is an ordinary function that takes the interface and its state, both as `mut`:
 
-H1 turns both facts into the design. A component is an ordinary function that takes its state as `mut` and `needs` a UI service. The framework runs that same function under different layers: one builds and diffs the retained tree, one delivers an input event to the control that owns it, one records accessibility, one drives a test or a model checker.
-
-```text
-fn counter(mut n: u64) needs { Ui } {
-    if button("Add one") { n += 1 }     // true only under the input layer, for the clicked button
-    text("$n")
+```blood
+fn counter(mut ui: Ui, mut n: u64) {
+    ui.row() { ui =>
+        if ui.button("Add one") { n += 1 }
+        ui.text("$n")
+    }
 }
 ```
 
-Closure types, `fn` types and trait methods cannot declare `needs`, and services cannot be generic. So the runtime cannot provide a different layer for each pass to a view it receives as a parameter. Instead the application provides one layer around the runtime's loop, the runtime takes the view as a closure written there, and that layer has two modes: build and input. This costs one branch in each call.
+The runtime calls the same function in two kinds of pass. A build pass matches it against the retained tree. An input pass finds the control that owns an event, and that control's call returns true. A build pass always follows an input pass, so no frame shows half a change.
 
-The sketch is not checked syntax. H1 stands only if experiments show that:
+`Ui` is one concrete, owned struct. An earlier plan (H1, in `lab/h1` and `lab/api_h1`) made it a service. Passing it explicitly won on every point we measured, in `lab/explicit` and `lab/language_cost`:
 
-1. A service can carry this API with nested containers, and generic components stay statically dispatched. **Shown** in `lab/h1`: one function runs under two layers, and a call costs about 1 ns when the layer keeps its state in a `Cell`.
-2. A component can mutate its own state through `mut` while the UI service is provided. **Shown** in `lab/h1`, inside nested closures.
-3. Identity is stable without hand-written keys in the common case, and wrong keys are caught. **Partly shown** in `lab/site`: `@caller` gives each source line its own site once our package declares `std.Site` and `std.caller`. Calls on one line share a site and match in order. Wrong keys are not caught yet.
-4. Unchanged subtrees are skipped, so the cost follows what changed and not the size of the tree. **Open, and the test that matters most.** Rune spends 9.9 ms re-running an unchanged view of 5,283 nodes, almost none of it in layout, and skips work only where an author remembered to ask.
-5. Compiler errors in application code stay readable.
+| | Service | Explicit `mut ui` |
+|---|---|---|
+| Cost per node | 4.5 ns at best, before any tree | 2.7 ns, or 8.6 ns with the real retained tree |
+| State | `Cell` arrays, and a repeated pass when one fills up | Ordinary arrays |
+| Operations with type parameters | Refused by the compiler | Work |
+| A view passed to the runtime | Only as a closure written inside `provide` | An ordinary function |
+| Purity | A view can use any service | The compiler refuses a view that uses one |
 
-Competing designs must be compared fairly: typed messages with an `update` function (as `pkg/ui` does), fine-grained signals in an arena addressed by typed handles, and compile-time generated components through `@derive` or `std.meta`.
+The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
-## What the runtime guarantees to tests
+**After a handler runs, the rest of the input pass is left out.** Each container skips its content from then on. Without this, a view that removes a row by index while drawing the rows would read past the end and stop the program. The compiler already refuses to change a list during `for x in list`. Code after the handler in the same block still runs, as it would in any function.
 
-1. Everything that can change the application enters through one call that takes a plain event: input, time passing, a finished request. The same state and the same event always give the same state. Clocks, randomness, files and threads are reached only through services.
-2. Focus, scroll, capture, timers and pending requests are one plain value that can be cloned, compared and hashed. Caches such as shaped text and GPU handles live outside it and never change what is drawn. An application's own state needs those traits only in tests that explore it.
-3. A request is an entry with a stable id in a list of pending requests. Its answer is an event that names the id, and removing the component cancels it.
-4. Deadlines and animations are stored as absolute times. Before comparing two states, `rebase` moves the clock to zero and every stored time with it, so equal screens compare equal.
-5. After each event the runtime can list the controls in reading order with role, name, value, state, rectangle and parent. Accessibility, hit testing, focus and test queries all use that one list.
+**Identity** is the parent, the call site and a key inside loops. `@caller site: std.Site` supplies the site. The compiler supports it but its `std` does not declare the types yet, so `ichor.site` does.
 
-## Frame pipeline (draft contract)
+- Calls on one source line share a site and match in order. The VM test engine tells them apart, so it can hide a mistake.
+- A site is an address: good within a run, never saved.
+- `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
+- Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
 
-```text
-input -> state change -> view (changed parts) -> retained tree -> layout (dirty parts) -> scene -> batches -> GPU
-```
-
-Each arrow is plain data that a test can record, compare and replay. The tree, layout results and scene are arrays indexed by `ichor.core.NodeId.slot`.
+**Skipping unchanged parts is open, and matters most.** Rune spends 9.9 ms re-running an unchanged view of 5,283 nodes, almost none of it in layout, and skips work only where an author remembered to ask. We have to find out how large a view can be before a full run is too slow, and make skipping automatic beyond that.
 
 ## Text, layout and rendering contract
 
@@ -70,6 +67,6 @@ Each arrow is plain data that a test can record, compare and replay. The tree, l
 
 ## Open
 
-- Public API shape, and whether H1 holds.
+- How handlers are written: changing state in place, as above, or returning events.
 - Which state changes re-run which parts of the view.
 - Which thread owns the GPU, and how frames follow the display.
