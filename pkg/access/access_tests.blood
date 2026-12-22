@@ -1,0 +1,238 @@
+namespace ichor.access.tests
+
+/// Stands in for the runtime: it runs a view against the tree and tells `Watch` what `Ui` would.
+struct Screen {
+    tree: ichor.tree.Tree
+    watch: ichor.access.Watch
+    entries: Vec<ichor.access.Entry> = []
+    places: Vec<ichor.access.Place> = []
+    out: ichor.access.Changes = ichor.access.Changes {}
+    mirror: ichor.access.Mirror
+}
+
+fn new_screen() -> Screen {
+    let s = Screen { tree: ichor.tree.Tree.new(), watch: ichor.access.Watch.new(), mirror: ichor.access.Mirror.new() }
+    s.entries.push(ichor.access.Entry {})
+    s.places.push(box(0, 0, 400, 300))
+    s
+}
+
+fn box(x: i32, y: i32, w: i32, h: i32) -> ichor.access.Place {
+    ichor.access.Place { box: ichor.core.Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() } }
+}
+
+/// Opens a node and says what it is. Returns whether it is new.
+fn Screen.open(mut s: Screen, key: u64, entry: ichor.access.Entry, place: ichor.access.Place) -> bool {
+    let o = s.tree.open(key)
+    let i = o.id.slot.to_u64()
+    while s.entries.len() <= i {
+        s.entries.push(ichor.access.Entry {})
+        s.places.push(ichor.access.Place {})
+    }
+    if s.entries[i] != entry {
+        s.entries[i] = entry.clone()
+        if !o.fresh { s.watch.changed([o.id.slot]) }
+    }
+    if s.places[i] != place {
+        s.places[i] = place
+        if !o.fresh { s.watch.moved([o.id.slot]) }
+    }
+    o.fresh
+}
+
+fn Screen.finish(mut s: Screen) {
+    s.tree.finish()
+    s.watch.follow(s.tree)
+}
+
+fn Screen.listen(mut s: Screen) { s.watch.listen(s.tree, s.tree.root()) }
+
+/// Reports what changed and lets the platform's copy take it in.
+fn Screen.report(mut s: Screen) {
+    s.watch.report(s.tree, mut s.out, { slot => s.entries[slot].clone() }, { slot => s.places[slot] })
+    s.watch.clear()
+    s.mirror.apply(s.out)
+}
+
+/// A node as a tool should find it, worked out from the tree alone.
+@derive(Copy)
+struct Found { id: ichor.core.NodeId, parent: ichor.core.NodeId, frame: ichor.core.Rect, clip: ichor.core.Rect }
+
+fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, x: f32, y: f32, clip: ichor.core.Rect, mut out: Vec<Found>) {
+    let at = s.tree.first_child(slot)
+    while at != ichor.tree.NONE {
+        let e = s.entries[at].clone()
+        let p = s.places[at]
+        let frame = ichor.core.Rect { x: x + p.box.x, y: y + p.box.y, w: p.box.w, h: p.box.h }
+        let inner = parent
+        if !(e.role is .Group) || e.name != "" {
+            inner = s.tree.id_at(at)
+            out.push(Found { id: inner, parent, frame, clip })
+        }
+        walk(s, at, inner, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { clip.intersect(frame) } else { clip }, mut out)
+        at = s.tree.next_sibling(at)
+    }
+}
+
+fn expected(s: Screen) -> Vec<Found> {
+    let out: Vec<Found> = []
+    walk(s, 0, s.tree.root(), 0.0, 0.0, s.places[0].box, mut out)
+    out
+}
+
+/// Every node that the tool finds, from the root down in reading order.
+fn collect(m: ichor.access.Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) {
+    let children: Vec<ichor.core.NodeId> = []
+    m.children(id, mut children)
+    for c in children {
+        out.push(c)
+        collect(m, c, mut out)
+    }
+}
+
+fn agrees(s: Screen, at: ichor.core.Point) -> bool {
+    let m = s.mirror.clone()
+    let want = expected(s)
+    let got: Vec<ichor.core.NodeId> = []
+    collect(m, m.root(), mut got)
+    if got.len() != want.len() { return false }
+    let top = m.root()
+    for i in 0..want.len() {
+        let w = want[i]
+        if got[i] != w.id || m.parent(w.id) != w.parent || m.frame(w.id) != w.frame { return false }
+        if m.entry(w.id) != s.entries[w.id.slot] { return false }
+        if w.frame.contains(at) && w.clip.contains(at) { top = w.id }
+    }
+    m.hit(at) == top
+}
+
+/// A few sections in any order, each with rows. Some sections are skipped, as a component whose input
+/// did not change would be.
+fn run_any(mut s: Screen, mut t: std.Tape) {
+    s.tree.begin()
+    for _ in 0..t.pick(5) {
+        let key = t.pick(6)
+        let place = box(t.pick(3).to_i32() * 50, key.to_i32() * 40, 200, 60)
+        let role = ichor.access.Role.Group
+        let name = ""
+        if key == 1 { role = .List } else if key == 2 { name = "tools" } else if key == 3 {
+            role = .Scroll
+            place.scroll.y = t.pick(4).to_f32() * 10.0
+        }
+        let fresh = s.open(key, ichor.access.Entry { role, name, clips: key == 3 && t.pick(4) > 0 }, place)
+        if !fresh && t.pick(3) == 0 { s.tree.keep() } else {
+            for _ in 0..t.pick(5) {
+                let row = t.pick(7)
+                let _ = s.open(row, ichor.access.Entry { role: if row == 0 { .Group } else { .Button }, name: if row == 0 { "" } else { "row ${t.pick(3)}" } }, box(5, row.to_i32() * 15, 90, 20))
+                if row < 2 {
+                    let _ = s.open(9, ichor.access.Entry { role: .Text, name: "text" }, box(t.pick(2).to_i32() * 80, 0, 40, 10))
+                    s.tree.close()
+                }
+                s.tree.close()
+            }
+        }
+        s.tree.close()
+    }
+    s.finish()
+}
+
+test "a tool finds what is on screen after any runs" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut tape =>
+        let s = new_screen()
+        let quiet = tape.pick(3)
+        for _ in 0..quiet { run_any(mut s, mut tape) }
+        s.listen()
+        let ok = true
+        for _ in 0..6 {
+            for _ in 0..tape.pick(4) { run_any(mut s, mut tape) }
+            s.report()
+            let at = ichor.core.Point { x: tape.pick(300).to_f32(), y: tape.pick(300).to_f32() }
+            if !agrees(s, at) { ok = false }
+        }
+        ok
+    }
+}
+
+/// A list that scrolls, with a switch in each row.
+fn run_rows(mut s: Screen, n: u64, on: u64, scroll: f32) {
+    s.tree.begin()
+    let list = box(0, 0, 100, 100)
+    list.scroll.y = scroll
+    let _ = s.open(1, ichor.access.Entry { role: .Scroll, name: "rows", clips: true }, list)
+    for i in 0..n {
+        let value = ichor.access.Value.Check(if i == on { .On } else { .Off })
+        let _ = s.open(ichor.tree.key_of(2, i), ichor.access.Entry { role: .Switch, name: "row", value, can: ichor.access.Can { press: true } }, box(0, i.to_i32() * 20, 100, 20))
+        s.tree.close()
+    }
+    s.tree.close()
+    s.finish()
+}
+
+@budget(max_heap_allocs: 0)
+fn warm_frame(mut s: Screen, on: u64, scroll: f32) {
+    run_rows(mut s, 100, on, scroll)
+    s.report()
+}
+
+fn listening_rows() -> Screen {
+    let s = new_screen()
+    s.listen()
+    run_rows(mut s, 100, 0, 0.0)
+    s.report()
+    s
+}
+
+test "a frame reports only what changed and allocates nothing" {
+    let s = listening_rows()
+    assert s.out.entries.len() == 102
+    warm_frame(mut s, 0, 0.0)
+    assert s.out.is_empty()
+    assert s.mirror.notices.is_empty()
+    // One switch goes off and another one on.
+    warm_frame(mut s, 3, 0.0)
+    assert s.out.entries.len() == 2 && s.out.places.is_empty() && s.out.lists.is_empty()
+    assert s.mirror.notices.len() == 2
+    // A scroll is one change, and moves everything in the list.
+    let rows = expected(s)
+    warm_frame(mut s, 3, 30.0)
+    assert s.out.places.len() == 1 && s.out.entries.is_empty()
+    assert s.mirror.notices == [ichor.access.Notice.Arranged]
+    assert s.mirror.frame(rows[4].id).y == 30.0
+    assert s.mirror.hit(ichor.core.Point { x: 5.0, y: 95.0 }) == rows[7].id
+    assert s.mirror.hit(ichor.core.Point { x: 5.0, y: 105.0 }) == s.mirror.root()
+}
+
+test "nothing is noted until a tool listens" {
+    let s = new_screen()
+    run_rows(mut s, 3, 0, 0.0)
+    s.report()
+    assert s.out.is_empty()
+    s.listen()
+    s.report()
+    assert s.out.entries.len() == 5
+}
+
+test "an action reaches only a node that is there and takes it" {
+    let s = listening_rows()
+    let row = expected(s)[1].id
+    assert s.mirror.act(row, .Press) == .Some(.Act { node: row, action: .Press })
+    assert s.mirror.act(row, .Write("no")).is_none()
+    assert s.mirror.act(row, .Reveal).is_some()
+    // The rows go away and others take their slots.
+    run_rows(mut s, 0, 0, 0.0)
+    run_rows(mut s, 100, 0, 0.0)
+    s.report()
+    assert s.mirror.act(row, .Reveal).is_none()
+    assert s.mirror.act(expected(s)[1].id, .Press).is_some()
+}
+
+test "the focus falls back to the window when its node goes" {
+    let s = listening_rows()
+    let row = expected(s)[5].id
+    s.watch.focused(row)
+    s.report()
+    assert s.mirror.focused() == row && s.mirror.notices == [ichor.access.Notice.Focused(row)]
+    run_rows(mut s, 0, 0, 0.0)
+    s.report()
+    assert s.mirror.focused() == s.mirror.root()
+}
