@@ -1,0 +1,284 @@
+/// What a person could know about an app at one moment, how to find things in it, and how it reads
+/// as text.
+namespace ichor.testing
+
+/// The screen after an input, with what the app is waiting for.
+pub struct Snapshot {
+    pub nodes: Vec<Node> = []
+    pub pending: Vec<Request> = []
+    /// Time until the next timer fires.
+    pub due: Option<u64> = .None
+}
+
+/// The screen of `program` in `state` when the clock reads `now`.
+pub fn look<P: Stage<S>, S>(program: P, state: S, now: u64) -> Snapshot {
+    let out = Snapshot {}
+    program.tree(state, mut out.nodes)
+    program.pending(state, mut out.pending)
+    if program.next_timer(state) is .Some(at) { out.due = .Some(at.saturating_sub(now)) }
+    out
+}
+
+/// Names one control. `within` is the name of something that contains it. `nth` counts from 1 among
+/// the controls that still match, and 0 says that there is only one.
+@derive(Eq, Hash)
+pub struct Target {
+    pub role: Role
+    pub name: str
+    pub within: str = ""
+    pub nth: u32 = 0
+}
+
+/// Whether `node` is `ancestor` or lies inside it.
+pub fn Snapshot.inside(s: Snapshot, node: u32, ancestor: u32) -> bool {
+    let at = node
+    while at != ancestor {
+        if at == 0 { return false }
+        at = s.nodes[at].parent
+    }
+    true
+}
+
+priv fn Snapshot.is_match(s: Snapshot, i: u32, t: Target) -> bool {
+    if s.nodes[i].role != t.role || s.nodes[i].name != t.name { return false }
+    if t.within == "" { return true }
+    let at = i
+    while at != 0 {
+        at = s.nodes[at].parent
+        if s.nodes[at].name == t.within { return true }
+    }
+    false
+}
+
+/// The control `t` names, by its place in `nodes`. When `nth` is 0 and several match, it is the first.
+pub fn Snapshot.find(s: Snapshot, t: Target) -> Option<u32> {
+    let left = t.nth
+    for i in 0..s.nodes.len().to_u32() {
+        if s.is_match(i, t) {
+            if left <= 1 { return .Some(i) }
+            left -= 1
+        }
+    }
+    .None
+}
+
+/// The one control `t` names, or why there is no such thing.
+fn Snapshot.only(s: Snapshot, t: Target) -> Result<u32, str> {
+    let .Some(i) = s.find(t) else { return .Err(missing(s, t)) }
+    if t.nth == 0 {
+        let n = s.count(t)
+        if n > 1 { return .Err("$n controls match ${describe(s.nodes[i])}: add `within:` or `nth:`") }
+    }
+    .Ok(i)
+}
+
+/// The control `t` names when a person could click it now, or why not.
+fn Snapshot.reach(s: Snapshot, t: Target) -> Result<u32, str> {
+    let i = match s.only(t) {
+        .Ok(i) => i
+        .Err(why) => return .Err(why.clone())
+    }
+    let n = s.nodes[i]
+    if n.disabled { return .Err("${describe(n)} is disabled") }
+    if s.hidden_by(i) is .Some(a) {
+        return .Err(if a == 0 { "${describe(n)} is outside the window" } else { "${describe(n)} is scrolled out of sight: use `scroll_to`" })
+    }
+    if s.cover(i) is .Some(top) { return .Err("${describe(n)} is behind ${describe(s.nodes[top])}") }
+    .Ok(i)
+}
+
+priv fn describe(n: Node) -> str {
+    let out: str = n.role.text()
+    out.push(" ")
+    push_quoted(mut out, n.name)
+    out
+}
+
+/// Why `t` was not found, with what is there instead.
+priv fn missing(s: Snapshot, t: Target) -> str {
+    let out: str = "no "
+    push_wanted(mut out, t)
+    let some = false
+    for n in s.nodes {
+        if n.role != t.role { continue }
+        out.push(if some { ", " } else { "; there is " })
+        push_quoted(mut out, n.name)
+        some = true
+    }
+    if !some { out.push("; there is no ${t.role.text()} at all") }
+    out
+}
+
+priv fn push_wanted(mut out: str, t: Target) {
+    out.push(t.role.text())
+    out.push(" ")
+    push_quoted(mut out, t.name)
+    if t.within != "" {
+        out.push(" within ")
+        push_quoted(mut out, t.within)
+    }
+    if t.nth > 0 { out.push(" number ${t.nth}") }
+}
+
+/// How many controls match `t`, whatever its `nth`.
+pub fn Snapshot.count(s: Snapshot, t: Target) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.nodes.len().to_u32() {
+        if s.is_match(i, t) { n += 1 }
+    }
+    n
+}
+
+/// The shortest target that names node `i` and no other.
+pub fn Snapshot.target(s: Snapshot, i: u32) -> Target {
+    let t = Target { role: s.nodes[i].role, name: s.nodes[i].name.clone() }
+    if s.count(t) == 1 { return t }
+    let at = i
+    while at != 0 {
+        at = s.nodes[at].parent
+        if s.nodes[at].name == "" { continue }
+        let scoped = Target { within: s.nodes[at].name.clone(), ..t.clone() }
+        if s.count(scoped) == 1 { return scoped }
+    }
+    for j in 0..=i {
+        if s.is_match(j, t) { t.nth += 1 }
+    }
+    t
+}
+
+/// The dialog on top, by its place in `nodes`.
+pub fn Snapshot.top_modal(s: Snapshot) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..s.nodes.len().to_u32() {
+        if s.nodes[i].modal { found = .Some(i) }
+    }
+    found
+}
+
+/// The control that has the keyboard focus, by its place in `nodes`.
+pub fn Snapshot.focus(s: Snapshot) -> Option<u32> {
+    for i in 0..s.nodes.len().to_u32() {
+        if s.nodes[i].focused { return .Some(i) }
+    }
+    .None
+}
+
+/// What cuts off the middle of node `i`: the outermost thing around it that scrolls, or else the window,
+/// which is at 0.
+pub fn Snapshot.hidden_by(s: Snapshot, i: u32) -> Option<u32> { s.cut_at(i, middle(s.nodes[i].rect)) }
+
+priv fn Snapshot.cut_at(s: Snapshot, i: u32, p: ichor.core.Point) -> Option<u32> {
+    let found: Option<u32> = .None
+    let at = i
+    while at != 0 {
+        at = s.nodes[at].parent
+        if (s.nodes[at].scrolls || (at == 0 && found is .None)) && !s.nodes[at].rect.contains(p) { found = .Some(at) }
+    }
+    found
+}
+
+/// What keeps a click on the middle of node `i` from reaching it, by its place in `nodes`.
+pub fn Snapshot.cover(s: Snapshot, i: u32) -> Option<u32> {
+    if s.top_modal() is .Some(top) && !s.inside(i, top) { return .Some(top) }
+    let mid = middle(s.nodes[i].rect)
+    let last = i
+    for j in i + 1..s.nodes.len().to_u32() {
+        if s.nodes[j].solid && s.nodes[j].rect.contains(mid) && s.cut_at(j, mid) is .None { last = j }
+    }
+    if s.inside(last, i) { .None } else { .Some(last) }
+}
+
+pub fn middle(r: ichor.core.Rect) -> ichor.core.Point { ichor.core.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 } }
+
+/// What `Snapshot.write` prints.
+@derive(Copy, Eq)
+pub enum Detail {
+    /// Roles, names, values and states.
+    Tree
+    /// The same with each rectangle as `x,y wxh`.
+    Layout
+}
+
+/// The controls one per line, children indented under their parent, then what the app waits for.
+pub fn Snapshot.text(s: Snapshot, detail: Detail) -> str {
+    let out: str = ""
+    for i in 0..s.nodes.len().to_u32() {
+        let depth: u64 = 0
+        let at = i
+        while at != 0 {
+            at = s.nodes[at].parent
+            depth += 1
+        }
+        for _ in 0..depth { out.push("  ") }
+        push_node(mut out, s.nodes[i])
+        if detail == .Layout {
+            out.push(" ")
+            push_rect(mut out, s.nodes[i].rect)
+        }
+        out.push("\n")
+    }
+    for r in s.pending { out.push("waiting for ${r.what}\n") }
+    if s.due is .Some(ns) {
+        out.push("timer in ")
+        push_time(mut out, ns)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_node(mut out: str, n: Node) {
+    out.push(n.role.text())
+    if n.name != "" || n.role.acts() {
+        out.push(" ")
+        push_quoted(mut out, n.name)
+    }
+    if n.value != "" {
+        out.push(" = ")
+        push_quoted(mut out, n.value)
+    }
+    if n.focused { out.push(" focused") }
+    if n.disabled { out.push(" disabled") }
+    if n.modal { out.push(" modal") }
+    if n.scrolls { out.push(" scrolls") }
+}
+
+/// `text` as a string literal, in the form Blood source uses.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    out.push(text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("$", "$$"))
+    out.push("\"")
+}
+
+priv fn push_rect(mut out: str, r: ichor.core.Rect) {
+    push_number(mut out, r.x)
+    out.push(",")
+    push_number(mut out, r.y)
+    out.push(" ")
+    push_number(mut out, r.w)
+    out.push("x")
+    push_number(mut out, r.h)
+}
+
+/// `v` with at most two decimals and no trailing zeros.
+priv fn push_number(mut out: str, v: f32) {
+    let cents = (v * 100.0).round().to_i64()
+    if cents < 0 { out.push("-") }
+    let size = if cents < 0 { -cents } else { cents }
+    out.push_i64(size / 100)
+    let rest = size % 100
+    if rest == 0 { return }
+    out.push(".")
+    out.push_i64(rest / 10)
+    if rest % 10 != 0 { out.push_i64(rest % 10) }
+}
+
+/// `ns` in the largest unit that keeps it whole.
+priv fn push_time(mut out: str, ns: u64) {
+    if ns % 1_000_000 == 0 {
+        out.push_u64(ns / 1_000_000)
+        out.push(" ms")
+    } else {
+        out.push_u64(ns)
+        out.push(" ns")
+    }
+}
