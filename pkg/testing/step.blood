@@ -1,0 +1,238 @@
+/// What a test does to an app, one step at a time, and how each step becomes input.
+namespace ichor.testing
+
+/// One thing a person, the clock or the network does. It prints as the line of a test that does it.
+@derive(Eq, Hash)
+pub enum Step {
+    Click(Target)
+    /// Holds the middle of a control and moves it by whole points.
+    Drag { target: Target, dx: i32, dy: i32 }
+    /// A key with its modifiers, such as `Enter`, `Shift+Tab` or `Meta+S`.
+    Press(str)
+    /// Text typed one character at a time.
+    Type(str)
+    /// Time passes, in milliseconds.
+    Wait(u64)
+    /// Ends the oldest pending request called `what`, or a later one with the same name.
+    Finish { what: str, nth: u32, reply: Reply }
+}
+
+/// The step as a call on a `Screen` named `s`.
+pub fn Step.code(step: Step) -> str {
+    let out: str = "s."
+    match step {
+        .Click(t) => {
+            out.push("click(")
+            push_target(mut out, t)
+        }
+        .Drag { target, dx, dy } => {
+            out.push("drag(")
+            push_target(mut out, target)
+            out.push(", $dx, $dy")
+        }
+        .Press(key) => {
+            out.push("press(")
+            push_quoted(mut out, key)
+        }
+        .Type(text) => {
+            out.push("type_text(")
+            push_quoted(mut out, text)
+        }
+        .Wait(ms) => out.push("wait($ms")
+        .Finish { what, nth, reply } => {
+            out.push("finish(")
+            push_quoted(mut out, what)
+            match reply {
+                .Done(text) => {
+                    out.push(", .Done(")
+                    push_quoted(mut out, text)
+                }
+                .Failed(text) => {
+                    out.push(", .Failed(")
+                    push_quoted(mut out, text)
+                }
+            }
+            out.push(")")
+            if nth > 0 { out.push(", nth: $nth") }
+        }
+    }
+    out.push(")")
+    out
+}
+
+priv fn push_target(mut out: str, t: Target) {
+    out.push(".${t.role.name()}, ")
+    push_quoted(mut out, t.name)
+    if t.within != "" {
+        out.push(", within: ")
+        push_quoted(mut out, t.within)
+    }
+    if t.nth > 0 { out.push(", nth: ${t.nth}") }
+}
+
+/// The window every input goes to.
+priv const WINDOW: ichor.event.WindowId = ichor.event.WindowId { slot: 0, gen: 0 }
+
+/// A timer that is still due after firing this often in one wait is a loop in the app.
+priv const MAX_FIRES: u64 = 10_000
+
+/// A stage, its clock, and the inputs it got so far.
+pub struct Run<S> {
+    pub stage: S
+    pub now: u64 = 0
+    /// Every input since `Run.record` was turned on.
+    pub log: Vec<Input> = []
+    pub record: bool = false
+}
+
+priv fn Run.input<S: Stage>(mut r: Run<S>, move input: Input) {
+    if r.record { r.log.push(input.clone()) }
+    r.stage.send(input)
+}
+
+priv fn Run.window<S: Stage>(mut r: Run<S>, move what: ichor.event.WindowEvent) {
+    r.input(.Event(.Window { id: WINDOW, at: r.now, what }))
+}
+
+priv fn Run.pointer<S: Stage>(mut r: Run<S>, kind: ichor.event.PointerKind, at: ichor.core.Point) {
+    r.window(.Pointer(ichor.event.Pointer { kind, at }))
+}
+
+priv fn Run.key<S: Stage>(mut r: Run<S>, key: ichor.event.Key) {
+    r.window(.Key(key.clone()))
+    r.window(.Key(ichor.event.Key { down: false, text: "", ..key.clone() }))
+}
+
+/// Does `step` to an app that shows `seen`. The answer says why it could not be done.
+pub fn Run.perform<S: Stage>(mut r: Run<S>, seen: Snapshot, step: Step) -> Option<str> {
+    match step {
+        .Click(t) => {
+            let .Some(i) = seen.find(t) else { return .Some(missing(seen, t)) }
+            let at = middle(seen.nodes[i].rect)
+            r.pointer(.Move, at)
+            r.pointer(.Down { button: .Left, clicks: 1 }, at)
+            r.pointer(.Up { button: .Left }, at)
+        }
+        .Drag { target, dx, dy } => {
+            let .Some(i) = seen.find(target) else { return .Some(missing(seen, target)) }
+            let from = middle(seen.nodes[i].rect)
+            r.pointer(.Move, from)
+            r.pointer(.Down { button: .Left, clicks: 1 }, from)
+            for part in 1..=4i32 {
+                r.pointer(.Move, ichor.core.Point {
+                    x: from.x + (dx * part).to_f32() / 4.0
+                    y: from.y + (dy * part).to_f32() / 4.0
+                })
+            }
+            r.pointer(.Up { button: .Left }, ichor.core.Point { x: from.x + dx.to_f32(), y: from.y + dy.to_f32() })
+        }
+        .Press(name) => {
+            let .Some(key) = parse_key(name) else { return .Some("no key is called \"$name\"") }
+            r.key(key)
+        }
+        .Type(text) => {
+            for c in text.chars() {
+                let one = std.text.from_scalar(c)
+                r.key(ichor.event.Key { down: true, name: .Char, base: one.lower(), text: one })
+            }
+        }
+        .Wait(ms) => return r.wait(ms * 1_000_000)
+        .Finish { what, nth, reply } => {
+            let left = nth
+            for p in seen.pending {
+                if p.what != what { continue }
+                if left == 0 {
+                    r.input(.Finish { id: p.id, reply: reply.clone() })
+                    return .None
+                }
+                left -= 1
+            }
+            return .Some("the app is not waiting for \"$what\"")
+        }
+    }
+    .None
+}
+
+/// Lets `ns` pass, waking the app at each timer that falls due on the way.
+priv fn Run.wait<S: Stage>(mut r: Run<S>, ns: u64) -> Option<str> {
+    let end = r.now + ns
+    for _ in 0..MAX_FIRES {
+        let next = r.stage.next_timer() ?? std.u64.MAX
+        if next > end {
+            r.now = end
+            return .None
+        }
+        if next > r.now { r.now = next }
+        r.input(.Event(.App { at: r.now, what: .Wake }))
+    }
+    .Some("a timer is still due after it fired $MAX_FIRES times")
+}
+
+/// Why `t` was not found, with what is there instead.
+priv fn missing(s: Snapshot, t: Target) -> str {
+    let out: str = "no "
+    push_wanted(mut out, t)
+    let some = false
+    for n in s.nodes {
+        if n.role != t.role { continue }
+        out.push(if some { ", " } else { "; there is " })
+        push_quoted(mut out, n.name)
+        some = true
+    }
+    if !some { out.push("; there is no ${t.role.text()} at all") }
+    out
+}
+
+priv fn push_wanted(mut out: str, t: Target) {
+    out.push(t.role.text())
+    out.push(" ")
+    push_quoted(mut out, t.name)
+    if t.within != "" {
+        out.push(" within ")
+        push_quoted(mut out, t.within)
+    }
+    if t.nth > 0 { out.push(" number ${t.nth + 1}") }
+}
+
+/// The key press `name` stands for: `Enter`, `a`, `Shift+Tab`, `Ctrl+Alt+Delete`.
+pub fn parse_key(name: str) -> Option<ichor.event.Key> {
+    let mods = ichor.event.Mods {}
+    let rest = name.clone()
+    loop {
+        if rest.starts_with("Shift+") {
+            mods.shift = true
+            rest = rest[6..].clone()
+        } else if rest.starts_with("Ctrl+") {
+            mods.ctrl = true
+            rest = rest[5..].clone()
+        } else if rest.starts_with("Alt+") {
+            mods.alt = true
+            rest = rest[4..].clone()
+        } else if rest.starts_with("Meta+") {
+            mods.meta = true
+            rest = rest[5..].clone()
+        } else {
+            break
+        }
+    }
+    let known: ichor.event.KeyName = match rest {
+        "Enter" => .Enter
+        "Tab" => .Tab
+        "Backspace" => .Backspace
+        "Delete" => .Delete
+        "Escape" => .Escape
+        "Left" => .Left
+        "Right" => .Right
+        "Up" => .Up
+        "Down" => .Down
+        "Home" => .Home
+        "End" => .End
+        "PageUp" => .PageUp
+        "PageDown" => .PageDown
+        _ => .Char
+    }
+    if known != .Char { return .Some(ichor.event.Key { down: true, name: known, mods }) }
+    if rest == "" || rest.floor_char_boundary(rest.len() - 1) != 0 { return .None }
+    let shortcut = mods.ctrl || mods.alt || mods.meta
+    .Some(ichor.event.Key { down: true, name: .Char, base: rest.lower(), text: if shortcut { "" } else { rest }, mods })
+}

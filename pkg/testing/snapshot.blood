@@ -1,0 +1,209 @@
+/// What a person could know about an app at one moment, how to find things in it, and how it reads
+/// as text.
+namespace ichor.testing
+
+/// The screen after an input, with what the app is waiting for.
+pub struct Snapshot {
+    pub nodes: Vec<Node> = []
+    pub pending: Vec<Request> = []
+    /// Time until the next timer fires.
+    pub due: Option<u64> = .None
+}
+
+/// The screen of `stage` when its clock reads `now`.
+pub fn look<S: Stage>(stage: S, now: u64) -> Snapshot {
+    let out = Snapshot {}
+    stage.tree(mut out.nodes)
+    stage.pending(mut out.pending)
+    if stage.next_timer() is .Some(at) { out.due = .Some(at.saturating_sub(now)) }
+    out
+}
+
+/// Names one control. `within` is the name of something that contains it, and `nth` counts from 0
+/// among the controls that still match.
+@derive(Eq, Hash)
+pub struct Target {
+    pub role: Role
+    pub name: str
+    pub within: str = ""
+    pub nth: u32 = 0
+}
+
+/// Whether `node` is `ancestor` or lies inside it.
+pub fn Snapshot.inside(s: Snapshot, node: u32, ancestor: u32) -> bool {
+    let at = node
+    while at != ancestor {
+        if at == 0 { return false }
+        at = s.nodes[at].parent
+    }
+    true
+}
+
+priv fn Snapshot.is_match(s: Snapshot, i: u32, t: Target) -> bool {
+    if s.nodes[i].role != t.role || s.nodes[i].name != t.name { return false }
+    if t.within == "" { return true }
+    let at = i
+    while at != 0 {
+        at = s.nodes[at].parent
+        if s.nodes[at].name == t.within { return true }
+    }
+    false
+}
+
+/// The control `t` names, by its place in `nodes`.
+pub fn Snapshot.find(s: Snapshot, t: Target) -> Option<u32> {
+    let left = t.nth
+    for i in 0..s.nodes.len().to_u32() {
+        if s.is_match(i, t) {
+            if left == 0 { return .Some(i) }
+            left -= 1
+        }
+    }
+    .None
+}
+
+/// How many controls match `t`, whatever its `nth`.
+pub fn Snapshot.count(s: Snapshot, t: Target) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.nodes.len().to_u32() {
+        if s.is_match(i, t) { n += 1 }
+    }
+    n
+}
+
+/// The shortest target that names node `i` and no other.
+pub fn Snapshot.target(s: Snapshot, i: u32) -> Target {
+    let t = Target { role: s.nodes[i].role, name: s.nodes[i].name.clone() }
+    if s.count(t) == 1 { return t }
+    let at = i
+    while at != 0 {
+        at = s.nodes[at].parent
+        if s.nodes[at].name == "" { continue }
+        let scoped = Target { within: s.nodes[at].name.clone(), ..t.clone() }
+        if s.count(scoped) == 1 { return scoped }
+    }
+    for j in 0..i {
+        if s.is_match(j, t) { t.nth += 1 }
+    }
+    t
+}
+
+/// The dialog on top, by its place in `nodes`.
+pub fn Snapshot.top_modal(s: Snapshot) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..s.nodes.len().to_u32() {
+        if s.nodes[i].modal { found = .Some(i) }
+    }
+    found
+}
+
+/// The control that has the keyboard focus, by its place in `nodes`.
+pub fn Snapshot.focus(s: Snapshot) -> Option<u32> {
+    for i in 0..s.nodes.len().to_u32() {
+        if s.nodes[i].focused { return .Some(i) }
+    }
+    .None
+}
+
+/// What keeps a click on the middle of node `i` from reaching it, by its place in `nodes`.
+pub fn Snapshot.cover(s: Snapshot, i: u32) -> Option<u32> {
+    if s.top_modal() is .Some(top) && !s.inside(i, top) { return .Some(top) }
+    let mid = middle(s.nodes[i].rect)
+    let last = i
+    for j in i + 1..s.nodes.len().to_u32() {
+        if s.nodes[j].rect.contains(mid) { last = j }
+    }
+    if s.inside(last, i) { .None } else { .Some(last) }
+}
+
+pub fn middle(r: ichor.core.Rect) -> ichor.core.Point { ichor.core.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 } }
+
+/// What `Snapshot.write` prints.
+@derive(Copy, Eq)
+pub enum Detail {
+    /// Roles, names, values and states.
+    Tree
+    /// The same with each rectangle as `x,y wxh`.
+    Layout
+}
+
+/// The controls one per line, children indented under their parent, then what the app waits for.
+pub fn Snapshot.text(s: Snapshot, detail: Detail) -> str {
+    let out: str = ""
+    for i in 0..s.nodes.len().to_u32() {
+        let depth: u64 = 0
+        let at = i
+        while at != 0 {
+            at = s.nodes[at].parent
+            depth += 1
+        }
+        for _ in 0..depth { out.push("  ") }
+        push_node(mut out, s.nodes[i])
+        if detail == .Layout {
+            out.push(" ")
+            push_rect(mut out, s.nodes[i].rect)
+        }
+        out.push("\n")
+    }
+    for r in s.pending { out.push("waiting for ${r.what}\n") }
+    if s.due is .Some(ns) {
+        out.push("timer in ")
+        push_time(mut out, ns)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_node(mut out: str, n: Node) {
+    out.push(n.role.text())
+    out.push(" ")
+    push_quoted(mut out, n.name)
+    if n.value != "" {
+        out.push(" = ")
+        push_quoted(mut out, n.value)
+    }
+    if n.focused { out.push(" focused") }
+    if n.disabled { out.push(" disabled") }
+    if n.modal { out.push(" modal") }
+}
+
+/// `text` as a string literal, in the form Blood source uses.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    out.push(text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("$", "$$"))
+    out.push("\"")
+}
+
+priv fn push_rect(mut out: str, r: ichor.core.Rect) {
+    push_number(mut out, r.x)
+    out.push(",")
+    push_number(mut out, r.y)
+    out.push(" ")
+    push_number(mut out, r.w)
+    out.push("x")
+    push_number(mut out, r.h)
+}
+
+/// `v` with at most two decimals and no trailing zeros.
+priv fn push_number(mut out: str, v: f32) {
+    let cents = (v * 100.0).round().to_i64()
+    if cents < 0 { out.push("-") }
+    let size = if cents < 0 { -cents } else { cents }
+    out.push_i64(size / 100)
+    let rest = size % 100
+    if rest == 0 { return }
+    out.push(".")
+    out.push_i64(rest / 10)
+    if rest % 10 != 0 { out.push_i64(rest % 10) }
+}
+
+/// `ns` in the largest unit that keeps it whole.
+priv fn push_time(mut out: str, ns: u64) {
+    if ns % 1_000_000 == 0 {
+        out.push_u64(ns / 1_000_000)
+        out.push(" ms")
+    } else {
+        out.push_u64(ns)
+        out.push(" ns")
+    }
+}
