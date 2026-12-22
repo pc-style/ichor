@@ -1,0 +1,125 @@
+namespace ichor.tests
+
+@derive(Hash)
+struct Shelf { ids: Vec<u64>, flat: bool = false }
+
+@derive(Default, ichor.state.Local)
+struct Fold { open: bool, times: u32 }
+
+/// A row that remembers whether it is unfolded, and how often that changed.
+fn book(mut ui: ichor.Ui, id: u64) fails { ichor.Done } {
+    ui.local<Fold>() { ui, fold =>
+        ui.button("Fold $id") {
+            fold.open = !fold.open
+            fold.times += 1
+        }?
+        ui.button("Count $id") { fold.times += 1 }?
+        if fold.open { ui.text("$id open after ${fold.times}") }
+    }
+}
+
+fn books(mut ui: ichor.Ui, me: Shelf) fails { ichor.Done } {
+    for i in 0..me.ids.len() {
+        ui.keyed(me.ids[i]) { ui => if me.flat { ui.text("flat") } else { book(mut ui, me.ids[i])? } }
+    }
+}
+
+/// The rows have no box of their own, so what they keep belongs to the column and to their key.
+fn shelf(mut ui: ichor.Ui, mut me: Shelf) {
+    try { ui.column() { ui => books(mut ui, me)? } } catch { ichor.Done {} => {} }
+}
+
+/// The same rows right in the window.
+fn loose(mut ui: ichor.Ui, mut me: Shelf) { try { books(mut ui, me)? } catch { ichor.Done {} => {} } }
+
+priv fn texts(ui: ichor.Ui) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = ui.after(0)
+    while at != ichor.tree.NONE {
+        if ui.node(at).role is .Text { out.push(ui.label(at).to_owned()) }
+        at = ui.after(at)
+    }
+    out
+}
+
+priv fn click_on(mut ui: ichor.Ui, mut me: Shelf, name: str) -> bool {
+    ui.click(mut me, ui.find(.Button, name) ?? ui.tree.root(), shelf)
+}
+
+test "a handler changes the state of its own row, which follows the row's key" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Shelf { ids: [1, 2, 3] }
+    ui.build(mut me, shelf)
+    assert click_on(mut ui, mut me, "Fold 2") && click_on(mut ui, mut me, "Fold 3")
+    assert click_on(mut ui, mut me, "Fold 3") && click_on(mut ui, mut me, "Fold 3")
+    assert texts(ui) == ["2 open after 1", "3 open after 3"]
+    me.ids = [3, 1, 2]
+    ui.build(mut me, shelf)
+    assert texts(ui) == ["3 open after 3", "2 open after 1"]
+}
+
+test "a row that was gone, or that a build did not reach, starts again" {
+    starts_again(shelf)
+    starts_again(loose)
+}
+
+priv fn starts_again(view: fn(mut ichor.Ui, mut Shelf) -> ()) needs { std.test.Asserts } {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Shelf { ids: [1, 2] }
+    ui.build(mut me, view)
+    for name in ["Fold 1", "Fold 2"] { assert ui.click(mut me, ui.find(.Button, name) ?? ui.tree.root(), view) }
+    me.ids = [2]
+    ui.build(mut me, view)
+    assert ui.locals.len() == 1
+    me.ids = [1, 2]
+    ui.build(mut me, view)
+    assert texts(ui) == ["2 open after 1"]
+    me.flat = true
+    ui.build(mut me, view)
+    assert ui.locals.len() == 0
+    me.flat = false
+    ui.build(mut me, view)
+    assert texts(ui).is_empty()
+}
+
+/// Each row has a box, so its state goes with the box.
+fn boxes(mut ui: ichor.Ui, mut me: Shelf) {
+    try { for i in 0..me.ids.len() { ui.keyed(me.ids[i]) { ui => ui.row() { ui => book(mut ui, me.ids[i])? } } } } catch { ichor.Done {} => {} }
+}
+
+test "state goes with the box around it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Shelf { ids: [1, 2] }
+    ui.build(mut me, boxes)
+    assert ui.click(mut me, ui.find(.Button, "Fold 1") ?? ui.tree.root(), boxes)
+    me.ids = [2, 3]
+    ui.build(mut me, boxes)
+    assert ui.locals.len() == 2 && texts(ui).is_empty()
+}
+
+test "a probe counts a change that only a component keeps and nobody sees" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Shelf { ids: [1] }
+    ui.build(mut me, shelf)
+    assert ui.probe(mut me, ui.find(.Button, "Count 1") ?? ui.tree.root(), shelf) == .Changed
+    assert click_on(mut ui, mut me, "Fold 1")
+    assert texts(ui) == ["1 open after 2"]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm(mut ui: ichor.Ui, mut n: u64) { ui.build(mut n, dials) }
+
+fn dials(mut ui: ichor.Ui, mut n: u64) {
+    ui.column() { ui =>
+        for i in 0..n { ui.keyed(i) { ui => ui.local<Option<u32>>() { ui, last => ui.text(if last.is_some() { "on" } else { "off" }) } } }
+    }
+}
+
+test "a warm build with component state allocates nothing" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 50
+    ui.build(mut n, dials)
+    ui.build(mut n, dials)
+    warm(mut ui, mut n)
+    assert ui.locals.len() == 50
+}
