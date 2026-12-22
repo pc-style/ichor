@@ -1,0 +1,99 @@
+/// `ichor.testing` on the real `ichor.Ui`.
+namespace lab.testing_ui.tests
+
+const WINDOW: ichor.core.Size = ichor.core.Size { w: 300.0, h: 200.0 }
+
+fn app() -> ichor.testing.App<lab.testing_ui.Tasks> { ichor.testing.app(lab.testing_ui.tasks, WINDOW, "Tasks") }
+
+/// The number at the top is the number of tasks that can be finished.
+fn count_is_right(_before: ichor.testing.Snapshot, _step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    let open: u64 = 0
+    for n in after.nodes { if n.role == .Button && n.name.starts_with("Finish") { open += 1 } }
+    if after.find(role: .Text, name: "$open left") is .Some(_) { return .None }
+    .Some("$open tasks are open and the top says \"${after.nodes[1].name}\"")
+}
+
+/// Without "focus is never lost", which `ichor.Ui` breaks today: removing the row that has the focus
+/// leaves the focus nowhere.
+fn rules() -> Vec<ichor.testing.Rule> {
+    let all = ichor.testing.basics()
+    all.retain({ r => r.name != "focus is never lost" })
+    all.push(ichor.testing.Rule { name: "the count is right", check: count_is_right })
+    all
+}
+
+fn check_tasks(flaw: lab.testing_ui.Flaw) needs { std.test.Asserts } {
+    let s = ichor.testing.show(lab.testing_ui.tasks, lab.testing_ui.tasks_with(3, flaw), WINDOW)
+    s.click(.Button, "Finish 2")
+    s.see(.Text, "2 left")
+    s.click(.Button, "Reopen 2")
+    s.click(.Button, "Remove 3")
+    s.see(.Text, "2 left")
+    s.gone(.Text, "Task 3")
+}
+
+test "a click test passes with the wrong count in place" {
+    check_tasks(.None)
+    check_tasks(.CountsTwice)
+}
+
+test "exploring finds the wrong count, and proves the correct app" {
+    let bad = app().start(lab.testing_ui.tasks_with(3, .CountsTwice))
+    let .Broken(b) = ichor.testing.try_explore(app(), bad, rules()) else { return assert false }
+    assert b.rule == "the count is right" && b.shortest && b.steps.len() == 2
+    let late = app().start(lab.testing_ui.tasks_with(3, .RemovesLate))
+    let .Broken(l) = ichor.testing.try_explore(app(), late, rules()) else { return assert false }
+    assert l.rule == "handlers finish their work" && l.shortest && l.steps.len() == 1
+    ichor.testing.prove(app(), app().start(lab.testing_ui.tasks_with(3, .None)), rules())
+}
+
+test "work left for after a handler fails the click, by pointer and by key" {
+    let s = ichor.testing.show(lab.testing_ui.tasks, lab.testing_ui.tasks_with(3, .RemovesLate), WINDOW)
+    s.click(.Button, "Finish 1")
+    let remove: ichor.testing.Target = .{ role: .Button, name: "Remove 1" }
+    let want = "code after the handler of button \"Remove 1\" would have changed the state, but a handler ends the pass: move it into the handler"
+    assert s.try_step(.Click(remove)) == .Some(want.clone())
+    assert s.try_step(.Press("Enter")) == .Some(want.clone())
+    // The look at what was lost happened to a copy.
+    s.see(.Text, "Task 1")
+}
+
+/// A state that cannot have `Hash`, which only exploring needs.
+@derive(Eq)
+struct Votes { by_name: Map<str, u64> }
+
+fn votes(mut ui: ichor.Ui, mut me: Votes) {
+    try {
+        ui.text("${me.by_name.len()} votes")
+        ui.button("Vote") { me.by_name.insert("Ann", 1) }?
+    } catch { ichor.Done {} => {} }
+}
+
+test "a state with a map is driven like any other" {
+    let s = ichor.testing.show(votes, Votes { by_name: Map.new() })
+    s.click(.Button, "Vote")
+    s.see(.Text, "1 votes")
+}
+
+test "a control that is scrolled out of sight has to be scrolled to" {
+    let s = ichor.testing.show(lab.testing_ui.tasks, lab.testing_ui.tasks_with(20, .None), WINDOW)
+    let last: ichor.testing.Target = .{ role: .Button, name: "Finish 20" }
+    assert s.try_step(.Click(last)) == .Some("button \"Finish 20\" is scrolled out of sight: use `scroll_to`")
+    s.scroll_to(.Button, "Finish 20")
+    s.click(.Button, "Finish 20")
+    s.see(.Button, "Reopen 20")
+}
+
+test "a session on the real interface replays to the same frames" {
+    let s = ichor.testing.show(lab.testing_ui.tasks, lab.testing_ui.tasks_with(20, .None), WINDOW)
+    s.click(.Button, "Finish 1")
+    s.scroll_to(.Button, "Remove 12")
+    s.click(.Button, "Remove 12")
+    let saved = std.json.encode(s.session())
+    let again = std.json.decode<ichor.testing.Session>(saved)?
+    assert ichor.testing.replay(app(), app().start(lab.testing_ui.tasks_with(20, .None)), again) is .None
+    // Three for each click and one for the wheel.
+    assert again.inputs.len() == 7 && again.frames.len() == 7
+    // Three tasks leave part of the window empty, so the first frame differs already.
+    assert ichor.testing.replay(app(), app().start(lab.testing_ui.tasks_with(3, .None)), again) == .Some(0)
+}

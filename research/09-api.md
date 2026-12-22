@@ -1,0 +1,230 @@
+# 09. The public API
+
+Reader: anyone who writes a view, a component or a control for Ichor.
+
+**A view is a function of `mut ui` and its state, and a handler is a block on the control that ends the input pass.** The counter is 9 lines, against 17 to 19 in the forms that use messages or events. An index or a length from before a handler is safe to use after it. The price is one quiet mistake: code after a handler does not run together with it.
+
+`pkg/ichor` has this form. Blood 0.0.19. Everything below was compiled and run unless it says otherwise.
+
+```blood
+fn counter(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.column() { ui =>
+            ui.text("Count $n")
+            ui.button("Add") { n += 1 }?
+            ui.button("Reset") { n = 0 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+```
+
+## Write the whole change in the handler
+
+```blood
+ui.button("Remove") { let _ = try items.remove(i) }?    // right
+
+ui.button("Remove") { gone = .Some(i) }?                // wrong: compiles, and removes nothing
+if gone is .Some(i) { let _ = try items.remove(i) }
+```
+
+A handler fails with `Done`, and every view on the way out passes that on. The second line of the wrong form runs only in passes without a click, when `gone` is `.None`. The value that a component returns is lost the same way, so a component reports through a block it is given.
+
+**`Ui.probe` finds this in a test.** It clicks, and if neither the state nor the interface changed, it runs the view again past the handler. If the state changes that time, the result is `.Lost`. A reset of zero gives `.Idle`. Running past the handler is safe there, because nothing changed that could make an index stale. It misses a handler that changes something and leaves the rest for later, and the state needs `Hash`.
+
+## The forms compared
+
+| | In place, `if ui.button` | **Block that ends the pass** | Events | Messages | Generated |
+|---|---|---|---|---|---|
+| Code | `lab/api_ui/apps` | `lab/api_stop` | `lab/api_ui/read` | `lab/api_msg` | `lab/api_gen` |
+| Counter, lines | 9 | 9 | 19 | 17 | 13 |
+| Searchable list | 23 | 22 | 31 | 33 | 39 |
+| Cart | 25 | 25 | 42 | 46 | |
+| Login | 26 (a) | 28 | 51 | 43 | |
+| Text editor | 13 | 13 | 23 | | |
+| Who changes the state | the view | the handler | an update function | an update function | the handler, for its own fields |
+| Remove by index in a loop | stops the program | safe | safe | safe | safe |
+| Index saved before a handler | stops the program | safe | safe | safe | safe |
+| Names to invent per component | none | none | an enum, `out` | an enum | an enum, if it reports |
+
+(a) Without its request function, which the others count. Lines leave out blanks, comments and the namespace. Each form draws the same expected trees from `lab/api_kit`.
+
+**The bug that immediate mode is known for.** With `if ui.button`, the code after a handler sees the new state in the middle of a pass. Two small views show it, and both stop the program (`blood run lab.api_ui.main`, with `loop` or `saved`):
+
+```text
+blood trap: bounds_check in lab.api_ui.index_loop at lab/api_ui/main.blood:24: index 2 out of bounds for len 2
+```
+
+The same two views are ordinary tests in `lab/api_stop/hazard_tests.blood`, and `pkg/ichor/handler_tests.blood` checks the package itself.
+
+**Why not events or messages.** They are as safe. They cost about 1.7 times the lines, and a small change touches three places: the enum, the view and the update function. What they give in return is a list of everything that can happen, which helps logging and replay. Ichor replays window events instead.
+
+**Why not generated components.** A deriver can write identity, a hash of the inputs and what is kept (`lab/api_gen/part.blood`, 80 lines). It does not shorten the application:
+
+- A struct cannot hold a block that captures, so a component that reports needs an event enum and a trait implementation.
+- The parent has to copy its data into the struct. It can hold a borrow, but then it cannot be kept.
+- The compiler does not infer the event type. The caller writes `{ e: FruitEvent => .. }`.
+
+**The values design did not compile**, so it has no column. A component that returns a generic description failed with `generic_in_concrete` in three of four apps, and `.map` over borrowed rows failed in the fourth. Another shape may work. I did not look further, because its handlers would have to be data or plain functions, which is the message design again.
+
+**The first plan, `Ui` as a service** (H1, `lab/api_h1`), compiles with nested containers and local state. It lost to `mut ui` on cost, on generic operations and on purity. See `docs/ARCHITECTURE.md`.
+
+## The searchable list, side by side
+
+```blood
+// Chosen form
+pub fn search(mut ui: go.Ui, mut me: Search) fails { go.Done } {
+    ui.col(gap: .S) { ui =>
+        ui.field("Search", mut me.query)?
+        let shown: u64 = 0
+        for i in 0..me.items.len() {
+            if !me.items[i].name.contains(me.query) { continue }
+            let id = me.items[i].id
+            shown += 1
+            ui.keyed(id) { ui =>
+                ui.text(if me.picked == .Some(id) { "> ${me.items[i].name}" } else { me.items[i].name })
+                ui.button("Remove") { let _ = try me.items.remove(i) }?
+                ui.on_click() { me.picked = .Some(id) }?
+            }
+        }
+        ui.text("$shown of ${me.items.len()}")
+    }
+}
+```
+
+```blood
+// Messages
+pub enum SearchMsg { Query(str), Pick(u64), Remove(u64) }
+
+pub fn search(me: Search, mut v: tm.View<SearchMsg>) {
+    v.col(gap: .S) { mut v =>
+        v.field("Search", me.query) { s => .Query(s.clone()) }
+        let shown: u64 = 0
+        for item in me.items {
+            if !item.name.contains(me.query) { continue }
+            shown += 1
+            v.keyed(item.id) { mut v =>
+                v.text(if me.picked == .Some(item.id) { "> ${item.name}" } else { item.name })
+                v.button("Remove", .Remove(item.id))
+                v.on_click(.Pick(item.id))
+            }
+        }
+        v.text("$shown of ${me.items.len()}")
+    }
+}
+
+pub fn search_on(mut me: Search, move msg: SearchMsg, mut _cmds: tm.Cmds<SearchMsg>) {
+    match move msg {
+        .Query(s) => me.query = s
+        .Pick(id) => me.picked = .Some(id)
+        .Remove(id) => me.items.retain { i => i.id != id }
+    }
+}
+```
+
+One point goes to messages here: they can write `for item in me.items`. The chosen form needs an index, because Blood refuses to change a list inside a loop over it.
+
+## What a reader must know
+
+1. `?` goes on controls and on your own components, never on containers. The compiler enforces both.
+2. The view of a window stands in `try { .. } catch { ichor.Done {} => {} }`. A stored `fn` cannot fail, and Blood charges the failure to the caller, so no helper can hide it. `blood lint` warns about it once per view (`empty_catch_swallow`).
+3. A loop needs `ui.keyed(key)` around each turn. It adds no box.
+4. A handler cannot use `ui`.
+
+### Extracting a component
+
+Move the lines into a function, add `fails { ichor.Done }`, and put `?` on the call. State goes in as `mut`, down to one field: `stepper(mut ui, mut line.count)?`. Nothing is registered and no type changes. Three cases need more:
+
+- **It reports to its parent:** it takes a block. `confirm(mut ui, "Clear?") { me.items.clear() }?`
+- **It takes two blocks that change the same state:** it has to be `@inline`, or the call is refused with `call_aliases`. If one block only reads the state and the other changes it, `@inline` did not help, and the state has to be passed through to the blocks.
+- **It wraps content that may hold buttons:** it cannot hand that content to `ui.column() { .. }`, because Blood refuses to call a block that may fail inside another block. It uses the open form instead. The token is `linear`, so a missing `close` does not compile.
+
+```blood
+@inline
+fn card(mut ui: ichor.Ui, title: str, body: (mut ichor.Ui) -> () fails E) fails E {
+    let box = ui.open(.Column, gap: 4.0)
+    defer ui.close(move box)
+    ui.text(title)
+    body(mut ui)?
+}
+```
+
+## What the compiler says
+
+Compiled against `pkg/ichor`, one mistake at a time. Shortened to the first sentence.
+
+| Mistake | Message |
+|---|---|
+| Wrong type, `ui.text(n)` | `type_mismatch: expected str, found u64` |
+| Missing state, `step(mut ui)?` | `argument_arity_mismatch: expected 2 arguments, got 1: match the signature` |
+| Handler kept for later | `unsupported closure: a closure is second-class: pass a closure literal directly as a call argument` |
+| Handler changes the list it is drawn from | `aliased_loop_source: cannot mutate me while iterating over it` |
+| Missing service, a view that reads the clock | `service_wiring: this call needs std.sys.Clock, which the enclosing definition does not hold` |
+| Missing `?` | `unhandled_failure: ichor.Ui.button raises ichor.Done, which is not handled here` |
+| State passed without `mut` | `cannot_mutate_immutable_borrow: this parameter is a read borrow` |
+| Misspelled style, `colour:` | `extra_struct_field: colour` |
+| Handler that uses `ui` | `call_aliases: this call's arguments alias one another` |
+| The old `if ui.button("+") { .. }` | `argument_arity_mismatch: expected 5 arguments, got 2` |
+| `?` on a container | `type_mismatch: the operand of ? is a call that can fail` |
+| Duplicate key | nothing |
+
+The first eight say what is wrong. The next three are refused, but a newcomer will not understand why. We cannot change them, so the guide should list them.
+
+**A duplicate key is silent today, and that is a gap in `pkg/ichor`.** Two rows with one key match in order. After the first is removed, the second takes over its node, and with it the scroll offset, focus and local state. `lab/api_h1` reported "two rows share key" at run time, and `ichor` should do the same while testing.
+
+## Cost
+
+| | In place | Block that ends the pass |
+|---|---|---|
+| Instructions per node (`lab/api_stop_cost`, callgrind) | 136 | 141 |
+| Time per node | about 8.8 ns | about 9.2 ns |
+
+A warm build allocates nothing, which `ui_tests` proves with a budget. Text is what allocates in practice (`lab/api_text`, per call, unchanged text too long to store inline):
+
+| Form | Instructions | Allocations |
+|---|---:|---:|
+| `ui.text("... $i ...")` | 467 | 1 |
+| `ui.write() { t => t.push("... $i ...") }` | 540 | 1 |
+| `ui.write()` with one `push` per piece | 251 | 0 |
+| Kept in the state, `ui.text(me.line)` | 73 | 0 |
+
+Write short text plainly. Keep long text in the state. Use `ui.write` in pieces for long text that changes in every frame. In `pkg/ichor` that allocates nothing even while it changes.
+
+## Who owns state
+
+- **The application owns its state** as an ordinary struct, and lends each component the part it may change. It needs `std.Storable`, so it cannot hold borrows or `fn` values.
+- **State of one component**, such as whether a row is unfolded, will come from `ui.local`, built on the cells of `lab/language_local`. My version with `std.hot` boxes worked in `lab/api_stop`, but costs 170 to 210 ns per call by the lead's figure. In `pkg/ichor` it was also refused: with a stored `fn` in it, Blood treats `Ui` as something that can hold a borrow.
+- **A request is state too:** `me.page.ask(mut me.asks, Job.Load(url))` in a handler, from `lab/language_work`. I tested a form of my own in `lab/api_stop`, `me.known.ask(AccountExists { .. })`. It ties the answer's type to the question, but the runtime would have to search the state for questions, and it cannot cancel.
+
+## Styling
+
+**A style is a struct, a design system is a set of constants, and a variant is a struct update.**
+
+```blood
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: .Some(ACCENT), ..ichor.BUTTON }
+fn wide(s: ichor.Style) -> ichor.Style { ichor.Style { width: .Fill(1.0), ..s } }
+
+ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
+    ui.button("Save", style: PRIMARY) { me.save() }?
+    ui.button("Wide", style: wide(PRIMARY), disabled: !ready) { me.send() }?
+}
+```
+
+- **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
+- **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
+- **States:** `hover`, `pressed` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view.
+
+Two things are proposed and not in `pkg/ichor`. Today `hover` and `pressed` change only the fill, while `lab/api_kit/style.blood` has a `Look` for each state, with fill, text and border color. And its colors are roles such as `.Accent` that the renderer looks up in the theme, so a theme change would not run the view at all. The lab compiles both. No renderer uses them yet.
+
+## Not verified
+
+- The virtualized list, command palette, animated modal, drawing surface and multi-window app are not written in any of the forms. Threads 07 and 06 are building the list and the modal in `pkg/ichor`.
+- The generated design has only the counter and the searchable list, and I counted no cost for it.
+- A large application. The longest one here has 28 lines.
+- `ui.local` together with handler blocks, and requests on real threads in this form.
+- A custom drawing surface. Nothing here says how a view paints its own shapes.
+
+## Next
+
+1. Report duplicate keys while testing.
+2. Add `ui.local` when thread 01 is done.
+3. Write the command palette, a drawing surface and a two-window program on `pkg/ichor`.
