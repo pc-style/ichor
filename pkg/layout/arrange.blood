@@ -91,6 +91,121 @@ priv fn place_line(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, first:
     }
 }
 
+/// Marks each child of a `Wrap` that starts a new line, and says whether that changed. A child
+/// that fills counts with its natural length here.
+priv fn break_lines(axis: Axis, mut work: Work, tree: ichor.tree.Tree, first: u32, room: i64, gap: i32) -> bool {
+    let changed = false
+    let used: i64 = -1
+    let c = first
+    while c != ichor.tree.NONE {
+        let r = axis.rules[c]
+        let breaks = false
+        if !r.pinned {
+            let length = std.num.max(r.low.to_i64(), std.num.min(axis.sides[c].natural.to_i64(), room))
+            let after = used + gap.to_i64() + length
+            breaks = used >= 0 && after > room
+            used = if used < 0 || breaks { length } else { after }
+        }
+        if mark_break(mut work, c, breaks) { changed = true }
+        c = tree.next_sibling(c)
+    }
+    changed
+}
+
+priv fn mark_break(mut work: Work, c: u32, breaks: bool) -> bool {
+    if (work.marks[c] & BREAK != 0) == breaks { return false }
+    work.marks[c] ^= BREAK
+    true
+}
+
+/// Finds the cells for a child that spans `span` columns, after the cells up to `at` are taken.
+/// Returns its first column, how many it takes and whether it starts a new row.
+priv fn next_cell(mut at: u64, span: u32, columns: u64) -> (u64, u64, bool) {
+    let takes = std.num.min(span.to_u64(), columns)
+    let breaks = at + takes > columns
+    let first = if breaks { 0 } else { at }
+    at = first + takes
+    (first, takes, breaks)
+}
+
+priv fn track_claim(t: Track) -> Claim {
+    let r = rule(t.length, t.min, t.max)
+    claim_of(r, if r.want is .Fixed { r.size } else { r.low })
+}
+
+/// Collects one claim for each column of a `Grid`. A child in one column makes that column as
+/// long as itself. A child across several then adds what is missing to the columns that hug, or
+/// to those that fill when none of them hugs.
+priv fn gather_columns(l: Layout, tree: ichor.tree.Tree, n: u32, mut claims: Vec<Claim>) {
+    claims.clear()
+    if l.tracks.get_view(n) is .Some(t) {
+        for c in t.columns { claims.push(track_claim(c)) }
+    }
+    if claims.is_empty() { claims.push(track_claim(Track {})) }
+    for wide in [false, true] {
+        let at: u64 = 0
+        let c = tree.first_child(n)
+        while c != ichor.tree.NONE {
+            let r = l.x.rules[c]
+            if !r.pinned {
+                let (first, takes, _) = next_cell(mut at, l.shapes[c].span, claims.len())
+                let natural = l.x.sides[c].natural
+                if wide && takes > 1 { widen(mut claims, first, takes, natural, l.shapes[n].gap) }
+                if !wide && takes == 1 { claims[first] = holding(claims[first], natural, r.low) }
+            }
+            c = tree.next_sibling(c)
+        }
+    }
+}
+
+/// A track's claim once it also holds a box of this natural length and minimum.
+priv fn holding(track: Claim, natural: i32, low: i32) -> Claim {
+    if track.want is .Fixed { return track }
+    Claim { natural: longer(track.natural, shorter(natural, track.high)), low: longer(track.low, shorter(low, track.high)), ..track }
+}
+
+priv fn widen(mut claims: Vec<Claim>, first: u64, takes: u64, natural: i32, gap: i32) {
+    let missing = natural.to_i64() - gap_sum(gap, takes)
+    let hugs: i64 = 0
+    let fills: i64 = 0
+    for k in first..first + takes {
+        missing -= claims[k].natural.to_i64()
+        if claims[k].want is .Hug { hugs += 1 }
+        if claims[k].want is .Fill { fills += 1 }
+    }
+    let group: Want = if hugs > 0 { .Hug } else { .Fill }
+    let left = if hugs > 0 { hugs } else { fills }
+    for k in first..first + takes {
+        if missing <= 0 || claims[k].want != group { continue }
+        let part = (missing + left - 1) / left
+        claims[k].natural = shorter(claims[k].high, capped(claims[k].natural.to_i64() + part))
+        missing -= part
+        left -= 1
+    }
+}
+
+/// Places the children of a `Grid` along the horizontal axis, in the columns that `work.claims`
+/// holds, and marks where rows start. Rows depend only on styles, tracks and the list of children,
+/// and a change to any of those already has the heights worked out again.
+priv fn place_cells(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, room: i64) {
+    line_up(mut l.work.claims, room, l.shapes[n].gap, .Start)
+    let at: u64 = 0
+    let c = tree.first_child(n)
+    while c != ichor.tree.NONE {
+        let breaks = false
+        if !l.x.rules[c].pinned {
+            let (first, takes, new_row) = next_cell(mut at, l.shapes[c].span, l.work.claims.len())
+            breaks = new_row
+            let left = l.work.claims[first].start.to_i64()
+            let last = l.work.claims[first + takes - 1]
+            let right = last.start.to_i64() + last.length.to_i64()
+            place_alone(mut l.x, mut l.work, c, from.to_i64() + left, right - left, l.x.rules[n].align)
+        }
+        let _ = mark_break(mut l.work, c, breaks)
+        c = tree.next_sibling(c)
+    }
+}
+
 /// Puts one box in room of its own.
 priv fn place_alone(mut axis: Axis, mut work: Work, c: u32, from: i64, room: i64, align: Align) {
     let r = axis.rules[c]
@@ -165,6 +280,13 @@ priv fn gather_lines(l: Layout, tree: ichor.tree.Tree, n: u32, mut claims: Vec<C
     if flow is .Row && open {
         claims[0].want = .Fill
         claims[0].low = 0
+    }
+    if flow is .Grid {
+        if l.tracks.get_view(n) is .Some(t) {
+            for k in 0..std.num.min(claims.len(), t.rows.len()) {
+                claims[k] = Claim { ascent: claims[k].ascent, ..holding(track_claim(t.rows[k]), claims[k].natural, claims[k].low) }
+            }
+        }
     }
 }
 
