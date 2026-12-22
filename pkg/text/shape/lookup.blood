@@ -1,0 +1,442 @@
+namespace ichor.text
+
+/// A GSUB or GPOS lookup, read from its table.
+@derive(Copy)
+priv struct Lookup {
+    /// Its offset in the file.
+    priv at: u64
+    /// Its type, with extension lookups resolved to the type they hold.
+    priv kind: u32
+    priv flags: u32
+    /// The mark filtering set's coverage table, or 0.
+    priv marks: u64
+    /// The slots it may start on.
+    priv mask: u32
+    /// The lookup list it came from, for the lookups that a context calls.
+    priv list: u64
+    /// Which glyphs it may start on: a miss in any word rules a glyph out.
+    priv digest: Digest
+}
+
+/// Three small Bloom filters over glyph ids.
+@derive(Copy)
+priv struct Digest {
+    priv a: u64 = 0
+    priv b: u64 = 0
+    priv c: u64 = 0
+}
+
+@inline
+priv fn may_have(d: Digest, g: u32) -> bool {
+    (((d.a >> (g & 63)) & (d.b >> ((g >> 4) & 63)) & (d.c >> ((g >> 9) & 63))) & 1) != 0
+}
+
+priv fn add_glyphs(mut d: Digest, lo: u32, hi: u32) {
+    d.a |= range_bits(lo, hi)
+    d.b |= range_bits(lo >> 4, hi >> 4)
+    d.c |= range_bits(lo >> 9, hi >> 9)
+}
+
+@inline
+priv fn digests_meet(d: Digest, o: Digest) -> bool { (d.a & o.a) != 0 && (d.b & o.b) != 0 && (d.c & o.c) != 0 }
+
+/// The bits for `lo..=hi`, each taken modulo 64.
+priv fn range_bits(lo: u32, hi: u32) -> u64 {
+    if hi < lo { return 0 }
+    if hi - lo >= 63 { return std.u64.MAX }
+    let bits: u64 = 0
+    for g in lo..hi + 1 { bits |= 1u64 << (g & 63) }
+    bits
+}
+
+priv const NOT_COVERED: u32 = 0xFFFF_FFFF
+
+/// A glyph's index in a coverage table, or `NOT_COVERED`.
+priv fn coverage(d: [u8], at: u64, g: u32) -> u32 {
+    let format = u16_at(d, at)
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2).to_u64()
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let x = u16_at(d, at + 4 + mid * 2)
+            if x == g { return mid.to_u32() }
+            if x < g { lo = mid + 1 } else { hi = mid }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let row = at + 4 + mid * 6
+            if g < u16_at(d, row) {
+                hi = mid
+            } else if g > u16_at(d, row + 2) {
+                lo = mid + 1
+            } else {
+                return u16_at(d, row + 4) + (g - u16_at(d, row))
+            }
+        }
+    }
+    NOT_COVERED
+}
+
+/// A glyph's class in a class definition table. Glyphs it leaves out are class 0.
+priv fn class_in(d: [u8], at: u64, g: u32) -> u32 {
+    let format = u16_at(d, at)
+    if format == 1 {
+        let first = u16_at(d, at + 2)
+        if g < first || g - first >= u16_at(d, at + 4) { return 0 }
+        return u16_at(d, at + 6 + (g - first).to_u64() * 2)
+    }
+    if format != 2 { return 0 }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * 6
+        if g < u16_at(d, row) {
+            hi = mid
+        } else if g > u16_at(d, row + 2) {
+            lo = mid + 1
+        } else {
+            return u16_at(d, row + 4)
+        }
+    }
+    0
+}
+
+priv fn add_coverage(d: [u8], at: u64, mut digest: Digest) {
+    let format = u16_at(d, at)
+    for i in 0..u16_at(d, at + 2).to_u64() {
+        if format == 1 {
+            let g = u16_at(d, at + 4 + i * 2)
+            add_glyphs(mut digest, g, g)
+        } else if format == 2 {
+            add_glyphs(mut digest, u16_at(d, at + 4 + i * 6), u16_at(d, at + 6 + i * 6))
+        }
+    }
+}
+
+/// The offset of subtable `i` and, for an extension, of what it points to.
+@inline
+priv fn subtable(d: [u8], lookup: u64, i: u64, extension: bool) -> u64 {
+    let at = lookup + u16_at(d, lookup + 6 + i * 2).to_u64()
+    if extension { at + u32_at(d, at + 4).to_u64() } else { at }
+}
+
+/// Reads lookup `index` of the list at `list`. `gpos` says which table it is in.
+priv fn read_lookup(f: Face, list: u64, index: u32, gpos: bool, mask: u32) -> Option<Lookup> {
+    let d: [u8] = f.data
+    if index >= u16_at(d, list) { return .None }
+    let at = list + u16_at(d, list + 2 + index.to_u64() * 2).to_u64()
+    let kind = u16_at(d, at)
+    let flags = u16_at(d, at + 2)
+    if (gpos && kind == 9) || (!gpos && kind == 7) {
+        // Bit 16 of `flags` remembers that the subtables need one more step.
+        flags |= 0x1_0000
+        kind = u16_at(d, at + u16_at(d, at + 6).to_u64() + 2)
+    }
+    let marks: u64 = 0
+    if (flags & 0x10) != 0 && f.gdef.len >= 14 && u32_at(d, f.gdef.at) >= 0x0001_0002 {
+        let sets = f.gdef.at + u16_at(d, f.gdef.at + 12).to_u64()
+        let set = u16_at(d, at + 6 + u16_at(d, at + 4).to_u64() * 2).to_u64()
+        if set < u16_at(d, sets + 2).to_u64() { marks = sets + u32_at(d, sets + 4 + set * 4).to_u64() }
+    }
+    .Some(Lookup { at, kind, flags, marks, mask, list, digest: Digest {} })
+}
+
+/// Fills in the glyphs a lookup may start on.
+priv fn build_digest(mut l: Lookup, d: [u8], gpos: bool) {
+    let context: u32 = if gpos { 7 } else { 5 }
+    for i in 0..u16_at(d, l.at + 4).to_u64() {
+        let at = subtable(d, l.at, i, (l.flags & 0x1_0000) != 0)
+        let format = u16_at(d, at)
+        let where_at: u64 = if l.kind == context && format == 3 {
+            6
+        } else if l.kind == context + 1 && format == 3 {
+            // The first input coverage comes after the backtrack ones.
+            6 + u16_at(d, at + 2).to_u64() * 2
+        } else {
+            2
+        }
+        add_coverage(d, at + u16_at(d, at + where_at).to_u64(), mut l.digest)
+    }
+}
+
+/// Whether a lookup's flags tell it to look past a slot.
+@inline
+priv fn skips(l: Lookup, d: [u8], s: Slot) -> bool {
+    if (s.info & SLOT_DELETED) != 0 { return true }
+    // IGNORE_BASE_GLYPHS, IGNORE_LIGATURES and IGNORE_MARKS sit one bit above the slot's classes.
+    if ((l.flags >> 1) & s.info & 7) != 0 { return true }
+    if (s.info & SLOT_MARK) != 0 {
+        if (l.flags & 0x10) != 0 { return l.marks == 0 || coverage(d, l.marks, s.glyph) == NOT_COVERED }
+        let class = (l.flags >> 8) & 255
+        if class != 0 { return class != ((s.info >> 8) & 255) }
+    }
+    false
+}
+
+/// What a context asks of a glyph: to be one, to be in a class, or to be covered.
+@derive(Copy, Eq)
+priv enum Test { Glyph, Class, Coverage }
+
+/// `base` is the class table, or the subtable that coverage offsets count from.
+@inline
+priv fn passes(d: [u8], by: Test, base: u64, want: u32, glyph: u32) -> bool {
+    match by {
+        .Glyph => glyph == want,
+        .Class => class_in(d, base, glyph) == want,
+        .Coverage => coverage(d, base + want.to_u64(), glyph) != NOT_COVERED,
+    }
+}
+
+priv const NO_SLOT: u64 = 0xFFFF_FFFF_FFFF
+
+/// The next slot after `i` that the lookup sees, if it passes. `joins` keeps a zero width
+/// non-joiner in the way, as a ligature needs.
+priv fn next_match(d: [u8], b: ShapeBuffer, l: Lookup, i: u64, by: Test, base: u64, want: u32, mask: u32, joins: bool) -> u64 {
+    let k = i + 1
+    while k < b.slots.len() {
+        let s = b.slots[k]
+        if skips(l, d, s) {
+            k += 1
+            continue
+        }
+        if (s.mask & mask) != 0 && passes(d, by, base, want, s.glyph) { return k }
+        if (s.info & SLOT_IGNORABLE) == 0 || (joins && (s.info & SLOT_ZWNJ) != 0) { return NO_SLOT }
+        k += 1
+    }
+    NO_SLOT
+}
+
+/// The same, going back.
+priv fn previous_match(d: [u8], b: ShapeBuffer, l: Lookup, i: u64, by: Test, base: u64, want: u32) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        let s = b.slots[k]
+        if skips(l, d, s) { continue }
+        if passes(d, by, base, want, s.glyph) { return k }
+        if (s.info & SLOT_IGNORABLE) == 0 { return NO_SLOT }
+    }
+    NO_SLOT
+}
+
+/// The longest context the engine follows.
+priv const MAX_CONTEXT: u64 = 64
+/// How deep contexts may call one another.
+priv const MAX_LOOKUP_DEPTH: u32 = 8
+
+/// The slots a context matched.
+priv struct Matched {
+    priv at: [u32; 64]
+    priv count: u64
+}
+
+/// One rule of a context: arrays of `u16` in the file. The first input glyph has already matched.
+@derive(Copy)
+priv struct ContextRule {
+    priv by: Test
+    /// Class tables, or the subtable for coverage offsets.
+    priv back_base: u64 = 0
+    priv input_base: u64 = 0
+    priv ahead_base: u64 = 0
+    priv back: u64 = 0
+    priv back_count: u64 = 0
+    priv input: u64 = 0
+    /// Counts the first glyph, which `input` leaves out.
+    priv input_count: u64
+    priv ahead: u64 = 0
+    priv ahead_count: u64 = 0
+    priv records: u64
+    priv record_count: u64
+}
+
+/// Runs a context lookup (GSUB 5 and 6, GPOS 7 and 8) at slot `i`.
+priv fn apply_context(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, chained: bool, gpos: bool, depth: u32) -> bool {
+    let d: [u8] = f.data
+    let glyph = b.slots[i].glyph
+    let format = u16_at(d, at)
+    if format == 3 {
+        let p = at + 2
+        let back_count: u64 = 0
+        let back: u64 = 0
+        if chained {
+            back_count = u16_at(d, p).to_u64()
+            back = p + 2
+            p = back + back_count * 2
+        }
+        let input_count = u16_at(d, p).to_u64()
+        if input_count == 0 { return false }
+        let input = p + (if chained { 2 } else { 4 })
+        if coverage(d, at + u16_at(d, input).to_u64(), glyph) == NOT_COVERED { return false }
+        let rule = ContextRule {
+            by: .Coverage, back_base: at, input_base: at, ahead_base: at, back, back_count, input: input + 2, input_count,
+            records: input + input_count * 2, record_count: if chained { 0 } else { u16_at(d, p + 2).to_u64() },
+        }
+        if chained {
+            rule.ahead_count = u16_at(d, rule.records).to_u64()
+            rule.ahead = rule.records + 2
+            let q = rule.ahead + rule.ahead_count * 2
+            rule.record_count = u16_at(d, q).to_u64()
+            rule.records = q + 2
+        }
+        return apply_rule(f, mut b, l, i, rule, gpos, depth)
+    }
+    let covered = coverage(d, at + u16_at(d, at + 2).to_u64(), glyph)
+    if covered == NOT_COVERED { return false }
+    let back_base: u64 = 0
+    let input_base: u64 = 0
+    let ahead_base: u64 = 0
+    let sets = at + 4
+    let set = covered
+    if format == 2 {
+        if chained {
+            back_base = at + u16_at(d, at + 4).to_u64()
+            input_base = at + u16_at(d, at + 6).to_u64()
+            ahead_base = at + u16_at(d, at + 8).to_u64()
+            sets = at + 10
+        } else {
+            input_base = at + u16_at(d, at + 4).to_u64()
+            sets = at + 6
+        }
+        set = class_in(d, input_base, glyph)
+    } else if format != 1 {
+        return false
+    }
+    if set >= u16_at(d, sets) { return false }
+    let set_offset = u16_at(d, sets + 2 + set.to_u64() * 2).to_u64()
+    if set_offset == 0 { return false }
+    let rules = at + set_offset
+    for r in 0..u16_at(d, rules).to_u64() {
+        let p = rules + u16_at(d, rules + 2 + r * 2).to_u64()
+        let rule = ContextRule {
+            by: if format == 1 { .Glyph } else { .Class },
+            back_base, input_base, ahead_base, input_count: 0, records: 0, record_count: 0,
+        }
+        if chained {
+            rule.back_count = u16_at(d, p).to_u64()
+            rule.back = p + 2
+            p = rule.back + rule.back_count * 2
+            rule.input_count = u16_at(d, p).to_u64()
+            rule.input = p + 2
+            if rule.input_count == 0 { continue }
+            p = rule.input + (rule.input_count - 1) * 2
+            rule.ahead_count = u16_at(d, p).to_u64()
+            rule.ahead = p + 2
+            p = rule.ahead + rule.ahead_count * 2
+            rule.record_count = u16_at(d, p).to_u64()
+            rule.records = p + 2
+        } else {
+            rule.input_count = u16_at(d, p).to_u64()
+            if rule.input_count == 0 { continue }
+            rule.record_count = u16_at(d, p + 2).to_u64()
+            rule.input = p + 4
+            rule.records = rule.input + (rule.input_count - 1) * 2
+        }
+        if apply_rule(f, mut b, l, i, rule, gpos, depth) { return true }
+    }
+    false
+}
+
+/// Matches one rule and, when it fits, runs the lookups it names.
+priv fn apply_rule(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, r: ContextRule, gpos: bool, depth: u32) -> bool {
+    let d: [u8] = f.data
+    if r.input_count > MAX_CONTEXT { return false }
+    let m = Matched { at: [0; 64], count: r.input_count }
+    m.at[0] = i.to_u32()
+    let k = i
+    for n in 1..r.input_count {
+        k = next_match(d, b, l, k, r.by, r.input_base, u16_at(d, r.input + (n - 1) * 2), l.mask, false)
+        if k == NO_SLOT { return false }
+        m.at[n] = k.to_u32()
+    }
+    let last = k
+    k = i
+    for n in 0..r.back_count {
+        k = previous_match(d, b, l, k, r.by, r.back_base, u16_at(d, r.back + n * 2))
+        if k == NO_SLOT { return false }
+    }
+    k = last
+    for n in 0..r.ahead_count {
+        k = next_match(d, b, l, k, r.by, r.ahead_base, u16_at(d, r.ahead + n * 2), std.u32.MAX, false)
+        if k == NO_SLOT { return false }
+    }
+    let end = last + 1
+    if depth < MAX_LOOKUP_DEPTH {
+        for n in 0..r.record_count {
+            let index = u16_at(d, r.records + n * 4).to_u64()
+            if index >= m.count { continue }
+            let .Some(nested) = read_lookup(f, l.list, u16_at(d, r.records + n * 4 + 2), gpos, l.mask) else { continue }
+            let at = m.at[index].to_u64()
+            let before = b.slots.len()
+            if skips(nested, d, b.slots[at]) || !apply_lookup_at(f, mut b, nested, at, gpos, depth + 1) { continue }
+            let grown = b.slots.len() - before
+            end += grown
+            follow_change(b, mut m, index, grown)
+        }
+    }
+    b.next = end
+    true
+}
+
+/// Updates a context's positions after a nested lookup added slots after position `index` or
+/// deleted some of the ones that follow it.
+priv fn follow_change(b: ShapeBuffer, mut m: Matched, index: u64, grown: u64) {
+    if grown > 0 {
+        let count = std.num.min(m.count + grown, MAX_CONTEXT)
+        let n = count
+        while n > index + 1 + grown {
+            n -= 1
+            m.at[n] = m.at[n - grown] + grown.to_u32()
+        }
+        for k in 1..=grown {
+            if index + k < count { m.at[index + k] = m.at[index] + k.to_u32() }
+        }
+        m.count = count
+        return
+    }
+    let to = index + 1
+    for n in index + 1..m.count {
+        if (b.slots[m.at[n]].info & SLOT_DELETED) != 0 { continue }
+        m.at[to] = m.at[n]
+        to += 1
+    }
+    m.count = to
+}
+
+/// Runs one lookup at one slot: the first subtable that applies wins.
+priv fn apply_lookup_at(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, gpos: bool, depth: u32) -> bool {
+    let d: [u8] = f.data
+    for s in 0..u16_at(d, l.at + 4).to_u64() {
+        let at = subtable(d, l.at, s, (l.flags & 0x1_0000) != 0)
+        b.next = i + 1
+        let applied = if gpos { position(f, mut b, l, at, i, depth) } else { substitute(f, mut b, l, at, i, depth) }
+        if applied { return true }
+    }
+    false
+}
+
+/// Runs a lookup over the whole buffer.
+priv fn apply_lookup(f: Face, mut b: ShapeBuffer, l: Lookup, gpos: bool) {
+    let d: [u8] = f.data
+    if !gpos && l.kind == 8 {
+        let i = b.slots.len()
+        while i > 0 {
+            i -= 1
+            let s = b.slots[i]
+            if (s.mask & l.mask) == 0 || !may_have(l.digest, s.glyph) || skips(l, d, s) { continue }
+            let _ = apply_lookup_at(f, mut b, l, i, gpos, 0)
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < b.slots.len() {
+        let s = b.slots[i]
+        if (s.mask & l.mask) == 0 || !may_have(l.digest, s.glyph) || skips(l, d, s) || !apply_lookup_at(f, mut b, l, i, gpos, 0) {
+            i += 1
+        } else {
+            i = b.next
+        }
+    }
+}
