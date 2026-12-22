@@ -1,0 +1,110 @@
+/// Can a service deliver events to a closure that mutates the caller's state and calls the same
+/// service again? Can windows be linear?
+namespace lab.platform
+
+@derive(Copy, Eq, Show)
+pub enum Ev { Key(u32), Close, Frame { t: u64 } }
+
+pub linear struct Win { priv id: u32 }
+pub fn Win.id(w: Win) -> u32 { w.id }
+
+@derive(Copy)
+pub struct Refused {}
+
+pub service Plat {
+    fn open(title: str) -> Win fails { Refused }
+    fn close(move w: Win)
+    fn set_title(w: Win, title: str)
+    fn pump(on: (Ev) -> ()) -> bool
+}
+
+priv struct St { queue: Vec<Ev>, live: u32, titles: u32, at: u64 }
+
+priv fn new_state(move script: Vec<Ev>) -> Shared<Mutex<St>> {
+    Shared.new_mutex(St { queue: script, live: 0, titles: 0, at: 0 })
+}
+
+pub layer Plat.Mem(move script: Vec<Ev>): Plat {
+    let st: Shared<Mutex<St>> = new_state(move script)
+    fn open(title: str) -> Win {
+        Win { id: Shared.with_mutex(st, { mut s => s.live += 1; s.live }) }
+    }
+    fn close(move w: Win) {
+        let Win { id } = w
+        let _ = id
+        Shared.with_mutex(st, { mut s => s.live -= 1 })
+    }
+    fn set_title(w: Win, title: str) { Shared.with_mutex(st, { mut s => s.titles += 1 }) }
+    fn pump(on: (Ev) -> ()) -> bool {
+        let next: Option<Ev> = Shared.with_mutex(st, { mut s =>
+            if s.at < s.queue.len() { s.at += 1; .Some(s.queue[s.at - 1]) } else { .None }
+        })
+        if next is .Some(e) { on(e); true } else { false }
+    }
+}
+
+@derive(Copy)
+priv struct App { keys: u32, open: bool }
+
+priv fn run(mut app: App) needs { Plat } fails { Refused } {
+    let w = Plat.open("hi")?
+    defer Plat.close(move w)
+    while app.open && Plat.pump({ e =>
+        match e {
+            .Key(k) => { app.keys += k; Plat.set_title(w, "k") }
+            .Close => { app.open = false }
+            .Frame { .. } => {}
+        }
+    }) {}
+}
+
+test "a handler closure mutates caller state and calls the same service" {
+    provide { Plat.Mem([.Key(2), .Frame { t: 1 }, .Key(5), .Close, .Key(100)]) } {
+        let app = App { keys: 0, open: true }
+        run(mut app)?
+        assert app.keys == 7
+        assert !app.open
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct P { x: f32, y: f32 }
+@derive(Eq, Show, std.Json)
+pub enum J { A { p: P, t: str }, B(u32), C }
+@derive(Eq, Show, std.Json)
+pub struct Row { at: u64, what: J, more: Option<P> = .None }
+
+test "json round trip of an enum with payloads" {
+    let r = Row { at: 5, what: .A { p: P { x: 0.1, y: -3.25 }, t: "é\"" } }
+    let s = std.json.encode(r)
+    assert std.json.decode<Row>(s)? == r
+    assert std.json.decode<Row>(std.json.encode(Row { at: 6, what: .C, more: .Some(P { x: 1.0, y: 2.0 }) }))? == Row { at: 6, what: .C, more: .Some(P { x: 1.0, y: 2.0 }) }
+    assert s.contains("\"t\":\"é\\\"\"")
+}
+
+pub shareable service Wk { fn wake() }
+pub service Two { fn count() -> u32 }
+pub layer Two.Mem: Two, Wk {
+    let st: Shared<Mutex<St>> = new_state([])
+    fn count() -> u32 { Shared.with_mutex(st, { mut s => s.live }) }
+    fn wake() { Shared.with_mutex(st, { mut s => s.live += 1 }) }
+}
+test "one layer gives a pinned service and a shareable one that a thread can use" {
+    provide { std.tasks.PoolTasks } { provide { Two.Mem } {
+        scope {
+            let t = fork { Wk.wake() }
+            t.join_ok()
+        }
+        assert Two.count() == 1
+    } }
+}
+
+pub linear struct Sf { priv id: u32 }
+pub linear struct Opened { pub win: Win, pub sf: Sf }
+priv fn two() -> (Win, Sf) { (Win { id: 1 }, Sf { id: 1 }) }
+priv fn give(move w: Win, move s: Sf) -> u32 { let Win { id } = w; let Sf { id: j } = s; id + j }
+test "a pair of linear values comes back from a call" {
+    let (w, s) = two()
+    assert w.id() == 1
+    assert give(move w, move s) == 2
+}

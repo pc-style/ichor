@@ -1,0 +1,172 @@
+/// A platform without a display, for tests and for running a program on a server. Time stands still
+/// while the program works and jumps to the next event, so a run is the same every time.
+namespace ichor.platform
+
+/// What the program last asked of a window.
+@derive(Eq)
+pub struct WindowState {
+    pub title: str
+    pub metrics: Metrics
+    pub min_size: ichor.core.Size
+    pub cursor: Cursor = .Arrow
+    pub text_input: Option<TextInput> = .None
+    pub wants_frame: bool = false
+}
+
+/// Plays the part of the user and the system for `Platform.Headless`.
+pub service HeadlessControl {
+    /// Queues an event for the next `pump`. The clock moves to its time if that is later. One for a
+    /// closed window is dropped, as a real platform would.
+    fn send(event: Event)
+    /// The window's state, or `.None` when it is closed.
+    fn window(id: WindowId) -> Option<WindowState>
+    fn open_count() -> u64
+    fn set_appearance(appearance: Appearance)
+}
+
+priv struct HeadlessState {
+    slots: Slots
+    windows: Vec<WindowState>
+    queue: Queue
+    now: u64
+    period: u64
+    appearance: Appearance
+    clipboard: Option<str>
+    woken: bool
+    pumping: bool
+    over: bool
+}
+
+priv fn headless_new(period: u64) -> Shared<Mutex<HeadlessState>> {
+    Shared.new_mutex(HeadlessState {
+        slots: slots_new(), windows: [], queue: queue_new(), now: 0, period, appearance: .Light
+        clipboard: .None, woken: false, pumping: false, over: false
+    })
+}
+
+priv fn platform_check(ok: bool) requires ok {}
+
+priv fn headless_open(mut s: HeadlessState, options: WindowOptions) -> WindowId {
+    let id = slots_take(mut s.slots)
+    let w = WindowState { title: options.title.clone(), metrics: Metrics { size: options.size }, min_size: options.min_size }
+    if id.slot < s.windows.len() { s.windows[id.slot] = w } else { s.windows.push(w) }
+    id
+}
+
+priv fn headless_window(s: HeadlessState, id: WindowId) -> Option<WindowState> {
+    if slots_has(s.slots, id) { .Some(s.windows[id.slot].clone()) } else { .None }
+}
+
+/// The next event to deliver, or `.None` when none waits.
+priv fn headless_waiting(mut s: HeadlessState) -> Option<Event> {
+    while queue_pop(mut s.queue) is .Some(e) {
+        if e.at() > s.now { s.now = e.at() }
+        match e {
+            .App { what, .. } => { if what is .Appearance(a) { s.appearance = a } }
+            .Window { id, what, .. } => {
+                if !slots_has(s.slots, id) { continue }
+                if what is .Resized(m) { s.windows[id.slot].metrics = m }
+            }
+        }
+        return .Some(e)
+    }
+    if s.woken {
+        s.woken = false
+        return .Some(.App { at: s.now, what: .Wake })
+    }
+    .None
+}
+
+/// Moves the clock to the next refresh or to the deadline, whichever comes first, and queues what
+/// happens then.
+priv fn headless_wait(mut s: HeadlessState, until: u64) {
+    let wants = false
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].wants_frame { wants = true } }
+    let vsync = (s.now / s.period + 1) * s.period
+    if wants && vsync <= until {
+        s.now = vsync
+        for i in 0..s.windows.len() {
+            if s.slots.open[i] && s.windows[i].wants_frame {
+                s.windows[i].wants_frame = false
+                let id = WindowId { slot: i.to_u32(), gen: s.slots.gens[i] }
+                queue_push(mut s.queue, .Window { id, at: vsync, what: .Frame(Frame { target: vsync + s.period, period: s.period }) })
+            }
+        }
+    } else if until != NEVER {
+        if until > s.now { s.now = until }
+        s.woken = true
+    } else {
+        // A real platform would wait forever here. The script is over, so ask the program to end, and
+        // stop one that does not.
+        platform_check(!s.over)
+        s.over = true
+        queue_push(mut s.queue, .App { at: s.now, what: .QuitRequested })
+    }
+}
+
+/// `period` is the time between two refreshes.
+pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
+    let state: Shared<Mutex<HeadlessState>> = headless_new(period)
+
+    fn open(options: WindowOptions) -> (Window, Surface) {
+        let id = Shared.with_mutex(state, { mut s => headless_open(mut s, options) })
+        (Window { id }, Surface { id, native: .None })
+    }
+    fn close(move window: Window, move surface: Surface) {
+        let Window { id } = window
+        let Surface { id: same, .. } = surface
+        platform_check(id == same)
+        Shared.with_mutex(state, { mut s => slots_free(mut s.slots, id) })
+    }
+    fn metrics(window: Window) -> Metrics { Shared.with_mutex(state, { mut s => s.windows[window.id.slot].metrics }) }
+    fn set_title(window: Window, title: str) {
+        Shared.with_mutex(state, { mut s => s.windows[window.id.slot].title = title.clone() })
+    }
+    fn set_cursor(window: Window, cursor: Cursor) {
+        Shared.with_mutex(state, { mut s => s.windows[window.id.slot].cursor = cursor })
+    }
+    fn set_text_input(window: Window, input: Option<TextInput>) {
+        Shared.with_mutex(state, { mut s => s.windows[window.id.slot].text_input = input })
+    }
+    fn request_frame(window: Window) {
+        Shared.with_mutex(state, { mut s => s.windows[window.id.slot].wants_frame = true })
+    }
+    fn clipboard() -> Option<str> { Shared.with_mutex(state, { mut s => s.clipboard.clone() }) }
+    fn set_clipboard(text: str) { Shared.with_mutex(state, { mut s => s.clipboard = .Some(text.clone()) }) }
+    fn appearance() -> Appearance { Shared.with_mutex(state, { mut s => s.appearance }) }
+    fn now() -> u64 { Shared.with_mutex(state, { mut s => s.now }) }
+    fn pump(until: u64, on: (Event) -> ()) {
+        Shared.with_mutex(state, { mut s =>
+            platform_check(!s.pumping)
+            s.pumping = true
+        })
+        let any = false
+        loop {
+            let next: Option<Event> = Shared.with_mutex(state, { mut s => headless_waiting(mut s) })
+            if next is .Some(e) {
+                any = true
+                on(e)
+            } else if any {
+                break
+            } else {
+                Shared.with_mutex(state, { mut s => headless_wait(mut s, until) })
+            }
+        }
+        Shared.with_mutex(state, { mut s => s.pumping = false })
+    }
+
+    fn wake() { Shared.with_mutex(state, { mut s => s.woken = true }) }
+
+    fn send(event: Event) { Shared.with_mutex(state, { mut s => queue_push(mut s.queue, event.clone()) }) }
+    fn window(id: WindowId) -> Option<WindowState> { Shared.with_mutex(state, { mut s => headless_window(s, id) }) }
+    fn open_count() -> u64 {
+        Shared.with_mutex(state, { mut s =>
+            let n: u64 = 0
+            for o in s.slots.open { if o { n += 1 } }
+            n
+        })
+    }
+    fn set_appearance(appearance: Appearance) {
+        Shared.with_mutex(state, { mut s => queue_push(mut s.queue, .App { at: s.now, what: .Appearance(appearance) }) })
+    }
+}

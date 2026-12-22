@@ -1,0 +1,60 @@
+/// Can a closure with `mut` captures reach a callback that a foreign event loop makes later, with
+/// no C file? `lab_platform_enter` is written in Blood and exported; it receives the closure as a
+/// code pointer and a context word, keeps both in a hot box, and calls them from a nested callback.
+namespace lab.platform
+
+pub extern service Loop {
+    @c_symbol("lab_platform_enter")
+    fn enter_addr() -> std.ffi.CFn<fn(u64, std.ffi.CFn<fn(u64) -> ()>, std.ffi.Ptr<u8>) -> ()>;
+    @c_symbol("lab_platform_tick")
+    fn tick_addr() -> std.ffi.CFn<fn(u64) -> ()>;
+    @indirect fn enter(fp: u64, slot: u64, cb: (std.ffi.Ctx) -> (), ctx: std.ffi.Ctx);
+    @indirect fn tick(fp: u64, slot: u64);
+    @indirect fn call(fp: u64, ctx: u64);
+}
+
+@derive(Copy)
+priv struct Hook { cb: u64, ctx: u64, depth: u32 }
+
+/// Stands for `-[NSApp sendEvent:]`: AppKit's nested loop calls an IMP that knows only `slot`.
+@c_fn("lab_platform_enter")
+pub fn lab_enter(slot: u64, cb: std.ffi.CFn<fn(u64) -> ()>, ctx: std.ffi.Ptr<u8>) {
+    let old = std.hot.box_take<Hook>(slot)
+    std.hot.box_put<Hook>(slot, Hook { cb: cb.raw(), ctx: ctx.raw(), depth: old.depth + 1 })
+    provide { std.Unsafe } { provide { Loop } {
+        Loop.tick(Loop.tick_addr().raw(), slot)
+        Loop.tick(Loop.tick_addr().raw(), slot)
+    } }
+    std.hot.box_put<Hook>(slot, { let h = std.hot.box_take<Hook>(slot); Hook { cb: 0, ctx: 0, depth: h.depth - 1 } })
+}
+
+@c_fn("lab_platform_tick")
+pub fn lab_tick(slot: u64) {
+    let h = std.hot.box_take<Hook>(slot)
+    std.hot.box_put<Hook>(slot, h)
+    if h.cb == 0 { return }
+    provide { std.Unsafe } { provide { Loop } { Loop.call(h.cb, h.ctx) } }
+}
+
+pub service Pump { fn pump(on: (Ev) -> ()) }
+pub layer Pump.ThroughC(slot: u64): Pump needs { Loop } {
+    fn pump(on: (Ev) -> ()) {
+        Loop.enter(Loop.enter_addr().raw(), slot, { _ctx => on(Ev.Key(3)) }, std.ffi.Ctx.null())
+    }
+}
+
+test "a closure with mut captures runs inside a nested foreign callback" {
+    let slot = std.hot.box_new<Hook>(Hook { cb: 0, ctx: 0, depth: 0 })
+    let names: Vec<str> = []
+    let sum: u32 = 0
+    provide { std.Unsafe } { provide { Loop, Pump.ThroughC(slot), Plat.Mem([]) } {
+        let w = Plat.open("a") catch { Refused {} => return }
+        Pump.pump({ e =>
+            if e is .Key(k) { sum += k; names.push("key $k seen in a string longer than 23 bytes"); Plat.set_title(w, names[0]) }
+        })
+        Plat.close(move w)
+    } }
+    std.hot.box_drop<Hook>(slot)
+    assert sum == 6
+    assert names.len() == 2
+}

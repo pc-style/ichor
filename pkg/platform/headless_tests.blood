@@ -1,0 +1,140 @@
+namespace ichor.platform.tests
+
+priv const HZ60: u64 = 16_666_667
+
+priv struct Editor { text: str, composing: str, frames: Vec<u64>, wakes: u32, open: bool }
+
+priv fn editor() -> Editor { Editor { text: "", composing: "", frames: [], wakes: 0, open: true } }
+
+/// The headless platform never refuses a window.
+priv fn open(title: str) -> (ichor.platform.Window, ichor.platform.Surface) needs { ichor.platform.Platform } {
+    loop {
+        let options = ichor.platform.WindowOptions { title: title.clone(), size: ichor.core.Size { w: 100.0, h: 50.0 } }
+        if (try ichor.platform.Platform.open(options)) is .Ok(pair) { return pair }
+    }
+}
+
+priv fn edit(mut ed: Editor, window: ichor.platform.Window, e: ichor.platform.Event) needs { ichor.platform.Platform } {
+    match e {
+        .App { what, .. } => match what {
+            .Wake => { ed.wakes += 1 }
+            .QuitRequested => { ed.open = false }
+            .Appearance(_) => {}
+        }
+        .Window { what, .. } => match what {
+            .Key(k) => { if k.down { ed.text.push(k.text) } }
+            .Compose(c) => { ed.composing = c.text.clone() }
+            .Commit(t) => {
+                ed.composing = ""
+                ed.text.push(t)
+            }
+            .Frame(f) => {
+                ed.frames.push(f.target)
+                if ed.frames.len() < 3 { ichor.platform.Platform.request_frame(window) }
+            }
+            .CloseRequested => { ed.open = false }
+            _ => {}
+        }
+    }
+}
+
+priv fn key(id: ichor.platform.WindowId, text: str) -> ichor.platform.Event {
+    .Window { id, at: 0, what: .Key(ichor.platform.Key { down: true, name: .Char, base: text.clone(), text: text.clone() }) }
+}
+
+test "typed keys, a composition and its commit reach the handler in order" {
+    provide { ichor.platform.Platform.Headless(HZ60) } {
+        let (w, s) = open("e")
+        let ed = editor()
+        ichor.platform.HeadlessControl.send(key(w.id(), "a"))
+        ichor.platform.HeadlessControl.send(.Window { id: w.id(), at: 5, what: .Compose(ichor.platform.Composition { text: "に", from: 3, to: 3 }) })
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, w, e) })
+        assert ed.text == "a" && ed.composing == "に"
+        assert ichor.platform.Platform.now() == 5
+        ichor.platform.HeadlessControl.send(.Window { id: w.id(), at: 9, what: .Commit("日") })
+        ichor.platform.HeadlessControl.send(key(w.id(), "b"))
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, w, e) })
+        assert ed.text == "a日b" && ed.composing == ""
+        ichor.platform.Platform.close(move w, move s)
+        assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
+
+test "frames come only when asked for, one refresh apart, and the script ends with a quit" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let (w, s) = open("e")
+        let ed = editor()
+        ichor.platform.Platform.request_frame(w)
+        while ed.open { ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, w, e) }) }
+        assert ed.frames == [20, 30, 40]
+        assert ichor.platform.Platform.now() == 30
+        ichor.platform.Platform.close(move w, move s)
+    }
+}
+
+test "a deadline before the next refresh wakes the program first" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let (w, s) = open("e")
+        let ed = editor()
+        ichor.platform.Platform.request_frame(w)
+        ichor.platform.Platform.pump(7, { e => edit(mut ed, w, e) })
+        assert ed.wakes == 1 && ed.frames.len() == 0 && ichor.platform.Platform.now() == 7
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, w, e) })
+        assert ed.frames == [20]
+        ichor.platform.Platform.close(move w, move s)
+    }
+}
+
+test "a reused slot gets a new id and events for the old window are dropped" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let (a, sa) = open("a")
+        let (b, sb) = open("b")
+        let old = a.id()
+        ichor.platform.HeadlessControl.send(key(old, "x"))
+        ichor.platform.Platform.close(move a, move sa)
+        let (c, sc) = open("c")
+        assert c.id().slot == old.slot && c.id() != old && b.id() != c.id()
+        let ed = editor()
+        ichor.platform.HeadlessControl.send(key(c.id(), "y"))
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, c, e) })
+        assert ed.text == "y"
+        ichor.platform.Platform.close(move b, move sb)
+        ichor.platform.Platform.close(move c, move sc)
+    }
+}
+
+test "another thread wakes the program, and wakes before a pump count as one" {
+    provide { std.tasks.PoolTasks } { provide { ichor.platform.Platform.Headless(10) } {
+        let (w, s) = open("e")
+        let ed = editor()
+        scope {
+            let a = fork { ichor.platform.Waker.wake() }
+            let b = fork { ichor.platform.Waker.wake() }
+            a.join_ok()
+            b.join_ok()
+        }
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e => edit(mut ed, w, e) })
+        assert ed.wakes == 1
+        ichor.platform.Platform.close(move w, move s)
+    } }
+}
+
+test "a warm loop of input and frames allocates nothing" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let (w, s) = open("e")
+        let id = w.id()
+        let seen: u32 = 0
+        let cold: u64 = 0
+        for i in 0..200 {
+            if i == 100 { cold = std.perf.heap_allocs() }
+            ichor.platform.HeadlessControl.send(.Window { id, at: 0, what: .Pointer(ichor.platform.Pointer { kind: .Move, at: ichor.core.Point { x: 1.0, y: 2.0 } }) })
+            ichor.platform.HeadlessControl.send(key(id, "k"))
+            ichor.platform.Platform.request_frame(w)
+            ichor.platform.Platform.pump(ichor.platform.NEVER, { _ => seen += 1 })
+            ichor.platform.Platform.pump(ichor.platform.NEVER, { _ => seen += 1 })
+        }
+        assert std.perf.heap_allocs() == cold
+        assert seen == 600
+        ichor.platform.Platform.close(move w, move s)
+    }
+}
