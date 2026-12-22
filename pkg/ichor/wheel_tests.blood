@@ -1,0 +1,125 @@
+namespace ichor.tests
+
+struct Pages { picked: u64 = 0 }
+
+/// A page 100 tall that holds 260: first a list 60 tall that holds 100, then 200 of nothing. So the
+/// list can scroll by 40 and the page by 160.
+fn pages(mut ui: ichor.Ui, mut me: Pages) {
+    ui.column(width: .Fixed(100.0), height: .Fixed(100.0), scroll_y: true) { ui =>
+        ui.column(width: .Fixed(100.0), height: .Fixed(60.0), scroll_y: true) { ui =>
+            for i in 1..=5u64 {
+                ui.keyed(i) { ui => if ui.button("$i", style: ichor.Style { width: .Fill(1.0), height: .Fixed(20.0) }) { me.picked = i } }
+            }
+        }
+        ui.column(height: .Fixed(200.0)) { _ => }
+    }
+}
+
+priv struct Fingers { ui: ichor.Ui, me: Pages, page: ichor.core.NodeId, list: ichor.core.NodeId }
+
+priv fn fingers() -> Fingers {
+    let ui = ichor.Ui.new(ichor.core.Size { w: 200.0, h: 200.0 })
+    let me = Pages {}
+    ui.build(mut me, pages)
+    let page = ui.tree.id_at(ui.tree.first_child(0))
+    let list = ui.tree.id_at(ui.tree.first_child(page.slot))
+    Fingers { ui, me, page, list }
+}
+
+/// Moves the content up by `up` points, and returns how far the list and the page are scrolled.
+priv fn swipe(mut f: Fingers, phase: ichor.event.WheelPhase, up: f32, y: f32) -> (f32, f32) {
+    let e = ichor.event.Wheel { at: ichor.core.Point { x: 50.0, y }, dx: 0.0, dy: -up, unit: .Points, phase }
+    f.ui.handle(mut f.me, .Wheel(e), pages)
+    (f.ui.scroll(f.list).y, f.ui.scroll(f.page).y)
+}
+
+test "a gesture stays with the list at its end, and only the next one moves the page" {
+    let f = fingers()
+    assert swipe(mut f, .Rest, 0.0, 10.0) == (0.0, 0.0)
+    assert swipe(mut f, .Began, 30.0, 10.0) == (30.0, 0.0)
+    assert swipe(mut f, .Moved, 30.0, 10.0) == (40.0, 0.0)
+    f.ui.dirty = false
+    assert swipe(mut f, .Moved, 30.0, 10.0) == (40.0, 0.0)
+    assert !f.ui.dirty
+    assert swipe(mut f, .Ended, 0.0, 10.0) == (40.0, 0.0)
+    assert swipe(mut f, .MomentumMoved, 30.0, 10.0) == (40.0, 0.0)
+    assert swipe(mut f, .MomentumEnded, 0.0, 10.0) == (40.0, 0.0)
+    assert swipe(mut f, .Began, 30.0, 10.0) == (40.0, 30.0)
+    // The list lies from -30 to 30 now, still under the pointer, and can move back.
+    assert swipe(mut f, .Moved, -10.0, 10.0) == (40.0, 20.0)
+    assert swipe(mut f, .Began, -10.0, 10.0) == (30.0, 20.0)
+}
+
+test "a gesture that begins on the page does not get caught in a list that slides under the pointer" {
+    let f = fingers()
+    assert swipe(mut f, .Began, 100.0, 80.0) == (0.0, 100.0)
+    assert swipe(mut f, .Moved, -50.0, 80.0) == (0.0, 50.0)
+    // The list reaches down to 10 here. It is under the pointer, but the page goes on.
+    assert swipe(mut f, .Moved, -20.0, 5.0) == (0.0, 30.0)
+    assert swipe(mut f, .Notch, 20.0, 5.0) == (20.0, 30.0)
+}
+
+test "a notched wheel moves in lines, one node per notch" {
+    let f = fingers()
+    for want in [(20.0f32, 0.0f32), (40.0f32, 0.0f32), (40.0f32, 20.0f32)] {
+        f.ui.handle(mut f.me, .Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 50.0, y: 10.0 }, dx: 0.0, dy: -1.0, unit: .Lines, phase: .Notch }), pages)
+        assert (f.ui.scroll(f.list).y, f.ui.scroll(f.page).y) == want
+    }
+}
+
+test "after scrolling, a click without a move takes the button that is there now" {
+    let f = fingers()
+    let at = ichor.core.Point { x: 50.0, y: 10.0 }
+    f.ui.handle(mut f.me, .Pointer(ichor.event.Pointer { kind: .Move, at }), pages)
+    let _ = swipe(mut f, .Began, 40.0, 10.0)
+    f.ui.handle(mut f.me, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), pages)
+    f.ui.handle(mut f.me, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), pages)
+    assert f.me.picked == 3
+}
+
+/// A strip 100 wide that holds 300, with a list in it that scrolls up and down by 50.
+fn strip(mut ui: ichor.Ui, mut me: Pages) {
+    me.picked += 0
+    ui.row(width: .Fixed(100.0), height: .Fixed(50.0), scroll_x: true) { ui =>
+        ui.column(width: .Fixed(300.0), height: .Fixed(50.0), scroll_y: true) { ui =>
+            ui.column(width: .Fixed(300.0), height: .Fixed(100.0)) { _ => }
+        }
+    }
+}
+
+test "the direction that moves most picks the node, and the other one counts if nobody wants the first" {
+    let me = Pages {}
+    for (dx, dy, right, down) in [(-9.0f32, -5.0f32, 9.0f32, 0.0f32), (-5.0f32, -9.0f32, 0.0f32, 9.0f32), (9.0f32, -5.0f32, 0.0f32, 5.0f32)] {
+        let ui = ichor.Ui.new(ichor.core.Size { w: 200.0, h: 200.0 })
+        ui.build(mut me, strip)
+        ui.handle(mut me, .Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 50.0, y: 10.0 }, dx, dy, unit: .Points, phase: .Began }), strip)
+        let outer = ui.tree.id_at(ui.tree.first_child(0))
+        let inner = ui.tree.id_at(ui.tree.first_child(outer.slot))
+        assert ui.scroll(outer).x == right && ui.scroll(inner).y == down
+    }
+}
+
+test "a list that owns the gesture keeps it when the fingers drift sideways" {
+    let me = Pages {}
+    let ui = ichor.Ui.new(ichor.core.Size { w: 200.0, h: 200.0 })
+    ui.build(mut me, strip)
+    let at = ichor.core.Point { x: 50.0, y: 10.0 }
+    ui.handle(mut me, .Wheel(ichor.event.Wheel { at, dx: 0.0, dy: -9.0, unit: .Points, phase: .Began }), strip)
+    ui.handle(mut me, .Wheel(ichor.event.Wheel { at, dx: -9.0, dy: -5.0, unit: .Points, phase: .Moved }), strip)
+    let outer = ui.tree.id_at(ui.tree.first_child(0))
+    let inner = ui.tree.id_at(ui.tree.first_child(outer.slot))
+    assert ui.scroll(outer).x == 0.0 && ui.scroll(inner).y == 14.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn swipe_warm(mut f: Fingers) -> (f32, f32) {
+    let _ = swipe(mut f, .Began, 10.0, 10.0)
+    swipe(mut f, .Moved, 10.0, 10.0)
+}
+
+test "a warm swipe allocates nothing" {
+    let f = fingers()
+    let _ = swipe(mut f, .Began, 10.0, 10.0)
+    let _ = swipe(mut f, .Moved, -10.0, 10.0)
+    assert swipe_warm(mut f) == (20.0, 0.0)
+}
