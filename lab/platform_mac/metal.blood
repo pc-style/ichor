@@ -1,0 +1,126 @@
+/// The least Metal that shows whether the content keeps up with the window: a flat color with a border
+/// on the last pixels of the drawable, so a late frame shows as a gap or a cut border.
+namespace lab.platform_mac
+
+pub service Draw {
+    fn attach(surface: ichor.platform.Surface)
+    fn frame(m: ichor.event.Metrics, live: bool, shade: f32)
+}
+
+/// Draws nothing, for a run without a display.
+pub layer Draw.Nothing: Draw {
+    fn attach(surface: ichor.platform.Surface) {}
+    fn frame(m: ichor.event.Metrics, live: bool, shade: f32) {}
+}
+
+@derive(Copy)
+@repr(transparent) pub struct Ref { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service Metal {
+    fn device() -> Ref = "MTLCreateSystemDefaultDevice";
+    @objc("newCommandQueue") fn queue(d: Ref) -> Ref;
+    @objc_class("NSString") fn ns_string() -> objc.ObjcClass;
+    @objc("stringWithUTF8String:") fn text(cls: objc.ObjcClass, s: std.ffi.CStr) -> Ref;
+    @objc("newLibraryWithSource:options:error:") fn library(d: Ref, source: Ref, options: Ref, error: u64) -> Ref;
+    @objc("newFunctionWithName:") fn function(l: Ref, name: Ref) -> Ref;
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_descriptor() -> objc.ObjcClass;
+    @objc("new") fn new(cls: objc.ObjcClass) -> Ref;
+    @objc("setVertexFunction:") fn set_vertex(p: Ref, f: Ref);
+    @objc("setFragmentFunction:") fn set_fragment(p: Ref, f: Ref);
+    @objc("colorAttachments") fn colors(p: Ref) -> Ref;
+    @objc("objectAtIndexedSubscript:") fn at(p: Ref, i: u64) -> Ref;
+    @objc("setPixelFormat:") fn set_format(p: Ref, format: u64);
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn pipeline(d: Ref, p: Ref, error: u64) -> Ref;
+    @objc("setDevice:") fn set_device(layer: Ref, d: Ref);
+    @objc("setDrawableSize:") fn set_size(layer: Ref, move size: objc.CgSize);
+    @objc("nextDrawable") fn next(layer: Ref) -> Option<Ref>;
+    @objc("texture") fn texture(drawable: Ref) -> Ref;
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> objc.ObjcClass;
+    @objc("renderPassDescriptor") fn pass(cls: objc.ObjcClass) -> Ref;
+    @objc("setTexture:") fn set_texture(a: Ref, t: Ref);
+    @objc("setLoadAction:") fn set_load(a: Ref, action: u64);
+    @objc("setStoreAction:") fn set_store(a: Ref, action: u64);
+    @objc("commandBuffer") fn buffer(q: Ref) -> Ref;
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(b: Ref, pass: Ref) -> Ref;
+    @objc("setRenderPipelineState:") fn use_pipeline(e: Ref, p: Ref);
+    @objc("setFragmentBytes:length:atIndex:") fn set_bytes(e: Ref, @ptr bytes: [f32], len: u64, index: u64);
+    @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: Ref, kind: u64, start: u64, count: u64);
+    @objc("endEncoding") fn end(e: Ref);
+    @objc("presentDrawable:") fn present_later(b: Ref, drawable: Ref);
+    @objc("commit") fn commit(b: Ref);
+    @objc("waitUntilScheduled") fn wait_scheduled(b: Ref);
+    @objc("present") fn present(drawable: Ref);
+}
+
+@derive(Copy)
+priv struct Gpu { layer: u64, queue: u64, pipeline: u64 }
+
+priv const SHADER: std.ffi.CStr = c"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 corner(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
+fragment float4 fill(float4 p [[position]], constant float4 &u [[buffer(0)]]) {
+    float2 edge = min(p.xy, u.xy - p.xy);
+    if (min(edge.x, edge.y) < 8) return float4(1, 0.35, 0.1, 1);
+    return float4(0.08 + 0.1 * u.z, 0.12, 0.2 + 0.3 * u.z, 1);
+}
+"
+
+priv const BGRA8: u64 = 80
+
+priv fn gpu_new() -> Shared<Mutex<Gpu>> { Shared.new_mutex(Gpu { layer: 0, queue: 0, pipeline: 0 }) }
+
+priv fn gpu_attach(layer: u64) -> Gpu needs { Metal } {
+    let none = Ref { raw: 0 }
+    let d = Metal.device()
+    let l = Metal.library(d, Metal.text(Metal.ns_string(), SHADER), none, 0)
+    let p = Metal.new(Metal.pipeline_descriptor())
+    Metal.set_vertex(p, Metal.function(l, Metal.text(Metal.ns_string(), c"corner")))
+    Metal.set_fragment(p, Metal.function(l, Metal.text(Metal.ns_string(), c"fill")))
+    Metal.set_format(Metal.at(Metal.colors(p), 0), BGRA8)
+    Metal.set_device(Ref { raw: layer }, d)
+    Metal.set_format(Ref { raw: layer }, BGRA8)
+    Gpu { layer, queue: Metal.queue(d).raw, pipeline: Metal.pipeline(d, p, 0).raw }
+}
+
+priv fn gpu_frame(g: Gpu, m: ichor.event.Metrics, live: bool, shade: f32) needs { Metal } {
+    let layer = Ref { raw: g.layer }
+    let (w, h) = m.pixels()
+    Metal.set_size(layer, move objc.CgSize.new(w.to_f64(), h.to_f64()))
+    let .Some(drawable) = Metal.next(layer) else { return }
+    let pass = Metal.pass(Metal.pass_class())
+    let color = Metal.at(Metal.colors(pass), 0)
+    Metal.set_texture(color, Metal.texture(drawable))
+    Metal.set_load(color, 2)
+    Metal.set_store(color, 1)
+    let b = Metal.buffer(Ref { raw: g.queue })
+    let e = Metal.encoder(b, pass)
+    Metal.use_pipeline(e, Ref { raw: g.pipeline })
+    let u: [f32; 4] = [w.to_f32(), h.to_f32(), shade, 0.0]
+    Metal.set_bytes(e, u, 16, 0)
+    Metal.draw(e, 3, 0, 3)
+    Metal.end(e)
+    if live {
+        Metal.commit(b)
+        Metal.wait_scheduled(b)
+        Metal.present(drawable)
+    } else {
+        Metal.present_later(b, drawable)
+        Metal.commit(b)
+    }
+}
+
+pub layer Draw.ThroughMetal: Draw needs { Metal } {
+    let gpu: Shared<Mutex<Gpu>> = gpu_new()
+
+    fn attach(surface: ichor.platform.Surface) {
+        if surface.native() is .Metal { layer } {
+            let g = gpu_attach(layer)
+            Shared.with_mutex(gpu, { mut s => s = g })
+        }
+    }
+    fn frame(m: ichor.event.Metrics, live: bool, shade: f32) {
+        gpu_frame(Shared.with_mutex(gpu, { mut s => s }), m, live, shade)
+    }
+}
