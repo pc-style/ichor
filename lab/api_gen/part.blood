@@ -1,0 +1,80 @@
+namespace gen
+
+/// What a field is to its component. A field with neither is an input its parent sets each time.
+pub struct PartAttrs {
+    /// Tells this instance from its siblings.
+    pub key: bool = false
+    /// Belongs to the instance: it starts at its default and is kept between passes.
+    pub local: bool = false
+}
+
+/// The wiring of a component, written by `@derive(gen.Part)`.
+@deriver(gen.derive_part, attrs: gen.PartAttrs, uses: [gen.fold, gen.put])
+pub trait Part {
+    fn key(v: Self) -> u64;
+    /// One number that changes when any input does.
+    fn inputs(v: Self) -> u64;
+    /// Takes the inputs of `fresh` and keeps the local fields.
+    fn adopt(mut kept: Self, fresh: Self);
+}
+
+/// What a component draws. A struct cannot hold a block that captures, so a component reports an
+/// event to its parent through `out`.
+pub trait View<Out> {
+    fn view(mut me: Self, mut ui: go.Ui, mut out: Option<Out>) fails { go.Done };
+}
+
+/// For a component that reports nothing.
+pub enum Nothing { Nothing }
+
+pub fn fold<T: Hash>(h: u64, x: T) -> u64 { kit.mix(h, Hash.hash(x)) }
+pub fn put<T: std.Clone>(mut to: T, from_: T) { to = from_.clone() }
+
+pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan {
+    plan(s) catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fold = std.meta.declared_use(s, "gen.fold")?
+    let put = std.meta.declared_use(s, "gen.put")?
+    let b = std.meta.builder(s)
+    let me = std.meta.param(mut b, 0)
+    let fresh = std.meta.param(mut b, 1)
+    let zero: u64 = 0
+    let key = quote { $zero }
+    let inputs = quote { $zero }
+    let puts: Vec<std.meta.Expr> = []
+    for f in s.fields() {
+        if std.meta.attr_bool(f.attrs, "local")? { continue }
+        if std.meta.attr_bool(f.attrs, "key")? { key = quote { $fold::<$(f.ty)>($zero, $me.$(f.name)) } }
+        inputs = quote { $fold::<$(f.ty)>($inputs, $me.$(f.name)) }
+        puts.push(quote { $put::<$(f.ty)>(mut $me.$(f.name), $fresh.$(f.name)) })
+    }
+    let adopt = std.meta.block_stmts(mut b, puts)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "key", overflow: std.meta.OverflowMode.Default, body: key }
+        std.meta.ImplFn { name: "inputs", overflow: std.meta.OverflowMode.Default, body: inputs }
+        std.meta.ImplFn { name: "adopt", overflow: std.meta.OverflowMode.Default, body: adopt }
+    ])
+}
+
+/// Draws a component in a box of its own. It is skipped while its inputs hold and it was not used.
+@inline
+pub fn show<T: Part + View<Out> + std.Storable + std.Clone, Out>(mut ui: go.Ui, fresh: T, on: (Out) -> (), @caller site: std.Site) fails { go.Done } {
+    let out: Option<Out> = .None
+    draw(mut ui, fresh, site, mut out) catch {
+        go.Done {} => {
+            if move out is .Some(e) { on(e) }
+            fail go.Done {}
+        }
+    }
+}
+
+fn draw<T: Part + View<Out> + std.Storable + std.Clone, Out>(mut ui: go.Ui, fresh: T, site: std.Site, mut out: Option<Out>) fails { go.Done } {
+    ui.item(kit.mix(site.raw, Part.key(fresh)), Part.inputs(fresh)) { ui =>
+        ui.state(fresh.clone()) { ui, kept =>
+            kept.adopt(fresh)
+            kept.view(mut ui, mut out)?
+        }
+    }
+}

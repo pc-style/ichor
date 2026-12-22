@@ -1,0 +1,38 @@
+namespace lab.language.tasks
+
+shareable service Net { fn get(url: str) -> str from {} }
+layer Net.Fake: Net { fn get(url: str) -> str { "body of $url" } }
+
+/// A library function. The closure it runs on a worker brings its own services.
+fn off_thread(work: |str| -> str from {}) -> str needs { std.tasks.Tasks } {
+    let out = ""
+    scope {
+        let t = fork { work("a") }
+        out = std.tasks.Task.join_ok(move t)
+    }
+    out
+}
+test "a closure takes a shareable service to a worker" {
+    provide { std.tasks.PoolTasks, Net.Fake } { assert off_thread({ url => Net.get(url) }) == "body of a" }
+}
+
+fn wait_for(done: std.sync.Atomic<bool>) -> bool {
+    while !std.tasks.scope_cancelled() { if done.load(.Acquire) { return false } }
+    true
+}
+/// Cancels one task of two, and says whether the other was cancelled too.
+fn cancel_one() -> bool needs { std.tasks.Tasks } {
+    let (hit, done, up) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<u64>(0))
+    scope {
+        let a = fork { let _ = up.fetch_add(1, .AcqRel); let _ = wait_for(done) }
+        let b = fork { let _ = up.fetch_add(1, .AcqRel); hit.store(wait_for(done), .Release) }
+        while up.load(.Acquire) < 2 { let _ = std.tasks.scope_token().wait_timeout(100_000) }
+        std.tasks.Task.cancel(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    hit.load(.Acquire)
+}
+test "cancelling one task cancels its whole scope" { provide { std.tasks.PoolTasks } { assert cancel_one() } }
+
+fn double(xs: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } { std.tasks.par_map(xs, { x => x * 2 }) }
+test "a parallel map keeps the order" { provide { std.tasks.PoolTasks } { assert double([1, 2, 3]) == [2, 4, 6] } }

@@ -1,0 +1,175 @@
+namespace ichor.state
+
+/// No entry.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// One component's state: where its cells are, and which call asked for it.
+@derive(Copy)
+priv struct Entry {
+    node: ichor.core.NodeId
+    key: u64
+    shape: u64
+    at: u32
+    count: u32
+    /// The next state of the same node, in the order they were first asked for.
+    next: u32
+    /// The pass that asked for it last.
+    pass: u32
+}
+
+/// The state of every component in one window. State belongs to the node around the call that asks
+/// for it and to a key, the call's site. Calls with the same key under one node match in order.
+///
+/// ```text
+/// let (at, value) = ui.locals.take<T>(ui.tree.current(), site.raw)
+/// defer ui.locals.put<T>(at, mut value)
+/// body(mut ui, mut value)?
+/// ```
+///
+/// The value moves out while `body` runs. That is what lets both `ui` and the value be `mut`.
+pub struct Locals {
+    priv cells: Vec<Cell>
+    priv entries: Vec<Entry>
+    /// By slot of the tree: the node's first entry.
+    priv first: Vec<u32>
+    priv spare: Vec<u32>
+    /// Runs of cells given back, by length.
+    priv free: Vec<Vec<u32>>
+    priv pass: u32
+    /// Requests that went away with their component. Whoever started them takes these and cancels.
+    pub orphans: Vec<Ticket>
+}
+
+/// Where `take` found a value.
+@derive(Copy)
+pub struct Place { priv entry: u32 }
+
+pub fn Locals.new() -> Locals { Locals { cells: [], entries: [], first: [], spare: [], free: [], pass: 0, orphans: [] } }
+
+/// Starts a pass over the view, of either kind.
+@overflow(wrap)
+pub fn Locals.begin(mut l: Locals) { l.pass += 1 }
+
+/// Moves out what this call kept, or answers `T`'s default the first time. Give it back with `put`,
+/// also when a handler ends the pass.
+@inline
+pub fn Locals.take<T: Local + std.Default>(mut l: Locals, node: ichor.core.NodeId, key: u64) -> (Place, T) {
+    let shape = Local.cell_shape<T>()
+    let e = l.find(node, key, shape)
+    if e != NONE { return (Place { entry: e }, Local.cell_load<T>(mut l.cells, l.entries[e.to_u64()].at.to_u64())) }
+    (Place { entry: l.add(node, key, shape, Local.cell_count<T>().to_u32()) }, Default.default())
+}
+
+@inline
+pub fn Locals.put<T: Local>(mut l: Locals, place: Place, mut value: T) {
+    Local.cell_save<T>(mut value, mut l.cells, l.entries[place.entry.to_u64()].at.to_u64())
+}
+
+/// Call this when a build has run the whole content of `node`. Drops the state that the content did
+/// not ask for this time. A part that was skipped is not closed this way, and keeps its state.
+@inline
+pub fn Locals.close(mut l: Locals, node: ichor.core.NodeId) {
+    if node.slot.to_u64() < l.first.len() && l.first[node.slot.to_u64()] != NONE { l.drop_entries(node, false) }
+}
+
+/// Drops everything a removed node kept.
+@inline
+pub fn Locals.remove(mut l: Locals, node: ichor.core.NodeId) {
+    if node.slot.to_u64() < l.first.len() && l.first[node.slot.to_u64()] != NONE { l.drop_entries(node, true) }
+}
+
+/// How many states are kept.
+pub fn Locals.len(l: Locals) -> u64 { l.entries.len() - l.spare.len() }
+
+/// Marks and returns the first entry that this pass has not matched yet.
+priv fn Locals.find(mut l: Locals, node: ichor.core.NodeId, key: u64, shape: u64) -> u32 {
+    if node.slot.to_u64() >= l.first.len() { return NONE }
+    let e = l.first[node.slot.to_u64()]
+    while e != NONE {
+        let it = l.entries[e.to_u64()]
+        if it.key == key && it.shape == shape && it.node == node && it.pass != l.pass {
+            l.entries[e.to_u64()].pass = l.pass
+            return e
+        }
+        e = it.next
+    }
+    NONE
+}
+
+@cold
+priv fn Locals.add(mut l: Locals, node: ichor.core.NodeId, key: u64, shape: u64, count: u32) -> u32 {
+    let slot = node.slot.to_u64()
+    while l.first.len() <= slot { l.first.push(NONE) }
+    while l.free.len() <= count.to_u64() { l.free.push([]) }
+    let at = l.free[count.to_u64()].pop() ?? l.cells.len().to_u32()
+    while l.cells.len() < at.to_u64() + count.to_u64() { l.cells.push(.Empty) }
+    let entry = Entry { node, key, shape, at, count, next: NONE, pass: l.pass }
+    let e = l.spare.pop() ?? l.entries.len().to_u32()
+    if e.to_u64() == l.entries.len() { l.entries.push(entry) } else { l.entries[e.to_u64()] = entry }
+    let last = l.first[slot]
+    if last == NONE {
+        l.first[slot] = e
+        return e
+    }
+    while l.entries[last.to_u64()].next != NONE { last = l.entries[last.to_u64()].next }
+    l.entries[last.to_u64()].next = e
+    e
+}
+
+/// Drops the entries of `node`, all of them or those this pass did not ask for.
+priv fn Locals.drop_entries(mut l: Locals, node: ichor.core.NodeId, all: bool) {
+    let before = NONE
+    let e = l.first[node.slot.to_u64()]
+    while e != NONE {
+        let it = l.entries[e.to_u64()]
+        if it.node == node && (all || it.pass != l.pass) {
+            if before == NONE { l.first[node.slot.to_u64()] = it.next } else { l.entries[before.to_u64()].next = it.next }
+            for i in it.at.to_u64()..(it.at + it.count).to_u64() {
+                if l.cells[i] is .Ask(t) { l.orphans.push(t) }
+                l.cells[i] = .Empty
+            }
+            l.free[it.count.to_u64()].push(it.at)
+            l.spare.push(e)
+        } else {
+            before = e
+        }
+        e = it.next
+    }
+}
+
+/// Two stores are equal when every node keeps the same values under the same keys. How many passes
+/// ran, and where the cells ended up, does not count.
+impl std.Eq for Locals {
+    fn eq(a: Locals, b: Locals) -> bool {
+        if a.len() != b.len() || a.orphans != b.orphans { return false }
+        for slot in 0..a.first.len() {
+            let x = a.first[slot]
+            let y = if slot < b.first.len() { b.first[slot] } else { NONE }
+            while x != NONE && y != NONE {
+                let (p, q) = (a.entries[x.to_u64()], b.entries[y.to_u64()])
+                if p.node != q.node || p.key != q.key || p.shape != q.shape { return false }
+                for i in 0..p.count.to_u64() { if a.cells[p.at.to_u64() + i] != b.cells[q.at.to_u64() + i] { return false } }
+                x = p.next
+                y = q.next
+            }
+            if x != y { return false }
+        }
+        true
+    }
+}
+
+impl std.Hash for Locals {
+    fn hash(l: Locals) -> u64 {
+        let h: u64 = l.len()
+        for slot in 0..l.first.len() {
+            let e = l.first[slot]
+            while e != NONE {
+                let it = l.entries[e.to_u64()]
+                h = mix(mix(h, std.Hash.hash(it.node)), it.key)
+                for i in 0..it.count.to_u64() { h = mix(h, std.Hash.hash(l.cells[it.at.to_u64() + i])) }
+                e = it.next
+            }
+        }
+        h
+    }
+}
