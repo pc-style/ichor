@@ -1,0 +1,112 @@
+/// What the frame on screen offers to input: which node contains which, where nodes can be hit, and
+/// what can hold the focus.
+///
+/// Links follow the retained tree and change only where the tree does. Regions are listed again after
+/// each layout, in paint order. Controls are listed again after each view run, in reading order.
+namespace ichor.input
+
+/// No entry in a table.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Link {
+    gen: u32
+    live: bool
+    parent: Option<ichor.core.NodeId>
+    /// Index into `Targets.controls`, or `NONE`.
+    control: u32
+}
+
+/// Where a node can be hit, already cut to its clip.
+@derive(Copy)
+priv struct Region {
+    node: ichor.core.NodeId
+    rect: ichor.core.Rect
+}
+
+pub struct Targets {
+    /// By slot.
+    priv links: Vec<Link>
+    priv root: Option<ichor.core.NodeId>
+    priv regions: Vec<Region>
+    priv controls: Vec<Listed<Control>>
+    priv scopes: Vec<Listed<Scope>>
+    /// Scopes opened and not closed yet.
+    priv open: Vec<u32>
+    /// Indices into `controls`, in tab order.
+    priv tabs: Vec<u32>
+    /// The nodes of the list before this one, in tab order, and how often there was a new list.
+    priv was: Vec<ichor.core.NodeId>
+    priv lists: u64
+    /// Changes with every edit, so that `Input` knows when to look again.
+    priv version: u64
+}
+
+pub fn Targets.new() -> Targets {
+    Targets { links: [], root: .None, regions: [], controls: [], scopes: [], open: [], tabs: [], was: [], lists: 0, version: 1 }
+ }
+
+/// Adds a node under its parent. The root has none, and hears keys while nothing has the focus.
+pub fn Targets.link(mut t: Targets, id: ichor.core.NodeId, parent: Option<ichor.core.NodeId>) {
+    let at = id.slot.to_u64()
+    while t.links.len() <= at { t.links.push(Link { gen: 0, live: false, parent: .None, control: NONE }) }
+    t.links[at] = Link { gen: id.gen, live: true, parent, control: NONE }
+    if parent is .None { t.root = .Some(id) }
+    t.version += 1
+}
+
+/// Removes a node. It can no longer be hit, also before the regions are listed again. Does nothing
+/// for an id that is already stale.
+pub fn Targets.unlink(mut t: Targets, id: ichor.core.NodeId) {
+    if t.contains(id) { t.links[id.slot.to_u64()].live = false }
+    t.version += 1
+}
+
+pub fn Targets.contains(t: Targets, id: ichor.core.NodeId) -> bool {
+    let at = id.slot.to_u64()
+    at < t.links.len() && t.links[at].live && t.links[at].gen == id.gen
+}
+
+/// Drops all regions, to list them again.
+pub fn Targets.begin_regions(mut t: Targets) {
+    t.regions.clear()
+    t.version += 1
+}
+
+/// Says that `node` can be hit inside `rect` where `clip` lets it be seen. Both are in window
+/// points. Call it in paint order: a later region lies on top. A node may have several regions, and
+/// one without any lets the pointer through.
+pub fn Targets.region(mut t: Targets, node: ichor.core.NodeId, rect: ichor.core.Rect, clip: ichor.core.Rect) {
+    let seen = rect.intersect(clip)
+    if !seen.is_empty() { t.regions.push(Region { node, rect: seen }) }
+}
+
+/// The node on top at `at`.
+pub fn Targets.hit(t: Targets, at: ichor.core.Point) -> Option<ichor.core.NodeId> {
+    let i = t.regions.len()
+    while i > 0 {
+        i -= 1
+        if t.regions[i].rect.contains(at) && t.contains(t.regions[i].node) { return .Some(t.regions[i].node) }
+    }
+    .None
+}
+
+/// Fills `out` with `id` and its ancestors, root first.
+priv fn path_to(t: Targets, id: Option<ichor.core.NodeId>, mut out: Vec<ichor.core.NodeId>) {
+    out.clear()
+    let at = id
+    while at is .Some(node) && t.contains(node) {
+        out.push(node)
+        at = t.links[node.slot.to_u64()].parent
+    }
+    out.reverse()
+}
+
+/// Cuts a path after the last node that still exists. Returns whether anything was cut.
+priv fn cut_dead(t: Targets, mut path: Vec<ichor.core.NodeId>) -> bool {
+    let n: u64 = 0
+    while n < path.len() && t.contains(path[n]) { n += 1 }
+    let cut = n < path.len()
+    path.truncate(n)
+    cut
+}

@@ -1,0 +1,312 @@
+namespace ichor.input.tests
+
+priv fn id(slot: u32) -> ichor.core.NodeId { ichor.core.NodeId { slot, gen: 1 } }
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> ichor.core.Rect { ichor.core.Rect { x, y, w, h } }
+priv const WINDOW: ichor.core.Rect = ichor.core.Rect { w: 100.0, h: 100.0 }
+
+priv const ROOT: u32 = 0
+priv const LEFT: u32 = 1
+priv const ICON: u32 = 2
+priv const RIGHT: u32 = 3
+priv const MENU: u32 = 4
+
+/// The root holds LEFT (0 to 50) and RIGHT (50 to 100). ICON fills the upper half of LEFT. MENU is a
+/// child of LEFT too and has no region yet.
+priv fn links() -> ichor.input.Targets {
+    let t = ichor.input.Targets.new()
+    t.link(id(ROOT), .None)
+    for n in [LEFT, RIGHT] { t.link(id(n), .Some(id(ROOT))) }
+    for n in [ICON, MENU] { t.link(id(n), .Some(id(LEFT))) }
+    t
+}
+
+priv fn place(mut t: ichor.input.Targets) {
+    t.begin_regions()
+    t.region(id(ROOT), WINDOW, WINDOW)
+    t.region(id(LEFT), box(0.0, 0.0, 50.0, 100.0), WINDOW)
+    t.region(id(ICON), box(0.0, 0.0, 50.0, 50.0), WINDOW)
+    t.region(id(RIGHT), box(50.0, 0.0, 50.0, 100.0), WINDOW)
+}
+
+priv fn screen() -> ichor.input.Targets {
+    let t = links()
+    place(mut t)
+    t
+}
+
+priv const UPPER_LEFT: ichor.core.Point = ichor.core.Point { x: 10.0, y: 10.0 }
+priv const LOWER_LEFT: ichor.core.Point = ichor.core.Point { x: 10.0, y: 90.0 }
+priv const ON_RIGHT: ichor.core.Point = ichor.core.Point { x: 90.0, y: 10.0 }
+
+priv fn pointer(kind: ichor.event.PointerKind, at: ichor.core.Point) -> ichor.event.WindowEvent { .Pointer(ichor.event.Pointer { kind, at }) }
+priv fn move_to(at: ichor.core.Point) -> ichor.event.WindowEvent { pointer(.Move, at) }
+priv fn down(at: ichor.core.Point) -> ichor.event.WindowEvent { pointer(.Down { button: .Left, clicks: 1 }, at) }
+priv fn up(at: ichor.core.Point) -> ichor.event.WindowEvent { pointer(.Up { button: .Left }, at) }
+
+/// What a runtime does with an event, written down: `look 1 2` for nodes to draw again, `v1` and `^1`
+/// for a node visited on the way down and up, `click` after the first node that takes a click, and
+/// `focus 1>2` for a move from one node to another, where `-` is none.
+priv fn drain(mut i: ichor.input.Input, t: ichor.input.Targets) -> str {
+    let out = ""
+    while i.next(t) is .Some(step) {
+        if !out.is_empty() { out.push(", ") }
+        match step {
+            .Look => {
+                out.push("look")
+                for n in i.changed { out.push(" ${n.slot}") }
+            }
+            .Focus { from, to } => out.push("focus ${name(from)}>${name(to)}")
+            .Event => {
+                let clicked = false
+                out.push("event")
+                while i.visit() is .Some(v) {
+                    out.push(match v.phase { .Capture => " v", .Bubble => " ^" })
+                    out.push("${v.node.slot}")
+                    if v.phase is .Bubble && !clicked && i.clicks(v.node) {
+                        out.push(" click")
+                        clicked = true
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn name(node: Option<ichor.core.NodeId>) -> str { match node { .Some(n) => "${n.slot}", .None => "-" } }
+
+priv fn send(mut i: ichor.input.Input, t: ichor.input.Targets, e: ichor.event.WindowEvent) -> str {
+    i.start(e)
+    drain(mut i, t)
+}
+
+test "the region painted last wins where regions overlap, and its siblings hear nothing" {
+    let t = screen()
+    assert t.hit(UPPER_LEFT) == .Some(id(ICON))
+    assert t.hit(LOWER_LEFT) == .Some(id(LEFT))
+    t.region(id(RIGHT), box(0.0, 0.0, 20.0, 20.0), WINDOW)
+    assert t.hit(UPPER_LEFT) == .Some(id(RIGHT))
+    assert t.hit(ichor.core.Point { x: 20.0, y: 10.0 }) == .Some(id(ICON))
+    let i = ichor.input.Input.new()
+    assert send(mut i, t, move_to(UPPER_LEFT)) == "look 0 3, event v0 v3 ^3 ^0"
+}
+
+test "a clipped region is hit only where it can be seen" {
+    let t = links()
+    let clip = box(0.0, 20.0, 50.0, 30.0)
+    t.region(id(LEFT), WINDOW, WINDOW)
+    t.region(id(ICON), box(10.0, 0.0, 80.0, 100.0), clip)
+    assert t.hit(ichor.core.Point { x: 10.0, y: 20.0 }) == .Some(id(ICON))
+    assert t.hit(ichor.core.Point { x: 49.0, y: 49.0 }) == .Some(id(ICON))
+    // Outside the clip on each side, though inside the rectangle.
+    for p in [ichor.core.Point { x: 20.0, y: 19.0 }, ichor.core.Point { x: 20.0, y: 50.0 }, ichor.core.Point { x: 50.0, y: 30.0 }] {
+        assert t.hit(p) == .Some(id(LEFT))
+    }
+    // Scrolled out of its clip altogether.
+    t.region(id(RIGHT), box(0.0, 60.0, 50.0, 10.0), clip)
+    assert t.hit(ichor.core.Point { x: 5.0, y: 65.0 }) == .Some(id(LEFT))
+}
+
+test "an event visits the ancestors of the owner, not what lies below the region" {
+    let t = screen()
+    // LEFT's menu lies on top of RIGHT.
+    t.region(id(MENU), box(60.0, 0.0, 40.0, 40.0), WINDOW)
+    let i = ichor.input.Input.new()
+    assert send(mut i, t, move_to(ON_RIGHT)) == "look 0 1 4, event v0 v1 v4 ^4 ^1 ^0"
+}
+
+test "stop ends the visits of this step only" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    i.start(move_to(UPPER_LEFT))
+    assert i.next(t) is .Some(.Look)
+    assert i.next(t) is .Some(.Event)
+    let seen: Vec<u32> = []
+    while i.visit() is .Some(v) {
+        seen.push(v.node.slot)
+        if v.node == id(LEFT) { i.stop() }
+    }
+    assert seen == [ROOT, LEFT]
+    assert i.next(t) is .None
+    assert send(mut i, t, move_to(UPPER_LEFT)) == "event v0 v1 v2 ^2 ^1 ^0"
+}
+
+test "a press and a release in one place are a click, and both redraw the pressed nodes" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    assert send(mut i, t, down(UPPER_LEFT)) == "look 0 1 2, event v0 v1 v2 ^2 ^1 ^0"
+    assert i.presses(id(ICON)) && i.hovers(id(ICON))
+    assert send(mut i, t, up(UPPER_LEFT)) == "event v0 v1 v2 ^2 click ^1 ^0, look 0 1 2"
+    assert !i.presses(id(ICON)) && i.hovers(id(ICON))
+}
+
+test "a press keeps the pointer, and nothing else is hovered until the release" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    // The pointer leaves the icon for its parent, then for another panel.
+    assert send(mut i, t, move_to(LOWER_LEFT)) == "look 2, event v0 v1 v2 ^2 ^1 ^0"
+    assert send(mut i, t, move_to(ON_RIGHT)) == "look 1, event v0 v1 v2 ^2 ^1 ^0"
+    assert !i.presses(id(ICON)) && !i.hovers(id(RIGHT))
+    // Released elsewhere: only what holds both places is clicked, and hover catches up.
+    assert send(mut i, t, up(ON_RIGHT)) == "event v0 v1 v2 ^2 ^1 ^0 click, look 0 3"
+    assert send(mut i, t, move_to(ON_RIGHT)) == "event v0 v3 ^3 ^0"
+}
+
+test "going back to the pressed node before the release is a click after all" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    let _ = send(mut i, t, move_to(ON_RIGHT))
+    assert send(mut i, t, move_to(UPPER_LEFT)) == "look 1 2, event v0 v1 v2 ^2 ^1 ^0"
+    assert send(mut i, t, up(UPPER_LEFT)) == "event v0 v1 v2 ^2 click ^1 ^0, look 0 1 2"
+}
+
+test "a press outlives whatever is under the pointer" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(LOWER_LEFT))
+    let _ = send(mut i, t, move_to(ON_RIGHT))
+    t.unlink(id(RIGHT))
+    assert drain(mut i, t) == ""
+    assert send(mut i, t, move_to(ON_RIGHT)) == "event v0 v1 ^1 ^0"
+}
+
+test "a press survives a new layout of the pressed node, and dies with it into its parent" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    place(mut t)
+    assert drain(mut i, t) == ""
+    assert send(mut i, t, move_to(LOWER_LEFT)) == "look 2, event v0 v1 v2 ^2 ^1 ^0"
+    t.unlink(id(ICON))
+    assert send(mut i, t, move_to(LOWER_LEFT)) == "event v0 v1 ^1 ^0"
+    // LEFT is under the pointer and was pressed through its child, but the child is gone.
+    assert send(mut i, t, up(LOWER_LEFT)) == "event v0 v1 ^1 ^0, look 0 1"
+}
+
+test "a slot that is used again does not inherit the press" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    let again = ichor.core.NodeId { slot: ICON, gen: 2 }
+    t.link(again, .Some(id(LEFT)))
+    t.begin_regions()
+    t.region(id(LEFT), WINDOW, WINDOW)
+    t.region(again, WINDOW, WINDOW)
+    assert drain(mut i, t) == ""
+    assert !i.presses(again)
+    // Removing the old id late does not take the new node away.
+    t.unlink(id(ICON))
+    assert t.hit(UPPER_LEFT) == .Some(again)
+    assert send(mut i, t, up(UPPER_LEFT)) == "event v0 v1 ^1 ^0, look 0 1 2"
+}
+
+test "a cancelled press is no click, and the release that may still come is none either" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    // The place in a cancel event means nothing.
+    assert send(mut i, t, pointer(.Cancel, ON_RIGHT)) == "event v0 v1 v2 ^2 ^1 ^0, look 0 1 2"
+    assert i.hovers(id(ICON)) && !i.presses(id(ICON))
+    assert send(mut i, t, up(UPPER_LEFT)) == "event v0 v1 v2 ^2 ^1 ^0"
+    assert send(mut i, t, pointer(.Cancel, UPPER_LEFT)) == ""
+}
+
+test "the press lasts until the last button is up, and only its own button clicks" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    let _ = send(mut i, t, pointer(.Down { button: .Right, clicks: 1 }, ON_RIGHT))
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    assert send(mut i, t, pointer(.Up { button: .Right }, UPPER_LEFT)) == "event v0 v1 v2 ^2 ^1 ^0"
+    assert i.presses(id(ICON))
+    assert send(mut i, t, up(UPPER_LEFT)) == "event v0 v1 v2 ^2 click ^1 ^0, look 0 1 2"
+}
+
+test "hover follows a new layout under a resting pointer before the next event" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    // The panels trade places.
+    t.begin_regions()
+    t.region(id(RIGHT), box(0.0, 0.0, 50.0, 100.0), WINDOW)
+    t.region(id(LEFT), box(50.0, 0.0, 50.0, 100.0), WINDOW)
+    // A press that comes first already uses the new layout.
+    let early = i.clone()
+    assert drain(mut i, t) == "look 1 2 3"
+    assert i.hovers(id(RIGHT)) && !i.hovers(id(LEFT))
+    assert drain(mut i, t) == ""
+    assert send(mut early, t, down(UPPER_LEFT)) == "look 1 2 3, look 0 3, event v0 v3 ^3 ^0"
+}
+
+test "leaving the window clears hover but not a press" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    assert send(mut i, t, pointer(.Leave, UPPER_LEFT)) == "look 0 1 2"
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    let _ = send(mut i, t, pointer(.Leave, UPPER_LEFT))
+    assert send(mut i, t, up(ichor.core.Point { x: -5.0, y: 10.0 })) == "event v0 v1 v2 ^2 ^1 ^0"
+}
+
+test "an ancestor can take over a drag" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    assert !i.capture(t, id(LEFT))
+    let _ = send(mut i, t, down(UPPER_LEFT))
+    assert i.capture(t, id(LEFT))
+    assert send(mut i, t, move_to(ON_RIGHT)) == "look 1 2, event v0 v1 ^1 ^0"
+    t.unlink(id(ICON))
+    assert send(mut i, t, up(LOWER_LEFT)) == "look 1, event v0 v1 ^1 click ^0, look 0 1"
+}
+
+/// Follows `changed` the way a renderer does and compares with the state after every event.
+test "redrawing only the changed nodes never leaves one behind" (seed: u64) {
+    let r = seed * 0x9E37_79B9 + 1
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let drawn: Vec<(bool, bool)> = [(false, false) for _ in 0..5u32]
+    for _ in 0..400 {
+        r = r ^ (r << 13)
+        r = r ^ (r >> 7)
+        r = r ^ (r << 17)
+        let at = ichor.core.Point { x: ((r >> 8) % 100).to_f32(), y: ((r >> 20) % 100).to_f32() }
+        match (r >> 40) % 8 {
+            0 | 1 => i.start(down(at))
+            2 | 3 => i.start(up(at))
+            4 => i.start(pointer(.Leave, at))
+            5 => i.start(pointer(.Cancel, at))
+            6 => {
+                place(mut t)
+                t.region(id(((r >> 50) % 5).to_u32()), box(at.x, at.y, 40.0, 40.0), WINDOW)
+            }
+            _ => i.start(move_to(at))
+        }
+        while i.next(t) is .Some(_) {
+            for n in i.changed { drawn[n.slot.to_u64()] = (i.hovers(n), i.presses(n)) }
+        }
+        for n in 0..5u32 { assert drawn[n.to_u64()] == (i.hovers(id(n)), i.presses(id(n))) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn route_all(mut i: ichor.input.Input, mut t: ichor.input.Targets, events: Vec<ichor.event.WindowEvent>) -> u64 {
+    let visits: u64 = 0
+    for e in events {
+        place(mut t)
+        i.start(e)
+        while i.next(t) is .Some(_) { while i.visit() is .Some(_) { visits += 1 } }
+    }
+    visits
+}
+
+test "routing and listing regions allocate nothing once warm" {
+    let t = screen()
+    let i = ichor.input.Input.new()
+    let events: Vec<ichor.event.WindowEvent> = [move_to(UPPER_LEFT), down(UPPER_LEFT), move_to(ON_RIGHT), up(ON_RIGHT), down(LOWER_LEFT), pointer(.Cancel, LOWER_LEFT), pointer(.Leave, LOWER_LEFT)]
+    for e in events { let _ = send(mut i, t, e) }
+    assert route_all(mut i, mut t, events) == 6 + 6 + 6 + 6 + 4 + 4
+}

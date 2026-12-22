@@ -1,0 +1,186 @@
+namespace ichor.render
+
+priv const WHITE: u32 = 0xffffff
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> ichor.core.Rect { ichor.core.Rect { x, y, w, h } }
+priv fn block(x: f32, y: f32, w: f32, h: f32, rgb: u32) -> ichor.scene.Quad {
+    ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(rgb)), ..ichor.scene.Quad.at(rect(x, y, w, h)) }
+}
+priv fn window(w: f32, h: f32) -> ichor.scene.Scene { ichor.scene.Scene.new(ichor.core.Size { w, h }) }
+priv fn drawn(mut c: CpuRenderer, s: ichor.scene.Scene, scale: f32) -> Picture {
+    let d = ichor.scene.DrawList.new()
+    d.build(s, scale)
+    let out = Picture {}
+    c.render(s, d, mut out)
+    out
+}
+
+test "an empty scene is transparent and fills the window's pixels" {
+    let p = drawn(mut CpuRenderer.new(), window(10.0, 4.0), 1.5)
+    assert p.w == 15 && p.h == 6
+    assert p.difference(Picture.new(15, 6), 0) == Difference {}
+}
+
+test "a quad on whole pixels has hard edges, and one between pixels shares them" {
+    let s = window(20.0, 10.0)
+    s.quad(ichor.scene.ScopeId.window(), block(2.0, 2.0, 4.0, 4.0, 0x336699))
+    s.quad(ichor.scene.ScopeId.window(), block(10.25, 2.0, 4.0, 4.0, 0x336699))
+    let p = drawn(mut CpuRenderer.new(), s, 1.0)
+    assert p.at(2, 2) == [0x33, 0x66, 0x99, 255] && p.at(5, 5) == [0x33, 0x66, 0x99, 255]
+    assert p.at(1, 2) == [0, 0, 0, 0] && p.at(6, 5) == [0, 0, 0, 0] && p.at(2, 6) == [0, 0, 0, 0]
+    assert p.at(10, 3)[3] == 191 && p.at(11, 3)[3] == 255 && p.at(14, 3)[3] == 64
+}
+
+test "a border lies inside the quad and a side of zero width shows none of it" {
+    let s = window(20.0, 20.0)
+    // Its left edge is between pixels, where a careless border would leak.
+    s.quad(ichor.scene.ScopeId.window(), ichor.scene.Quad {
+        border: ichor.scene.Edges { top: 2.0, right: 3.0, bottom: 1.0, left: 0.0 }, border_color: ichor.scene.Color.hex(0xff0000)
+        ..block(2.5, 2.0, 13.5, 12.0, 0x0000ff)
+    })
+    let p = drawn(mut CpuRenderer.new(), s, 1.0)
+    assert p.at(8, 3) == [255, 0, 0, 255] && p.at(8, 4) == [0, 0, 255, 255]
+    assert p.at(12, 8) == [0, 0, 255, 255] && p.at(13, 8) == [255, 0, 0, 255]
+    assert p.at(8, 12) == [0, 0, 255, 255] && p.at(8, 13) == [255, 0, 0, 255]
+    assert p.at(2, 8) == [0, 0, 128, 128]
+}
+
+test "every clip in a chain cuts, in the space it was made in" {
+    let s = window(40.0, 40.0)
+    let outer = s.clipped(ichor.scene.ScopeId.window(), rect(0.0, 0.0, 30.0, 30.0), ichor.scene.Corners.all(15.0))
+    let spun = s.transformed(outer, ichor.scene.Transform.translate(15.0, 15.0).concat(ichor.scene.Transform.rotate(0.7853982)))
+    let inner = s.clipped(spun, rect(-10.0, -10.0, 20.0, 20.0), ichor.scene.Corners {})
+    s.quad(inner, block(-50.0, -50.0, 100.0, 100.0, WHITE))
+    let p = drawn(mut CpuRenderer.new(), s, 1.0)
+    assert p.at(15, 15)[3] == 255
+    // Inside the circle, outside the diamond, and the other way around at the diamond's tip.
+    assert p.at(5, 5)[3] == 0 && p.at(15, 2)[3] == 255
+    assert p.at(29, 29)[3] == 0
+}
+
+test "a gradient reaches its stops, and Oklab takes another way between them" {
+    let s = window(100.0, 20.0)
+    let ends: [ichor.scene.Stop; 2] = [ichor.scene.Stop { at: 0.0, color: ichor.scene.Color.hex(0x0000ff) }, ichor.scene.Stop { at: 1.0, color: ichor.scene.Color.hex(0xffff00) }]
+    let across = ichor.scene.Gradient { x1: 1.0, y1: 0.0 }
+    let a = s.gradient(across, ends)
+    let b = s.gradient(ichor.scene.Gradient { mix: .Oklab, ..across }, ends)
+    s.quad(ichor.scene.ScopeId.window(), ichor.scene.Quad { fill: .Gradient(a), ..ichor.scene.Quad.at(rect(0.0, 0.0, 100.0, 10.0)) })
+    s.quad(ichor.scene.ScopeId.window(), ichor.scene.Quad { fill: .Gradient(b), ..ichor.scene.Quad.at(rect(0.0, 10.0, 100.0, 10.0)) })
+    let p = drawn(mut CpuRenderer.new(), s, 1.0)
+    assert p.at(0, 5) == [1, 1, 254, 255] && p.at(99, 5) == [254, 254, 1, 255]
+    // The middle of pixel 50 is at 0.505.
+    assert p.at(50, 5) == [129, 129, 126, 255]
+    assert p.at(0, 15)[2] >= 253 && p.at(99, 15)[0] >= 252 && p.at(99, 15)[2] < 45
+    // Encoded sRGB passes through gray halfway from blue to yellow. Oklab stays a light blue.
+    let half = p.at(50, 15)
+    assert half[0] > 100 && half[0] < 125 && half[1] > 160 && half[1] < 180 && half[2] > 190 && half[2] < 215
+}
+
+/// A page with a four by two tile of rising coverage at (3, 1), beside a bright neighbor.
+priv fn page() -> ichor.scene.TextureUpdates {
+    let u = ichor.scene.TextureUpdates.new()
+    let id = ichor.scene.TextureId.mask_page(0)
+    u.create(id, 16, 8)
+    u.write(id, ichor.scene.Tile { u: 7, v: 1, w: 2, h: 2 }, [255, 255, 255, 255])
+    u.write(id, ichor.scene.Tile { u: 3, v: 1, w: 4, h: 2 }, [10, 20, 30, 40, 50, 60, 70, 80])
+    u
+}
+priv fn mark() -> ichor.scene.Glyph {
+    ichor.scene.Glyph { x: 0.0, y: 0.0, tile: ichor.scene.Tile { u: 3, v: 1, w: 4, h: 2 }, texel: 0.5, texture: ichor.scene.TextureId.mask_page(0), color: ichor.scene.Color.hex(WHITE) }
+}
+
+test "a native glyph snaps to whole pixels and keeps its texels, and leaves with its page" {
+    let c = CpuRenderer.new()
+    c.update(page())
+    let s = window(20.0, 10.0)
+    s.glyph_run(ichor.scene.ScopeId.window(), ichor.core.Point { x: 5.1, y: 2.9 }, [mark()])
+    let p = drawn(mut c, s, 2.0)
+    for y in 0..2u32 {
+        for x in 0..4u32 { assert p.at(10 + x, 6 + y)[3] == (10 * (1 + x + 4 * y)).to_u8() }
+    }
+    assert p.at(9, 6)[3] == 0 && p.at(14, 6)[3] == 0 && p.at(10, 5)[3] == 0 && p.at(10, 8)[3] == 0
+
+    let gone = ichor.scene.TextureUpdates.new()
+    gone.remove(ichor.scene.TextureId.mask_page(0))
+    c.update(gone)
+    assert drawn(mut c, s, 2.0).difference(Picture.new(40, 20), 0).largest == 0
+}
+
+test "an enlarged glyph is filtered and never shows its neighbor on the page" {
+    let c = CpuRenderer.new()
+    c.update(page())
+    let s = window(40.0, 20.0)
+    s.glyph_run(s.transformed(ichor.scene.ScopeId.window(), ichor.scene.Transform.scale(8.0)), ichor.core.Point { x: 0.0, y: 0.0 }, [mark()])
+    let p = drawn(mut c, s, 1.0)
+    // One texel is four pixels here. The brightest texel is 80, and the neighbor is 255.
+    for x in 0..40u32 { assert p.at(x, 5)[3] <= 80 }
+    assert p.at(5, 1)[3] > 10 && p.at(5, 1)[3] < 30
+}
+
+test "a cropped image repeats its own edge and not the picture next to it" {
+    let c = CpuRenderer.new()
+    let id = ichor.scene.TextureId.image(4)
+    let u = ichor.scene.TextureUpdates.new()
+    u.create(id, 2, 1)
+    u.write(id, ichor.scene.Tile { u: 0, v: 0, w: 2, h: 1 }, [255, 0, 0, 255, 0, 0, 255, 255])
+    c.update(u)
+    let s = window(20.0, 10.0)
+    s.image(ichor.scene.ScopeId.window(), ichor.scene.Image { crop: ichor.scene.Crop { u1: 0.5 }, opacity: 0.4, ..ichor.scene.Image.at(rect(0.0, 0.0, 10.0, 10.0), id) })
+    s.image(ichor.scene.ScopeId.window(), ichor.scene.Image.at(rect(10.0, 0.0, 10.0, 10.0), id))
+    let p = drawn(mut c, s, 1.0)
+    for x in 0..10u32 { assert p.at(x, 5) == [102, 0, 0, 102] }
+    assert p.at(10, 5) == [255, 0, 0, 255] && p.at(19, 5) == [0, 0, 255, 255]
+}
+
+test "a group fades as one picture" {
+    let s = window(30.0, 10.0)
+    s.begin_group(0.5)
+    s.quad(ichor.scene.ScopeId.window(), block(0.0, 0.0, 20.0, 10.0, 0xff0000))
+    s.quad(ichor.scene.ScopeId.window(), block(10.0, 0.0, 20.0, 10.0, 0x0000ff))
+    s.end_group()
+    let p = drawn(mut CpuRenderer.new(), s, 1.0)
+    assert p.at(5, 5) == [128, 0, 0, 128]
+    assert p.at(15, 5) == [0, 0, 128, 128]
+}
+
+test "sorting draws does not change the picture" {
+    let c = CpuRenderer.new()
+    c.update(page())
+    let s = window(0.0, 0.0)
+    let d = ichor.scene.DrawList.new()
+    let sorted = Picture {}
+    let plain = Picture {}
+    let state: u32 = 521288629
+    for _ in 0..25u32 {
+        s.begin(ichor.core.Size { w: 60.0, h: 40.0 })
+        let grouped = false
+        for _ in 0..40u32 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 17)
+            state = state ^ (state << 5)
+            let x = (state % 240).to_f32() / 4.0 - 4.0
+            let y = ((state >> 8) % 160).to_f32() / 4.0 - 4.0
+            let w = ((state >> 16) % 19).to_f32()
+            let ink = ichor.scene.Color { rgba: state | 0x4000_0000 }
+            let kind = (state >> 21) % 8
+            let root = ichor.scene.ScopeId.window()
+            if kind < 3 {
+                s.quad(root, ichor.scene.Quad { fill: .Solid(ink), radii: ichor.scene.Corners.all(3.0), ..ichor.scene.Quad.at(rect(x, y, w, 9.0)) })
+            } else if kind == 3 {
+                s.shadow(root, ichor.scene.Shadow { blur: 3.0, color: ink, ..ichor.scene.Shadow.at(rect(x, y, w, 9.0)) })
+            } else if kind == 7 {
+                if grouped { s.end_group() } else { s.begin_group(0.5) }
+                grouped = !grouped
+            } else {
+                s.glyph_run(root, ichor.core.Point { x, y }, [ichor.scene.Glyph { color: ink, ..mark() }])
+            }
+        }
+        if grouped { s.end_group() }
+        d.build(s, 2.0)
+        c.render(s, d, mut sorted)
+        d.build_in_order(s, 2.0)
+        c.render(s, d, mut plain)
+        // Fading items one by one instead of as a picture rounds once less, and never more than that.
+        assert sorted.difference(plain, 1).beyond == 0
+    }
+}

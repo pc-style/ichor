@@ -4,6 +4,10 @@
 /// Children visited so far form a prefix of their parent's list, and the frame's cursor is the
 /// first child not visited yet. A run that repeats the last one only ever advances the cursor.
 /// Closing a node removes whatever is left after the cursor.
+///
+/// A node marked with `set_linger` is not removed then. It leaves: it drops out of its parent's
+/// children, so layout, input and accessibility no longer meet it, and stays only in the order that
+/// paint follows. It goes for good at `release`, and returns if a run opens its key before that.
 namespace ichor.tree
 
 /// No node.
@@ -27,23 +31,44 @@ priv struct Frame {
     scanned: u32
     indexed: bool
     kept: bool
+    reshaped: bool
+}
+
+priv const LIVE: u8 = 1
+/// It leaves slowly.
+priv const LINGER: u8 = 2
+priv const LEAVING: u8 = 4
+/// It has had a child that leaves slowly.
+priv const HOST: u8 = 8
+
+/// A node's place in one order of its siblings, and the ends of the same order of its children.
+@derive(Copy)
+priv struct Link {
+    first: u32 = NONE
+    last: u32 = NONE
+    next: u32 = NONE
+    prev: u32 = NONE
 }
 
 pub struct Tree {
     priv gen: Vec<u32>
-    priv live: Vec<bool>
+    priv marks: Vec<u8>
     priv key: Vec<u64>
     priv parent: Vec<u32>
-    priv first: Vec<u32>
-    priv last: Vec<u32>
-    priv next: Vec<u32>
-    priv prev: Vec<u32>
+    /// The children that the last run described.
+    priv kids: Vec<Link>
+    /// The same children with those that are leaving still among them. A parent whose children all
+    /// stay has no such list, and its `first` is `NONE`. After a `release` a list can outlast the
+    /// last leaving child, and then it equals `kids`. Nothing reads or keeps up `last` here.
+    priv drawn: Vec<Link>
     priv seen: Vec<u32>
     /// The run in which this node's list of children last changed.
     priv shaped: Vec<u32>
     priv free: Vec<u32>
     priv stack: Vec<Frame>
     priv index: Map<u64, u32>
+    /// Leaving nodes by parent and key. `kids.prev` of each leads to the next with the same entry.
+    priv away: Map<u64, u32>
     priv doomed: Vec<u32>
     priv run: u32
     priv count: u32
@@ -51,6 +76,11 @@ pub struct Tree {
     pub added: Vec<ichor.core.NodeId>
     /// Nodes removed by this run, parents before children. Their ids are already stale.
     pub removed: Vec<ichor.core.NodeId>
+    /// Nodes that began to leave in this run. Nothing below them is listed. Give each to `release`
+    /// when it need not be drawn any more.
+    pub left: Vec<ichor.core.NodeId>
+    /// Nodes that were leaving and that this run opened again. They have the same id as before.
+    pub returned: Vec<ichor.core.NodeId>
     /// Slots whose list of children this run changed, each once, in no useful order. A new node
     /// that has children is among them. A new node without any is only in `added`.
     pub reshaped: Vec<u32>
@@ -60,23 +90,24 @@ pub struct Tree {
 pub fn Tree.new() -> Tree {
     Tree {
         gen: [0]
-        live: [true]
+        marks: [LIVE]
         key: [0]
         parent: [NONE]
-        first: [NONE]
-        last: [NONE]
-        next: [NONE]
-        prev: [NONE]
+        kids: [Link {}]
+        drawn: [Link {}]
         seen: [0]
         shaped: [0]
         free: []
         stack: []
         index: Map.new()
+        away: Map.new()
         doomed: []
         run: 0
         count: 1
         added: []
         removed: []
+        left: []
+        returned: []
         reshaped: []
     }
 }
@@ -84,16 +115,19 @@ pub fn Tree.new() -> Tree {
 /// The root. It always exists and is never removed.
 pub fn Tree.root(t: Tree) -> ichor.core.NodeId { t.id_at(0) }
 
-/// How many nodes exist, with the root.
+/// The node that a run has open now, which is where the next `open` adds a child.
+pub fn Tree.current(t: Tree) -> ichor.core.NodeId requires !t.stack.is_empty() { t.id_at(t.stack[t.stack.len() - 1].node) }
+
+/// How many nodes exist, with the root and with those that are leaving.
 pub fn Tree.len(t: Tree) -> u32 { t.count }
 
 /// One past the highest slot in use. Arrays that run beside the tree need this length.
 pub fn Tree.slots(t: Tree) -> u64 { t.gen.len() }
 
-/// Whether `id` still names a node.
+/// Whether `id` still names a node. One that is leaving still counts.
 pub fn Tree.contains(t: Tree, id: ichor.core.NodeId) -> bool {
     let at = id.slot.to_u64()
-    at < t.gen.len() && t.live[at] && t.gen[at] == id.gen
+    at < t.gen.len() && t.marks[at] & LIVE != 0 && t.gen[at] == id.gen
 }
 
 /// The id of the node in `slot`.
@@ -102,18 +136,52 @@ pub fn Tree.id_at(t: Tree, slot: u32) -> ichor.core.NodeId {
 }
 
 pub fn Tree.parent_of(t: Tree, slot: u32) -> u32 { t.parent[slot.to_u64()] }
-pub fn Tree.first_child(t: Tree, slot: u32) -> u32 { t.first[slot.to_u64()] }
-pub fn Tree.last_child(t: Tree, slot: u32) -> u32 { t.last[slot.to_u64()] }
-pub fn Tree.next_sibling(t: Tree, slot: u32) -> u32 { t.next[slot.to_u64()] }
+pub fn Tree.first_child(t: Tree, slot: u32) -> u32 { t.kids[slot.to_u64()].first }
+pub fn Tree.last_child(t: Tree, slot: u32) -> u32 { t.kids[slot.to_u64()].last }
+pub fn Tree.next_sibling(t: Tree, slot: u32) -> u32 { t.kids[slot.to_u64()].next }
+
+/// `first_child` and `next_sibling` for paint: they also give the children that are leaving, each
+/// where it was among its siblings.
+pub fn Tree.first_drawn(t: Tree, slot: u32) -> u32 {
+    if t.drawn[slot.to_u64()].first != NONE { t.drawn[slot.to_u64()].first } else { t.first_child(slot) }
+}
+pub fn Tree.next_drawn(t: Tree, slot: u32) -> u32 {
+    let up = t.parent[slot.to_u64()]
+    if up != NONE && t.drawn[up.to_u64()].first != NONE { t.drawn[slot.to_u64()].next } else { t.next_sibling(slot) }
+}
+
+/// Whether a run stopped describing this very node and it is still here. For a node below one that
+/// is leaving, this is false.
+pub fn Tree.is_leaving(t: Tree, slot: u32) -> bool { t.marks[slot.to_u64()] & LEAVING != 0 }
+
+/// Sets whether the node leaves slowly: when a run stops describing it, it stays until `release`.
+/// The root always stays. During a run, call it only for nodes that this run has opened.
+pub fn Tree.set_linger(mut t: Tree, slot: u32, on: bool)
+    requires slot != 0 && (t.stack.is_empty() || t.seen[slot.to_u64()] == t.run)
+{
+    let i = slot.to_u64()
+    if on {
+        t.marks[i] |= LINGER
+        t.marks[t.parent[i].to_u64()] |= HOST
+    } else {
+        t.marks[i] &= ~LINGER
+    }
+}
 
 /// Starts a run with the root open.
 pub fn Tree.begin(mut t: Tree) requires t.stack.is_empty() {
     t.run += 1
+    t.clear_report()
+    t.seen[0] = t.run
+    t.stack.push(Frame { node: 0, cursor: t.kids[0].first, scanned: 0, indexed: false, kept: false, reshaped: false })
+}
+
+priv fn Tree.clear_report(mut t: Tree) {
     t.added.clear()
     t.removed.clear()
+    t.left.clear()
+    t.returned.clear()
     t.reshaped.clear()
-    t.seen[0] = t.run
-    t.stack.push(Frame { node: 0, cursor: t.first[0], scanned: 0, indexed: false, kept: false })
 }
 
 /// Opens the child of the current node that `key` names, creating it if there is none. When
@@ -123,23 +191,29 @@ pub fn Tree.open(mut t: Tree, key: u64) -> Opened requires !t.stack.is_empty() {
     let f = t.stack[top]
     let slot = f.cursor
     let fresh = false
+    let child = NONE
     if slot != NONE && t.key[slot.to_u64()] == key {
-        t.stack[top].cursor = t.next[slot.to_u64()]
+        let link = t.kids[slot.to_u64()]
+        t.stack[top].cursor = link.next
+        child = link.first
     } else {
-        slot = t.find(top, key)
-        if slot == NONE {
-            slot = t.take_slot(key, f.node)
-            fresh = true
-        } else {
-            t.unlink(slot)
-        }
-        t.link_before(f.node, slot, f.cursor)
         t.reshape(f.node)
+        t.stack[top].reshaped = true
+        slot = t.find(top, key)
+        if slot != NONE { unlink(mut t.kids, f.node, slot) } else {
+            slot = t.take_back(f.node, key)
+            if slot == NONE {
+                slot = t.take_slot(key, f.node)
+                fresh = true
+            }
+        }
+        link_before(mut t.kids, f.node, slot, f.cursor)
+        child = t.kids[slot.to_u64()].first
     }
     t.seen[slot.to_u64()] = t.run
     let id = t.id_at(slot)
     if fresh { t.added.push(id) }
-    t.stack.push(Frame { node: slot, cursor: t.first[slot.to_u64()], scanned: 0, indexed: false, kept: false })
+    t.stack.push(Frame { node: slot, cursor: child, scanned: 0, indexed: false, kept: false, reshaped: false })
     Opened { id: id, fresh: fresh }
 }
 
@@ -148,25 +222,30 @@ pub fn Tree.keep(mut t: Tree) requires !t.stack.is_empty() {
     t.stack[t.stack.len() - 1].kept = true
 }
 
-/// Closes the current node and removes the children this run did not visit.
+/// Closes the current node. The children this run did not visit are removed, or begin to leave.
 pub fn Tree.close(mut t: Tree) requires !t.stack.is_empty() {
     let f = t.stack[t.stack.len() - 1]
     t.stack.truncate(t.stack.len() - 1)
-    if f.kept || f.cursor == NONE { return }
-    t.reshape(f.node)
-    let at = f.cursor
-    while at != NONE {
-        let after = t.next[at.to_u64()]
-        t.unlink(at)
-        t.drop_subtree(at)
-        at = after
-    }
+    if !f.kept && f.cursor != NONE { t.let_go(f.node, f.cursor) } else if !f.reshaped { return }
+    if t.drawn[f.node.to_u64()].first != NONE { t.weave(f.node) }
 }
 
 /// Closes the root and ends the run.
 pub fn Tree.finish(mut t: Tree) requires t.stack.len() == 1 {
     t.close()
     t.index.clear()
+}
+
+/// Removes nodes that are leaving, and everything below them. Call it between runs. It reports the
+/// way a run does: its lists replace those of the last run. An id that is not leaving is skipped, so
+/// one that has returned stays.
+pub fn Tree.release(mut t: Tree, ids: [ichor.core.NodeId]) requires t.stack.is_empty() {
+    t.clear_report()
+    for id in ids {
+        if !t.contains(id) || !t.is_leaving(id.slot) { continue }
+        unlink(mut t.drawn, t.parent[id.slot.to_u64()], id.slot)
+        t.drop_subtree(id.slot)
+    }
 }
 
 /// Mixes a call site and a loop key into one key.
@@ -192,7 +271,7 @@ priv fn Tree.find(mut t: Tree, top: u64, key: u64) -> u32 {
                 t.stack[top].scanned = steps
                 return at
             }
-            at = t.next[at.to_u64()]
+            at = t.kids[at.to_u64()].next
             steps += 1
         }
         t.stack[top].scanned = steps
@@ -205,17 +284,109 @@ priv fn Tree.find(mut t: Tree, top: u64, key: u64) -> u32 {
     while slot != NONE {
         let i = slot.to_u64()
         if t.seen[i] != t.run && t.key[i] == key && t.parent[i] == f.node { return slot }
-        slot = t.next[i]
+        slot = t.kids[i].next
     }
     NONE
 }
 
+/// Removes the children of `node` from `from` on, or has them leave.
+priv fn Tree.let_go(mut t: Tree, node: u32, from: u32) {
+    t.reshape(node)
+    // From the last one back: of several with one key, the first one is then the first to return.
+    let at = t.kids[node.to_u64()].last
+    loop {
+        let before = t.kids[at.to_u64()].prev
+        unlink(mut t.kids, node, at)
+        if t.marks[at.to_u64()] & LINGER != 0 { t.leave(at) } else {
+            if t.drawn[node.to_u64()].first != NONE { unlink(mut t.drawn, node, at) }
+            t.drop_subtree(at)
+        }
+        if at == from { break }
+        at = before
+    }
+}
+
+/// Brings `drawn` of a parent in step with its new `kids`. Every leaving child stays behind the
+/// sibling it followed, or in front if it followed none.
+priv fn Tree.weave(mut t: Tree, parent: u32) {
+    let p = parent.to_u64()
+    let old = t.drawn[p].first
+    let tail = t.weave_leaving(p, old, NONE)
+    let leading = tail != NONE
+    let some_leave = leading
+    let at = t.kids[p].first
+    while at != NONE {
+        let after = t.drawn[at.to_u64()].next
+        t.append_drawn(p, tail, at)
+        tail = t.weave_leaving(p, after, at)
+        if tail != at { some_leave = true }
+        at = t.kids[at.to_u64()].next
+    }
+    if some_leave {
+        t.drawn[tail.to_u64()].next = NONE
+    } else { t.drawn[p].first = NONE }
+}
+
+/// Appends the leaving nodes from `at` up to the next one that stays, and returns the new tail.
+priv fn Tree.weave_leaving(mut t: Tree, p: u64, at: u32, tail: u32) -> u32 {
+    let here = at
+    let last = tail
+    while here != NONE && t.is_leaving(here) {
+        let after = t.drawn[here.to_u64()].next
+        t.append_drawn(p, last, here)
+        last = here
+        here = after
+    }
+    last
+}
+
+priv fn Tree.append_drawn(mut t: Tree, p: u64, tail: u32, slot: u32) {
+    t.drawn[slot.to_u64()].prev = tail
+    if tail == NONE { t.drawn[p].first = slot } else { t.drawn[tail.to_u64()].next = slot }
+}
+
+/// Starts to let go of `slot`, which is no longer among its parent's children.
+priv fn Tree.leave(mut t: Tree, slot: u32) {
+    let i = slot.to_u64()
+    let k = index_key(t.parent[i], t.key[i])
+    t.kids[i].next = NONE
+    t.kids[i].prev = t.away.lookup(k) ?? NONE
+    t.away.insert(k, slot)
+    t.marks[i] |= LEAVING
+    t.left.push(t.id_at(slot))
+}
+
+/// The leaving child of `parent` that `key` names, taken out of `away`.
+priv fn Tree.take_back(mut t: Tree, parent: u32, key: u64) -> u32 {
+    if t.away.len() == 0 { return NONE }
+    let slot = t.away.lookup(index_key(parent, key)) ?? NONE
+    // Two pairs of parent and key can share an entry.
+    while slot != NONE && (t.key[slot.to_u64()] != key || t.parent[slot.to_u64()] != parent) { slot = t.kids[slot.to_u64()].prev }
+    if slot != NONE {
+        t.stop_leaving(slot)
+        t.returned.push(t.id_at(slot))
+    }
+    slot
+}
+
+priv fn Tree.stop_leaving(mut t: Tree, slot: u32) {
+    let i = slot.to_u64()
+    let k = index_key(t.parent[i], t.key[i])
+    let after = t.kids[i].prev
+    let at = t.away.lookup(k) ?? NONE
+    if at != slot {
+        while t.kids[at.to_u64()].prev != slot { at = t.kids[at.to_u64()].prev }
+        t.kids[at.to_u64()].prev = after
+    } else if after != NONE { t.away.insert(k, after) } else { let _ = t.away.remove(k) }
+    t.marks[i] &= ~LEAVING
+}
+
 /// Indexes the unvisited children from last to first, so that the first of equals wins.
 priv fn Tree.build_index(mut t: Tree, f: Frame) {
-    let at = t.last[f.node.to_u64()]
+    let at = t.kids[f.node.to_u64()].last
     while at != NONE && t.seen[at.to_u64()] != t.run {
         t.index.insert(index_key(f.node, t.key[at.to_u64()]), at)
-        at = t.prev[at.to_u64()]
+        at = t.kids[at.to_u64()].prev
     }
 }
 
@@ -223,6 +394,15 @@ priv fn Tree.reshape(mut t: Tree, slot: u32) {
     if t.shaped[slot.to_u64()] == t.run { return }
     t.shaped[slot.to_u64()] = t.run
     t.reshaped.push(slot)
+    if t.marks[slot.to_u64()] & HOST == 0 || t.drawn[slot.to_u64()].first != NONE { return }
+    // The run is about to change this order, and a child that leaves needs to know its place in it.
+    let at = t.kids[slot.to_u64()].first
+    t.drawn[slot.to_u64()].first = at
+    while at != NONE {
+        t.drawn[at.to_u64()].next = t.kids[at.to_u64()].next
+        t.drawn[at.to_u64()].prev = t.kids[at.to_u64()].prev
+        at = t.kids[at.to_u64()].next
+    }
 }
 
 priv fn Tree.take_slot(mut t: Tree, key: u64, parent: u32) -> u32 {
@@ -231,43 +411,39 @@ priv fn Tree.take_slot(mut t: Tree, key: u64, parent: u32) -> u32 {
         let slot = t.free[t.free.len() - 1]
         t.free.truncate(t.free.len() - 1)
         let i = slot.to_u64()
-        t.live[i] = true
+        t.marks[i] = LIVE
         t.key[i] = key
         t.parent[i] = parent
         return slot
     }
     let slot = t.gen.len().to_u32()
     t.gen.push(0)
-    t.live.push(true)
+    t.marks.push(LIVE)
     t.key.push(key)
     t.parent.push(parent)
-    t.first.push(NONE)
-    t.last.push(NONE)
-    t.next.push(NONE)
-    t.prev.push(NONE)
+    t.kids.push(Link {})
+    t.drawn.push(Link {})
     t.seen.push(0)
     t.shaped.push(0)
     slot
 }
 
 /// Links `slot` into `parent` just before `before`, or at the end when that is `NONE`.
-priv fn Tree.link_before(mut t: Tree, parent: u32, slot: u32, before: u32) {
+priv fn link_before(mut links: Vec<Link>, parent: u32, slot: u32, before: u32) {
     let p = parent.to_u64()
-    let i = slot.to_u64()
-    let after = if before == NONE { t.last[p] } else { t.prev[before.to_u64()] }
-    t.next[i] = before
-    t.prev[i] = after
-    if after == NONE { t.first[p] = slot } else { t.next[after.to_u64()] = slot }
-    if before == NONE { t.last[p] = slot } else { t.prev[before.to_u64()] = slot }
+    let after = if before == NONE { links[p].last } else { links[before.to_u64()].prev }
+    links[slot.to_u64()].next = before
+    links[slot.to_u64()].prev = after
+    if after == NONE { links[p].first = slot } else { links[after.to_u64()].next = slot }
+    if before == NONE { links[p].last = slot } else { links[before.to_u64()].prev = slot }
 }
 
-priv fn Tree.unlink(mut t: Tree, slot: u32) {
-    let i = slot.to_u64()
-    let p = t.parent[i].to_u64()
-    let before = t.prev[i]
-    let after = t.next[i]
-    if before == NONE { t.first[p] = after } else { t.next[before.to_u64()] = after }
-    if after == NONE { t.last[p] = before } else { t.prev[after.to_u64()] = before }
+priv fn unlink(mut links: Vec<Link>, parent: u32, slot: u32) {
+    let p = parent.to_u64()
+    let before = links[slot.to_u64()].prev
+    let after = links[slot.to_u64()].next
+    if before == NONE { links[p].first = after } else { links[before.to_u64()].next = after }
+    if after == NONE { links[p].last = before } else { links[after.to_u64()].prev = before }
 }
 
 /// Frees an unlinked node and everything below it, without recursion.
@@ -278,17 +454,18 @@ priv fn Tree.drop_subtree(mut t: Tree, slot: u32) {
     while at < t.doomed.len() {
         let here = t.doomed[at]
         let i = here.to_u64()
-        let child = t.first[i]
+        let child = t.first_drawn(here)
         while child != NONE {
             t.doomed.push(child)
-            child = t.next[child.to_u64()]
+            child = t.next_drawn(child)
         }
+        if t.is_leaving(here) { t.stop_leaving(here) }
         t.removed.push(t.id_at(here))
-        t.live[i] = false
+        t.marks[i] = 0
         t.gen[i] = t.gen[i].wrapping_add(1)
         t.parent[i] = NONE
-        t.first[i] = NONE
-        t.last[i] = NONE
+        t.kids[i] = Link {}
+        t.drawn[i] = Link {}
         t.free.push(here)
         t.count -= 1
         at += 1

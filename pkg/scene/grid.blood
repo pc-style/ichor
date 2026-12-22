@@ -1,0 +1,158 @@
+/// Finds what a new item covers. The window is cut into square cells, and each cell remembers the
+/// items that touch it, so an item is compared only with its neighbors.
+namespace ichor.scene
+
+/// A half-open box of device pixels.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct PixelBox {
+    pub x0: u16 = 0
+    pub y0: u16 = 0
+    pub x1: u16 = 0
+    pub y1: u16 = 0
+}
+
+pub fn PixelBox.is_empty(b: PixelBox) -> bool { b.x1 <= b.x0 || b.y1 <= b.y0 }
+
+pub fn PixelBox.intersect(a: PixelBox, b: PixelBox) -> PixelBox {
+    PixelBox {
+        x0: std.num.max(a.x0, b.x0)
+        y0: std.num.max(a.y0, b.y0)
+        x1: std.num.min(a.x1, b.x1)
+        y1: std.num.min(a.y1, b.y1)
+    }
+}
+
+@inline
+priv fn overlaps(a: PixelBox, b: PixelBox) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+/// Slivers thinner than this part of a pixel are not drawn, so rounding noise in a layout never makes
+/// two neighbors share a pixel.
+priv const SLIVER: f32 = 0.00390625
+
+/// The pixels a box in window points touches at `scale` pixels per point.
+pub fn Bounds.pixels(b: Bounds, scale: f32) -> PixelBox {
+    PixelBox {
+        x0: std.f32.floor(b.x0 * scale + SLIVER).to_u16()
+        y0: std.f32.floor(b.y0 * scale + SLIVER).to_u16()
+        x1: std.f32.ceil(b.x1 * scale - SLIVER).to_u16()
+        y1: std.f32.ceil(b.y1 * scale - SLIVER).to_u16()
+    }
+}
+
+/// Where an item is drawn relative to others, as one number: its level, then its kind and texture. An
+/// item must have a key at least as high as everything it covers.
+priv const LEVEL: u64 = 1 << 40
+priv const SORT_MASK: u64 = (1 << 40) - 1
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// Items a cell lists before it gives up and treats all of them as covering it. That can only raise a
+/// later item's level, so it costs draw calls and never the order.
+priv const CROWD: u32 = 48
+
+@derive(Copy)
+priv struct Cell {
+    /// The highest key among items that cover the whole cell.
+    cover: u64 = 0
+    /// The highest key in the cell.
+    top: u64 = 0
+    /// Items that cover a part of the cell and have a key above `cover`.
+    head: u32 = NONE
+    count: u32 = 0
+}
+
+@derive(Copy)
+priv struct Touch {
+    pixels: PixelBox
+    key: u64
+    next: u32
+}
+
+priv struct Grid {
+    cells: Vec<Cell> = []
+    touches: Vec<Touch> = []
+    columns: u64 = 0
+    shift: u16 = 6
+    width: u16 = 0
+    height: u16 = 0
+}
+
+/// Empties the grid for a window of `width` by `height` pixels.
+priv fn grid_reset(mut g: Grid, width: u16, height: u16) {
+    g.shift = 6
+    while (std.num.max(width, height) >> g.shift) > 63 { g.shift += 1 }
+    g.width = width
+    g.height = height
+    g.columns = (width >> g.shift).to_u64() + 1
+    let count = g.columns * ((height >> g.shift).to_u64() + 1)
+    g.touches.clear()
+    g.cells.clear()
+    g.cells.reserve(count)
+    for _ in 0..count { g.cells.push(Cell {}) }
+}
+
+/// The highest key among the items that share a pixel with `b`, or 0.
+priv fn grid_top(g: Grid, b: PixelBox) -> u64 {
+    let best: u64 = 0
+    let c0 = (b.x0 >> g.shift).to_u64()
+    let c1 = ((b.x1 - 1) >> g.shift).to_u64()
+    let r1 = ((b.y1 - 1) >> g.shift).to_u64()
+    let r = (b.y0 >> g.shift).to_u64()
+    while r <= r1 {
+        for c in c0..=c1 {
+            let cell = g.cells[r * g.columns + c]
+            if cell.top <= best { continue }
+            if cell.cover > best { best = cell.cover }
+            let at = cell.head
+            while at != NONE && best < cell.top {
+                let t = g.touches[at]
+                if t.key > best && overlaps(t.pixels, b) { best = t.key }
+                at = t.next
+            }
+        }
+        r += 1
+    }
+    best
+}
+
+/// Records an item. An empty box must not get here.
+priv fn grid_add(mut g: Grid, b: PixelBox, key: u64) {
+    let shift = g.shift
+    let c0 = b.x0 >> shift
+    let c1 = (b.x1 - 1) >> shift
+    let r = b.y0 >> shift
+    let r1 = (b.y1 - 1) >> shift
+    while r <= r1 {
+        let c = c0
+        while c <= c1 {
+            let i = r.to_u64() * g.columns + c.to_u64()
+            let cell = g.cells[i]
+            let whole = b.x0 <= (c << shift) && b.y0 <= (r << shift)
+                && (b.x1 >= g.width || (b.x1 >> shift) > c) && (b.y1 >= g.height || (b.y1 >> shift) > r)
+            if whole {
+                if key > cell.cover { cell.cover = key }
+                if key >= cell.top {
+                    cell.top = key
+                    cell.head = NONE
+                    cell.count = 0
+                }
+            } else if key > cell.cover {
+                if key > cell.top { cell.top = key }
+                if cell.count == CROWD {
+                    cell.cover = cell.top
+                    cell.head = NONE
+                    cell.count = 0
+                } else {
+                    g.touches.push(Touch { pixels: b, key, next: cell.head })
+                    cell.head = (g.touches.len() - 1).to_u32()
+                    cell.count += 1
+                }
+            }
+            g.cells[i] = cell
+            c += 1
+        }
+        r += 1
+    }
+}

@@ -1,0 +1,130 @@
+/// How much of a pixel a shape covers. Every function here has a twin of the same name in the shaders,
+/// and none of them asks the hardware for a derivative, so both sides compute the same number.
+namespace ichor.render
+
+/// Where pixels lie in the space a shape is measured in.
+@derive(Copy)
+pub struct Lens {
+    /// Maps device pixels to the shape's own points.
+    pub map: ichor.scene.Transform
+    /// Pixels per point, measured across a vertical and across a horizontal edge.
+    pub kx: f32
+    pub ky: f32
+}
+
+/// The lens for a shape whose space is reached from window points by `to_local`.
+pub fn lens(to_local: ichor.scene.Transform, scale: f32) -> Lens {
+    let t = to_local
+    let map = ichor.scene.Transform { a: t.a / scale, b: t.b / scale, c: t.c / scale, d: t.d / scale, tx: t.tx, ty: t.ty }
+    Lens { map, kx: 1.0 / std.f32.sqrt(map.a * map.a + map.c * map.c), ky: 1.0 / std.f32.sqrt(map.b * map.b + map.d * map.d) }
+}
+
+/// `x` clamped to 0..1.
+@inline
+pub fn unit(x: f32) -> f32 { std.f32.min(std.f32.max(x, 0.0), 1.0) }
+
+/// The part of the pixel at (`x`, `y`) that a rounded rectangle covers. The rectangle runs from (0, 0)
+/// to (`w`, `h`), and `inset` moves each side in while the corner arcs keep their centers, which is the
+/// inner edge of a border.
+///
+/// Straight edges are exact for any width, also under a pixel. Arcs use the distance to the curve.
+pub fn rounded(l: Lens, x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, inset: ichor.scene.Edges) -> f32 {
+    let across = unit((x - inset.left) * l.kx + 0.5) + unit((w - inset.right - x) * l.kx + 0.5) - 1.0
+    let down = unit((y - inset.top) * l.ky + 0.5) + unit((h - inset.bottom - y) * l.ky + 0.5) - 1.0
+    if across <= 0.0 || down <= 0.0 { return 0.0 }
+    let straight = across * down
+    if x < r.tl && y < r.tl { return arc(l, straight, x - r.tl, y - r.tl, r.tl - inset.left, r.tl - inset.top) }
+    if x > w - r.tr && y < r.tr { return arc(l, straight, x - w + r.tr, y - r.tr, r.tr - inset.right, r.tr - inset.top) }
+    if x > w - r.br && y > h - r.br { return arc(l, straight, x - w + r.br, y - h + r.br, r.br - inset.right, r.br - inset.bottom) }
+    if x < r.bl && y > h - r.bl { return arc(l, straight, x - r.bl, y - h + r.bl, r.bl - inset.left, r.bl - inset.bottom) }
+    straight
+}
+
+/// The coverage near a corner: (`x`, `y`) is seen from the center of an ellipse with radii `rx` and `ry`.
+priv fn arc(l: Lens, straight: f32, x: f32, y: f32, rx: f32, ry: f32) -> f32 {
+    if rx <= 0.0 || ry <= 0.0 { return straight }
+    let ux = x / rx
+    let uy = y / ry
+    let k = std.f32.sqrt(ux * ux + uy * uy)
+    // The slope of k, first in points and then in pixels. The distance is exact for a circle.
+    let nx = ux / rx
+    let ny = uy / ry
+    let gx = l.map.a * nx + l.map.b * ny
+    let gy = l.map.c * nx + l.map.d * ny
+    std.f32.min(straight, unit(0.5 - k * (k - 1.0) / std.f32.sqrt(gx * gx + gy * gy)))
+}
+
+/// The integral of a Gaussian of standard deviation `1 / sqrt(2)` from 0 to `x`, times two. The error is
+/// below 0.0005, an eighth of one step of an 8-bit channel.
+pub fn erf(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let p = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a
+    let q = p * p
+    let v = 1.0 - 1.0 / (q * q)
+    if x < 0.0 { -v } else { v }
+}
+
+priv const SQRT_HALF: f32 = 0.70710678
+
+/// Points and weights of Gauss-Legendre quadrature on -1..1, for the half above 0.
+priv const NODES: [f32; 3] = [0.23861919, 0.66120939, 0.93246951]
+priv const WEIGHTS: [f32; 3] = [0.46791393, 0.36076157, 0.17132449]
+
+/// The value at (`x`, `y`) of a rounded rectangle blurred by a Gaussian of standard deviation `sigma`
+/// points. Across a row the blur has a closed form. So has the band between the corners, and only the
+/// two bands that hold corners are integrated, at six rows each.
+///
+/// Near the flat part of an arc one row differs a lot from the next, so there the shape is turned on its
+/// side first. That keeps the error under 1.5 steps of an 8-bit channel (`lab/render_shadow`).
+pub fn blurred(l: Lens, x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, sigma: f32) -> f32 {
+    // A pixel averages over its own width, which matters once the blur is that narrow.
+    let sx = SQRT_HALF / std.f32.sqrt(sigma * sigma + 1.0 / (12.0 * l.kx * l.kx))
+    let sy = SQRT_HALF / std.f32.sqrt(sigma * sigma + 1.0 / (12.0 * l.ky * l.ky))
+    let left = x < w * 0.5
+    let above = y < h * 0.5
+    let near = if above { if left { r.tl } else { r.tr } } else { if left { r.bl } else { r.br } }
+    let out_x = near - (if left { x } else { w - x })
+    let out_y = near - (if above { y } else { h - y })
+    if out_y > out_x {
+        return blurred_by_rows(y, x, h, w, ichor.scene.Corners { tl: r.tl, tr: r.bl, br: r.br, bl: r.tr }, sy, sx)
+    }
+    blurred_by_rows(x, y, w, h, r, sx, sy)
+}
+
+priv fn blurred_by_rows(x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, sx: f32, sy: f32) -> f32 {
+    let top = std.f32.max(r.tl, r.tr)
+    let bottom = std.f32.max(top, h - std.f32.max(r.bl, r.br))
+    let middle = 0.25 * (erf((y - top) * sy) - erf((y - bottom) * sy)) * (erf(x * sx) - erf((x - w) * sx))
+    unit(middle + band(x, y, w, h, r, sx, sy, 0.0, top) + band(x, y, w, h, r, sx, sy, bottom, h))
+}
+
+/// The blur's share from the rows between `from` and `to`.
+priv fn band(x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, sx: f32, sy: f32, from: f32, to: f32) -> f32 {
+    // Rows further than three standard deviations away add nothing that shows.
+    let reach = 3.0 * SQRT_HALF / sy
+    let a = std.f32.max(from, y - reach)
+    let b = std.f32.min(to, y + reach)
+    if a >= b { return 0.0 }
+    let half = (b - a) * 0.5
+    let mid = (a + b) * 0.5
+    let sum: f32 = 0.0
+    for i in 0..3u64 {
+        sum += WEIGHTS[i] * (row(x, y, w, h, r, sx, sy, mid - NODES[i] * half) + row(x, y, w, h, r, sx, sy, mid + NODES[i] * half))
+    }
+    // 0.5 for the pair of erfs, and 1/sqrt(pi) to make the weights over all rows add up to one.
+    sum * half * sy * 0.5 * 0.56418958
+}
+
+/// One row of the shape, blurred along x and weighted by its distance from `y`.
+priv fn row(x: f32, y: f32, w: f32, h: f32, r: ichor.scene.Corners, sx: f32, sy: f32, v: f32) -> f32 {
+    let left = std.f32.max(indent(r.tl, v), indent(r.bl, h - v))
+    let right = w - std.f32.max(indent(r.tr, v), indent(r.br, h - v))
+    let d = (y - v) * sy
+    std.f32.exp(-d * d) * (erf((x - left) * sx) - erf((x - right) * sx))
+}
+
+/// How far a corner of radius `r` pulls the side in, `v` below its edge.
+priv fn indent(r: f32, v: f32) -> f32 {
+    if v >= r { return 0.0 }
+    r - std.f32.sqrt(std.f32.max(v * (2.0 * r - v), 0.0))
+}

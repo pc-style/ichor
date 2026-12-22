@@ -54,11 +54,11 @@ pub fn Layout.solve<M: Measure>(mut l: Layout, tree: ichor.tree.Tree, window: ic
     loop {
         match l.advance(tree, window) {
             .Widths => for k in 0..l.width_asks.len() {
-                let width = measure.width(l.width_asks[k])
+                let width = Measure.width(mut measure, l.width_asks[k])
                 l.answer_width(k, width)
             }
             .Heights => for k in 0..l.height_asks.len() {
-                let height = measure.height(l.height_asks[k])
+                let height = Measure.height(mut measure, l.height_asks[k])
                 l.answer_height(k, height)
             }
             .Done => break
@@ -108,7 +108,7 @@ priv fn Layout.begin(mut l: Layout, tree: ichor.tree.Tree, window: ichor.core.Si
         loop {
             l.work.pending[c] = TAKEN
             l.work.order.push(c)
-            if l.shapes[c].flow is .Measured && l.contents[c].width < 0 && (l.x.rules[c].scroll || !(l.x.rules[c].want is .Fixed)) {
+            if l.shapes[c].flow is .Measured && l.contents[c].width < 0 && (l.x.rules[c].scroll || !(l.x.sides[c].terms.want is .Fixed)) {
                 l.width_asks.push(tree.id_at(c))
             }
             let p = tree.parent_of(c)
@@ -141,20 +141,25 @@ priv fn Layout.widths_up(mut l: Layout, tree: ichor.tree.Tree) {
 /// placed again. A child that fills has no say in how its parent shares out room, unless the
 /// room itself depends on the content.
 priv fn effect(axis: Axis, shapes: Vec<Shape>, p: u32, c: u32) -> u8 {
-    let r = axis.rules[c]
-    if r.pinned { return PLACE }
-    if r.want is .Fill && !axis.rules[p].scroll && shapes[p].flow is .Row | .Column | .Overlay { return NATURAL }
+    let t = axis.sides[c].terms
+    if t.pinned { return PLACE }
+    if t.want is .Fill && !axis.rules[p].scroll && shapes[p].flow is .Row | .Column | .Overlay { return NATURAL }
     NATURAL | PLACE
 }
 
 priv fn Layout.natural_width(mut l: Layout, tree: ichor.tree.Tree, n: u32) -> i32 {
     let r = l.x.rules[n]
-    if r.want is .Fixed { return r.size }
-    let content: i64 = if r.want is .Fill && r.scroll { 0 } else { l.need_x(tree, n) }
-    bounded(capped(content + r.lead.to_i64() + r.trail.to_i64()), r)
+    let own = l.x.sides[n].terms
+    if own.want is .Fixed { return r.size }
+    if own.want is .Hug && l.shapes[n].aspect > 0.0 && l.y.sides[n].terms.want is .Fixed {
+        return bounded(units(points(l.y.rules[n].size) * l.shapes[n].aspect), own)
+    }
+    let content: i64 = if own.want is .Fill && r.scroll { 0 } else { l.need_x(tree, n) }
+    bounded(capped(content + r.lead.to_i64() + r.trail.to_i64()), own)
 }
 
-/// The width a node's content needs, without padding.
+/// The width a node's content needs, without padding. `work.claims` holds the claims of a `Row`'s
+/// children or a `Grid`'s columns afterwards.
 priv fn Layout.need_x(mut l: Layout, tree: ichor.tree.Tree, n: u32) -> i64 {
     match l.shapes[n].flow {
         .Measured => {
@@ -162,11 +167,22 @@ priv fn Layout.need_x(mut l: Layout, tree: ichor.tree.Tree, n: u32) -> i64 {
             l.contents[n].width.to_i64()
         }
         .Row | .Wrap => {
-            gather(l.x, tree, tree.first_child(n), ichor.tree.NONE, mut l.work.claims)
+            let _ = gather(l.x.sides, tree, tree.first_child(n), ichor.tree.NONE, mut l.work.claims)
             line_need(l.work.claims, l.shapes[n].gap)
         }
-        .Column | .Overlay | .Grid => widest(l.x, tree, n)
+        .Grid => {
+            l.columns(tree, n)
+            line_need(l.work.claims, l.shapes[n].gap)
+        }
+        .Column | .Overlay => widest(l.x.sides, tree, n)
     }
+}
+
+/// Collects the columns of a `Grid` into `work.claims`.
+priv fn Layout.columns(mut l: Layout, tree: ichor.tree.Tree, n: u32) {
+    let claims = std.mem.take(mut l.work.claims)
+    gather_columns(l, tree, n, mut claims)
+    l.work.claims = move claims
 }
 
 priv fn Layout.widths_down(mut l: Layout, tree: ichor.tree.Tree) {
@@ -182,6 +198,7 @@ priv fn Layout.widths_down(mut l: Layout, tree: ichor.tree.Tree) {
             l.work.steps += 1
             l.place_widths(tree, n)
         }
+        if l.x.marks[n] & RESIZED != 0 && l.shapes[n].aspect > 0.0 { l.y.marks[n] |= NATURAL }
         if l.shapes[n].flow is .Measured { l.ask_height(tree, n) }
     }
 }
@@ -194,12 +211,34 @@ priv fn Layout.place_widths(mut l: Layout, tree: ichor.tree.Tree, n: u32) {
     l.x.sides[n].content = capped(length.to_i64() - inner + room)
     let first = tree.first_child(n)
     if first == ichor.tree.NONE { return }
-    match l.shapes[n].flow {
-        .Measured => {}
-        .Row | .Wrap => place_line(mut l.x, mut l.work, tree, first, ichor.tree.NONE, from, room, l.shapes[n].gap, r.align)
-        .Column | .Overlay | .Grid => place_each(mut l.x, mut l.work, tree, n, from, room, r.align)
+    let gap = l.shapes[n].gap
+    let pins = match l.shapes[n].flow {
+        .Measured => false
+        .Row => {
+            let pins = gather(l.x.sides, tree, first, ichor.tree.NONE, mut l.work.claims)
+            place_line(mut l.x, mut l.work, tree, first, ichor.tree.NONE, from, room, gap, r.align)
+            pins
+        }
+        .Wrap => {
+            if break_lines(l.x, mut l.work, tree, first, room, gap) { l.y.marks[n] |= NATURAL | PLACE }
+            let pins = false
+            let at = first
+            while at != ichor.tree.NONE {
+                let stop = tree.next_sibling(at)
+                while stop != ichor.tree.NONE && l.work.marks[stop] & BREAK == 0 { stop = tree.next_sibling(stop) }
+                if gather(l.x.sides, tree, at, stop, mut l.work.claims) { pins = true }
+                place_line(mut l.x, mut l.work, tree, at, stop, from, room, gap, r.align)
+                at = stop
+            }
+            pins
+        }
+        .Grid => {
+            l.columns(tree, n)
+            place_cells(mut l, tree, n, from, room)
+        }
+        .Column | .Overlay => place_each(mut l.x, mut l.work, tree, n, from, room, r.align)
     }
-    place_pinned(mut l.x, mut l.work, tree, n, length)
+    if pins { place_pinned(mut l.x, mut l.work, tree, n, length) }
 }
 
 /// Asks for a measured node's height, unless the last answer covers its width.
@@ -234,9 +273,13 @@ priv fn Layout.heights_up(mut l: Layout, tree: ichor.tree.Tree) {
 
 priv fn Layout.natural_height(mut l: Layout, tree: ichor.tree.Tree, n: u32) -> i32 {
     let r = l.y.rules[n]
-    if r.want is .Fixed { return r.size }
-    let content: i64 = if r.want is .Fill && r.scroll { 0 } else { l.need_y(tree, n) }
-    bounded(capped(content + r.lead.to_i64() + r.trail.to_i64()), r)
+    let own = l.y.sides[n].terms
+    if own.want is .Fixed { return r.size }
+    if own.want is .Hug && l.shapes[n].aspect > 0.0 {
+        return bounded(units(points(l.x.sides[n].length) / l.shapes[n].aspect), own)
+    }
+    let content: i64 = if own.want is .Fill && r.scroll { 0 } else { l.need_y(tree, n) }
+    bounded(capped(content + r.lead.to_i64() + r.trail.to_i64()), own)
 }
 
 /// The height a node's content needs at the width it has, without padding.
@@ -247,10 +290,10 @@ priv fn Layout.need_y(mut l: Layout, tree: ichor.tree.Tree, n: u32) -> i64 {
             l.contents[n].height.to_i64()
         }
         .Column => {
-            gather(l.y, tree, tree.first_child(n), ichor.tree.NONE, mut l.work.claims)
+            let _ = gather(l.y.sides, tree, tree.first_child(n), ichor.tree.NONE, mut l.work.claims)
             line_need(l.work.claims, l.shapes[n].gap)
         }
-        .Overlay => widest(l.y, tree, n)
+        .Overlay => widest(l.y.sides, tree, n)
         .Row | .Wrap | .Grid => {
             l.lines(tree, n)
             line_need(l.work.claims, l.shapes[n].line_gap)
@@ -272,14 +315,14 @@ priv fn Layout.baseline(mut l: Layout, tree: ichor.tree.Tree, n: u32, natural: i
     let (from, room) = inside(r, natural)
     let flow = l.shapes[n].flow
     if flow is .Measured { return capped(from.to_i64() + l.contents[n].base.to_i64()) }
-    let c = first_in_flow(l.y, tree, n)
+    let c = first_in_flow(l.y.sides, tree, n)
     if c == ichor.tree.NONE { return natural }
-    let child = l.y.rules[c]
-    let slack = room - fit(child, l.y.sides[c].natural, room).to_i64()
+    let child = l.y.sides[c].terms
+    let slack = room - fit(l.y.sides[c], room).to_i64()
     let down: i64 = match flow {
         .Column => if r.align is .Start | .Baseline | .Between || r.scroll { 0 } else {
             // Its place depends on every child, and on the free room only when none of them fills.
-            gather(l.y, tree, c, ichor.tree.NONE, mut l.work.claims)
+            let _ = gather(l.y.sides, tree, c, ichor.tree.NONE, mut l.work.claims)
             line_up(mut l.work.claims, room, l.shapes[n].gap, r.align)
             l.work.claims[0].start.to_i64()
         }
@@ -320,16 +363,20 @@ priv fn Layout.place_heights(mut l: Layout, tree: ichor.tree.Tree, n: u32) {
     l.y.sides[n].content = capped(length.to_i64() - inner + room)
     let first = tree.first_child(n)
     if first == ichor.tree.NONE { return }
-    match l.shapes[n].flow {
-        .Measured => {}
-        .Column => place_line(mut l.y, mut l.work, tree, first, ichor.tree.NONE, from, room, l.shapes[n].gap, r.align)
+    let pins = match l.shapes[n].flow {
+        .Measured => false
+        .Column => {
+            let pins = gather(l.y.sides, tree, first, ichor.tree.NONE, mut l.work.claims)
+            place_line(mut l.y, mut l.work, tree, first, ichor.tree.NONE, from, room, l.shapes[n].gap, r.align)
+            pins
+        }
         .Overlay => place_each(mut l.y, mut l.work, tree, n, from, room, r.align)
         .Row | .Wrap | .Grid => {
             l.lines(tree, n)
             place_lines(mut l, tree, n, from, room)
         }
     }
-    place_pinned(mut l.y, mut l.work, tree, n, length)
+    if pins { place_pinned(mut l.y, mut l.work, tree, n, length) }
 }
 
 /// Clears the marks of everything this solve looked at.

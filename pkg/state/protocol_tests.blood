@@ -1,0 +1,303 @@
+/// Checks the update protocol against every order of events on a small view: a part inside a part,
+/// and a part beside them that comes and goes. The model says what must be on screen and which
+/// parts run. The real `Parts` and `Tree` are then driven through every step the model can take.
+namespace ichor.state.protocol_tests
+
+/// The application's state, what the last run of each part drew, and what is still to be told.
+@derive(Copy, Eq, Hash)
+struct St {
+    x: bool = false
+    y: bool = false
+    z: bool = false
+    /// State the inner part keeps in the interface and not in its input.
+    local: bool = false
+    /// Whether the view draws the side part.
+    wanted: bool = false
+    drawn_x: bool = false
+    drawn_y: bool = false
+    drawn_z: bool = false
+    drawn_local: bool = false
+    built: bool = false
+    /// The last step was a build.
+    fresh: bool = false
+    side: bool = false
+    /// The side part's node exists, but only an input pass has opened it, so it shows nothing yet.
+    blank: bool = false
+    awake_outer: bool = false
+    awake_inner: bool = false
+    awake_side: bool = false
+    /// A side part was removed at some point, and its id is still held by unfinished work.
+    ghost: bool = false
+    /// How often each body ran in the last step: outer, then 4 for inner, then 16 for side.
+    ran: u64 = 0
+    /// The last step delivered a result to a part that is gone, and it was taken.
+    misdelivered: bool = false
+}
+
+@derive(Copy, Eq)
+enum Act {
+    WriteX
+    WriteY
+    WriteZ
+    ShowSide
+    /// Local state of the inner part changes.
+    Local
+    /// A click on the inner part, whose handler writes `y`. No build follows yet.
+    Click
+    /// A click on the outer part that nothing takes, so the pass goes on to the end of the view.
+    Miss
+    /// Work started by the side part reports back.
+    Result
+    /// Work started by a side part that is gone reports back.
+    LateResult
+    Build
+    /// A build during which the side part writes `x`, which the outer part has drawn already.
+    BuildWithWrite
+}
+
+@derive(Copy)
+struct Rules {}
+
+impl verify.Model<St, Act> for Rules {
+    fn init(m: Rules, mut out: Vec<St>) { out.push(St {}) }
+
+    fn actions(m: Rules, s: St, mut out: Vec<Act>) {
+        for a in [Act.WriteX, .WriteY, .WriteZ, .ShowSide, .Build, .BuildWithWrite] { out.push(a) }
+        if s.built {
+            out.push(.Local)
+            out.push(.Click)
+            out.push(.Miss)
+        }
+        if s.side { out.push(.Result) }
+        if s.ghost { out.push(.LateResult) }
+    }
+
+    fn step(m: Rules, s: St, a: Act) -> Option<St> {
+        let n = St { ran: 0, misdelivered: false, fresh: false, ..s }
+        match a {
+            .WriteX => { n.x = !s.x }
+            .WriteY => { n.y = !s.y }
+            .WriteZ => { n.z = !s.z }
+            .ShowSide => { n.wanted = !s.wanted }
+            .Local => {
+                n.local = !s.local
+                n.awake_outer = true
+                n.awake_inner = true
+            }
+            .Click => {
+                n.y = !s.y
+                n.awake_outer = true
+                n.awake_inner = true
+                n.ran = 5
+            }
+            .Miss => {
+                n.awake_outer = true
+                n.ran = 1
+                if s.awake_inner { n.ran += 4 }
+                if s.awake_side && s.wanted { n.ran += 16 }
+                if s.wanted && !s.side {
+                    n.side = true
+                    n.blank = true
+                }
+            }
+            // A part that never ran runs anyway.
+            .Result => { n.awake_side = !s.blank }
+            .LateResult => {}
+            .Build | .BuildWithWrite => { n = built(n, a == .BuildWithWrite) }
+        }
+        .Some(n)
+    }
+
+    fn check(m: Rules, s: St, mut broken: Vec<verify.FailureId>) {
+        // `x` is left out because a build with a write draws the outer part before the write.
+        if s.fresh && (s.drawn_y != s.y || s.drawn_local != s.local || s.side != s.wanted || s.blank || (s.side && s.drawn_z != s.z)) {
+            broken.push(verify.FailureId.invariant("screen", .Custom("stale")))
+        }
+    }
+}
+
+impl verify.Named<Act> for Rules {
+    fn action_name(m: Rules, a: Act) -> str {
+        match a {
+            .WriteX => "write x", .WriteY => "write y", .WriteZ => "write z", .ShowSide => "show side", .Local => "local"
+            .Click => "click", .Miss => "miss", .Result => "result", .LateResult => "late result", .Build => "build", .BuildWithWrite => "build with write"
+        }
+    }
+}
+
+/// What a build must do: run a part exactly when it never ran, was woken, or its input differs from
+/// what it last drew.
+priv fn built(s: St, writes: bool) -> St {
+    let n = s
+    if !s.built || s.awake_outer || s.x != s.drawn_x || s.y != s.drawn_y {
+        n.ran += 1
+        n.drawn_x = s.x
+        if !s.built || s.awake_inner || s.y != s.drawn_y {
+            n.ran += 4
+            n.drawn_y = s.y
+            n.drawn_local = s.local
+        }
+    }
+    if s.wanted && (!s.side || s.blank || s.awake_side || s.z != s.drawn_z) {
+        n.ran += 16
+        n.drawn_z = s.z
+        if writes { n.x = !s.x }
+    }
+    if s.side && !s.wanted { n.ghost = true }
+    n.side = s.wanted
+    n.blank = false
+    n.built = true
+    n.fresh = true
+    n.awake_outer = false
+    n.awake_inner = false
+    n.awake_side = false
+    n
+}
+
+// ---- The code under test, inside the smallest interface that needs it
+
+@derive(Hash)
+struct Outer { x: bool = false, y: bool = false }
+
+struct App { outer: Outer = Outer {}, z: bool = false, wanted: bool = false }
+
+struct Ui {
+    tree: ichor.tree.Tree
+    parts: ichor.state.Parts
+    /// The node an input pass looks for, or none in a build pass.
+    target: Option<ichor.core.NodeId> = .None
+    handled: bool = false
+    writes: bool = false
+    /// What is on screen, and local state, which bodies read from here.
+    seen: St = St {}
+    outer: ichor.core.NodeId
+    inner: ichor.core.NodeId
+    side: ichor.core.NodeId
+    ghost: ichor.core.NodeId
+    /// The side part's node when a build last ran it.
+    drew: ichor.core.NodeId
+}
+
+fn Ui.part<T: std.Hash, A: std.Hash>(mut ui: Ui, key: u64, mut state: T, move with: A, view: fn(mut Ui, mut T, move A) -> ()) {
+    if ui.handled { return }
+    let o = ui.tree.open(key)
+    if key == 1 { ui.outer = o.id } else if key == 2 { ui.inner = o.id } else { ui.side = o.id }
+    let run = if ui.target is .Some(_) { ui.parts.is_awake(o.id) } else { ui.parts.enter(o.id, ichor.state.stamp(state, with)) }
+    if run { view(mut ui, mut state, move with) }
+    if !run || ui.handled { ui.tree.keep() }
+    ui.tree.close()
+}
+
+priv fn inner(mut ui: Ui, mut y: bool, move with: bool) {
+    ui.seen.ran += 4
+    if ui.target is .Some(id) {
+        if id == ui.inner {
+            y = !y
+            ui.handled = true
+        }
+        return
+    }
+    ui.seen.drawn_y = y
+    ui.seen.drawn_local = ui.seen.local
+}
+
+priv fn outer(mut ui: Ui, mut o: Outer, move with: bool) {
+    ui.seen.ran += 1
+    if ui.target is .None { ui.seen.drawn_x = o.x }
+    ui.part(2, mut o.y, false, inner)
+}
+
+priv fn side(mut ui: Ui, mut z: bool, move with: bool) {
+    ui.seen.ran += 16
+    if ui.target is .None {
+        ui.seen.drawn_z = z
+        ui.drew = ui.side
+    }
+}
+
+priv fn view(mut ui: Ui, mut me: App) {
+    ui.part(1, mut me.outer, false, outer)
+    if me.wanted {
+        let before = ui.seen.ran
+        ui.part(3, mut me.z, false, side)
+        if ui.writes && ui.seen.ran > before { me.outer.x = !me.outer.x }
+    }
+}
+
+fn Ui.new() -> Ui {
+    let none = ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
+    Ui { tree: ichor.tree.Tree.new(), parts: ichor.state.Parts.new(), outer: none, inner: none, side: none, ghost: none, drew: none }
+}
+
+fn Ui.pass(mut ui: Ui, mut me: App) {
+    ui.tree.begin()
+    view(mut ui, mut me)
+    if ui.target is .Some(_) { ui.tree.keep() }
+    ui.tree.finish()
+}
+
+struct Real { ui: Ui, app: App }
+
+impl verify.Sut<St, Act> for Real {
+    fn reset(mut r: Real) {
+        r.ui = Ui.new()
+        r.app = App {}
+    }
+
+    fn apply(mut r: Real, a: Act) fails { verify.Refused } {
+        r.ui.seen.ran = 0
+        r.ui.seen.misdelivered = false
+        r.ui.seen.fresh = false
+        match a {
+            .WriteX => { r.app.outer.x = !r.app.outer.x }
+            .WriteY => { r.app.outer.y = !r.app.outer.y }
+            .WriteZ => { r.app.z = !r.app.z }
+            .ShowSide => { r.app.wanted = !r.app.wanted }
+            .Local => {
+                r.ui.seen.local = !r.ui.seen.local
+                if !r.ui.parts.wake(r.ui.tree, r.ui.inner) { fail verify.Refused {} }
+            }
+            .Click | .Miss => {
+                let target = if a == .Click { r.ui.inner } else { r.ui.outer }
+                if !r.ui.parts.wake(r.ui.tree, target) { fail verify.Refused {} }
+                r.ui.target = .Some(target)
+                r.ui.pass(mut r.app)
+                r.ui.target = .None
+                r.ui.handled = false
+            }
+            .Result => { if !r.ui.parts.wake(r.ui.tree, r.ui.side) { fail verify.Refused {} } }
+            .LateResult => { r.ui.seen.misdelivered = r.ui.parts.wake(r.ui.tree, r.ui.ghost) }
+            .Build | .BuildWithWrite => {
+                let had = r.ui.side
+                let was = r.ui.tree.contains(had)
+                r.ui.writes = a == .BuildWithWrite
+                r.ui.pass(mut r.app)
+                r.ui.writes = false
+                if was && !r.ui.tree.contains(had) {
+                    r.ui.ghost = had
+                    r.ui.seen.ghost = true
+                }
+                r.ui.seen.built = true
+                r.ui.seen.fresh = true
+            }
+        }
+    }
+
+    fn observe(r: Real) -> St {
+        St {
+            x: r.app.outer.x, y: r.app.outer.y, z: r.app.z, wanted: r.app.wanted
+            side: r.ui.tree.contains(r.ui.side), blank: r.ui.tree.contains(r.ui.side) && r.ui.drew != r.ui.side
+            awake_outer: r.ui.parts.is_awake(r.ui.outer), awake_inner: r.ui.parts.is_awake(r.ui.inner)
+            awake_side: r.ui.tree.contains(r.ui.side) && r.ui.parts.is_awake(r.ui.side)
+            ..r.ui.seen
+        }
+    }
+}
+
+test "every order of events draws the current state and runs each part at most once" {
+    let spec = verify.spec<Rules, St, Act>(Rules {})
+    let space = spec.explore(.{ name: "parts", deadlock: true })
+    let real = Real { ui: Ui.new(), app: App {} }
+    spec.conform(space, mut real, .{ name: "parts" })
+    assert space.states_len() > 1000
+}

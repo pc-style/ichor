@@ -1,0 +1,145 @@
+# 7. State: what runs again after a change
+
+**Run the whole view after each input. Virtual lists keep it small enough that a code editor takes 30 us and a chat 21 us, so neither needs a dependency graph, or any skipping at all.** For the few views that do, `ichor.state` offers one primitive: a part that is skipped while its input is equal to the last one.
+
+Blood 0.0.19, 8-vCPU Xeon at 2.6 GHz, release builds. Times are the fastest run over at least three processes, because the same code can take 1.7 times as long in the next one: two of five editor runs did. They cover the view, matching `ichor.tree`, and comparing a 72-byte style per node and the text of each label. They leave out layout, paint and `@caller`, except where the real `Ui` is named. I did not count instructions, so read differences under about 25% as noise.
+
+## 1 ms is 20,000 to 73,000 nodes
+
+`lab.state.sizes.main`, a full run that changes nothing:
+
+| Row | ns per node | Nodes in 1 ms | Nodes in 2 ms |
+|---|---:|---:|---:|
+| Light: 4 nodes, nothing formatted | 14 | 73,000 (18,200 rows) | 144,000 |
+| Typical: 9 nodes, 3 formatted strings, 4 mixed colors | 27 | 37,000 (4,100 rows) | 73,000 |
+| Heavy: 14 nodes, 8 formatted strings, 9 mixed colors | 51 | 20,000 (1,400 rows) | 39,000 |
+
+A click runs the view up to its target and then builds. In the real `Ui`, with 1,000 rows and 9,002 nodes, a build takes 321 us and a click in the last row 474 us, so plan for 1.5 times the build. That is 36 ns per node, with `@caller`, an idle layout pass and placing every box included.
+
+## Virtual lists already cover an editor and a chat
+
+`lab.state.apps.main`. The editor has two panes of 60 visible lines out of 10,000, a file list, tabs and a status bar, and it splits every visible line into colored runs again on each run. The chat shows 30 messages out of 10,000 and splits their markup again on each run.
+
+| App and change | Full run | One part around each pane |
+|---|---:|---:|
+| Editor, 525 nodes, nothing changed | 30.1 us | 2.3 us |
+| Editor, typed in one pane | 30.2 us | 16.1 us |
+| Editor, scrolled one pane | 33.1 us | 18.7 us |
+| Chat, 396 nodes, typed in the composer | 21.2 us | 2.1 us |
+| Chat, one message liked | 20.9 us | 21.0 us |
+
+At 120 Hz a frame has 8,333 us. The parts save at most 28 us of that, so they are not worth adding here.
+
+A part pays for itself in two cases: a long list that is not virtual, and a component much more expensive than these. A full Markdown parser or a syntax highlighter that runs in the view would be one. I have not measured either.
+
+## The best primitive is a part whose view is a `fn` value
+
+```blood
+ui.part(mut row, (on, theme), draw_row)   // fn draw_row(mut ui: Ui, mut row: Row, move with: (bool, Theme))
+```
+
+The part hashes everything it is given and compares one number with the last run. Its view is a `fn` value, and Blood refuses a `fn` value that captures anything. So **a part cannot read a value it did not list**, which is the usual bug of every `memo`. The closure form in `lab/api_h1` compiles with that bug and needs an audit at run time to find it.
+
+| Way to decide | Cost of a check | When the author gets it wrong |
+|---|---|---|
+| Hash of the input, closure view | as below | Stale screen, no error |
+| **Hash of the input, `fn` view** | 2.5 ns for a theme, 4.7 ns for a 64-byte item | Does not compile. A hand-written `Hash` that leaves a field out can still go stale |
+| Revision in the type (`Rev<T>`) | 2.5 ns at any size | A write outside `edit` does not compile. `edit` while drawing runs the part every time |
+| Key written by the author | 2.5 ns | Stale screen, no error |
+
+The key is the trap. My first benchmark had it: five hand-written row keys left out the theme, and nothing complained.
+
+**Do not hash a whole document.** The check then costs more than the view it saves:
+
+| Input | Hash |
+|---|---:|
+| 30 messages of 364 bytes | 2.4 us |
+| 10,000 lines | 73 us |
+| 10,000 messages | 801 us, against 21 us to run the chat in full |
+
+`Rev<T>` solves this. It holds a large value and a number that changes with each `edit`, and its `Hash` is that number. The part stays the only primitive.
+
+### It works in the real `Ui`
+
+I added `part` to a copy of `pkg/ichor` at `4457f2a`. It needs a `parts: ichor.state.Parts` field, a call to `ui.parts.wake(ui.tree, target)` in `Ui.activate` before the input pass, and this:
+
+```blood
+pub fn Ui.part<S: std.Hash, A: std.Hash>(mut ui: Ui, mut state: S, move with: A, view: fn(mut Ui, mut S, move A) -> (), @caller site: std.Site) {
+    if ui.handled { return }
+    let salt = ui.salt
+    let id = ui.enter(site, Node { flow: .Column }, "")
+    ui.salt = 0
+    let run = if ui.pass is .Input { ui.parts.is_awake(id) } else { ui.parts.enter(id, ichor.state.stamp(state, with)) }
+    if run { view(mut ui, mut state, move with) } else { ui.tree.keep() }
+    ui.close(salt)
+}
+```
+
+`ichor`'s own tests passed with it, and so did clicks inside a part, beside one, and on one that had just reopened. With 1,000 rows and a part around each:
+
+| Real `Ui`, 9,002 nodes | Full | Parts |
+|---|---:|---:|
+| Build, nothing changed | 321 us | 118 us |
+| Build, one row changed | 323 us | 122 us |
+| Click in the last row, then build | 474 us | 139 us |
+
+About 90 us of each number is `Ui.place`, which walks every node after each build, whether or not a box moved. With that call taken out, one changed row costs 28 us with parts and 246 us in full.
+
+A part adds a node, and so a box. Here it is a column that hugs its content. A pane that fills its space needs `part` to take a `Style`.
+
+## On one list, the graph loses even when it is allowed to compete
+
+`lab.state.main`: the app from the brief with 1,000 rows and no virtual list, 9,011 nodes. After each of the first 8 changes, every candidate was compared with a fresh full run: no stale nodes.
+
+| Way | Nothing changed | One row | Selection | Theme | Components run for one row |
+|---|---:|---:|---:|---:|---:|
+| Full run | 247 us | 246 us | 246 us | 246 us | 1,003 |
+| Hash of the row | 14.3 us | 14.6 us | 15.0 us | 250 us | 4 |
+| Kept copy, compared by field | 17.7 us | 18.3 us | 18.1 us | 257 us | 4 |
+| Revision per row | 12.4 us | 13.2 us | 13.1 us | 251 us | 4 |
+| Dependency graph | under 0.1 us | 22.0 us | 21.2 us | 296 us | 3 |
+| Memos checked by pulling | 20.0 us | 21.0 us | 20.4 us | 260 us | 3 |
+
+The graph wins only when nothing changed, and then the runtime does not run the view at all. For one row it still has to walk past the other 999. It also keeps about 72 bytes per component and 24 per read (counted from its structs), against 13 bytes per tree slot for parts. A graph fed by a service is no longer possible in any case, because views cannot use services.
+
+## `ichor.state`
+
+`Parts` holds the last input of each part, by tree slot.
+
+| Call | When |
+|---|---|
+| `parts.enter(id, stamp(state, with))` | Build pass, after `Tree.open`. False means `Tree.keep` |
+| `parts.wake(tree, id)` | Before an input pass, for its target. Also when local state, hover or focus changes under `id`, since a part's input does not include them |
+| `parts.is_awake(id)` | Input pass: enter only these parts |
+
+- **Several writes** before a build are one update. A write that is undone before the build runs nothing.
+- **A write while drawing** shows in the next build, because the input is hashed before the view runs. Nothing schedules that build, so the runtime should report such writes.
+- **An async result** calls `wake` with the id it started from. False means the component is gone, also when its slot has been reused.
+- **A removed component** leaves nothing to clean up. Its entry names the generation of the node it was about, so a new part in the same slot always runs.
+- **Derived values** are computed in the view. Filtering 10,000 titles by substring takes about 0.2 ms. Past that, keep the result in the application's state.
+
+### What the model check shows
+
+`protocol_tests.blood` drives the real `Parts` and `Tree` through every step from all 12,928 states of a small view: a part inside a part, and one beside them that comes and goes. The steps are writes, local state, clicks that are taken, clicks that are not, results on time and too late, builds, and builds that write. In each state the screen, the parts that ran and how often they ran must match the model. That covers no lost update, no stale read, no part run twice in a pass, and none run after removal. The model does not reach hash collisions, or more than two levels.
+
+An input pass can open a part before any build has. An earlier version of `Parts` then left a panel empty if it closed and reopened with the same input just before a click, and the model missed it because every click in it ended early. Clicks that nothing takes now cover that.
+
+Nine planted bugs in `Parts` and one in `Rev` each failed a test. A separate test shows that one changed row out of 1,000 runs one part and allocates nothing. Strings the application formats still allocate when they pass 23 bytes: 380 times per full run of the editor.
+
+## What the compiler accepts
+
+Each was compiled.
+
+- The extra arguments of a part have to be `move`. With a read borrow the compiler assumes that the view might store them in the state, and refuses the call (`view_escapes`).
+- `()` has no `Hash`, so a part with no extra arguments needs its own function or a dummy value.
+- A shared mutex as input does not compile, since it is `linear`. Neither does a `std.cell.Cell` in a `Rev`.
+- `rev.value` can be read anywhere but only written through `edit`. A `get` method is worse: with it, reading an element and editing it in the same block is refused.
+- An `@inline` function that takes a `mut` receiver and a closure cannot be called on `docs[i]`, so `Rev.edit` is not inline.
+- Traits cannot declare `needs`, and there are no trait objects.
+- With `entry:` in a manifest, any other `main` in that package fails to build with `unsupported generics`.
+
+## Not verified
+
+- `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
+- A full Markdown parser or highlighter in a view was not timed.
+- Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.

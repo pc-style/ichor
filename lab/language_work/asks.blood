@@ -1,0 +1,86 @@
+/// The half a view sees. All of it is plain data: asking for work changes a list, and nothing starts
+/// until the pass is over.
+namespace lab.language_work
+
+/// Requests made and dropped since the runtime last looked.
+@derive(Eq, Hash)
+pub struct Asks<J> {
+    next: u64
+    start: Vec<(lab.language_local.Ticket, J)>
+    stop: Vec<lab.language_local.Ticket>
+}
+pub fn Asks.new<J>() -> Asks<J> { Asks { next: 1, start: [], stop: [] } }
+
+/// Takes what has gathered and leaves the list empty. Tickets go on counting.
+pub fn Asks.flush<J: std.Storable>(mut a: Asks<J>) -> Asks<J> {
+    Asks { next: a.next, start: std.mem.replace(mut a.start, []), stop: std.mem.replace(mut a.stop, []) }
+}
+
+pub fn Asks.started<J>(a: Asks<J>) -> u64 { a.start.len() }
+pub fn Asks.stopped<J>(a: Asks<J>) -> u64 { a.stop.len() }
+pub fn Asks.ticket<J>(a: Asks<J>, i: u64) -> lab.language_local.Ticket { a.start[i].0 }
+
+/// One question and its answer. The type of the answer is fixed here, so a wrong one does not compile.
+@derive(Eq, Hash)
+pub enum Fetch<T> { Idle, Waiting(lab.language_local.Ticket), Ready(T) }
+
+/// Asks again, and drops the question that was still open.
+pub fn Fetch.ask<T: std.Storable, J>(mut f: Fetch<T>, mut asks: Asks<J>, move job: J) {
+    f.cancel(mut asks)
+    let t = lab.language_local.Ticket { id: asks.next }
+    asks.next += 1
+    asks.start.push((t, move job))
+    f = .Waiting(t)
+}
+
+pub fn Fetch.cancel<T, J>(mut f: Fetch<T>, mut asks: Asks<J>) {
+    if f is .Waiting(t) { asks.stop.push(t); f = .Idle }
+}
+
+/// Cancels the requests whose components went away in the last pass.
+pub fn Asks.drop_orphans<J>(mut a: Asks<J>, mut ui: lab.language_local.Ui) {
+    for t in ui.locals.orphans { a.stop.push(t) }
+    ui.locals.orphans.clear()
+}
+
+/// Stores an answer if it belongs to the open question, and says whether it did.
+pub fn Fetch.land<T>(mut f: Fetch<T>, t: lab.language_local.Ticket, move value: T) -> bool {
+    if f is .Waiting(open) && open == t { f = .Ready(move value); return true }
+    false
+}
+
+/// For a `Fetch` in component state, which the program cannot reach: the view looks through the
+/// answers that just landed. `pick` says which kind of answer this is.
+pub fn Fetch.collect<T, R: std.Storable>(mut f: Fetch<T>, mut landed: Vec<(lab.language_local.Ticket, R)>, pick: (move R) -> Option<T>) {
+    let .Waiting(open) = f else { return }
+    for i in 0..landed.len() {
+        if landed[i].0 == open {
+            if move landed.try_remove(i) is .Some((_, r)) { if move pick(move r) is .Some(v) { f = .Ready(move v) } }
+            return
+        }
+    }
+}
+
+pub impl<T: lab.language_local.Local + std.Storable> lab.language_local.Local for Fetch<T> {
+    fn cell_width() -> u64 { 1 + lab.language_local.Local.cell_width<T>() }
+    fn cell_shape() -> u64 { lab.language_local.mix_shape(7, lab.language_local.Local.cell_shape<T>()) }
+    fn cell_save(mut v: Fetch<T>, mut out: Vec<lab.language_local.Cell>, at: u64) {
+        match move std.mem.replace(mut v, .Idle) {
+            .Idle => { out[at] = .Word(0) }
+            .Waiting(t) => { out[at] = .Ask(t) }
+            .Ready(x) => {
+                let x = move x
+                out[at] = .Word(1)
+                lab.language_local.Local.cell_save<T>(mut x, mut out, at + 1)
+            }
+        }
+    }
+    fn cell_load(mut from: Vec<lab.language_local.Cell>, at: u64) -> Fetch<T> {
+        match from[at] {
+            .Ask(t) => .Waiting(t)
+            .Word(1) => .Ready(lab.language_local.Local.cell_load<T>(mut from, at + 1))
+            _ => .Idle
+        }
+    }
+}
+pub impl<T> std.Default for Fetch<T> { fn default() -> Fetch<T> { .Idle } }

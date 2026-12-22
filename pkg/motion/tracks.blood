@@ -1,0 +1,491 @@
+/// Every value that is moving now, and nothing else. A value at rest has no track: it is whatever
+/// the tree and the layout say it is.
+///
+/// A track is a closed form of absolute time, so any moment can be sampled, in any order, without
+/// the frames before it. `Tracks` is plain arrays with no handles or callbacks. A copy can go to
+/// another thread and be sampled there.
+namespace ichor.motion
+
+/// Four premultiplied lanes in linear light.
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 0.0
+}
+
+/// A property and the change to make to it. `from` counts only when the property is at rest.
+/// A property that is moving carries on from where it is.
+@derive(Copy)
+pub enum Change {
+    /// Distance from the place layout gives the node. It rests at zero, so only an exit should end
+    /// anywhere else. To put a node somewhere for good, change its layout.
+    Offset { from: ichor.core.Point, to: ichor.core.Point }
+    Size { from: ichor.core.Size, to: ichor.core.Size }
+    Opacity { from: f32, to: f32 }
+    Color { from: Color, to: Color }
+    Scale { from: f32, to: f32 }
+}
+
+/// How a node looks while hidden: the start of `enter` and the end of `exit`. The defaults are a
+/// node at rest.
+@derive(Copy)
+pub struct Look {
+    pub offset: ichor.core.Point = ichor.core.Point {}
+    pub scale: f32 = 1.0
+    pub opacity: f32 = 1.0
+}
+
+/// When the next frame is needed.
+@derive(Copy, Eq, Show)
+pub enum Wake {
+    /// Nothing moves. Draw no frame until something else changes.
+    Idle
+    /// Everything waits on a delay. The first change is visible after this moment.
+    At(u64)
+    /// Something moves. Draw the next frame the display offers.
+    Now
+}
+
+@derive(Copy)
+pub struct Sample<T> {
+    pub node: ichor.core.NodeId
+    pub value: T
+}
+
+/// The value of every track at one moment. Reuse one so that its arrays keep their room.
+pub struct Snapshot {
+    pub at: u64 = 0
+    pub offset: Vec<Sample<ichor.core.Point>> = []
+    pub size: Vec<Sample<ichor.core.Size>> = []
+    pub opacity: Vec<Sample<f32>> = []
+    pub color: Vec<Sample<Color>> = []
+    pub scale: Vec<Sample<f32>> = []
+}
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+priv const OFFSET: u64 = 0
+priv const SIZE: u64 = 1
+priv const OPACITY: u64 = 2
+priv const COLOR: u64 = 3
+priv const SCALE: u64 = 4
+
+/// The tracks of one property, packed. Track `i` owns `lanes` segments from `i * lanes`.
+priv struct Pool {
+    lanes: u64
+    /// The distance from the target that nobody can see.
+    rest: f32
+    node: Vec<ichor.core.NodeId>
+    start: Vec<u64>
+    end: Vec<u64>
+    curve: Vec<Curve>
+    seg: Vec<motion.Segment>
+    /// The next track whose node has the same slot. A node that is leaving and the node that took
+    /// over its slot both have tracks for a while.
+    next: Vec<u32>
+    /// The first track of each node slot.
+    first: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Exit { node: ichor.core.NodeId, end: u64 }
+
+pub struct Tracks {
+    priv pools: Vec<Pool>
+    priv exits: Vec<Exit>
+    priv reduced: bool
+    /// Nodes whose exit ended in the last `step`. The scene can drop them before it paints.
+    pub gone: Vec<ichor.core.NodeId>
+}
+
+pub fn Tracks.new() -> Tracks {
+    Tracks {
+        // 1/256 point is under 1/64 pixel at scale 4. A scale of 1e-5 moves an edge 1000 points
+        // away by 1/100 point.
+        pools: [pool(2, 0.003_906_25), pool(2, 0.003_906_25), pool(1, 0.000_976_562_5), pool(4, 0.000_976_562_5), pool(1, 0.000_01)]
+        exits: []
+        reduced: false
+        gone: []
+    }
+}
+
+/// How many values are moving or waiting to move.
+pub fn Tracks.len(t: Tracks) -> u64 {
+    let n: u64 = 0
+    for p in t.pools { n += p.node.len() }
+    n
+}
+
+/// Turns reduced motion on or off. While it is on, offset, size and scale change at once, and
+/// opacity and color fade briefly.
+pub fn Tracks.set_reduced(mut t: Tracks, on: bool) {
+    t.reduced = on
+    if !on { return }
+    for kind in [OFFSET, SIZE, SCALE] { t.pools[kind].clear() }
+    // An exit that only moved has nothing left to show.
+    for i in 0..t.exits.len() {
+        if t.pools[OPACITY].find(t.exits[i].node) == NONE { t.exits[i].end = 0 }
+    }
+}
+
+/// Sends one property to a new target from moment `at`: the `target` of the frame that will first
+/// show the change, so that a slow frame does not skip the start. A property already on its way
+/// there is left alone, so a view that repeats itself restarts nothing.
+pub fn Tracks.animate(mut t: Tracks, id: ichor.core.NodeId, change: Change, how: Transition, at: u64) {
+    t.change(id, change, how, at, false)
+}
+
+/// `animate`, where `stay` gives the property a track even if it is already at its target.
+priv fn Tracks.change(mut t: Tracks, id: ichor.core.NodeId, change: Change, how: Transition, at: u64, stay: bool) {
+    match change {
+        .Offset { from, to } => t.travel(OFFSET, id, [from.x, from.y, 0.0, 0.0], [to.x, to.y, 0.0, 0.0], how, at, stay)
+        .Size { from, to } => t.travel(SIZE, id, [from.w, from.h, 0.0, 0.0], [to.w, to.h, 0.0, 0.0], how, at, stay)
+        .Scale { from, to } => t.travel(SCALE, id, [from, 0.0, 0.0, 0.0], [to, 0.0, 0.0, 0.0], how, at, stay)
+        .Opacity { from, to } => {
+            t.pools[OPACITY].send(id, [from, 0.0, 0.0, 0.0], [to, 0.0, 0.0, 0.0], STILL, fade(how, t.reduced), at, stay)
+        }
+        .Color { from, to } => {
+            t.pools[COLOR].send(id, [from.r, from.g, from.b, from.a], [to.r, to.g, to.b, to.a], STILL, fade(how, t.reduced), at, stay)
+        }
+    }
+}
+
+/// Makes a layout change visible as movement. The node stays where it was drawn, keeps its
+/// velocity, and travels to its new place and size.
+pub fn Tracks.moved(mut t: Tracks, id: ichor.core.NodeId, was: ichor.core.Rect, now: ichor.core.Rect, how: Transition, at: u64) {
+    if t.reduced {
+        t.pools[OFFSET].drop(id)
+        t.pools[SIZE].drop(id)
+        return
+    }
+    let jump: [f32; 4] = [was.x - now.x, was.y - now.y, 0.0, 0.0]
+    t.pools[OFFSET].send(id, jump, STILL, jump, how, at, false)
+    t.pools[SIZE].send(id, [was.w, was.h, 0.0, 0.0], [now.w, now.h, 0.0, 0.0], STILL, how, at, false)
+}
+
+/// Brings a node in from `hidden`. A node that was leaving turns around where it is.
+pub fn Tracks.enter(mut t: Tracks, id: ichor.core.NodeId, hidden: Look, how: Transition, at: u64) {
+    t.exits.retain { e => e.node != id }
+    let shown = Look {}
+    t.animate(id, .Offset { from: hidden.offset, to: shown.offset }, how, at)
+    t.animate(id, .Scale { from: hidden.scale, to: shown.scale }, how, at)
+    t.animate(id, .Opacity { from: hidden.opacity, to: shown.opacity }, how, at)
+}
+
+/// Sends a node out to `hidden`. Keep drawing it until its id appears in `gone`.
+pub fn Tracks.exit(mut t: Tracks, id: ichor.core.NodeId, hidden: Look, how: Transition, at: u64) {
+    // Tracks that ended before now are at rest, whether or not a frame has freed them.
+    for p in mut t.pools {
+        let i = p.find(id)
+        if i != NONE && p.end[i.to_u64()] <= at { p.free(i.to_u64()) }
+    }
+    // Every property that hides the node keeps a track until the last one ends, even if it is
+    // hidden already. Without a track it would count as at rest, and the node would show again.
+    let shown = Look {}
+    t.change(id, .Offset { from: shown.offset, to: hidden.offset }, how, at, hidden.offset != shown.offset)
+    t.change(id, .Scale { from: shown.scale, to: hidden.scale }, how, at, hidden.scale != shown.scale)
+    t.change(id, .Opacity { from: shown.opacity, to: hidden.opacity }, how, at, hidden.opacity != shown.opacity)
+    let end = at
+    for p in t.pools {
+        let i = p.find(id)
+        if i != NONE { end = std.num.max(end, p.end[i.to_u64()]) }
+    }
+    for p in mut t.pools {
+        let i = p.find(id)
+        if i != NONE { p.end[i.to_u64()] = end }
+    }
+    t.exits.retain { e => e.node != id }
+    t.exits.push(Exit { node: id, end: end })
+    t.gone.reserve(t.exits.len())
+}
+
+/// Frees every track of a node that went away without an exit.
+pub fn Tracks.remove(mut t: Tracks, id: ichor.core.NodeId) {
+    for p in mut t.pools { p.drop(id) }
+    t.exits.retain { e => e.node != id }
+}
+
+/// Fills `out` with every value at moment `at`, which is `ichor.event.Frame.target` for a frame on
+/// its way to the display. It changes no track, so moments can be sampled in any order.
+pub fn Tracks.sample(t: Tracks, at: u64, mut out: Snapshot) {
+    out.at = at
+    out.offset.clear()
+    out.size.clear()
+    out.opacity.clear()
+    out.color.clear()
+    out.scale.clear()
+    out.offset.reserve(t.pools[OFFSET].node.len())
+    out.size.reserve(t.pools[SIZE].node.len())
+    out.opacity.reserve(t.pools[OPACITY].node.len())
+    out.color.reserve(t.pools[COLOR].node.len())
+    out.scale.reserve(t.pools[SCALE].node.len())
+    for i in 0..t.pools[OFFSET].node.len() {
+        out.offset.push(Sample { node: t.pools[OFFSET].node[i], value: t.point_at(i, at) })
+    }
+    for i in 0..t.pools[SIZE].node.len() {
+        out.size.push(Sample { node: t.pools[SIZE].node[i], value: t.size_at(i, at) })
+    }
+    for i in 0..t.pools[OPACITY].node.len() {
+        out.opacity.push(Sample { node: t.pools[OPACITY].node[i], value: t.opacity_at(i, at) })
+    }
+    for i in 0..t.pools[COLOR].node.len() {
+        out.color.push(Sample { node: t.pools[COLOR].node[i], value: t.color_at(i, at) })
+    }
+    for i in 0..t.pools[SCALE].node.len() {
+        out.scale.push(Sample { node: t.pools[SCALE].node[i], value: t.scale_at(i, at) })
+    }
+}
+
+/// Samples the frame shown at `at`, then frees the tracks that have ended by then. Their last
+/// values, which are exactly their targets, are still in `out`.
+pub fn Tracks.step(mut t: Tracks, at: u64, mut out: Snapshot) {
+    t.sample(at, mut out)
+    for p in mut t.pools { p.retire(at) }
+    t.gone.clear()
+    let i: u64 = 0
+    while i < t.exits.len() {
+        if t.exits[i].end <= at {
+            t.gone.push(t.exits[i].node)
+            t.exits[i] = t.exits[t.exits.len() - 1]
+            t.exits.truncate(t.exits.len() - 1)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// When to draw the frame after the one stepped at `at`.
+pub fn Tracks.wake(t: Tracks, at: u64) -> Wake {
+    let first = std.u64.MAX
+    for e in t.exits {
+        if e.end <= at { return .Now }
+    }
+    for p in t.pools {
+        for start in p.start {
+            if start <= at { return .Now }
+            first = std.num.min(first, start)
+        }
+    }
+    if first == std.u64.MAX { .Idle } else { .At(first) }
+}
+
+/// Where a node is drawn at `at`, as a distance from its place in the layout, or `.None` when it is
+/// at rest there.
+pub fn Tracks.offset(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<ichor.core.Point> {
+    let i = t.pools[OFFSET].find(id)
+    if i == NONE { .None } else { .Some(t.point_at(i.to_u64(), at)) }
+}
+
+/// The size a node is drawn at, or `.None` when it has its layout size.
+pub fn Tracks.size(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<ichor.core.Size> {
+    let i = t.pools[SIZE].find(id)
+    if i == NONE { .None } else { .Some(t.size_at(i.to_u64(), at)) }
+}
+
+/// A node's opacity at `at`, or `.None` when it is at rest.
+pub fn Tracks.opacity(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<f32> {
+    let i = t.pools[OPACITY].find(id)
+    if i == NONE { .None } else { .Some(t.opacity_at(i.to_u64(), at)) }
+}
+
+/// A node's color at `at`, or `.None` when it is at rest.
+pub fn Tracks.color(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<Color> {
+    let i = t.pools[COLOR].find(id)
+    if i == NONE { .None } else { .Some(t.color_at(i.to_u64(), at)) }
+}
+
+/// A node's scale at `at`, or `.None` when it is at rest.
+pub fn Tracks.scale(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<f32> {
+    let i = t.pools[SCALE].find(id)
+    if i == NONE { .None } else { .Some(t.scale_at(i.to_u64(), at)) }
+}
+
+priv const STILL: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+
+/// Animates a property that takes up space, which reduced motion does not allow.
+priv fn Tracks.travel(mut t: Tracks, kind: u64, id: ichor.core.NodeId, from: [f32; 4], to: [f32; 4], how: Transition, at: u64, stay: bool) {
+    if t.reduced { t.pools[kind].drop(id) } else { t.pools[kind].send(id, from, to, STILL, how, at, stay) }
+}
+
+priv fn Tracks.point_at(t: Tracks, i: u64, at: u64) -> ichor.core.Point {
+    ichor.core.Point { x: t.pools[OFFSET].pose(i, 0, at).x, y: t.pools[OFFSET].pose(i, 1, at).x }
+}
+
+/// A bouncy spring that shrinks to nothing passes below zero, and a size cannot.
+priv fn Tracks.size_at(t: Tracks, i: u64, at: u64) -> ichor.core.Size {
+    ichor.core.Size {
+        w: std.f32.max(t.pools[SIZE].pose(i, 0, at).x, 0.0)
+        h: std.f32.max(t.pools[SIZE].pose(i, 1, at).x, 0.0)
+    }
+}
+
+/// A fade that is turned around at speed can pass its target, and an opacity cannot.
+priv fn Tracks.opacity_at(t: Tracks, i: u64, at: u64) -> f32 {
+    std.f32.clamp(t.pools[OPACITY].pose(i, 0, at).x, 0.0, 1.0)
+}
+
+priv fn Tracks.color_at(t: Tracks, i: u64, at: u64) -> Color {
+    Color {
+        r: std.f32.max(t.pools[COLOR].pose(i, 0, at).x, 0.0)
+        g: std.f32.max(t.pools[COLOR].pose(i, 1, at).x, 0.0)
+        b: std.f32.max(t.pools[COLOR].pose(i, 2, at).x, 0.0)
+        a: std.f32.clamp(t.pools[COLOR].pose(i, 3, at).x, 0.0, 1.0)
+    }
+}
+
+priv fn Tracks.scale_at(t: Tracks, i: u64, at: u64) -> f32 { t.pools[SCALE].pose(i, 0, at).x }
+
+priv fn pool(lanes: u64, rest: f32) -> Pool {
+    Pool { lanes: lanes, rest: rest, node: [], start: [], end: [], curve: [], seg: [], next: [], first: [] }
+}
+
+priv fn Pool.find(p: Pool, id: ichor.core.NodeId) -> u32 {
+    let slot = id.slot.to_u64()
+    if slot >= p.first.len() { return NONE }
+    let i = p.first[slot]
+    while i != NONE && p.node[i.to_u64()] != id { i = p.next[i.to_u64()] }
+    i
+}
+
+/// Where lane `lane` of track `i` is at `at`, and how fast it moves.
+@inline
+priv fn Pool.pose(p: Pool, i: u64, lane: u64, at: u64) -> motion.Pose {
+    let seg = p.seg[i * p.lanes + lane]
+    if at >= p.end[i] { return motion.Pose { x: seg.target, v: 0.0 } }
+    if at <= p.start[i] { return motion.Pose { x: seg.x0, v: seg.v0 } }
+    let t = elapsed(p.start[i], at)
+    match p.curve[i] {
+        .Spring(_) => motion.pose(seg, t)
+        .Ease { curve, seconds } => {
+            // An exit can hold a track past the end of its curve.
+            if t >= seconds { return motion.Pose { x: seg.target, v: 0.0 } }
+            let (y, slope) = motion.ease_eval(curve, t / seconds)
+            let far = seg.target - seg.x0
+            motion.Pose { x: seg.x0 + far * y, v: far * slope / seconds }
+        }
+    }
+}
+
+/// Sends node `id` to `to`. It starts from `from` when it is at rest, and otherwise from where it
+/// is now plus `shift`, at the speed it has. A node that is already there needs no track, unless
+/// it has to `stay`.
+priv fn Pool.send(mut p: Pool, id: ichor.core.NodeId, from: [f32; 4], to: [f32; 4], shift: [f32; 4], how: Transition, at: u64, stay: bool) {
+    let i = p.find(id)
+    // A track past its end counts as at rest even if no frame has freed it yet. Otherwise the
+    // result would depend on when frames ran.
+    let live = i != NONE && at < p.end[i.to_u64()]
+    let x: [f32; 4] = from
+    let v: [f32; 4] = STILL
+    let same = live
+    let moving = false
+    let there = true
+    for k in 0..p.lanes {
+        if live {
+            let now = p.pose(i.to_u64(), k, at)
+            x[k] = now.x + shift[k]
+            v[k] = now.v
+            if shift[k] != 0.0 || p.seg[i.to_u64() * p.lanes + k].target != to[k] { same = false }
+        }
+        if v[k] != 0.0 { moving = true }
+        if x[k] != to[k] { there = false }
+    }
+    if same { return }
+    if there && !moving && !stay {
+        p.drop(id)
+        return
+    }
+    let curve = how.curve
+    if moving && curve is .Ease { seconds, .. } {
+        curve = .Spring(motion.Spring { duration: seconds, bounce: 0.0 })
+    }
+    let at_track = if i == NONE { p.push(id) } else { i.to_u64() }
+    let last: f32 = 0.0
+    for k in 0..p.lanes {
+        let seg = match curve {
+            .Spring(s) => motion.segment(s, x[k], v[k], to[k])
+            .Ease { seconds, .. } => {
+                last = seconds
+                motion.Segment { target: to[k], x0: x[k], v0: 0.0, form: .Rest }
+            }
+        }
+        last = std.f32.max(last, settle_time(seg, p.rest))
+        p.seg[at_track * p.lanes + k] = seg
+    }
+    let start = if moving { at } else { at + nanos(how.delay) }
+    p.curve[at_track] = curve
+    p.start[at_track] = start
+    p.end[at_track] = start + nanos(last)
+}
+
+/// Adds a track for `id` with nothing in it yet and returns its index.
+priv fn Pool.push(mut p: Pool, id: ichor.core.NodeId) -> u64 {
+    let i = p.node.len()
+    let slot = id.slot.to_u64()
+    if p.first.len() <= slot {
+        p.first.reserve(slot + 1 - p.first.len())
+        while p.first.len() <= slot { p.first.push(NONE) }
+    }
+    p.node.push(id)
+    p.start.push(0)
+    p.end.push(0)
+    p.curve.push(.Ease { curve: .Linear, seconds: 0.0 })
+    for _ in 0..p.lanes { p.seg.push(motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }) }
+    p.next.push(p.first[slot])
+    p.first[slot] = i.to_u32()
+    i
+}
+
+priv fn Pool.drop(mut p: Pool, id: ichor.core.NodeId) {
+    let i = p.find(id)
+    if i != NONE { p.free(i.to_u64()) }
+}
+
+priv fn Pool.clear(mut p: Pool) {
+    for i in 0..p.node.len() { p.first[p.node[i].slot.to_u64()] = NONE }
+    p.shrink(0)
+}
+
+priv fn Pool.retire(mut p: Pool, at: u64) {
+    let i: u64 = 0
+    while i < p.node.len() {
+        if p.end[i] <= at { p.free(i) } else { i += 1 }
+    }
+}
+
+/// Frees track `i` and moves the last track into its place.
+priv fn Pool.free(mut p: Pool, i: u64) {
+    let last = p.node.len() - 1
+    p.relink(p.node[i].slot, i.to_u32(), p.next[i])
+    if i != last {
+        p.relink(p.node[last].slot, last.to_u32(), i.to_u32())
+        p.node[i] = p.node[last]
+        p.start[i] = p.start[last]
+        p.end[i] = p.end[last]
+        p.curve[i] = p.curve[last]
+        p.next[i] = p.next[last]
+        for k in 0..p.lanes { p.seg[i * p.lanes + k] = p.seg[last * p.lanes + k] }
+    }
+    p.shrink(last)
+}
+
+/// Points whatever named track `was` in the list of `slot` at `now` instead.
+priv fn Pool.relink(mut p: Pool, slot: u32, was: u32, now: u32) {
+    let i = p.first[slot.to_u64()]
+    if i == was {
+        p.first[slot.to_u64()] = now
+        return
+    }
+    while p.next[i.to_u64()] != was { i = p.next[i.to_u64()] }
+    p.next[i.to_u64()] = now
+}
+
+priv fn Pool.shrink(mut p: Pool, n: u64) {
+    p.node.truncate(n)
+    p.start.truncate(n)
+    p.end.truncate(n)
+    p.curve.truncate(n)
+    p.next.truncate(n)
+    p.seg.truncate(n * p.lanes)
+}
