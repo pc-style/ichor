@@ -59,7 +59,7 @@ priv struct Trap {
 @derive(Copy, Eq, Hash)
 priv enum Gesture {
     None
-    /// Started over `State.wheel`, and nobody took it yet.
+    /// Started over `State.wheel`, and no node took an event of it yet.
     Open
     /// Belongs to the last node of `State.wheel`, or to nobody when that node is gone.
     Taken
@@ -99,9 +99,10 @@ pub struct Input {
     pub state: State
     /// The nodes that `Step.Look` is about, each once. Ask `hovers` and `presses` how they look now.
     pub changed: Vec<ichor.core.NodeId>
-    /// Who the current step goes to, root first, and how many visits were made.
+    /// Who the current step goes to, root first. `visits` counts those made, out of `reach`.
     priv route: Vec<ichor.core.NodeId>
     priv visits: u64
+    priv reach: u64
     priv stopped: bool
     /// Tasks in reverse order.
     priv todo: Vec<Task>
@@ -140,6 +141,7 @@ pub fn Input.new() -> Input {
         changed: []
         route: []
         visits: 0
+        reach: 0
         stopped: false
         todo: []
         asked: []
@@ -154,6 +156,7 @@ pub fn Input.new() -> Input {
 
 /// Takes in an event of this window. Every step of the one before must have been taken.
 pub fn Input.start(mut i: Input, e: ichor.event.WindowEvent) requires i.todo.is_empty() {
+    i.releasing = false
     match e {
         .Pointer(p) => i.start_pointer(p)
         .Wheel(w) => {
@@ -166,7 +169,6 @@ pub fn Input.start(mut i: Input, e: ichor.event.WindowEvent) requires i.todo.is_
 }
 
 priv fn Input.start_pointer(mut i: Input, p: ichor.event.Pointer) {
-    i.releasing = false
     if !(p.kind is .Cancel) {
         i.state.pointer = if p.kind is .Leave { .None } else { .Some(p.at) }
         i.look = true
@@ -201,6 +203,7 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
     i.finish_wheel()
     i.route.clear()
     i.visits = 0
+    i.reach = 0
     i.stopped = false
     if t.version != i.seen {
         i.seen = t.version
@@ -244,6 +247,7 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
             .Deliver => {
                 // Not `copy_path(if ..)`: an `if` between two lists clones the one it picks.
                 if i.state.held == 0 { copy_path(i.state.hover, mut i.route) } else { copy_path(i.state.press, mut i.route) }
+                i.reach = i.route.len() * 2
                 if !i.route.is_empty() { return .Some(.Event) }
             }
             .Release => {
@@ -263,6 +267,8 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
                 }
                 i.scrolling = .Some(phase)
                 copy_path(i.state.wheel, mut i.route)
+                // An owner that is at its end keeps the gesture from the nodes around it.
+                i.reach = if i.state.gesture is .Taken { i.route.len() + 1 } else { i.route.len() * 2 }
                 if !i.route.is_empty() { return .Some(.Event) }
             }
         }
@@ -285,17 +291,24 @@ priv fn Input.finish_wheel(mut i: Input) {
 }
 
 /// The next node that hears of the event in this step: from the root down to the target in the
-/// capture phase, then from the target back up in the bubble phase.
+/// capture phase, then from the target back up in the bubble phase. A wheel gesture that has an owner
+/// does not go further up than that.
 pub fn Input.visit(mut i: Input) -> Option<Visit> {
     let n = i.route.len()
     let at = i.visits
-    if i.stopped || at == n * 2 { return .None }
+    if i.stopped || i.route.is_empty() || at == i.reach { return .None }
     i.visits += 1
     if at < n { .Some(Visit { node: i.route[at], phase: .Capture }) } else { .Some(Visit { node: i.route[n * 2 - 1 - at], phase: .Bubble }) }
 }
 
-/// Ends the current step: no further node hears of the event.
+/// Ends the current step: no further node hears of the event. The node that does this to a wheel event
+/// owns the gesture from then on.
 pub fn Input.stop(mut i: Input) { i.stopped = true }
+
+/// Whether the running wheel gesture belongs to `node`, also when it can scroll no further.
+pub fn Input.owns_wheel(i: Input, node: ichor.core.NodeId) -> bool {
+    i.state.gesture is .Taken && last_of(i.state.wheel) == .Some(node)
+}
 
 /// Gives the pointer to `node` until the last button is up, for a list that takes over a drag which
 /// began on one of its rows. Returns false when no button is held or the node is gone.
