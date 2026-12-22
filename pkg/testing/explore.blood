@@ -18,15 +18,18 @@ pub struct Explore {
     pub answers: fn(str) -> Vec<Reply> = usual_answers()
     /// How far to drag sliders, to the left and to the right.
     pub drag: i32 = 20
+    /// Prints the way to each step before doing it. A trap in the app, such as an index out of range,
+    /// ends the test at once, and the last line printed is then the shortest way to it.
+    pub trace: bool = false
     /// The lines that open the app in a printed test.
     pub setup: str = "let s = ichor.testing.open(program(), State {})\n    s.always(ichor.testing.basics())"
 }
 
 /// A field default may call a function but not name one.
-priv fn usual_answers() -> fn(str) -> Vec<Reply> { echo_or_fail }
+priv fn usual_answers() -> fn(str) -> Vec<Reply> { echo_or_error }
 
 /// Answers with the name of the request, so that an answer in the wrong place shows, or fails.
-pub fn echo_or_fail(what: str) -> Vec<Reply> { [.Done(what.clone()), .Failed("failed")] }
+pub fn echo_or_error(what: str) -> Vec<Reply> { [.Done(what.clone()), .Failed("failed")] }
 
 /// What an exploration found.
 pub enum Outcome {
@@ -54,6 +57,10 @@ pub fn Snapshot.choices(s: Snapshot, o: Explore, mut out: Vec<Step>) {
     for i in 0..s.nodes.len().to_u32() {
         let n = s.nodes[i]
         if n.disabled { continue }
+        if n.role.acts() && s.hidden_by(i) is .Some(a) {
+            if a != 0 { out.push(.ScrollTo(s.target(i))) }
+            continue
+        }
         if top is .Some(d) && !s.inside(i, d) {
             // The part of the window under the dialog itself belongs to the dialog.
             if n.focusable && !s.nodes[d].rect.contains(middle(n.rect)) { out.push(.ClickBehind(s.target(i))) }
@@ -104,17 +111,19 @@ priv struct Visited<S> {
     by_hash: Map<u64, u32> = Map.new()
 }
 
-priv fn Visited.add<S: Eq + Hash>(mut v: Visited<S>, move state: S, from: u32, step: Step, depth: u32) {
+/// Answers whether the state is new.
+priv fn Visited.add<S: Eq + Hash>(mut v: Visited<S>, move state: S, from: u32, step: Step, depth: u32) -> bool {
     let hash = state.hash()
     let twin = v.by_hash.get_cloned(hash) ?? NONE
     let at = twin
     while at != NONE {
-        if v.states[at] == state { return }
+        if v.states[at] == state { return false }
         at = v.links[at].twin
     }
     v.by_hash.insert(hash, v.states.len().to_u32())
     v.states.push(state)
     v.links.push(Link { from, step: step.clone(), depth, twin })
+    true
 }
 
 priv fn Visited.len<S>(v: Visited<S>) -> u32 { v.states.len().to_u32() }
@@ -143,21 +152,30 @@ priv fn advance<P: Stage<S>, S: Clone + Storable>(p: P, state: S, seen: Snapshot
     .Some((run.state, after))
 }
 
+priv const DRAWING: str = "drawing changes nothing"
+
+/// The first rule that a step to `state` breaks, with what is wrong.
+priv fn wrong<P: Stage<S>, S: Eq + Clone + Storable>(p: P, state: S, rules: Vec<Rule>, before: Snapshot, step: Step, after: Snapshot) -> Option<(str, str)> {
+    if broken_rule(rules, before, step, after) is .Some((rule, why)) { return .Some((rule.clone(), why.clone())) }
+    if drawing_fault(p, state, after) is .Some(why) { return .Some((DRAWING.clone(), why.clone())) }
+    .None
+}
+
 /// Does `steps` from `start` and answers with the first rule that breaks. `steps` in the answer are the
 /// ones it did: it leaves out what cannot be done, and answers the oldest request when the one a step
 /// names is not there.
-pub fn replay_steps<P: Stage<S>, S: Clone + Storable>(p: P, start: S, steps: Vec<Step>, rules: Vec<Rule>) -> Option<Broken> {
+pub fn replay_steps<P: Stage<S>, S: Eq + Clone + Storable>(p: P, start: S, steps: Vec<Step>, rules: Vec<Rule>) -> Option<Broken> {
     let now: S = own(start)
     let seen = look(p, now, 0)
     let done: Vec<Step> = []
-    if broken_rule(rules, seen, .Wait(0), seen) is .Some((rule, why)) {
+    if wrong(p, now, rules, seen, .Wait(0), seen) is .Some((rule, why)) {
         return .Some(Broken { rule, why, steps: done, shortest: true, screen: seen.text(.Layout) })
     }
     for written in steps {
         let step = fit(written, seen)
         let .Some((next, after)) = advance(p, now, seen, step) else { continue }
         done.push(step.clone())
-        if broken_rule(rules, seen, step, after) is .Some((rule, why)) {
+        if wrong(p, next, rules, seen, step, after) is .Some((rule, why)) {
             return .Some(Broken { rule, why, steps: done, shortest: false, screen: after.text(.Layout) })
         }
         now = next
@@ -177,14 +195,14 @@ priv fn fit(step: Step, seen: Snapshot) -> Step {
 }
 
 /// Makes a failure shorter for as long as the same rule still breaks.
-priv fn shrink<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>, o: Explore) -> Broken {
+priv fn shrink<P: Stage<S>, S: Eq + Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>, o: Explore) -> Broken {
     let best = cut(p, start, found, rules)
     while join(p, start, best, rules, o) is .Some(next) { best = cut(p, start, next.clone(), rules) }
     best
 }
 
 /// Replaces two steps in a row by any one step, such as Tab and Enter by a click.
-priv fn join<P: Stage<S>, S: Clone + Storable>(p: P, start: S, b: Broken, rules: Vec<Rule>, o: Explore) -> Option<Broken> {
+priv fn join<P: Stage<S>, S: Eq + Clone + Storable>(p: P, start: S, b: Broken, rules: Vec<Rule>, o: Explore) -> Option<Broken> {
     let now: S = own(start)
     let seen = look(p, now, 0)
     let choices: Vec<Step> = []
@@ -206,7 +224,7 @@ priv fn join<P: Stage<S>, S: Clone + Storable>(p: P, start: S, b: Broken, rules:
 }
 
 /// Leaves out steps, in ever smaller groups.
-priv fn cut<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>) -> Broken {
+priv fn cut<P: Stage<S>, S: Eq + Clone + Storable>(p: P, start: S, move found: Broken, rules: Vec<Rule>) -> Broken {
     let best = found
     let size = best.steps.len()
     while size > 0 {
@@ -234,7 +252,7 @@ priv fn cut<P: Stage<S>, S: Clone + Storable>(p: P, start: S, move found: Broken
 pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore = Explore {}) -> Outcome {
     if replay_steps(p, start, [], rules) is .Some(b) { return .Broken(b.clone()) }
     let visited = Visited<S> {}
-    visited.add(start.clone(), 0, .Wait(0), 0)
+    let _ = visited.add(start.clone(), 0, .Wait(0), 0)
     let steps: u64 = 0
     let next: u32 = 0
     let choices: Vec<Step> = []
@@ -245,6 +263,7 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
         choices.clear()
         seen.choices(o, mut choices)
         for step in choices {
+            if o.trace { let _ = dbg(way(visited.path(next), step)) }
             let .Some((after, shown)) = advance(p, at, seen, step) else { continue }
             steps += 1
             if broken_rule(rules, seen, step, shown) is .Some((rule, why)) {
@@ -252,7 +271,10 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
                 path.push(step.clone())
                 return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: true, screen: shown.text(.Layout) })
             }
-            visited.add(after, next, step, depth + 1)
+            // Drawing twice depends on nothing but the state, so once for each is enough.
+            if visited.add(after, next, step, depth + 1) && drawing_fault(p, visited.states[visited.len() - 1], shown) is .Some(why) {
+                return .Broken(Broken { rule: DRAWING.clone(), why: why.clone(), steps: visited.path(visited.len() - 1), shortest: true, screen: shown.text(.Layout) })
+            }
         }
         next += 1
     }
@@ -272,10 +294,11 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             seen.choices(o, mut choices)
             if choices.is_empty() { break }
             let step = choices[rng.below(choices.len())].clone()
+            if o.trace { let _ = dbg(way(path, step)) }
             let .Some((after, shown)) = advance(p, at, seen, step) else { continue }
             walked += 1
             path.push(step.clone())
-            if broken_rule(rules, seen, step, shown) is .Some((rule, why)) {
+            if wrong(p, after, rules, seen, step, shown) is .Some((rule, why)) {
                 let found = Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: false, screen: "" }
                 let small = shrink(p, start, found, rules, o)
                 small.shortest = small.steps.len() <= searched.to_u64() + 1
@@ -286,6 +309,16 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
         }
     }
     .Passed { states: visited.len(), steps, depth, walked }
+}
+
+priv fn way(path: Vec<Step>, last: Step) -> str {
+    let out: str = ""
+    for step in path {
+        out.push(step.code())
+        out.push("; ")
+    }
+    out.push(last.code())
+    out
 }
 
 /// The failure with a test that repeats it.

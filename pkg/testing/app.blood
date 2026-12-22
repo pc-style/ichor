@@ -1,0 +1,110 @@
+/// Apps that are views on `ichor.Ui`, which is what an application tests.
+///
+/// ```text
+/// let s = ichor.testing.show(todos, sample())
+/// s.click(.Button, "Remove milk")
+/// s.gone(.Text, "milk")
+/// ```
+namespace ichor.testing
+
+/// A view, the title of its window and the size it opens with.
+pub struct App<S> {
+    pub view: fn(mut ichor.Ui, mut S) -> ()
+    pub title: str = "App"
+    pub size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }
+}
+
+/// The application's state and the interface that shows it. Two are equal when the application's
+/// states are and the same is on screen: a view draws the same for the same state, so what else the
+/// interface keeps is the size of the window, how far each part is scrolled and where the focus is.
+pub struct Live<S> {
+    pub app: S
+    pub ui: ichor.Ui
+}
+
+impl<S: Eq> Eq for Live<S> {
+    fn eq(a: Self, b: Self) -> bool { a.app == b.app && kept(a.ui) == kept(b.ui) }
+}
+
+impl<S: Hash> Hash for Live<S> {
+    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(kept(a.ui).hash())) }
+}
+
+/// What the interface keeps that the application's state does not decide, bit for bit.
+priv fn kept(ui: ichor.Ui) -> Vec<u32> {
+    let window = ui.rect(ui.tree.root())
+    let out: Vec<u32> = [window.w.to_bits(), window.h.to_bits()]
+    let slot: u32 = 0
+    let place: u32 = 0
+    while slot != ichor.tree.NONE {
+        if scrolls(ui.node(slot)) {
+            let at = ui.scroll(ui.tree.id_at(slot))
+            out.push(at.x.to_bits())
+            out.push(at.y.to_bits())
+        }
+        if ui.focused() == .Some(ui.tree.id_at(slot)) { out.push(place) }
+        place += 1
+        slot = ui.after(slot)
+    }
+    out
+}
+
+priv fn scrolls(n: ichor.Node) -> bool { n.style.scroll_x || n.style.scroll_y }
+
+/// The state of `app` when it opens.
+pub fn App.start<S: Storable>(app: App<S>, move state: S) -> Live<S> {
+    let live = Live<S> { app: state, ui: ichor.Ui.new(app.size) }
+    live.ui.build(mut live.app, app.view)
+    live
+}
+
+/// Opens a view of `state` for a test.
+pub fn show<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), move state: S, size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }) -> Screen<App<S>, Live<S>> needs { std.test.Asserts } {
+    let app = App<S> { view, size }
+    let live = app.start(move state)
+    open(move app, move live)
+}
+
+impl<S: Storable> Stage<Live<S>> for App<S> {
+    fn send(p: Self, mut s: Live<S>, input: Input) {
+        if input is .Event(e) && e is .Window { what, .. } { s.ui.handle(mut s.app, what, p.view) }
+    }
+    fn tree(p: Self, s: Live<S>, mut out: Vec<Node>) {
+        // The place in `out` of each slot on the way from the root to the current node.
+        let path: Vec<(u32, u32)> = []
+        let slot: u32 = 0
+        while slot != ichor.tree.NONE {
+            let n = s.ui.node(slot)
+            let up = s.ui.tree.parent_of(slot)
+            while !path.is_empty() && path[path.len() - 1].0 != up { path.truncate(path.len() - 1) }
+            let root = path.is_empty()
+            out.push(Node {
+                role: if root { .Window } else { match n.role { .Group => .Group, .Text => .Text, .Button => .Button } }
+                name: if root { p.title.clone() } else { s.ui.label(slot).to_owned() }
+                parent: if root { 0 } else { path[path.len() - 1].1 }
+                rect: s.ui.rect(s.ui.tree.id_at(slot))
+                disabled: n.disabled
+                focusable: n.role is .Button
+                focused: s.ui.focused() == .Some(s.ui.tree.id_at(slot))
+                scrolls: scrolls(n)
+                // The same choice as `ichor.Node.can_be_hit`, which is private.
+                solid: n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || scrolls(n)
+            })
+            path.push((slot, (out.len() - 1).to_u32()))
+            slot = s.ui.after(slot)
+        }
+    }
+    fn pending(_p: Self, _s: Live<S>, mut _out: Vec<Request>) {}
+    fn next_timer(_p: Self, _s: Live<S>) -> Option<u64> { .None }
+    /// Moves the pointer out of the window, so that equal screens do not differ in what is hovered.
+    fn rebase(p: Self, mut s: Live<S>, _now: u64) {
+        s.ui.handle(mut s.app, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.core.Point {} }), p.view)
+    }
+    fn redraw(p: Self, mut s: Live<S>) -> bool {
+        s.ui.build(mut s.app, p.view)
+        let t = s.ui.tree
+        !(s.ui.changed.is_empty() && t.added.is_empty() && t.removed.is_empty() && t.reshaped.is_empty())
+    }
+    fn wants_paint(_p: Self, s: Live<S>) -> bool { s.ui.dirty }
+    fn paint(_p: Self, mut s: Live<S>, mut out: ichor.scene.Scene) { s.ui.paint(mut out) }
+}

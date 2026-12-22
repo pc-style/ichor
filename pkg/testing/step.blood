@@ -9,6 +9,8 @@ pub enum Step {
     ClickBehind(Target)
     /// Holds the middle of a control and moves it by whole points.
     Drag { target: Target, dx: i32, dy: i32 }
+    /// Turns the wheel over whatever holds a control until its middle shows.
+    ScrollTo(Target)
     /// A key with its modifiers, such as `Enter`, `Shift+Tab` or `Meta+S`.
     Press(str)
     /// Text typed one character at a time.
@@ -36,6 +38,10 @@ pub fn Step.code(step: Step) -> str {
             out.push("drag(")
             push_target(mut out, target)
             out.push(", $dx, $dy")
+        }
+        .ScrollTo(t) => {
+            out.push("scroll_to(")
+            push_target(mut out, t)
         }
         .Press(key) => {
             out.push("press(")
@@ -90,6 +96,9 @@ pub struct Run<S> {
     /// The inputs so far and their frames, when `record` is set.
     pub session: Session = Session {}
     pub record: bool = false
+    /// The last frame, and what was wrong with one since the last look.
+    pub shown: u64 = 0
+    pub unasked: bool = false
     /// Requests the app gave up on. Their answers can still arrive.
     pub late: Vec<Request> = []
     /// The request the last step answered.
@@ -99,7 +108,11 @@ pub struct Run<S> {
 priv fn Run.input<P: Stage<S>, S>(mut r: Run<S>, p: P, move input: Input) {
     p.send(mut r.state, input.clone())
     if !r.record { return }
-    r.session.frames.push(frame_id(frame(p, r.state)))
+    let asked = p.wants_paint(r.state)
+    let id = frame_id(frame(p, mut r.state))
+    if id != r.shown && !asked { r.unasked = true }
+    r.shown = id
+    r.session.frames.push(id)
     r.session.inputs.push(input)
 }
 
@@ -152,6 +165,10 @@ pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: St
             }
             r.pointer(p, .Up { button: .Left }, ichor.core.Point { x: from.x + dx.to_f32(), y: from.y + dy.to_f32() })
         }
+        .ScrollTo(t) => match seen.only(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => return r.scroll_to(p, t, i)
+        }
         .Press(name) => {
             let .Some(key) = parse_key(name) else { return .Some("no key is called \"$name\"") }
             r.key(p, key)
@@ -184,6 +201,31 @@ fn Run.note_late<S>(mut r: Run<S>, before: Snapshot, after: Snapshot) {
         if !after.pending.contains(call) && r.answered != .Some(call.id) { r.late.push(call.clone()) }
     }
     r.answered = .None
+}
+
+/// Turns the wheel over what cuts off the control at `i`, from the outside in, as often as it helps.
+priv fn Run.scroll_to<P: Stage<S>, S>(mut r: Run<S>, p: P, t: Target, i: u32) -> Option<str> {
+    let at = i
+    let seen = look(p, r.state, r.now)
+    loop {
+        let .Some(a) = seen.hidden_by(at) else { return .None }
+        let box = seen.nodes[a].rect
+        let want = middle(box)
+        let from = middle(seen.nodes[at].rect)
+        if a == 0 { return .Some("${describe(seen.nodes[at])} is outside the window and nothing around it scrolls") }
+        // Something inside may take the wheel in the middle, so its corners are next.
+        let moved = false
+        for spot in [want, ichor.core.Point { x: box.x + 1.0, y: box.y + 1.0 }, ichor.core.Point { x: box.right() - 1.0, y: box.bottom() - 1.0 }] {
+            let turn = ichor.event.Wheel { at: spot, dx: want.x - from.x, dy: want.y - from.y, unit: .Points, phase: .Notch }
+            r.window(p, .Wheel(turn))
+            let after = look(p, r.state, r.now)
+            at = after.find(t) ?? i
+            moved = middle(after.nodes[at].rect) != from
+            seen = after
+            if moved { break }
+        }
+        if !moved { return .Some("${describe(seen.nodes[at])} cannot be scrolled into sight") }
+    }
 }
 
 /// Lets `ns` pass, waking the app at each timer that falls due on the way.
