@@ -1,0 +1,109 @@
+namespace lab.reuse
+
+const SQUARE: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 2H14V14H2Z' fill='#ff0000'/></svg>"
+
+@budget(max_heap_allocs: 0)
+fn spring_frames(mut v: motion.Value, n: u64) {
+    for _ in 0..n { let _ = motion.advance(mut v, motion.POP.enter, 1.0 / 120.0, 0.01) }
+}
+
+test "motion: a spring steps without allocating and lands on its target" {
+    let v = motion.rest(0.0)
+    motion.retarget(mut v, 100.0)
+    spring_frames(mut v, 1200)
+    assert v.x == 100.0 && !motion.moving(v)
+}
+
+@budget(max_heap_allocs: 0)
+fn parse_color(s: [u8]) -> Option<u32> { color.parse_hex(s) }
+
+test "color: hex parses without allocating" {
+    assert parse_color("#735244") == .Some(0x735244ff)
+}
+
+/// The one allocation is the attribute scratch in `svg.blood:1150`; it does not grow with the drawing.
+test "svg: a render into warm buffers allocates once" {
+    let doc: [u8] = SQUARE
+    let vp = svg.probe_svg_viewport(doc, 32, 32)?
+    let canvas = svg.canvas_try_new(vp.width, vp.height)?
+    let ctx = svg.svg_context_new()
+    svg.render_svg_into(doc, vp, 0, true, mut canvas, mut ctx)
+    let before = std.perf.heap_allocs()
+    svg.render_svg_into(doc, vp, 0, true, mut canvas, mut ctx)
+    let grew = std.perf.heap_allocs() - before
+    let out: Vec<u8> = []
+    svg.canvas_to_rgba8(canvas, mut out)
+    let mid = (16 * 32 + 16) * 4
+    assert out[mid] == 255 && out[mid + 1] == 0 && out[mid + 3] == 255
+    assert out[3] == 0
+    assert grew == 1
+}
+
+test "image: svg pixels survive a PNG round trip and diff exactly" {
+    let surf = svg.render(SQUARE, 32, 32)?
+    let src = image.Image { w: 32, h: 32, pixels: move surf.pixels }
+    let png = image.png_encode(src)?
+    let back = image.decode(png, image.Caps.default())?
+    assert image.diff(src, back, image.DiffOptions.exact())?.passed()
+}
+
+test "fuzzy: ranks a file list and scores without allocating once warm" {
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let lines: [str; 3] = ["docs/readme.md", "src/render_queue.blood", "src/random.blood"]
+    let top = m.rank_lines("rq", lines, 10, fuzzy.QueryMode.Fuzzy)
+    assert top.len() == 1 && top[0].index == 1
+    let _ = m.score_only("rq", lines[1])
+    let before = std.perf.heap_allocs()
+    let hit = m.score_only("rq", lines[1])
+    assert std.perf.heap_allocs() == before
+    assert hit.is_some()
+}
+
+test "shader: one WGSL source renders on the CPU and emits MSL" {
+    let sh = shader.load_source("flat", "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x, 0.0, 1.0, 1.0); }")?
+    let rgba: Vec<u8> = []
+    sh.render_cpu([], 4, 1, 0.0, mut rgba)?
+    assert rgba.len() == 16 && rgba[2] == 255 && rgba[0] < rgba[12]
+    assert sh.msl()?.contains("shader_fs")
+}
+
+@budget(max_heap_allocs: 0)
+fn ring_frame(mut r: gpu.FrameRing) -> bool { r.alloc(4096, 256) is .Some(_) }
+
+test "gpu: the frame ring allocates nothing and the simulator checks a submit" {
+    let .Some(ring) = gpu.FrameRing.new(3, 65536) else { assert false; return }
+    assert ring_frame(mut ring) && ring.used() == 4096
+    provide { gpu.Gpu.Sim } {
+        let enc = gpu.Gpu.begin_encoder()?
+        let fence = gpu.Gpu.submit(gpu.Gpu.finish(move enc)?)?
+        gpu.Gpu.wait_fence(fence)?
+        assert gpu.Gpu.poll_fence(fence)
+    }
+}
+
+@repr(C)
+@derive(abi.C, abi.Metal, abi.Wgsl, Copy)
+struct Quad {
+    rect: simd<f32, 4>
+    fill: u32
+    band: u32
+    pad: simd<u32, 2>
+}
+
+test "abi: one struct declares itself to C, Metal and WGSL" {
+    assert abi.C.c_decl(Option<Quad>.None).contains("Quad")
+}
+
+test "std.text: grapheme clusters cover ZWJ emoji, flags and combining marks" {
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    assert std.text.next_grapheme(family, 0) == family.len()
+    assert std.text.grapheme_count("e\u{301}\u{1F1F5}\u{1F1F1}") == 2
+    assert std.text.str_width("a\u{4E2D}") == 3
+}
+
+test "verify: a property runs over generated tapes" {
+    verify.property(.{ name: "rest" }) { mut t =>
+        let x = t.uint_span(0, 1000).to_f32()
+        motion.rest(x).x == x
+    }
+}
