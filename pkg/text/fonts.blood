@@ -1,0 +1,76 @@
+namespace ichor.text
+
+/// The faces a program uses and the order to try them in when a style's own face lacks a character.
+/// Loading a face or a fallback raises `revision`, which tells caches that shapes may change.
+pub struct Fonts {
+    priv faces: Vec<Face>
+    priv fallbacks: Vec<FontId>
+    priv revision: u32
+}
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: [], fallbacks: [], revision: 0 } }
+
+/// Loads face `index` of a font file, which is 0 unless the file is a collection.
+pub fn Fonts.add(mut fs: Fonts, move data: Vec<u8>, index: u32) -> FontId fails { FontError } {
+    let face = Face.load(move data, index)?
+    fs.faces.push(move face)
+    fs.revision += 1
+    FontId { index: (fs.faces.len() - 1).to_u32() }
+}
+
+/// Tries `font` for characters that the style's face and earlier fallbacks lack.
+pub fn Fonts.add_fallback(mut fs: Fonts, font: FontId) {
+    fs.fallbacks.push(font)
+    fs.revision += 1
+}
+
+pub fn Fonts.revision(fs: Fonts) -> u32 { fs.revision }
+
+pub fn Fonts.face(fs: Fonts, font: FontId) -> view Face { fs.faces[font.index] }
+
+/// A font's vertical metrics at `size` logical points.
+pub fn Fonts.metrics(fs: Fonts, font: FontId, size: f32) -> Metrics { fs.faces[font.index].metrics(size) }
+
+/// Whether a face can draw every character of a cluster, whole or in parts.
+priv fn covers(f: Face, cluster: [u32]) -> bool {
+    for i in 0..cluster.len() {
+        let c = cluster[i]
+        if f.glyph(c) != 0 { continue }
+        let props = properties(c)
+        if (props & PROP_IGNORABLE) != 0 { continue }
+        if i > 0 && (props & PROP_MARK) != 0 && compose(cluster[i - 1], c) is .Some(whole) && f.glyph(whole) != 0 { continue }
+        if decompose(c) is .Some((a, b)) && f.glyph(a) != 0 && (b == 0 || f.glyph(b) != 0) { continue }
+        return false
+    }
+    true
+}
+
+/// Whether a cluster asks for color: U+FE0F says yes, U+FE0E says no, and without either the
+/// character's own default decides.
+priv fn wants_color(cluster: [u32]) -> bool {
+    for c in cluster {
+        if c == 0xFE0F || (c >= 0x1F3FB && c <= 0x1F3FF) { return true }
+        if c == 0xFE0E { return false }
+    }
+    (properties(cluster[0]) & PROP_EMOJI_PRESENTATION) != 0
+}
+
+/// The face to draw a cluster with, or `.None` when no face has it.
+priv fn choose_font(fs: Fonts, own: FontId, cluster: [u32]) -> Option<FontId> {
+    let color = wants_color(cluster)
+    if color {
+        if fs.faces[own.index].color && covers(fs.faces[own.index], cluster) { return .Some(own) }
+        for id in fs.fallbacks {
+            if fs.faces[id.index].color && covers(fs.faces[id.index], cluster) { return .Some(id) }
+        }
+    }
+    if covers(fs.faces[own.index], cluster) { return .Some(own) }
+    for id in fs.fallbacks {
+        if covers(fs.faces[id.index], cluster) { return .Some(id) }
+    }
+    // Half a cluster is better than none.
+    for id in fs.fallbacks {
+        if fs.faces[id.index].glyph(cluster[0]) != 0 { return .Some(id) }
+    }
+    .None
+}

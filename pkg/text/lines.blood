@@ -1,0 +1,402 @@
+namespace ichor.text
+
+/// A stretch of one run on one line, in text order.
+@derive(Copy)
+priv struct Segment {
+    priv run: u32
+    priv from: u32
+    priv to: u32
+    priv level: u8
+    priv width: f32
+}
+
+/// Working memory for putting the runs of a line in the order they are drawn.
+pub struct LineOrder {
+    priv segments: Vec<Segment>
+    priv levels: Vec<u8>
+    priv order: Vec<u32>
+}
+
+priv fn new_line_order() -> LineOrder { LineOrder { segments: [], levels: [], order: [] } }
+
+pub fn Lines.new() -> Lines {
+    Lines { lines: [], pieces: [], size: ichor.core.Size { w: 0.0, h: 0.0 }, truncated: false, same_from: 0.0, same_to: std.f32.INFINITY }
+}
+
+/// How far text may stick out of its line before it wraps, in logical points. It absorbs the
+/// rounding of a width that was added up and taken apart again on its way through a layout.
+priv const SLACK: f32 = 0.015625
+
+/// Where a pen is while it walks a paragraph's clusters in text order.
+@derive(Copy)
+priv struct LineWalk {
+    priv run: u64
+    /// The line's width up to the start of the current run, less what the run had before the line
+    /// began. Adding a cluster's edge in its run gives its edge on the line, so that rounding does
+    /// not pile up along a long line.
+    priv origin: f32
+    /// The width through the last cluster, and through the last one that is not a hanging space.
+    priv pen: f32
+    priv content: f32
+}
+
+/// The distance from where a run starts to where a cluster ends, in reading direction.
+@inline
+priv fn end_edge(r: Run, c: Cluster) -> f32 { if (r.level & 1) == 1 { r.width - c.x } else { c.x + c.width } }
+
+@inline
+priv fn start_edge(r: Run, c: Cluster) -> f32 { if (r.level & 1) == 1 { r.width - c.x - c.width } else { c.x } }
+
+/// The tab stop after `pen`. One closer than half a space is skipped, so that rounding cannot make a
+/// tab vanish (CSS Text 3, 4.2).
+priv fn tab_stop(pen: f32, tab: f32, space: f32) -> f32 {
+    if !(tab > 0.0) { return pen }
+    let next = ((pen / tab).floor() + 1.0) * tab
+    if next - pen < space * 0.5 { next + tab } else { next }
+}
+
+@inline
+priv fn tab_size(s: Shaped, options: LineOptions) -> f32 { if options.tab_width > 0.0 { options.tab_width } else { s.space * 8.0 } }
+
+/// Starts a line at cluster `k`.
+priv fn start_line(s: Shaped, mut w: LineWalk, k: u64) {
+    while w.run > 0 && s.runs[w.run].cluster_start > k { w.run -= 1 }
+    w.pen = 0.0
+    w.content = 0.0
+    if k >= s.clusters.len() { return }
+    while s.runs[w.run].cluster_end <= k { w.run += 1 }
+    w.origin = 0.0 - start_edge(s.runs[w.run], s.clusters[k])
+}
+
+/// The width of the line through cluster `k`, which follows the cluster the walk last stepped over.
+@inline
+priv fn reach(s: Shaped, mut w: LineWalk, k: u64, tab: f32) -> f32 {
+    if s.runs[w.run].cluster_end <= k {
+        w.run += 1
+        w.origin = w.pen
+    }
+    let c = s.clusters[k]
+    if (c.flags & Cluster.TAB) != 0 { return tab_stop(w.pen, tab, s.space) }
+    w.origin + end_edge(s.runs[w.run], c)
+}
+
+@inline
+priv fn step(mut w: LineWalk, c: Cluster, end: f32) {
+    w.pen = end
+    if (c.flags & Cluster.SPACE) == 0 { w.content = end }
+}
+
+/// Whether a line may start at a cluster under `wrap`.
+@inline
+priv fn may_break(c: Cluster, wrap: Wrap) -> bool {
+    if (c.flags & Cluster.LIGATED) != 0 { return false }
+    wrap is .Anywhere || (wrap is .Word && (c.flags & Cluster.BREAK) != 0)
+}
+
+/// Breaks a shaped paragraph into lines, reusing the memory of `out`. This does no shaping and is
+/// what a new width costs.
+pub fn TextEngine.wrap(mut e: TextEngine, s: Shaped, options: LineOptions, mut out: Lines) {
+    find_lines(s, options, mut out)
+    place_lines(mut e.ordering, s, options, mut out)
+}
+
+/// Finds where the lines start and end, their widths, and the range of widths that agree.
+priv fn find_lines(s: Shaped, options: LineOptions, mut out: Lines) {
+    out.lines.clear()
+    out.pieces.clear()
+    out.truncated = false
+    out.same_from = 0.0
+    out.same_to = std.f32.INFINITY
+    let width = std.num.max(options.width, 0.0)
+    let tab = tab_size(s, options)
+    let count = s.clusters.len()
+    let w = LineWalk { run: 0, origin: 0.0, pen: 0.0, content: 0.0 }
+    let first: u64 = 0
+    while true {
+        start_line(s, mut w, first)
+        if options.max_lines > 0 && out.lines.len() + 1 == options.max_lines.to_u64() {
+            find_last_line(s, first, width, tab, mut w, mut out)
+            break
+        }
+        // The last place to break, and the width of what is before it.
+        let best = first
+        let best_content: f32 = 0.0
+        // The last cluster that could start a line inside a word.
+        let split = first
+        let split_content: f32 = 0.0
+        let k = first
+        let ended = false
+        while k < count {
+            let c = s.clusters[k]
+            if (c.flags & Cluster.NEWLINE) != 0 {
+                k += 1
+                ended = true
+                break
+            }
+            let end = reach(s, mut w, k, tab)
+            if k > first && !(options.wrap is .Never) {
+                if may_break(c, options.wrap) {
+                    best = k
+                    best_content = w.content
+                } else if (c.flags & Cluster.LIGATED) == 0 {
+                    split = k
+                    split_content = w.content
+                }
+                if (c.flags & Cluster.SPACE) == 0 && end - SLACK > width {
+                    if best > first {
+                        // One more stretch would have to fit for the break to move.
+                        limit_range(mut out, next_break(s, w, k, best, options.wrap, tab))
+                        k = best
+                        w.content = best_content
+                        break
+                    }
+                    if split > first {
+                        limit_range(mut out, end)
+                        k = split
+                        w.content = split_content
+                        break
+                    }
+                }
+            }
+            step(mut w, c, end)
+            k += 1
+        }
+        push_line(s, first, k, w.content, width, mut out)
+        first = k
+        if k >= count && !ended { break }
+    }
+}
+
+/// Lowers the top of the range of widths to where a line that reaches `end` would fit.
+@inline
+priv fn limit_range(mut out: Lines, end: f32) { if end - SLACK < out.same_to { out.same_to = end - SLACK } }
+
+/// The width a line needs to reach the break after the one at `best`. `k` is the cluster that did
+/// not fit, and `w` is just before it.
+priv fn next_break(s: Shaped, walk: LineWalk, k: u64, best: u64, wrap: Wrap, tab: f32) -> f32 {
+    let w = walk
+    let i = k
+    while i < s.clusters.len() {
+        let c = s.clusters[i]
+        if (c.flags & Cluster.NEWLINE) != 0 || (i > best && may_break(c, wrap)) { break }
+        let end = reach(s, mut w, i, tab)
+        step(mut w, c, end)
+        i += 1
+    }
+    w.content
+}
+
+priv fn push_line(s: Shaped, from: u64, to: u64, content: f32, width: f32, mut out: Lines) {
+    // A line too narrow for its first cluster is the same line at any smaller width.
+    if content - SLACK <= width && content - SLACK > out.same_from { out.same_from = content - SLACK }
+    out.lines.push(Line {
+        start: byte_at(s, from), end: byte_at(s, to), cluster_start: from.to_u32(), cluster_end: to.to_u32(),
+        piece_start: 0, piece_end: 0, x: 0.0, width: content, top: 0.0, height: 0.0, baseline: 0.0,
+    })
+}
+
+/// The byte where cluster `k` starts, or the text's length after the last one.
+@inline
+priv fn byte_at(s: Shaped, k: u64) -> u32 { if k < s.clusters.len() { s.clusters[k].start } else { s.text.len().to_u32() } }
+
+/// Fills the last line that `max_lines` allows. If text is left over, it ends in the ellipsis and
+/// takes as many clusters as fit beside it.
+priv fn find_last_line(s: Shaped, first: u64, width: f32, tab: f32, mut w: LineWalk, mut out: Lines) {
+    let count = s.clusters.len()
+    let mark = s.runs[s.ellipsis].width
+    // The clusters that fit beside the ellipsis, and the width it would take to fit one more.
+    let kept = first
+    let kept_content: f32 = 0.0
+    let more = std.f32.INFINITY
+    let solid = first
+    let k = first
+    let cut = false
+    while k <= count {
+        let flags: u32 = if k < count { s.clusters[k].flags } else { 0 }
+        if (flags & Cluster.LIGATED) == 0 {
+            if w.content + mark - SLACK <= width {
+                kept = solid
+                kept_content = w.content
+            } else if more == std.f32.INFINITY {
+                more = w.content + mark
+            }
+        }
+        if k == count { break }
+        if (flags & Cluster.NEWLINE) != 0 {
+            // A newline that ends the text hides nothing.
+            cut = k + 1 < count
+            if !cut { k += 1 }
+            break
+        }
+        let end = reach(s, mut w, k, tab)
+        if (flags & Cluster.SPACE) == 0 && end - SLACK > width {
+            limit_range(mut out, end)
+            cut = true
+            break
+        }
+        step(mut w, s.clusters[k], end)
+        k += 1
+        if (flags & Cluster.SPACE) == 0 { solid = k }
+    }
+    if !cut {
+        push_line(s, first, std.num.min(k, count), w.content, width, mut out)
+        return
+    }
+    out.truncated = true
+    limit_range(mut out, more)
+    push_line(s, first, kept, kept_content + mark, width, mut out)
+}
+
+/// Places the lines one under another and their pieces from left to right.
+priv fn place_lines(mut o: LineOrder, s: Shaped, options: LineOptions, mut out: Lines) {
+    let widest: f32 = 0.0
+    for line in out.lines { widest = std.num.max(widest, line.width) }
+    let space = if options.width < std.f32.INFINITY { std.num.max(options.width, 0.0) } else { widest }
+    let tab = tab_size(s, options)
+    let rtl = (s.level & 1) == 1
+    let right = match options.align { .Left => 0.0f32, .Right => 1.0f32, .Center => 0.5f32, .Start => if rtl { 1.0f32 } else { 0.0f32 },
+        .End => if rtl { 0.0f32 } else { 1.0f32 } }
+    let top: f32 = 0.0
+    let run: u64 = 0
+    for i in 0..out.lines.len() {
+        let line = out.lines[i]
+        line.top = top
+        // A line that sticks out does so at its end.
+        line.x = if line.width > space { if rtl { space - line.width } else { 0.0 } } else { (space - line.width) * right }
+        gather_segments(mut o, s, line, tab, mut run)
+        if out.truncated && i + 1 == out.lines.len() {
+            o.segments.push(Segment { run: s.ellipsis, from: 0, to: 0, level: s.level, width: s.runs[s.ellipsis].width })
+        }
+        set_height(mut line, s, o.segments, options.line_height)
+        line.piece_start = out.pieces.len().to_u32()
+        push_pieces(mut o, s, line, mut out.pieces)
+        line.piece_end = out.pieces.len().to_u32()
+        out.lines[i] = line
+        top += line.height
+    }
+    out.size = ichor.core.Size { w: widest, h: top }
+}
+
+/// Cuts a line into the parts of its runs. Spaces at its end take the paragraph's direction (UAX 9,
+/// L1), so that they hang past the end of the line.
+priv fn gather_segments(mut o: LineOrder, s: Shaped, line: Line, tab: f32, mut run: u64) {
+    o.segments.clear()
+    let from = line.cluster_start
+    let hang = line.cluster_end
+    while hang > from && (s.clusters[hang - 1].flags & Cluster.SPACE) != 0 { hang -= 1 }
+    let pen: f32 = 0.0
+    while from < line.cluster_end {
+        while s.runs[run].cluster_end <= from { run += 1 }
+        let r = s.runs[run]
+        let to = std.num.min(r.cluster_end, line.cluster_end)
+        let level = r.level
+        if from >= hang { level = s.level } else if to > hang && level != s.level { to = hang }
+        let end = if r.kind is .Tab {
+            tab_stop(pen, tab, s.space)
+        } else {
+            pen - start_edge(r, s.clusters[from]) + end_edge(r, s.clusters[to - 1])
+        }
+        o.segments.push(Segment { run: run.to_u32(), from, to, level, width: end - pen })
+        pen = end
+        from = to
+    }
+}
+
+/// A line is as tall as its tallest font. With a fixed height the baseline depends on the first
+/// style alone, so that an emoji or a fallback font does not move the text around it.
+priv fn set_height(mut line: Line, s: Shaped, segments: [Segment], fixed: f32) {
+    let ascent = s.ascent
+    let descent = s.descent
+    if fixed > 0.0 {
+        line.height = fixed
+        line.baseline = line.top + (fixed - ascent - descent) * 0.5 + ascent
+        return
+    }
+    if segments.len() > 0 {
+        ascent = 0.0 - std.f32.INFINITY
+        descent = ascent
+        for part in segments {
+            ascent = std.num.max(ascent, s.runs[part.run].ascent)
+            descent = std.num.max(descent, s.runs[part.run].descent)
+        }
+    }
+    line.height = ascent + descent + s.line_gap
+    line.baseline = line.top + s.line_gap * 0.5 + ascent
+}
+
+/// Adds a line's pieces from left to right.
+priv fn push_pieces(mut o: LineOrder, s: Shaped, line: Line, mut pieces: Vec<Piece>) {
+    let count = o.segments.len()
+    let mixed = false
+    let total: f32 = 0.0
+    for part in o.segments {
+        if part.level != 0 { mixed = true }
+        total += part.width
+    }
+    // Hanging spaces lie past the end of the line, which is its left edge when it reads leftward.
+    let left = if (s.level & 1) == 1 { line.x + line.width - total } else { line.x }
+    if mixed && count > 1 {
+        o.levels.clear()
+        for part in o.segments { o.levels.push(part.level) }
+        visual_order(o.levels, mut o.order)
+    }
+    for i in 0..count {
+        let part = o.segments[if mixed && count > 1 { o.order[i].to_u64() } else { i }]
+        pieces.push(make_piece(s, part, left))
+        left += part.width
+    }
+}
+
+priv fn make_piece(s: Shaped, part: Segment, left: f32) -> Piece {
+    let r = s.runs[part.run]
+    if !(r.kind is .Text) {
+        return Piece {
+            run: part.run, level: part.level, glyph_start: r.glyph_start, glyph_end: r.glyph_end, cluster_start: part.from,
+            cluster_end: part.to, x: left, left, width: part.width,
+        }
+    }
+    // Glyphs lie from left to right, so in a run that reads leftward the last cluster has the first.
+    let rtl = (r.level & 1) == 1
+    let first = if rtl { part.to - 1 } else { part.from }
+    let end = if rtl {
+        if part.from > r.cluster_start { s.clusters[part.from - 1].glyph } else { r.glyph_end }
+    } else if part.to < r.cluster_end {
+        s.clusters[part.to].glyph
+    } else {
+        r.glyph_end
+    }
+    Piece {
+        run: part.run, level: part.level, glyph_start: s.clusters[first].glyph, glyph_end: end, cluster_start: part.from,
+        cluster_end: part.to, x: left - s.clusters[first].x, left, width: part.width,
+    }
+}
+
+/// The narrowest and widest a text can usefully be, under `options.wrap` and its tab stops. The
+/// width in `options` is not read.
+pub fn Shaped.natural_width(s: Shaped, options: LineOptions) -> NaturalWidth {
+    let tab = tab_size(s, options)
+    let natural = NaturalWidth { min: 0.0, max: 0.0 }
+    let w = LineWalk { run: 0, origin: 0.0, pen: 0.0, content: 0.0 }
+    start_line(s, mut w, 0)
+    // Where the current stretch without a break starts.
+    let from: f32 = 0.0
+    for k in 0..s.clusters.len() {
+        let c = s.clusters[k]
+        if (c.flags & Cluster.NEWLINE) != 0 {
+            natural.min = std.num.max(natural.min, w.content - from)
+            natural.max = std.num.max(natural.max, w.content)
+            start_line(s, mut w, k + 1)
+            from = 0.0
+            continue
+        }
+        let end = reach(s, mut w, k, tab)
+        if may_break(c, options.wrap) {
+            natural.min = std.num.max(natural.min, w.content - from)
+            from = w.pen
+        }
+        step(mut w, c, end)
+    }
+    natural.min = std.num.max(natural.min, w.content - from)
+    natural.max = std.num.max(natural.max, w.content)
+    natural
+}
