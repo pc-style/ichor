@@ -1,0 +1,288 @@
+/// A view run walks the interface from the top: `open` a node, run its children, `close` it. The
+/// tree matches each `open` with the child that had the same key under the same parent last time.
+///
+/// Children visited so far form a prefix of their parent's list, and the frame's cursor is the
+/// first child not visited yet. A run that repeats the last one only ever advances the cursor.
+/// Closing a node removes whatever is left after the cursor.
+namespace ichor.tree
+
+/// No node.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Steps a parent may spend looking past its cursor before it builds an index of what remains.
+priv const SCAN_LIMIT: u32 = 24
+
+/// What `open` found.
+@derive(Copy, Eq)
+pub struct Opened {
+    pub id: ichor.core.NodeId
+    /// The node did not exist in the last run.
+    pub fresh: bool
+}
+
+@derive(Copy)
+priv struct Frame {
+    node: u32
+    cursor: u32
+    scanned: u32
+    indexed: bool
+    kept: bool
+}
+
+pub struct Tree {
+    priv gen: Vec<u32>
+    priv live: Vec<bool>
+    priv key: Vec<u64>
+    priv parent: Vec<u32>
+    priv first: Vec<u32>
+    priv last: Vec<u32>
+    priv next: Vec<u32>
+    priv prev: Vec<u32>
+    priv seen: Vec<u32>
+    /// The run in which this node's list of children last changed.
+    priv shaped: Vec<u32>
+    priv free: Vec<u32>
+    priv stack: Vec<Frame>
+    priv index: Map<u64, u32>
+    priv doomed: Vec<u32>
+    priv run: u32
+    priv count: u32
+    /// Nodes created by this run, parents before children.
+    pub added: Vec<ichor.core.NodeId>
+    /// Nodes removed by this run, parents before children. Their ids are already stale.
+    pub removed: Vec<ichor.core.NodeId>
+}
+
+/// A tree that holds only its root, in slot 0.
+pub fn Tree.new() -> Tree {
+    Tree {
+        gen: [0]
+        live: [true]
+        key: [0]
+        parent: [NONE]
+        first: [NONE]
+        last: [NONE]
+        next: [NONE]
+        prev: [NONE]
+        seen: [0]
+        shaped: [0]
+        free: []
+        stack: []
+        index: Map.new()
+        doomed: []
+        run: 0
+        count: 1
+        added: []
+        removed: []
+    }
+}
+
+/// The root. It always exists and is never removed.
+pub fn Tree.root(t: Tree) -> ichor.core.NodeId { t.id_at(0) }
+
+/// How many nodes exist, with the root.
+pub fn Tree.len(t: Tree) -> u32 { t.count }
+
+/// One past the highest slot in use. Arrays that run beside the tree need this length.
+pub fn Tree.slots(t: Tree) -> u64 { t.gen.len() }
+
+/// Whether `id` still names a node.
+pub fn Tree.contains(t: Tree, id: ichor.core.NodeId) -> bool {
+    let at = id.slot.to_u64()
+    at < t.gen.len() && t.live[at] && t.gen[at] == id.gen
+}
+
+/// The id of the node in `slot`.
+pub fn Tree.id_at(t: Tree, slot: u32) -> ichor.core.NodeId {
+    ichor.core.NodeId { slot: slot, gen: t.gen[slot.to_u64()] }
+}
+
+pub fn Tree.parent_of(t: Tree, slot: u32) -> u32 { t.parent[slot.to_u64()] }
+pub fn Tree.first_child(t: Tree, slot: u32) -> u32 { t.first[slot.to_u64()] }
+pub fn Tree.last_child(t: Tree, slot: u32) -> u32 { t.last[slot.to_u64()] }
+pub fn Tree.next_sibling(t: Tree, slot: u32) -> u32 { t.next[slot.to_u64()] }
+
+/// Whether this run added, removed or reordered the children of `slot`.
+pub fn Tree.reshaped(t: Tree, slot: u32) -> bool { t.shaped[slot.to_u64()] == t.run }
+
+/// Starts a run with the root open.
+pub fn Tree.begin(mut t: Tree) requires t.stack.is_empty() {
+    t.run += 1
+    t.added.clear()
+    t.removed.clear()
+    t.seen[0] = t.run
+    t.stack.push(Frame { node: 0, cursor: t.first[0], scanned: 0, indexed: false, kept: false })
+}
+
+/// Opens the child of the current node that `key` names, creating it if there is none. When
+/// several children share a key, they match in order.
+pub fn Tree.open(mut t: Tree, key: u64) -> Opened requires !t.stack.is_empty() {
+    let top = t.stack.len() - 1
+    let f = t.stack[top]
+    let slot = f.cursor
+    let fresh = false
+    if slot != NONE && t.key[slot.to_u64()] == key {
+        t.stack[top].cursor = t.next[slot.to_u64()]
+    } else {
+        slot = t.find(top, key)
+        if slot == NONE {
+            slot = t.take_slot(key, f.node)
+            fresh = true
+        } else {
+            t.unlink(slot)
+        }
+        t.link_before(f.node, slot, f.cursor)
+        t.shaped[f.node.to_u64()] = t.run
+    }
+    t.seen[slot.to_u64()] = t.run
+    let id = t.id_at(slot)
+    if fresh { t.added.push(id) }
+    t.stack.push(Frame { node: slot, cursor: t.first[slot.to_u64()], scanned: 0, indexed: false, kept: false })
+    Opened { id: id, fresh: fresh }
+}
+
+/// Keeps every child the open node had last time, without visiting any of them.
+pub fn Tree.keep(mut t: Tree) requires !t.stack.is_empty() {
+    t.stack[t.stack.len() - 1].kept = true
+}
+
+/// Closes the current node and removes the children this run did not visit.
+pub fn Tree.close(mut t: Tree) requires !t.stack.is_empty() {
+    let f = t.stack[t.stack.len() - 1]
+    t.stack.truncate(t.stack.len() - 1)
+    if f.kept || f.cursor == NONE { return }
+    t.shaped[f.node.to_u64()] = t.run
+    let at = f.cursor
+    while at != NONE {
+        let after = t.next[at.to_u64()]
+        t.unlink(at)
+        t.drop_subtree(at)
+        at = after
+    }
+}
+
+/// Closes the root and ends the run.
+pub fn Tree.finish(mut t: Tree) requires t.stack.len() == 1 {
+    t.close()
+    t.index.clear()
+}
+
+/// Mixes a call site and a loop key into one key.
+pub fn key_of(site: u64, item: u64) -> u64 { mix(mix(site) ^ item) }
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let b = (a ^ (a >> 27)) * 0x94D0_49BB_1331_11EB
+    b ^ (b >> 31)
+}
+
+priv fn index_key(parent: u32, key: u64) -> u64 { mix(key ^ mix(parent.to_u64() + 1)) }
+
+/// Finds an unvisited child past the cursor, by walking at first and through the index after.
+priv fn Tree.find(mut t: Tree, top: u64, key: u64) -> u32 {
+    let f = t.stack[top]
+    if !f.indexed {
+        let at = f.cursor
+        let steps = f.scanned
+        while at != NONE && steps < SCAN_LIMIT {
+            if t.key[at.to_u64()] == key {
+                t.stack[top].scanned = steps
+                return at
+            }
+            at = t.next[at.to_u64()]
+            steps += 1
+        }
+        t.stack[top].scanned = steps
+        if at == NONE { return NONE }
+        t.build_index(f)
+        t.stack[top].indexed = true
+    }
+    let slot = t.index.lookup(index_key(f.node, key)) ?? NONE
+    // The entry may name a child already visited, or a later one may share its key.
+    while slot != NONE {
+        let i = slot.to_u64()
+        if t.seen[i] != t.run && t.key[i] == key && t.parent[i] == f.node { return slot }
+        slot = t.next[i]
+    }
+    NONE
+}
+
+/// Indexes the unvisited children from last to first, so that the first of equals wins.
+priv fn Tree.build_index(mut t: Tree, f: Frame) {
+    let at = t.last[f.node.to_u64()]
+    while at != NONE && t.seen[at.to_u64()] != t.run {
+        t.index.insert(index_key(f.node, t.key[at.to_u64()]), at)
+        at = t.prev[at.to_u64()]
+    }
+}
+
+priv fn Tree.take_slot(mut t: Tree, key: u64, parent: u32) -> u32 {
+    t.count += 1
+    if t.free.len() > 0 {
+        let slot = t.free[t.free.len() - 1]
+        t.free.truncate(t.free.len() - 1)
+        let i = slot.to_u64()
+        t.live[i] = true
+        t.key[i] = key
+        t.parent[i] = parent
+        return slot
+    }
+    let slot = t.gen.len().to_u32()
+    t.gen.push(0)
+    t.live.push(true)
+    t.key.push(key)
+    t.parent.push(parent)
+    t.first.push(NONE)
+    t.last.push(NONE)
+    t.next.push(NONE)
+    t.prev.push(NONE)
+    t.seen.push(0)
+    t.shaped.push(t.run)
+    slot
+}
+
+/// Links `slot` into `parent` just before `before`, or at the end when that is `NONE`.
+priv fn Tree.link_before(mut t: Tree, parent: u32, slot: u32, before: u32) {
+    let p = parent.to_u64()
+    let i = slot.to_u64()
+    let after = if before == NONE { t.last[p] } else { t.prev[before.to_u64()] }
+    t.next[i] = before
+    t.prev[i] = after
+    if after == NONE { t.first[p] = slot } else { t.next[after.to_u64()] = slot }
+    if before == NONE { t.last[p] = slot } else { t.prev[before.to_u64()] = slot }
+}
+
+priv fn Tree.unlink(mut t: Tree, slot: u32) {
+    let i = slot.to_u64()
+    let p = t.parent[i].to_u64()
+    let before = t.prev[i]
+    let after = t.next[i]
+    if before == NONE { t.first[p] = after } else { t.next[before.to_u64()] = after }
+    if after == NONE { t.last[p] = before } else { t.prev[after.to_u64()] = before }
+}
+
+/// Frees an unlinked node and everything below it, without recursion.
+priv fn Tree.drop_subtree(mut t: Tree, slot: u32) {
+    t.doomed.clear()
+    t.doomed.push(slot)
+    let at: u64 = 0
+    while at < t.doomed.len() {
+        let here = t.doomed[at]
+        let i = here.to_u64()
+        let child = t.first[i]
+        while child != NONE {
+            t.doomed.push(child)
+            child = t.next[child.to_u64()]
+        }
+        t.removed.push(t.id_at(here))
+        t.live[i] = false
+        t.gen[i] = t.gen[i].wrapping_add(1)
+        t.parent[i] = NONE
+        t.first[i] = NONE
+        t.last[i] = NONE
+        t.free.push(here)
+        t.count -= 1
+        at += 1
+    }
+}

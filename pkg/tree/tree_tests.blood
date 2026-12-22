@@ -1,0 +1,140 @@
+namespace ichor.tree.tests
+
+/// Runs one parent whose children carry `keys`, and returns their ids.
+priv fn run_list(mut t: ichor.tree.Tree, keys: Vec<u64>) -> Vec<ichor.core.NodeId> {
+    let ids: Vec<ichor.core.NodeId> = []
+    t.begin()
+    let _ = t.open(1)
+    for k in keys {
+        ids.push(t.open(k).id)
+        let _ = t.open(7)
+        t.close()
+        t.close()
+    }
+    t.close()
+    t.finish()
+    ids
+}
+
+priv fn children(t: ichor.tree.Tree, slot: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = t.first_child(slot)
+    while at != ichor.tree.NONE {
+        out.push(at)
+        at = t.next_sibling(at)
+    }
+    out
+}
+
+test "a repeated run changes nothing" {
+    let t = ichor.tree.Tree.new()
+    let a = run_list(mut t, [1, 2, 3])
+    assert t.added.len() == 7
+    let b = run_list(mut t, [1, 2, 3])
+    assert a == b
+    assert t.added.is_empty() && t.removed.is_empty()
+    assert !t.reshaped(a[0].slot)
+    assert t.len() == 8
+}
+
+test "a reused slot does not revive an old id" {
+    let t = ichor.tree.Tree.new()
+    let a = run_list(mut t, [1])
+    let _ = run_list(mut t, [])
+    assert t.removed.len() == 2
+    let b = run_list(mut t, [9])
+    assert !t.contains(a[0])
+    assert t.contains(b[0])
+}
+
+test "calls that share a key match in order" {
+    let t = ichor.tree.Tree.new()
+    let a = run_list(mut t, [5, 5, 5])
+    let b = run_list(mut t, [5, 5])
+    assert b[0] == a[0] && b[1] == a[1]
+    assert !t.contains(a[2])
+}
+
+test "keep leaves a whole subtree alone" {
+    let t = ichor.tree.Tree.new()
+    let a = run_list(mut t, [1, 2])
+    t.begin()
+    let _ = t.open(1)
+    let one = t.open(1)
+    t.keep()
+    t.close()
+    t.close()
+    t.finish()
+    assert one.id == a[0]
+    assert t.removed.len() == 2
+    assert children(t, a[0].slot).len() == 1
+}
+
+test "a key keeps its node through any reorder" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut tape =>
+        let t = ichor.tree.Tree.new()
+        let known: Map<u64, ichor.core.NodeId> = Map.new()
+        let ok = true
+        for _ in 0..4 {
+            // Distinct keys in random order. Long lists go through the index.
+            let keys: Vec<u64> = []
+            let taken: Set<u64> = Set.new()
+            for _ in 0..tape.pick(120) {
+                let k = tape.pick(150) + 10
+                if taken.insert(k) { keys.push(k) }
+            }
+            let ids = run_list(mut t, keys)
+            let now: Map<u64, ichor.core.NodeId> = Map.new()
+            for i in 0..keys.len() {
+                match known.lookup(keys[i]) {
+                    .Some(old) => if old != ids[i] { ok = false }
+                    .None => {}
+                }
+                now.insert(keys[i], ids[i])
+            }
+            for k in known.keys() {
+                if !now.contains(k) && t.contains(known.lookup(k) ?? t.root()) { ok = false }
+            }
+            let parent = t.first_child(0)
+            let order = children(t, parent)
+            if order.len() != ids.len() { ok = false } else {
+                for i in 0..order.len() { if order[i] != ids[i].slot { ok = false } }
+            }
+            if t.len().to_u64() != 2 + 2 * keys.len() { ok = false }
+            known = move now
+        }
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_run(mut t: ichor.tree.Tree, n: u64, shift: u64) {
+    t.begin()
+    let _ = t.open(1)
+    for i in 0..n {
+        let _ = t.open(ichor.tree.key_of(3, (i + shift) % n))
+        t.close()
+    }
+    t.close()
+    t.finish()
+}
+
+priv fn cold_run(mut t: ichor.tree.Tree, n: u64, shift: u64) {
+    t.begin()
+    let _ = t.open(1)
+    for i in 0..n {
+        let _ = t.open(ichor.tree.key_of(3, (i + shift) % n))
+        t.close()
+    }
+    t.close()
+    t.finish()
+}
+
+test "a warm run allocates nothing, even when it rotates the list" {
+    let t = ichor.tree.Tree.new()
+    cold_run(mut t, 1000, 0)
+    cold_run(mut t, 1000, 500)
+    warm_run(mut t, 1000, 500)
+    warm_run(mut t, 1000, 0)
+    assert t.removed.is_empty()
+}
