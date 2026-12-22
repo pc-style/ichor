@@ -1,0 +1,523 @@
+namespace ichor.text
+
+/// The deepest explicit embedding level (UAX 9, BD2).
+priv const MAX_DEPTH: u8 = 125
+/// The level of a character that rule X9 removes, before `fill_removed` gives it a real one.
+priv const LEVEL_REMOVED: u8 = 255
+priv const NO_MATCH: u32 = 0xFFFF_FFFF
+
+/// Classes that make a text need the algorithm: R, AL, AN and every explicit code.
+priv const SET_BIDI: u32 = 0x7F_C046
+/// Isolate initiators: LRI, RLI, FSI.
+priv const SET_ISOLATES: u32 = 0x38_0000
+/// What N1 and N2 resolve: B, S, WS, ON and the isolate codes.
+priv const SET_NEUTRAL: u32 = 0x78_3C00
+/// X9 removes these: LRE, LRO, RLE, RLO, PDF, BN.
+priv const SET_REMOVED: u32 = 0x7_C200
+
+@derive(Copy)
+priv struct Embedding {
+    priv level: u8
+    /// The class an override gives to every character, or ON for none.
+    priv force: u8
+    priv isolate: bool
+}
+
+/// Characters in a row with one explicit level: `start..end` in `kept`.
+@derive(Copy)
+priv struct LevelRun {
+    priv start: u32
+    priv end: u32
+    priv level: u8
+}
+
+/// Two brackets that match, as positions in `sequence`.
+@derive(Copy)
+priv struct BracketPair {
+    priv start: u32
+    priv end: u32
+}
+
+/// The bidirectional algorithm (UAX 9, Unicode 18.0) and its working memory.
+pub struct Bidi {
+    /// The class of each character, as given.
+    priv given: Vec<u8>
+    /// The class of each character as the rules rewrite it.
+    priv now: Vec<u8>
+    priv levels: Vec<u8>
+    /// For an isolate initiator, its matching PDI; for a PDI, its initiator.
+    priv matching: Vec<u32>
+    priv stack: Vec<Embedding>
+    priv open: Vec<u32>
+    /// The characters X9 keeps, in order.
+    priv kept: Vec<u32>
+    priv runs: Vec<LevelRun>
+    /// For a character that starts a level run, that run's index plus one.
+    priv run_at: Vec<u32>
+    /// The isolating run sequence being resolved.
+    priv sequence: Vec<u32>
+    priv pairs: Vec<BracketPair>
+}
+
+pub fn Bidi.new() -> Bidi {
+    Bidi {
+        given: [], now: [], levels: [], matching: [], stack: [], open: [], kept: [], runs: [], run_at: [],
+        sequence: [], pairs: [],
+    }
+}
+
+@inline
+priv fn in_set(class: u8, set: u32) -> bool { ((set >> class) & 1) != 0 }
+
+/// The level of each character after the last call to `resolve`. A character that X9 removes has
+/// the level of the one before it.
+pub fn Bidi.levels(b: Bidi) -> [u8] { b.levels }
+
+/// The bidi class of each character in the last paragraph.
+pub fn Bidi.classes(b: Bidi) -> [u8] { b.given }
+
+/// Finds the embedding level of every character of one paragraph and returns the paragraph's own
+/// level. Rule L1 is applied to separators here; the spaces that end a line are left to line
+/// layout, which knows where lines end.
+pub fn Bidi.resolve(mut b: Bidi, scalars: [u32], direction: Direction) -> u8 {
+    b.given.clear()
+    let seen: u32 = 0
+    for c in scalars {
+        let class = bidi_class(properties(c))
+        seen |= 1u32 << class
+        b.given.push(class)
+    }
+    if (seen & SET_BIDI) == 0 && direction != .Rtl {
+        b.levels.clear()
+        for _ in 0..scalars.len() { b.levels.push(0) }
+        return 0
+    }
+    let base = resolve_classes(mut b, scalars, direction)
+    fill_removed(mut b, base)
+    base
+}
+
+/// The algorithm over the classes in `b.given`. Characters X9 removes end with `LEVEL_REMOVED`.
+priv fn resolve_classes(mut b: Bidi, scalars: [u32], direction: Direction) -> u8 {
+    let n = b.given.len()
+    match_isolates(mut b)
+    let base: u8 = match direction {
+        .Ltr => 0,
+        .Rtl => 1,
+        .Auto => first_strong(b, 0, n) ?? 0,
+    }
+    explicit_levels(mut b, base)
+    find_runs(mut b)
+    for r in 0..b.runs.len() {
+        let first = b.kept[b.runs[r].start]
+        // A run that starts with a PDI whose isolate opened earlier was reached from that isolate.
+        if b.given[first] == BC_PDI && b.matching[first] != NO_MATCH { continue }
+        let last = gather_sequence(mut b, r)
+        // X10. The levels compared are the explicit ones, not what earlier sequences made of them.
+        let level = b.runs[r].level
+        let before = if r > 0 { b.runs[r - 1].level } else { base }
+        let open = in_set(b.given[b.kept[b.runs[last].end - 1]], SET_ISOLATES)
+        let after = if !open && last + 1 < b.runs.len() { b.runs[last + 1].level } else { base }
+        let sos = level_class(if before > level { before } else { level })
+        let eos = level_class(if after > level { after } else { level })
+        resolve_sequence(mut b, scalars, level, sos, eos)
+    }
+    // L1 for separators and the spaces before them.
+    let trailing = false
+    for back in 0..n {
+        let i = n - 1 - back
+        let class = b.given[i]
+        if class == BC_B || class == BC_S {
+            b.levels[i] = base
+            trailing = true
+        } else if class == BC_WS || in_set(class, SET_ISOLATES) || class == BC_PDI {
+            if trailing { b.levels[i] = base }
+        } else if !in_set(class, SET_REMOVED) {
+            trailing = false
+        }
+    }
+    base
+}
+
+/// BD9: pairs each isolate initiator with its PDI.
+priv fn match_isolates(mut b: Bidi) {
+    b.matching.clear()
+    b.open.clear()
+    for i in 0..b.given.len() {
+        b.matching.push(NO_MATCH)
+        let class = b.given[i]
+        if in_set(class, SET_ISOLATES) {
+            b.open.push(i.to_u32())
+        } else if class == BC_PDI && b.open.len() > 0 {
+            let from = b.open[b.open.len() - 1]
+            b.open.truncate(b.open.len() - 1)
+            b.matching[from] = i.to_u32()
+            b.matching[i] = from
+        }
+    }
+}
+
+/// P2 and P3: the level the first strong character in `from..to` asks for, skipping isolates.
+priv fn first_strong(b: Bidi, from: u64, to: u64) -> Option<u8> {
+    let i = from
+    while i < to {
+        let class = b.given[i]
+        if class == BC_L { return .Some(0) }
+        if class == BC_R || class == BC_AL { return .Some(1) }
+        if in_set(class, SET_ISOLATES) {
+            if b.matching[i] == NO_MATCH { return .None }
+            i = b.matching[i].to_u64()
+        }
+        i += 1
+    }
+    .None
+}
+
+/// X1 to X8.
+priv fn explicit_levels(mut b: Bidi, base: u8) {
+    b.levels.clear()
+    b.now.clear()
+    b.stack.clear()
+    b.stack.push(Embedding { level: base, force: BC_ON, isolate: false })
+    let overflow_isolates: u32 = 0
+    let overflow_embeddings: u32 = 0
+    let valid_isolates: u32 = 0
+    let n = b.given.len()
+    for i in 0..n {
+        let class = b.given[i]
+        let top = b.stack[b.stack.len() - 1]
+        if class == BC_RLE || class == BC_LRE || class == BC_RLO || class == BC_LRO {
+            b.levels.push(LEVEL_REMOVED)
+            b.now.push(class)
+            let next = next_level(top.level, class == BC_RLE || class == BC_RLO)
+            if next <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
+                let force = if class == BC_RLO { BC_R } else if class == BC_LRO { BC_L } else { BC_ON }
+                b.stack.push(Embedding { level: next, force, isolate: false })
+            } else if overflow_isolates == 0 {
+                overflow_embeddings += 1
+            }
+        } else if in_set(class, SET_ISOLATES) {
+            b.levels.push(top.level)
+            b.now.push(if top.force != BC_ON { top.force } else { class })
+            let rtl = if class == BC_FSI {
+                let end: u64 = if b.matching[i] == NO_MATCH { n } else { b.matching[i].to_u64() }
+                (first_strong(b, i + 1, end) ?? 0) == 1
+            } else {
+                class == BC_RLI
+            }
+            let next = next_level(top.level, rtl)
+            if next <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
+                valid_isolates += 1
+                b.stack.push(Embedding { level: next, force: BC_ON, isolate: true })
+            } else {
+                overflow_isolates += 1
+            }
+        } else if class == BC_PDI {
+            if overflow_isolates > 0 {
+                overflow_isolates -= 1
+            } else if valid_isolates > 0 {
+                overflow_embeddings = 0
+                while !b.stack[b.stack.len() - 1].isolate { b.stack.truncate(b.stack.len() - 1) }
+                b.stack.truncate(b.stack.len() - 1)
+                valid_isolates -= 1
+            }
+            let now = b.stack[b.stack.len() - 1]
+            b.levels.push(now.level)
+            b.now.push(if now.force != BC_ON { now.force } else { class })
+        } else if class == BC_PDF {
+            b.levels.push(LEVEL_REMOVED)
+            b.now.push(class)
+            if overflow_isolates == 0 {
+                if overflow_embeddings > 0 {
+                    overflow_embeddings -= 1
+                } else if !top.isolate && b.stack.len() >= 2 {
+                    b.stack.truncate(b.stack.len() - 1)
+                }
+            }
+        } else if class == BC_BN {
+            b.levels.push(LEVEL_REMOVED)
+            b.now.push(class)
+        } else if class == BC_B {
+            b.levels.push(base)
+            b.now.push(class)
+        } else {
+            b.levels.push(top.level)
+            b.now.push(if top.force != BC_ON { top.force } else { class })
+        }
+    }
+}
+
+/// The next odd (right-to-left) or even level above `level`.
+@inline
+priv fn next_level(level: u8, rtl: bool) -> u8 { if rtl { (level + 1) | 1 } else { (level + 2) & 254 } }
+
+/// Collects the characters X9 keeps and splits them into runs of one level (BD7).
+priv fn find_runs(mut b: Bidi) {
+    b.kept.clear()
+    b.runs.clear()
+    b.run_at.clear()
+    let level: u8 = LEVEL_REMOVED
+    for i in 0..b.levels.len() {
+        b.run_at.push(0)
+        if b.levels[i] == LEVEL_REMOVED { continue }
+        let at = b.kept.len().to_u32()
+        if b.levels[i] != level {
+            level = b.levels[i]
+            b.runs.push(LevelRun { start: at, end: at, level })
+            b.run_at[i] = b.runs.len().to_u32()
+        }
+        b.kept.push(i.to_u32())
+        b.runs[b.runs.len() - 1].end = at + 1
+    }
+}
+
+/// BD13: follows isolates from run `r` to build one isolating run sequence, and returns its last run.
+priv fn gather_sequence(mut b: Bidi, r: u64) -> u64 {
+    b.sequence.clear()
+    let at = r
+    loop {
+        let run = b.runs[at]
+        for k in run.start..run.end { b.sequence.push(b.kept[k]) }
+        let last = b.kept[run.end - 1]
+        if !in_set(b.given[last], SET_ISOLATES) || b.matching[last] == NO_MATCH { break at }
+        // The PDI starts a run unless the isolate was empty or overflowed; then it is in this run.
+        let next = b.run_at[b.matching[last]]
+        if next == 0 { break at }
+        at = next.to_u64() - 1
+    }
+}
+
+/// W1 to W7, N0 to N2, I1 and I2 for the sequence in `b.sequence`.
+priv fn resolve_sequence(mut b: Bidi, scalars: [u32], level: u8, sos: u8, eos: u8) {
+    let n = b.sequence.len()
+    weak_types(mut b, sos)
+    let own = level_class(level)
+    bracket_pairs(mut b, scalars)
+    for p in 0..b.pairs.len() { resolve_pair(mut b, b.pairs[p], own, sos) }
+    // N1, N2
+    let i: u64 = 0
+    let left = sos
+    while i < n {
+        let class = b.now[b.sequence[i]]
+        if !in_set(class, SET_NEUTRAL) {
+            left = strong_of(class)
+            i += 1
+            continue
+        }
+        let end = i
+        while end < n && in_set(b.now[b.sequence[end]], SET_NEUTRAL) { end += 1 }
+        let right = if end < n { strong_of(b.now[b.sequence[end]]) } else { eos }
+        let set = if left == right { left } else { own }
+        for k in i..end { b.now[b.sequence[k]] = set }
+        i = end
+    }
+    // I1, I2
+    for k in 0..n {
+        let at = b.sequence[k]
+        let class = b.now[at]
+        let up: u8 = if (level & 1) == 0 {
+            if class == BC_R { 1 } else if class == BC_L { 0 } else { 2 }
+        } else if class == BC_R { 0 } else { 1 }
+        b.levels[at] = level + up
+    }
+}
+
+@inline
+priv fn level_class(level: u8) -> u8 { if (level & 1) == 1 { BC_R } else { BC_L } }
+
+/// How a resolved class acts on neutrals: numbers count as R.
+@inline
+priv fn strong_of(class: u8) -> u8 { if class == BC_L { BC_L } else { BC_R } }
+
+/// W1 to W7 in one pass per rule group.
+priv fn weak_types(mut b: Bidi, sos: u8) {
+    let n = b.sequence.len()
+    // W1, W2, W3
+    let previous = sos
+    let strong = sos
+    for k in 0..n {
+        let at = b.sequence[k]
+        let class = b.now[at]
+        if class == BC_NSM { class = if in_set(previous, SET_ISOLATES) || previous == BC_PDI { BC_ON } else { previous } }
+        previous = class
+        if class == BC_R || class == BC_L || class == BC_AL { strong = class }
+        if class == BC_EN && strong == BC_AL { class = BC_AN }
+        if class == BC_AL { class = BC_R }
+        b.now[at] = class
+    }
+    // W4
+    for k in 1..n {
+        if k + 1 >= n { break }
+        let class = b.now[b.sequence[k]]
+        if class != BC_ES && class != BC_CS { continue }
+        let left = b.now[b.sequence[k - 1]]
+        let right = b.now[b.sequence[k + 1]]
+        if left == BC_EN && right == BC_EN { b.now[b.sequence[k]] = BC_EN }
+        if class == BC_CS && left == BC_AN && right == BC_AN { b.now[b.sequence[k]] = BC_AN }
+    }
+    // W5, W6
+    let k: u64 = 0
+    while k < n {
+        let class = b.now[b.sequence[k]]
+        if class == BC_ET {
+            let end = k
+            while end < n && b.now[b.sequence[end]] == BC_ET { end += 1 }
+            let number = (k > 0 && b.now[b.sequence[k - 1]] == BC_EN) || (end < n && b.now[b.sequence[end]] == BC_EN)
+            for j in k..end { b.now[b.sequence[j]] = if number { BC_EN } else { BC_ON } }
+            k = end
+            continue
+        }
+        if class == BC_ES || class == BC_CS { b.now[b.sequence[k]] = BC_ON }
+        k += 1
+    }
+    // W7
+    let last_strong = sos
+    for j in 0..n {
+        let at = b.sequence[j]
+        let class = b.now[at]
+        if class == BC_L || class == BC_R { last_strong = class }
+        if class == BC_EN && last_strong == BC_L { b.now[at] = BC_L }
+    }
+}
+
+/// U+2329 and U+232A are canonically equal to U+3008 and U+3009.
+@inline
+priv fn canonical_bracket(c: u32) -> u32 { if c == 0x2329 { 0x3008 } else if c == 0x232A { 0x3009 } else { c } }
+
+/// BD16: finds the bracket pairs of the sequence, in the order they open.
+priv fn bracket_pairs(mut b: Bidi, scalars: [u32]) {
+    b.pairs.clear()
+    b.open.clear()
+    if scalars.len() == 0 { return }
+    for k in 0..b.sequence.len() {
+        let at = b.sequence[k]
+        if b.now[at] != BC_ON { continue }
+        let c = scalars[at]
+        if c < 128 && c != '(' && c != ')' && c != '[' && c != ']' && c != '{' && c != '}' { continue }
+        let .Some(row) = table_row(BRACKETS, 2, c) else { continue }
+        let pair = BRACKETS[row + 1]
+        if (pair & 0x8000_0000) == 0 {
+            // More than 63 open brackets: BD16 gives up on the whole sequence.
+            if b.open.len() == 63 {
+                b.pairs.clear()
+                return
+            }
+            b.open.push(k.to_u32())
+            continue
+        }
+        let wants = canonical_bracket(pair & 0x7FFF_FFFF)
+        let depth = b.open.len()
+        while depth > 0 {
+            depth -= 1
+            if canonical_bracket(scalars[b.sequence[b.open[depth]]]) == wants {
+                b.pairs.push(BracketPair { start: b.open[depth], end: k.to_u32() })
+                b.open.truncate(depth)
+                break
+            }
+        }
+    }
+    if b.pairs.len() > 1 { b.pairs.sort_by { x, y => x.start.cmp(y.start) } }
+}
+
+/// N0 for one bracket pair.
+priv fn resolve_pair(mut b: Bidi, pair: BracketPair, own: u8, sos: u8) {
+    let found_own = false
+    let found_other = false
+    for k in pair.start + 1..pair.end {
+        let class = b.now[b.sequence[k]]
+        if in_set(class, SET_NEUTRAL) { continue }
+        if strong_of(class) == own {
+            found_own = true
+            break
+        }
+        found_other = true
+    }
+    let set: u8 = own
+    if !found_own {
+        if !found_other { return }
+        // The text inside runs against the embedding: follow what comes before the bracket.
+        let context = sos
+        let k = pair.start
+        while k > 0 {
+            k -= 1
+            let class = b.now[b.sequence[k]]
+            if !in_set(class, SET_NEUTRAL) {
+                context = strong_of(class)
+                break
+            }
+        }
+        if context != own { set = context }
+    }
+    set_bracket(mut b, pair.start.to_u64(), set)
+    set_bracket(mut b, pair.end.to_u64(), set)
+}
+
+/// Gives a bracket its direction, and with it the marks that followed it (the end of N0).
+priv fn set_bracket(mut b: Bidi, k: u64, class: u8) {
+    b.now[b.sequence[k]] = class
+    let j = k + 1
+    while j < b.sequence.len() && b.given[b.sequence[j]] == BC_NSM {
+        b.now[b.sequence[j]] = class
+        j += 1
+    }
+}
+
+/// Gives each removed character the level of the one before it, so that runs do not split on it.
+priv fn fill_removed(mut b: Bidi, base: u8) {
+    let level = base
+    for i in 0..b.levels.len() {
+        if b.levels[i] == LEVEL_REMOVED { b.levels[i] = level } else { level = b.levels[i] }
+    }
+}
+
+/// Resolves a paragraph given as classes, for the class-level conformance file. A removed character
+/// has level 255.
+pub fn Bidi.resolve_class_names(mut b: Bidi, classes: [u8], direction: Direction) -> u8 {
+    b.given.clear()
+    for class in classes { b.given.push(class) }
+    let none: [u32; 0] = []
+    resolve_classes(mut b, none, direction)
+}
+
+/// Resolves a paragraph and leaves 255 as the level of each character X9 removes.
+pub fn Bidi.resolve_strict(mut b: Bidi, scalars: [u32], direction: Direction) -> u8 {
+    b.given.clear()
+    for c in scalars { b.given.push(bidi_class(properties(c))) }
+    resolve_classes(mut b, scalars, direction)
+}
+
+/// Rule L2: writes the order in which to draw items, given the level of each in text order.
+pub fn visual_order(levels: [u8], mut order: Vec<u32>) {
+    order.clear()
+    let top: u8 = 0
+    let lowest_odd: u8 = 255
+    for i in 0..levels.len() {
+        order.push(i.to_u32())
+        let level = levels[i]
+        if level > top { top = level }
+        if (level & 1) == 1 && level < lowest_odd { lowest_odd = level }
+    }
+    let level = top
+    while level >= lowest_odd && level > 0 {
+        let i: u64 = 0
+        while i < levels.len() {
+            if levels[i] < level {
+                i += 1
+                continue
+            }
+            let end = i
+            while end < levels.len() && levels[end] >= level { end += 1 }
+            let lo = i
+            let hi = end - 1
+            while lo < hi {
+                let kept = order[lo]
+                order[lo] = order[hi]
+                order[hi] = kept
+                lo += 1
+                hi -= 1
+            }
+            i = end
+        }
+        level -= 1
+    }
+}

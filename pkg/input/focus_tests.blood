@@ -1,0 +1,283 @@
+namespace ichor.input.tests
+
+/// The root, and nodes 1 to 9 below it, without any region.
+priv fn flat() -> ichor.input.Targets {
+    let t = ichor.input.Targets.new()
+    t.link(id(0), .None)
+    for n in 1..10u32 { t.link(id(n), .Some(id(0))) }
+    t
+}
+
+priv fn list_controls(mut t: ichor.input.Targets, nodes: Vec<u32>) {
+    t.begin_controls()
+    for n in nodes { t.control(ichor.input.Control { node: id(n) }) }
+    t.end_controls()
+}
+
+/// The nodes that `n` presses of Tab reach.
+priv fn tabs(mut i: ichor.input.Input, t: ichor.input.Targets, n: u32, back: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..n {
+        i.tab(back)
+        let _ = drain(mut i, t)
+        out.push(if i.state.focus.is_empty() { 0 } else { i.state.focus[i.state.focus.len() - 1].slot })
+    }
+    out
+}
+
+test "Tab follows the list, goes around at both ends and skips controls that do not want it" {
+    let t = flat()
+    t.begin_controls()
+    for n in [3u32, 1, 4, 2] { t.control(ichor.input.Control { node: id(n), tab: n != 4 }) }
+    t.end_controls()
+    let i = ichor.input.Input.new()
+    assert tabs(mut i, t, 4, false) == [3, 1, 2, 3]
+    assert tabs(mut i, t, 4, true) == [2, 1, 3, 2]
+    // From a control that Tab does not reach, it goes on from there.
+    assert i.focus(t, .Some(id(4))) && drain(mut i, t) == "focus 2>4"
+    assert tabs(mut i, t, 1, false) == [2]
+    let back = ichor.input.Input.new()
+    assert tabs(mut back, t, 1, true) == [2]
+}
+
+test "Tab with one control stays, and with none does nothing" {
+    let t = flat()
+    let i = ichor.input.Input.new()
+    assert tabs(mut i, t, 1, false) == [0]
+    list_controls(mut t, [5])
+    assert tabs(mut i, t, 2, false) == [5, 5]
+    i.tab(true)
+    assert drain(mut i, t) == ""
+}
+
+test "an order counts inside its scope only, and a scope stays together" {
+    let t = flat()
+    t.begin_controls()
+    t.control(ichor.input.Control { node: id(1), order: 1 })
+    t.open_scope(ichor.input.Scope { node: id(9) })
+    t.control(ichor.input.Control { node: id(2), order: 5 })
+    t.open_scope(ichor.input.Scope { node: id(8), order: -1 })
+    t.control(ichor.input.Control { node: id(3), order: 9 })
+    t.control(ichor.input.Control { node: id(4) })
+    t.close_scope()
+    t.control(ichor.input.Control { node: id(5) })
+    t.close_scope()
+    t.control(ichor.input.Control { node: id(6), order: -1 })
+    t.control(ichor.input.Control { node: id(7) })
+    t.end_controls()
+    let i = ichor.input.Input.new()
+    // At the top: 6 at -1, the scope of 9 and then 7 at 0, 1 at 1. In 9: the scope of 8, 5, 2.
+    assert tabs(mut i, t, 7, false) == [6, 4, 3, 5, 2, 7, 1]
+}
+
+/// Controls 1 and 2 on the page, and 4 and 5 in a modal, node 3, when `modals` is 1 or more. With 2, a
+/// second modal, node 6, lies on top with control 7.
+priv fn page(mut t: ichor.input.Targets, modals: u32) {
+    t.begin_controls()
+    for n in [1u32, 2] { t.control(ichor.input.Control { node: id(n) }) }
+    if modals >= 1 {
+        t.open_scope(ichor.input.Scope { node: id(3), trap: true })
+        for n in [4u32, 5] { t.control(ichor.input.Control { node: id(n) }) }
+        t.close_scope()
+    }
+    if modals >= 2 {
+        t.open_scope(ichor.input.Scope { node: id(6), trap: true })
+        t.control(ichor.input.Control { node: id(7) })
+        t.close_scope()
+    }
+    t.end_controls()
+}
+
+test "a modal takes the focus, keeps it and gives it back" {
+    let t = flat()
+    page(mut t, 0)
+    let i = ichor.input.Input.new()
+    assert i.focus(t, .Some(id(2))) && drain(mut i, t) == "focus ->2"
+    page(mut t, 1)
+    assert drain(mut i, t) == "focus 2>4"
+    assert tabs(mut i, t, 3, false) == [5, 4, 5]
+    assert tabs(mut i, t, 2, true) == [4, 5]
+    assert !i.focus(t, .Some(id(1))) && !i.focus(t, .None)
+    // Listing the same modal again does not start over.
+    let before = i.state.clone()
+    page(mut t, 1)
+    assert drain(mut i, t) == ""
+    assert i.state == before
+    page(mut t, 0)
+    assert drain(mut i, t) == "focus 5>2"
+    assert i.focus(t, .Some(id(1)))
+}
+
+test "nested modals give the focus back one by one, or all at once" {
+    let t = flat()
+    page(mut t, 0)
+    let i = ichor.input.Input.new()
+    let _ = tabs(mut i, t, 2, false)
+    page(mut t, 1)
+    let _ = drain(mut i, t)
+    let _ = tabs(mut i, t, 1, false)
+    page(mut t, 2)
+    assert drain(mut i, t) == "focus 5>7"
+    let both = i.clone()
+    page(mut t, 1)
+    assert drain(mut i, t) == "focus 7>5"
+    page(mut t, 0)
+    assert drain(mut i, t) == "focus 5>2"
+    assert drain(mut both, t) == "focus 7>2"
+    assert both.state == i.state
+}
+
+test "a press cannot take the focus out of a modal" {
+    let t = flat()
+    page(mut t, 1)
+    t.region(id(1), box(0.0, 0.0, 10.0, 10.0), WINDOW)
+    t.region(id(5), box(10.0, 0.0, 10.0, 10.0), WINDOW)
+    let i = ichor.input.Input.new()
+    assert drain(mut i, t) == "focus ->4"
+    let _ = send(mut i, t, down(ichor.core.Point { x: 5.0, y: 5.0 }))
+    assert i.state.focus == [id(0), id(4)]
+    let _ = send(mut i, t, up(ichor.core.Point { x: 5.0, y: 5.0 }))
+    let _ = send(mut i, t, down(ichor.core.Point { x: 15.0, y: 5.0 }))
+    assert i.state.focus == [id(0), id(5)]
+}
+
+test "a press focuses the innermost control before the node hears of it, unless that one declines" {
+    let t = screen()
+    t.begin_controls()
+    t.control(ichor.input.Control { node: id(LEFT) })
+    t.control(ichor.input.Control { node: id(RIGHT), press: false })
+    t.end_controls()
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    assert send(mut i, t, down(UPPER_LEFT)) == "focus ->1, look 0 1 2, event v0 v1 v2 ^2 ^1 ^0"
+    let _ = send(mut i, t, up(UPPER_LEFT))
+    let _ = send(mut i, t, down(ON_RIGHT))
+    assert i.state.focus == [id(ROOT), id(LEFT)]
+}
+
+test "a focused control that goes away leaves the focus to the nearest control around it" {
+    let t = screen()
+    list_controls(mut t, [LEFT, ICON, RIGHT])
+    let i = ichor.input.Input.new()
+    assert i.focus(t, .Some(id(ICON))) && drain(mut i, t) == "focus ->2"
+    t.unlink(id(ICON))
+    list_controls(mut t, [LEFT, RIGHT])
+    assert drain(mut i, t) == "focus 2>1"
+    // Still on screen, but no longer a control: disabled, for example.
+    list_controls(mut t, [RIGHT])
+    assert drain(mut i, t) == "focus 1>-"
+}
+
+test "a handler that moves the focus wins over the press" {
+    let t = screen()
+    list_controls(mut t, [LEFT, RIGHT])
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(UPPER_LEFT))
+    i.start(down(UPPER_LEFT))
+    let moves = ""
+    while i.next(t) is .Some(step) {
+        match step {
+            .Event => { let _ = i.focus(t, .Some(id(RIGHT))) }
+            .Focus { from, to } => moves.push(" ${name(from)}>${name(to)}")
+            .Look => {}
+        }
+    }
+    assert moves == " ->1 1>3"
+}
+
+priv fn key(name: ichor.event.KeyName, down: bool = true) -> ichor.event.WindowEvent { .Key(ichor.event.Key { down, name }) }
+
+test "keys go to the focus, to the modal without one, and to the root otherwise" {
+    let t = screen()
+    list_controls(mut t, [ICON])
+    let i = ichor.input.Input.new()
+    assert send(mut i, t, key(.Enter)) == "event v0 ^0"
+    assert i.focus(t, .Some(id(ICON))) && drain(mut i, t) == "focus ->2, look 2"
+    assert send(mut i, t, key(.Enter)) == "event v0 v1 v2 ^2 ^1 ^0"
+    assert send(mut i, t, .Commit("é")) == "event v0 v1 v2 ^2 ^1 ^0"
+    t.begin_controls()
+    t.open_scope(ichor.input.Scope { node: id(RIGHT), trap: true })
+    t.close_scope()
+    t.end_controls()
+    assert drain(mut i, t) == "focus 2>-, look 2"
+    assert send(mut i, t, key(.Enter)) == "event v0 v3 ^3 ^0"
+}
+
+test "the focus is shown after a key and hidden after a press" {
+    let t = screen()
+    list_controls(mut t, [LEFT, RIGHT])
+    let i = ichor.input.Input.new()
+    let _ = send(mut i, t, move_to(LOWER_LEFT))
+    assert send(mut i, t, down(LOWER_LEFT)) == "focus ->1, look 0 1, event v0 v1 ^1 ^0"
+    assert !i.shows_focus(id(LEFT))
+    // A modifier or a release says nothing about how the user works.
+    let _ = send(mut i, t, key(.Shift))
+    let _ = send(mut i, t, key(.Enter, false))
+    assert !i.shows_focus(id(LEFT))
+    assert send(mut i, t, key(.Down)) == "look 1, event v0 v1 ^1 ^0"
+    assert i.shows_focus(id(LEFT))
+    i.tab(false)
+    assert drain(mut i, t) == "focus 1>3, look 1 3"
+    let _ = send(mut i, t, up(LOWER_LEFT))
+    let _ = send(mut i, t, down(LOWER_LEFT))
+    assert !i.shows_focus(id(LEFT)) && !i.shows_focus(id(RIGHT))
+}
+
+test "Tab goes on from where the focused control was before it went away" {
+    let t = flat()
+    let i = ichor.input.Input.new()
+    list_controls(mut t, [1, 2, 3, 4, 5])
+    let _ = tabs(mut i, t, 3, false)
+    // Its neighbour goes too, as when a row with two buttons is removed.
+    list_controls(mut t, [1, 4, 5])
+    assert drain(mut i, t) == "focus 3>-"
+    let early = i.clone()
+    assert tabs(mut early, t, 1, false) == [4]
+    // Another list before the next Tab: 6 is new in front, and 4 goes away as well.
+    list_controls(mut t, [6, 1, 5])
+    let _ = drain(mut i, t)
+    let back = i.clone()
+    assert tabs(mut i, t, 1, false) == [5]
+    assert tabs(mut back, t, 1, true) == [1]
+    // The last one goes away: on to the first, or back to the new last one.
+    list_controls(mut t, [6, 1])
+    let _ = drain(mut i, t)
+    back = i.clone()
+    assert tabs(mut i, t, 1, false) == [6]
+    assert tabs(mut back, t, 1, true) == [1]
+}
+
+test "a new layout does not move the place of a lost focus" {
+    let t = flat()
+    let i = ichor.input.Input.new()
+    list_controls(mut t, [1, 2, 3, 4, 5])
+    let _ = tabs(mut i, t, 4, false)
+    list_controls(mut t, [3, 5])
+    let _ = drain(mut i, t)
+    for _ in 0..3 {
+        t.begin_regions()
+        let _ = drain(mut i, t)
+    }
+    assert tabs(mut i, t, 1, false) == [5]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn relist(mut i: ichor.input.Input, mut t: ichor.input.Targets) -> bool {
+    for modals in [0u32, 1, 2, 0] {
+        page(mut t, modals)
+        while i.next(t) is .Some(_) {}
+        i.tab(false)
+        while i.next(t) is .Some(_) {}
+    }
+    i.state.focus.len() == 2
+}
+
+test "moving the focus and opening modals allocate nothing once warm" {
+    let t = flat()
+    let i = ichor.input.Input.new()
+    for modals in [0u32, 1, 2, 0] {
+        page(mut t, modals)
+        let _ = tabs(mut i, t, 1, false)
+    }
+    assert relist(mut i, mut t)
+}
