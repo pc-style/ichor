@@ -1,0 +1,209 @@
+namespace tm
+
+pub const CONTROL: kit.Style = kit.Style {
+    pad: .S
+    radius: .M
+    bg: .Raised
+    hover: kit.Look { bg: .Line }
+    pressed: kit.Look { bg: .Accent, ink: .OnAccent }
+    focused: kit.Look { line: .Accent }
+}
+pub const PRIMARY: kit.Style = CONTROL.with(kit.Style { bg: .Accent, ink: .OnAccent })
+
+/// A message waiting on a node for the event that sends it.
+priv struct Wired<Msg> { node: u32, on: kit.Event, msg: Msg }
+
+priv const REPLY: u32 = 4_294_967_295
+
+/// Declares one frame. `Msg` is what the frame's controls can say.
+pub struct View<Msg> {
+    priv tree: kit.Tree
+    priv ids: Vec<u64>
+    priv seen: Map<u64, u64>
+    priv wired: Vec<Wired<Msg>>
+    /// The edit a field turns into a message while the view runs for input.
+    priv edit: Option<(u64, str)>
+    priv reply: Option<Msg>
+}
+
+pub fn View.new<Msg>() -> View<Msg> {
+    View { tree: kit.Tree {}, ids: [], seen: Map.new(), wired: [], edit: .None, reply: .None }
+}
+
+priv fn open<Msg>(mut v: View<Msg>, kind: kit.Kind, site: u64, key: Option<u64>, label: str, value: str, style: kit.Style) -> u64 {
+    let parent = if v.ids.len() == 0 { 0 } else { v.ids[v.ids.len() - 1] }
+    let id = kit.mix(parent, site)
+    if key is .Some(k) {
+        id = kit.mix(id, kit.mix(k, 1))
+        if v.seen.contains(id) { v.tree.faults.push("two rows share key $k") }
+        v.seen.insert(id, 1)
+    } else {
+        let n = v.seen.get_cloned(id) ?? 0
+        v.seen.insert(id, n + 1)
+        if n > 0 { id = kit.mix(id, n) }
+    }
+    v.ids.push(id)
+    v.tree.open(kind, id, label, value, style)
+    id
+}
+
+priv fn close<Msg>(mut v: View<Msg>) {
+    v.ids.truncate(v.ids.len() - 1)
+    v.tree.close()
+}
+
+@inline
+pub fn View.col<Msg>(mut v: View<Msg>, style: kit.Style = kit.PLAIN, more: kit.Style = kit.PLAIN, body: (mut View<Msg>) -> (), @caller site: std.Site) {
+    let _ = open(mut v, .Col, site.raw, .None, "", "", style.with(more))
+    body(mut v)
+    close(mut v)
+}
+
+@inline
+pub fn View.row<Msg>(mut v: View<Msg>, style: kit.Style = kit.PLAIN, more: kit.Style = kit.PLAIN, body: (mut View<Msg>) -> (), @caller site: std.Site) {
+    let _ = open(mut v, .Row, site.raw, .None, "", "", style.with(more))
+    body(mut v)
+    close(mut v)
+}
+
+/// A row with its own identity, for the rows of a loop.
+@inline
+pub fn View.keyed<Msg, K: Hash>(mut v: View<Msg>, key: K, style: kit.Style = kit.PLAIN, body: (mut View<Msg>) -> (), @caller site: std.Site) {
+    let _ = open(mut v, .Row, site.raw, .Some(Hash.hash(key)), "", "", style)
+    body(mut v)
+    close(mut v)
+}
+
+pub fn View.text<Msg>(mut v: View<Msg>, s: str, style: kit.Style = kit.PLAIN, @caller site: std.Site) {
+    let _ = open(mut v, .Text, site.raw, .None, s, "", style)
+    close(mut v)
+}
+
+/// A button that sends `msg` when it is clicked.
+pub fn View.button<Msg>(mut v: View<Msg>, label: str, move msg: Msg, style: kit.Style = CONTROL, more: kit.Style = kit.PLAIN, @caller site: std.Site) {
+    let node = v.tree.nodes.len().to_u32()
+    let _ = open(mut v, .Button, site.raw, .None, label, "", style.with(more))
+    close(mut v)
+    v.wired.push(Wired { node, on: .Click, msg })
+}
+
+/// A field showing `value`. An edit is sent as `send(new text)`.
+@inline
+pub fn View.field<Msg>(mut v: View<Msg>, label: str, value: str, send: (str) -> Msg, @caller site: std.Site) {
+    if open_field(mut v, label, value, site.raw) is .Some(text) { v.reply = .Some(send(text)) }
+}
+
+fn open_field<Msg>(mut v: View<Msg>, label: str, value: str, site: u64) -> Option<str> {
+    let id = open(mut v, .Field, site, .None, label, value, CONTROL)
+    close(mut v)
+    if v.edit is .Some((at, text)) && at == id { .Some(text.clone()) } else { .None }
+}
+
+/// Sends `msg` when the open container is clicked and nothing inside it took the click.
+pub fn View.on_click<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(.Click, move msg) }
+
+/// Sends `msg` when `key` is pressed with focus inside the open container.
+pub fn View.on_key<Msg>(mut v: View<Msg>, key: kit.Key, move msg: Msg) { v.on(.Press(key), move msg) }
+
+pub fn View.on<Msg>(mut v: View<Msg>, move on: kit.Event, move msg: Msg) {
+    if v.tree.open.len() == 0 { return }
+    v.wired.push(Wired { node: v.tree.open[v.tree.open.len() - 1], on, msg })
+}
+
+/// Draws a component that speaks `Child`, and turns what it says into `Msg`.
+@inline
+pub fn View.scope<Msg, Child>(mut v: View<Msg>, wrap: (move Child) -> Msg, body: (mut View<Child>) -> ()) {
+    let inner = enter_scope<Msg, Child>(mut v)
+    body(mut inner)
+    let View { tree, ids, seen, wired, edit, reply } = move inner
+    v.tree = move tree
+    v.ids = move ids
+    v.seen = move seen
+    v.edit = move edit
+    // The reply travels as one more entry, because an `@inline` function may call a block in one place.
+    if move reply is .Some(msg) { wired.push(Wired { node: REPLY, on: .None, msg }) }
+    for w in move wired {
+        let Wired { node, on, msg } = move w
+        let out = wrap(move msg)
+        if node == REPLY { v.reply = .Some(move out) } else { v.wired.push(Wired { node, on, msg: move out }) }
+    }
+}
+
+fn enter_scope<Msg, Child>(mut v: View<Msg>) -> View<Child> {
+    View {
+        tree: std.mem.replace(mut v.tree, kit.Tree {})
+        ids: std.mem.take(mut v.ids)
+        seen: std.mem.replace(mut v.seen, Map.new())
+        wired: []
+        edit: std.mem.replace(mut v.edit, .None)
+        reply: .None
+    }
+}
+
+/// Work an update asks for.
+pub struct Cmds<Msg> { priv later: Vec<Msg> }
+
+/// Runs `work(arg)` away from the UI and sends `send(result)`.
+@inline
+pub fn Cmds.start<Msg, A, T>(mut c: Cmds<Msg>, work: fn(A) -> T, arg: A, send: (T) -> Msg) {
+    c.later.push(send(work(arg)))
+}
+
+/// An application under test: its state stays outside, its frame and pending work live here.
+pub struct Host<Msg> { priv view: View<Msg>, priv cmds: Cmds<Msg> }
+
+pub fn Host.new<Msg>() -> Host<Msg> { Host { view: View.new(), cmds: Cmds { later: [] } } }
+
+pub fn Host.draw<S, Msg: std.Storable>(mut h: Host<Msg>, s: S, view: (S, mut View<Msg>) -> ()) {
+    h.view = View.new()
+    view(s, mut h.view)
+}
+
+pub fn Host.outline<Msg>(h: Host<Msg>) -> str { h.view.tree.outline() }
+pub fn Host.faults<Msg>(h: Host<Msg>) -> Vec<str> { h.view.tree.faults.clone() }
+
+/// Routes `event` to the control labelled `label`, updates the state and draws.
+pub fn Host.send<S, Msg: std.Storable>(
+    mut h: Host<Msg>, label: str, move event: kit.Event, nth: u64,
+    mut s: S, view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+) -> bool {
+    let .Some(at) = h.view.tree.find(label, nth) else { return false }
+    if h.view.tree.nodes[at].style.disabled { return false }
+    let found: Option<Msg> = .None
+    if event is .Edit(text) {
+        let id = h.view.tree.nodes[at].id
+        h.view = View.new()
+        h.view.edit = .Some((id, text.clone()))
+        view(s, mut h.view)
+        found = std.mem.replace(mut h.view.reply, .None)
+    } else {
+        found = take_wired(mut h.view, at.to_u32(), event)
+    }
+    let used = found.is_some()
+    if move found is .Some(msg) { on(mut s, move msg, mut h.cmds) }
+    h.draw(s, view)
+    used
+}
+
+/// Delivers every pending result, then draws.
+pub fn Host.settle<S, Msg: std.Storable>(mut h: Host<Msg>, mut s: S, view: (S, mut View<Msg>) -> (), on: (mut S, move Msg, mut Cmds<Msg>) -> ()) {
+    let landed = std.mem.take(mut h.cmds.later)
+    for msg in move landed { on(mut s, move msg, mut h.cmds) }
+    h.draw(s, view)
+}
+
+/// The message on `node`, or on the nearest container around it, for this event.
+priv fn take_wired<Msg: std.Storable>(mut v: View<Msg>, node: u32, event: kit.Event) -> Option<Msg> {
+    let at: Option<u32> = .Some(node)
+    while at is .Some(n) {
+        for i in 0..v.wired.len() {
+            if v.wired[i].node == n && v.wired[i].on == event {
+                let w = v.wired.swap_remove(i) ?? return .None
+                let Wired { msg, .. } = move w
+                return .Some(move msg)
+            }
+        }
+        at = v.tree.nodes[n.to_u64()].parent
+    }
+    .None
+}

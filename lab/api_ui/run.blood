@@ -1,0 +1,148 @@
+namespace ix
+
+/// Draws one frame. The view is a plain function, so it cannot use a service.
+pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.begin_build()
+    view(mut ui, mut state)
+    ui.end_build()
+}
+
+/// Sends `event` to the node labelled `label`, then draws. `false` if nothing used it.
+pub fn Ui.send<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> (), label: str, move event: kit.Event, nth: u64 = 0) -> bool {
+    if !ui.aim(label, nth) { return false }
+    ui.begin_input(move event)
+    view(mut ui, mut state)
+    let used = ui.end_input()
+    ui.build(mut state, view)
+    used
+}
+
+pub fn Ui.begin_build(mut ui: Ui) {
+    ui.build += 1
+    ui.pass = .Build
+    ui.handled = false
+    ui.drawn = 0
+    ui.faults.clear()
+    ui.tree.begin()
+}
+
+/// Carries one question of type `Q` out of the interface, if one waits.
+pub fn Ui.next_job<Q: std.Storable>(mut ui: Ui) -> Option<Job<Q>> {
+    for a in mut ui.asked {
+        if !a.taken && std.hot.try_box_into_inner<Q>(a.box) is .Some(q) {
+            a.taken = true
+            return .Some(Job { ask: q, ticket: a.ticket })
+        }
+    }
+    .None
+}
+
+/// Lands `answer` where the question was asked, then draws. A question asked again since, or whose
+/// component is gone, drops it.
+pub fn Ui.reply<S: std.Storable, A: std.Storable, Q: Ask<A>>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> (), move job: Job<Q>, move answer: A) {
+    let Job { ask, ticket } = move job
+    let _ = move ask
+    let .Some(i) = ui.asked.find_index { a => a.ticket == ticket } else { return }
+    let node = ui.asked[i].node
+    let _ = ui.asked.swap_remove(i) ?? return
+    if !ui.tree.contains(node) { return }
+    ui.path.clear()
+    ui.path_from(node.slot)
+    let box = std.hot.box_new<A>(move answer)
+    ui.landed = .Some((ticket, box))
+    ui.begin_input(.None)
+    view(mut ui, mut state)
+    let _ = ui.end_input()
+    if ui.landed.is_some() { let _ = std.hot.try_box_drop<A>(box) }
+    ui.landed = .None
+    ui.build(mut state, view)
+}
+
+pub fn Ui.end_build(mut ui: Ui) {
+    ui.tree.finish()
+    ui.sweep()
+}
+
+pub fn Ui.begin_input(mut ui: Ui, move event: kit.Event) {
+    ui.pass = .Input
+    ui.handled = false
+    ui.event = move event
+    for slot in ui.path { ui.touched[slot.to_u64()] = true }
+    ui.tree.begin()
+}
+
+pub fn Ui.end_input(mut ui: Ui) -> bool {
+    ui.tree.keep()
+    ui.tree.finish()
+    ui.event = .None
+    ui.handled
+}
+
+/// Points the next event at the `nth` node labelled `label`.
+pub fn Ui.aim(mut ui: Ui, label: str, nth: u64 = 0) -> bool {
+    ui.path.clear()
+    let left = nth
+    let at = ui.find(0, label, mut left)
+    if at == ichor.tree.NONE { return false }
+    ui.path_from(at)
+    true
+}
+
+fn Ui.path_from(mut ui: Ui, slot: u32) {
+    let at = slot
+    while at != ichor.tree.NONE && at != 0 {
+        ui.path.push(at)
+        at = ui.tree.parent_of(at)
+    }
+}
+
+fn Ui.find(ui: Ui, slot: u32, label: str, mut left: u64) -> u32 {
+    let at = ui.tree.first_child(slot)
+    while at != ichor.tree.NONE {
+        if ui.shown[at.to_u64()].label == label {
+            if left == 0 { return at }
+            left -= 1
+        }
+        let inside = ui.find(at, label, mut left)
+        if inside != ichor.tree.NONE { return inside }
+        at = ui.tree.next_sibling(at)
+    }
+    ichor.tree.NONE
+}
+
+/// The frame as indented text, in the form every prototype records.
+pub fn Ui.outline(ui: Ui) -> str {
+    let t = kit.Tree {}
+    ui.record(0, mut t)
+    t.outline()
+}
+
+fn Ui.record(ui: Ui, slot: u32, mut t: kit.Tree) {
+    let at = ui.tree.first_child(slot)
+    while at != ichor.tree.NONE {
+        let s = ui.shown[at.to_u64()]
+        t.open(s.kind, 0, s.label, s.value, s.style)
+        ui.record(at, mut t)
+        t.close()
+        at = ui.tree.next_sibling(at)
+    }
+}
+
+pub fn Ui.drawn(ui: Ui) -> u64 { ui.drawn }
+pub fn Ui.states(ui: Ui) -> u64 { ui.kept.len() }
+
+/// What a view that is not a function of its state does wrong: it changes state while it draws, or
+/// a part reads something it does not list.
+pub fn Ui.audit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) -> Vec<str> {
+    let found: Vec<str> = []
+    ui.build(mut state, view)
+    let kept = ui.outline()
+    ui.strict = true
+    ui.build(mut state, view)
+    let full = ui.outline()
+    ui.build(mut state, view)
+    ui.strict = false
+    if full != ui.outline() { found.push("two draws of one state differ: the view changes state outside a handler") }
+    else if kept != full { found.push("a part was skipped but would now draw something new: it reads state it does not list") }
+    found
+}

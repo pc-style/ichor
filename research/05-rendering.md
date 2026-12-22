@@ -97,7 +97,7 @@ Warm frames at 3200 x 2000, best of 60, with no allocation in planning or encodi
 | Grid and 20,000 glyphs | 0.26 ms | 0.05 ms | 5.3 ms | 2 |
 | Cards with shadow, icon, text and menus | 0.34 ms | 0.03 ms | 5.0 ms | 14 |
 
-The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. So nothing has checked our shaders for reads outside a buffer.
+The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer.
 
 Not verified: `MetalRenderer.present`, which draws into a window, has never run.
 
