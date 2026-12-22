@@ -1,0 +1,164 @@
+/// Where primitives land: transforms, clips, and the scopes that pair them.
+namespace ichor.scene
+
+/// An affine map: x' = a x + c y + tx and y' = b x + d y + ty.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Transform {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+}
+
+pub fn Transform.identity() -> Transform { Transform {} }
+pub fn Transform.translate(x: f32, y: f32) -> Transform { Transform { tx: x, ty: y } }
+pub fn Transform.scale(s: f32) -> Transform { Transform { a: s, d: s } }
+
+/// A turn by `radians`, clockwise on screen because y points down.
+pub fn Transform.rotate(radians: f32) -> Transform {
+    let (s, c) = std.f32.sin_cos(radians)
+    Transform { a: c, b: s, c: -s, d: c }
+}
+
+/// Applies `inner` first and `outer` second.
+pub fn Transform.concat(outer: Transform, inner: Transform) -> Transform {
+    Transform {
+        a: outer.a * inner.a + outer.c * inner.b
+        b: outer.b * inner.a + outer.d * inner.b
+        c: outer.a * inner.c + outer.c * inner.d
+        d: outer.b * inner.c + outer.d * inner.d
+        tx: outer.a * inner.tx + outer.c * inner.ty + outer.tx
+        ty: outer.b * inner.tx + outer.d * inner.ty + outer.ty
+    }
+}
+
+/// The map back, or nothing when this one flattens the plane.
+pub fn Transform.inverse(t: Transform) -> Option<Transform> {
+    let det = t.a * t.d - t.b * t.c
+    if !(std.f32.abs(det) > 1e-12) || !std.f32.is_finite(det) { return .None }
+    let a = t.d / det
+    let b = -t.b / det
+    let c = -t.c / det
+    let d = t.a / det
+    .Some(Transform { a, b, c, d, tx: -(a * t.tx + c * t.ty), ty: -(b * t.tx + d * t.ty) })
+}
+
+pub fn Transform.apply(t: Transform, p: ichor.core.Point) -> ichor.core.Point {
+    ichor.core.Point { x: t.a * p.x + t.c * p.y + t.tx, y: t.b * p.x + t.d * p.y + t.ty }
+}
+
+/// Whether rectangles stay upright and circles stay circles.
+priv fn is_uniform(t: Transform) -> bool { t.b == 0.0 && t.c == 0.0 && t.a == t.d && t.a > 0.0 }
+
+/// A box in window points by its edges. It is empty unless `x1 > x0` and `y1 > y0`.
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    pub x1: f32 = 0.0
+    pub y1: f32 = 0.0
+}
+
+pub fn Bounds.is_empty(b: Bounds) -> bool { !(b.x1 > b.x0 && b.y1 > b.y0) }
+
+pub fn Bounds.intersect(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        x0: std.f32.max(a.x0, b.x0)
+        y0: std.f32.max(a.y0, b.y0)
+        x1: std.f32.min(a.x1, b.x1)
+        y1: std.f32.min(a.y1, b.y1)
+    }
+}
+
+/// The smallest box around both. An empty box adds nothing.
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bounds {
+        x0: std.f32.min(a.x0, b.x0)
+        y0: std.f32.min(a.y0, b.y0)
+        x1: std.f32.max(a.x1, b.x1)
+        y1: std.f32.max(a.y1, b.y1)
+    }
+}
+
+/// The box around a transformed rectangle, empty when the rectangle is.
+pub fn Transform.bounds(t: Transform, x: f32, y: f32, w: f32, h: f32) -> Bounds {
+    if !(w > 0.0 && h > 0.0) { return Bounds {} }
+    let ax = t.a * x
+    let bx = t.a * (x + w)
+    let ay = t.d * y
+    let by = t.d * (y + h)
+    if t.b == 0.0 && t.c == 0.0 {
+        return Bounds {
+            x0: std.f32.min(ax, bx) + t.tx
+            y0: std.f32.min(ay, by) + t.ty
+            x1: std.f32.max(ax, bx) + t.tx
+            y1: std.f32.max(ay, by) + t.ty
+        }
+    }
+    let cx = t.c * y
+    let dx = t.c * (y + h)
+    let cy = t.b * x
+    let dy = t.b * (x + w)
+    Bounds {
+        x0: std.f32.min(ax, bx) + std.f32.min(cx, dx) + t.tx
+        y0: std.f32.min(ay, by) + std.f32.min(cy, dy) + t.ty
+        x1: std.f32.max(ax, bx) + std.f32.max(cx, dx) + t.tx
+        y1: std.f32.max(ay, by) + std.f32.max(cy, dy) + t.ty
+    }
+}
+
+/// A row of `Scene.clips`. Row 0 is the window.
+@repr(transparent) @derive(abi.Metal, Copy, Eq, Show)
+pub struct ClipId { pub raw: u32 }
+
+/// A rounded rectangle that hides what lies outside it, inside another clip. A renderer multiplies the
+/// coverage of every clip from here up to row 0.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Clip {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub radii: Corners
+    /// Maps window points to the space the rectangle is in.
+    pub to_local: Transform
+    pub parent: ClipId
+}
+
+/// Whether this clip hides nothing of the window-aligned rectangle of `inner`. It is convex, so its
+/// four corners decide.
+priv fn clip_covers(c: Clip, inner: Clip) -> bool {
+    let x1 = inner.x + inner.w
+    let y1 = inner.y + inner.h
+    let right = c.x + c.w
+    let bottom = c.y + c.h
+    if inner.x < c.x || inner.y < c.y || x1 > right || y1 > bottom { return false }
+    inside_corner(inner.x - c.x, inner.y - c.y, c.radii.tl)
+        && inside_corner(right - x1, inner.y - c.y, c.radii.tr)
+        && inside_corner(right - x1, bottom - y1, c.radii.br)
+        && inside_corner(inner.x - c.x, bottom - y1, c.radii.bl)
+}
+
+/// Whether a point `dx` and `dy` in from a corner's two edges is inside its arc of radius `r`.
+priv fn inside_corner(dx: f32, dy: f32, r: f32) -> bool {
+    if dx >= r || dy >= r { return true }
+    (r - dx) * (r - dx) + (r - dy) * (r - dy) <= r * r
+}
+
+/// A row of `Scene.scopes`. Row 0 is the window.
+@repr(transparent) @derive(abi.Metal, Copy, Eq, Show)
+pub struct ScopeId { pub raw: u32 }
+
+pub fn ScopeId.window() -> ScopeId { ScopeId { raw: 0 } }
+
+/// The transform and clip a primitive is drawn under.
+@derive(Copy, Eq, Show)
+pub struct Scope {
+    /// Maps the scope's points to window points.
+    pub transform: Transform = Transform {}
+    pub clip: ClipId = ClipId { raw: 0 }
+}

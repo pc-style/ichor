@@ -1,0 +1,75 @@
+namespace ichor.scene
+
+/// What a texture holds, which also decides who numbers it.
+@derive(Copy, Eq, Show)
+pub enum TextureKind {
+    /// A page of the glyph atlas with one byte of coverage per texel.
+    MaskPage
+    /// A page of the glyph atlas with premultiplied RGBA8 texels, for emoji.
+    ColorPage
+    /// A picture with premultiplied RGBA8 texels.
+    Image
+}
+
+/// Bytes per texel.
+pub fn TextureKind.texel_bytes(k: TextureKind) -> u64 {
+    match k { .MaskPage => 1, .ColorPage | .Image => 4 }
+}
+
+/// Names a texture by its kind and its number within that kind. The atlas numbers its own pages and
+/// the image cache its own images, so neither has to ask the other for an id.
+@repr(transparent) @derive(abi.Metal, Copy, Eq, Hash, Show)
+pub struct TextureId { pub raw: u32 }
+
+priv const NUMBER_MASK: u32 = 0x3fff_ffff
+
+pub fn TextureId.mask_page(n: u32) -> TextureId { TextureId { raw: n & NUMBER_MASK } }
+pub fn TextureId.color_page(n: u32) -> TextureId { TextureId { raw: (n & NUMBER_MASK) | (1 << 30) } }
+pub fn TextureId.image(n: u32) -> TextureId { TextureId { raw: (n & NUMBER_MASK) | (2 << 30) } }
+
+pub fn TextureId.number(t: TextureId) -> u32 { t.raw & NUMBER_MASK }
+
+pub fn TextureId.kind(t: TextureId) -> TextureKind {
+    let k = t.raw >> 30
+    if k == 0 { .MaskPage } else if k == 1 { .ColorPage } else { .Image }
+}
+
+/// One step of bringing a backend's textures up to date.
+@derive(Copy, Eq, Show)
+pub enum TextureChange {
+    /// Makes a texture of zeros, replacing any texture with this id.
+    Create { id: TextureId, width: u32, height: u32 }
+    /// Copies tightly packed rows, starting at `TextureUpdates.bytes[first_byte]`, into `tile`.
+    Write { id: TextureId, tile: Tile, first_byte: u64 }
+    /// Frees a texture. Whatever still names it draws nothing.
+    Remove { id: TextureId }
+}
+
+/// The texture changes that belong to one frame. A backend applies them in order and in that frame's
+/// own command buffer, before its draws, so a frame still in flight never sees a texel change.
+pub struct TextureUpdates {
+    pub changes: Vec<TextureChange> = []
+    pub bytes: Vec<u8> = []
+}
+
+pub fn TextureUpdates.new() -> TextureUpdates { TextureUpdates {} }
+
+/// Forgets every change and keeps the memory. Call it once a backend has taken the frame.
+pub fn TextureUpdates.clear(mut u: TextureUpdates) {
+    u.changes.clear()
+    u.bytes.clear()
+}
+
+pub fn TextureUpdates.create(mut u: TextureUpdates, id: TextureId, width: u32, height: u32) {
+    u.changes.push(.Create { id, width, height })
+}
+
+/// Replaces the texels of `tile` with `bytes`, whose rows are tightly packed.
+pub fn TextureUpdates.write(mut u: TextureUpdates, id: TextureId, tile: Tile, bytes: [u8])
+    requires bytes.len() == tile.w.to_u64() * tile.h.to_u64() * id.kind().texel_bytes()
+{
+    u.changes.push(.Write { id, tile, first_byte: u.bytes.len() })
+    u.bytes.push_bytes(bytes)
+}
+
+pub fn TextureUpdates.remove(mut u: TextureUpdates, id: TextureId) { u.changes.push(.Remove { id }) }
