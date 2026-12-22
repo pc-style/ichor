@@ -1,6 +1,18 @@
 /// A view is a function of the interface and the application's state. `Ui.build` runs it to describe
-/// the interface. `Ui.click` runs it once more to let the control that was clicked change the state,
-/// and then builds again, so nothing is ever drawn from a state that is half changed.
+/// the interface. A click runs it once more, to find the control that was clicked. That control's
+/// handler changes the state and ends the run there, and a build follows.
+///
+/// **Code after a handler does not run when the handler does.** Do the work in the handler:
+///
+/// ```text
+/// ui.button("Remove") { items.remove(i) }?      // right
+///
+/// ui.button("Remove") { gone = .Some(i) }?      // wrong: compiles, and removes nothing
+/// if gone is .Some(i) { items.remove(i) }
+/// ```
+///
+/// In return no code of a view ever sees a state that changed under it, so an index or a length from
+/// before a handler is safe to use after it. `Ui.probe` finds the wrong form in a test.
 ///
 /// Between two calls everything agrees: boxes, hit testing and hover all belong to the last build.
 ///
@@ -49,8 +61,16 @@ pub struct Ui {
     priv relist: bool
     priv pass: Pass
     priv target: ichor.core.NodeId
-    /// A handler ran in this pass, so what follows is left out.
+    /// A handler ran in this pass.
     priv handled: bool
+    /// Handlers do not end the pass. Only `probe` sets this.
+    priv through: bool
+    /// By slot: the last build in which a click on the node had a handler, or 0.
+    priv clicks: Vec<u32>
+    /// Counts the runs of the view, from 1.
+    priv run: u32
+    /// Where `write` puts its text together.
+    priv scratch: str
     /// Separates the children of one parent that come from different turns of a loop.
     priv salt: u64
 }
@@ -77,6 +97,10 @@ pub fn Ui.new(size: ichor.core.Size) -> Ui {
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
         handled: false
+        through: false
+        clicks: [0]
+        run: 0
+        scratch: ""
         salt: 0
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
@@ -139,17 +163,22 @@ fn Ui.settle(mut ui: Ui) {
 
 /// Whether a click on the node does something.
 pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
-    ui.tree.contains(id) && ui.nodes[id.slot.to_u64()].role is .Button && !ui.nodes[id.slot.to_u64()].disabled
+    ui.tree.contains(id) && ui.clicks[id.slot.to_u64()] != 0
 }
 
-/// Runs the view so that `target` can change the state, and builds. It leaves hover to its caller,
-/// who may be in the middle of an event.
+/// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
+/// middle of an event.
 priv fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
-    if !ui.is_clickable(target) { return false }
+    ui.is_clickable(target) && ui.deliver(mut state, target, view)
+}
+
+/// Runs the view so that a handler for `target` can change the state, and builds. Returns whether one
+/// ran.
+fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.pass = .Input
     ui.target = target
     ui.handled = false
-    ui.tree.begin()
+    ui.begin_run()
     view(mut ui, mut state)
     // The pass may have stopped anywhere. What it did not reach is still there.
     ui.tree.keep()
@@ -163,10 +192,16 @@ priv fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.cor
 priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.pass = .Build
     ui.changed.clear()
-    ui.tree.begin()
+    ui.begin_run()
     view(mut ui, mut state)
+    ui.settle_clicks(ui.tree.root())
     ui.finish_run()
     ui.arrange()
+}
+
+priv fn Ui.begin_run(mut ui: Ui) {
+    ui.run += 1
+    ui.tree.begin()
 }
 
 /// Ends a run of the view and tells everyone who follows the tree. They hear of one run at a time.
@@ -176,65 +211,112 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.layout.sync(ui.tree)
     for id in ui.tree.removed { ui.targets.unlink(id) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
-    let moved = !(ui.tree.added.is_empty() && ui.tree.removed.is_empty() && ui.tree.reshaped.is_empty())
+    let moved = ui.has_moved()
     if moved || !ui.changed.is_empty() { ui.dirty = true }
     if moved { ui.unplaced = true }
     if moved || ui.relist { ui.list_controls() }
     ui.relist = false
 }
 
+/// Whether the last run added, removed or moved a node.
+fn Ui.has_moved(ui: Ui) -> bool {
+    !(ui.tree.added.is_empty() && ui.tree.removed.is_empty() && ui.tree.reshaped.is_empty())
+}
+
 /// Children from left to right.
 @inline
-pub fn Ui.row(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
-    if ui.handled { return }
+pub fn Ui.row(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
     let salt = ui.open(site, .Row, style)
-    body(mut ui)
-    ui.close(salt)
+    defer ui.close(salt)
+    body(mut ui)?
 }
 
 /// Children from top to bottom.
 @inline
-pub fn Ui.column(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
-    if ui.handled { return }
+pub fn Ui.column(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
     let salt = ui.open(site, .Column, style)
-    body(mut ui)
-    ui.close(salt)
+    defer ui.close(salt)
+    body(mut ui)?
 }
 
 /// Children on top of each other, the last one in front.
 @inline
-pub fn Ui.stack(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> (), @caller site: std.Site) {
-    if ui.handled { return }
+pub fn Ui.stack(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
     let salt = ui.open(site, .Overlay, style)
-    body(mut ui)
-    ui.close(salt)
+    defer ui.close(salt)
+    body(mut ui)?
 }
 
 /// Gives what one turn of a loop draws an identity that follows `key` when the order changes. It adds
 /// no box.
 @inline
-pub fn Ui.keyed(mut ui: Ui, key: u64, body: (mut Ui) -> ()) {
-    if ui.handled { return }
+pub fn Ui.keyed<K: Hash>(mut ui: Ui, key: K, body: (mut Ui) -> () fails E) fails E {
     let salt = ui.salt
-    ui.salt = ichor.tree.key_of(salt, key)
-    body(mut ui)
-    ui.salt = salt
+    ui.salt = ichor.tree.key_of(salt, Hash.hash(key))
+    defer ui.salt = salt
+    body(mut ui)?
 }
 
 pub fn Ui.text(mut ui: Ui, text: str, style: Style = Style {}, @caller site: std.Site) {
-    if ui.handled { return }
     let _ = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, text)
 }
 
-/// Returns true once for each click, in the pass that delivers it.
-pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, @caller site: std.Site) -> bool {
-    if ui.handled { return false }
+/// Text that is put together in a buffer the interface keeps. With a `push` for each piece it
+/// allocates nothing, also when the text is long and different in every frame.
+@inline
+pub fn Ui.write(mut ui: Ui, style: Style = Style {}, body: (mut str) -> (), @caller site: std.Site) {
+    let text = std.mem.take(mut ui.scratch)
+    text.clear()
+    body(mut text)
+    let _ = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, text)
+    ui.scratch = move text
+}
+
+/// Runs `act` when it is clicked, and ends the pass.
+@inline
+pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, act: () -> (), @caller site: std.Site) fails { Done } {
     let id = ui.leaf(site, Node { role: .Button, flow: .Measured, disabled: options.disabled, style: options.style }, label)
-    if ui.pass is .Input && !options.disabled && id == ui.target {
-        ui.handled = true
-        return true
+    if ui.pass is .Build { ui.set_clickable(id, !options.disabled) }
+    if ui.is_clicked(id) {
+        act()
+        ui.done()?
     }
-    false
+}
+
+/// Makes the container around this call clickable. A control inside it takes a click first. `keyed`
+/// has no box, so inside it this means the container further out.
+@inline
+pub fn Ui.on_click(mut ui: Ui, act: () -> ()) fails { Done } {
+    let id = ui.tree.current()
+    if ui.pass is .Build { ui.set_clickable(id, true) }
+    if ui.is_clicked(id) {
+        act()
+        ui.done()?
+    }
+}
+
+/// A handler ran. Every view passes this on with `?`, and the outermost container of a window ends it with
+/// `catch { ichor.Done {} => {} }`, because Blood does not let a stored `fn` fail.
+@derive(Copy)
+pub struct Done {}
+
+/// Notes whether a click on the node runs a handler. Tab stops and the regions that take the pointer
+/// follow from it.
+fn Ui.set_clickable(mut ui: Ui, id: ichor.core.NodeId, on: bool) {
+    let i = id.slot.to_u64()
+    if on != (ui.clicks[i] != 0) {
+        ui.relist = true
+        ui.unplaced = true
+    }
+    ui.clicks[i] = if on { ui.run } else { 0 }
+}
+
+fn Ui.is_clicked(ui: Ui, id: ichor.core.NodeId) -> bool { ui.pass is .Input && !ui.handled && id == ui.target }
+
+/// Ends the pass after a handler.
+fn Ui.done(mut ui: Ui) fails { Done } {
+    ui.handled = true
+    if !ui.through { fail Done {} }
 }
 
 pub struct ButtonOptions {
@@ -269,9 +351,16 @@ priv fn Ui.open(mut ui: Ui, site: std.Site, flow: ichor.layout.Flow, style: Styl
 }
 
 priv fn Ui.close(mut ui: Ui, salt: u64) {
+    if ui.pass is .Build { ui.settle_clicks(ui.tree.current()) }
+    // A pass that a handler ended has not reached the rest of this node.
     if ui.handled { ui.tree.keep() }
     ui.tree.close()
     ui.salt = salt
+}
+
+/// Takes back the click of a container that did not call `on_click` in this build.
+priv fn Ui.settle_clicks(mut ui: Ui, node: ichor.core.NodeId) {
+    if ui.clicks[node.slot.to_u64()] != ui.run { ui.set_clickable(node, false) }
 }
 
 priv fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
@@ -293,22 +382,24 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
         ui.scrolls.push(ichor.core.Point {})
         ui.clips.push(ichor.core.Rect {})
         ui.scopes.push(ichor.scene.ScopeId.window())
+        ui.clicks.push(0)
         ui.layout.set_style(found.id, node.style.layout(node.flow))
         return found.id
     }
+    if found.fresh { ui.clicks[i] = 0 }
     // A new node may have taken the slot of one that is gone, so nothing there says what it had.
     let restyled = found.fresh || ui.nodes[i] != node
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
         let resized = ui.nodes[i].style.text_size != node.style.text_size
-        if ui.nodes[i].disabled != node.disabled || ui.nodes[i].role != node.role { ui.relist = true }
         if !ui.nodes[i].places_like(node) { ui.unplaced = true }
         ui.nodes[i] = node
         ui.layout.set_style(found.id, node.style.layout(node.flow))
         if resized && node.flow is .Measured { ui.layout.content_changed(found.id) }
     }
     if relabeled {
-        ui.labels[i] = label.clone()
+        ui.labels[i].clear()
+        ui.labels[i].push(label)
         if node.flow is .Measured { ui.layout.content_changed(found.id) }
     }
     if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled { ui.changed.push(found.id.slot) }
