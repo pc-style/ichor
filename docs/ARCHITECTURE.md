@@ -11,10 +11,11 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - `ichor.event` holds everything a platform can tell a program, as plain data that input, testing and replay share. `ichor.platform` is the service that delivers it. The program owns the loop and calls `Platform.pump` with a handler.
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.
 - Animation takes absolute time. Each frame samples its tracks at `Frame.target`, the time it is expected on screen, so any frame can be replayed alone.
-- Every scene instance names an entry in a transform table that has no fixed limit, so a scroll changes one entry and no instances. Glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`).
+- Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
 - Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
 - Layout resolves widths, then heights, and visits each node at most once in each of four passes (`research/06-layout.md`). A width never depends on a height.
-- A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong.
+- A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong. Refilling and planning 10,000 quads and 20,000 glyphs takes 1.4 to 2.6 ms on our Linux machines (`lab/render_cost`).
+- Draw calls keep painter's order only between items that share a pixel. The rest is sorted by kind and texture.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
 
 ## Views
@@ -31,6 +32,10 @@ fn counter(mut ui: Ui, mut n: u64) {
 ```
 
 The runtime calls the same function in two kinds of pass. A build pass matches it against the retained tree. An input pass finds the control that owns an event, and that control's call returns true. A build pass always follows an input pass, so no frame shows half a change.
+
+`Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
+
+Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
 `Ui` is one concrete, owned struct. An earlier plan (H1, in `lab/h1` and `lab/api_h1`) made it a service. Passing it explicitly won on every point we measured, in `lab/explicit` and `lab/language_cost`:
 
@@ -49,6 +54,8 @@ The last row is a guarantee other frameworks lack. A view is passed as a `fn` va
 - `for row in mut rows` is safe. The compiler refuses to change the list inside the loop, so the view records what to remove and does it afterwards.
 - `for i in 0..rows.len()` with a removal inside can still stop the program. The arguments of later calls, such as `ui.keyed(rows[i].id)`, are evaluated before the container can skip.
 - Code after the handler in the same block still runs, as it would in any function.
+
+Handlers are not stored. Blood can keep a named function beside a payload, but refuses any closure with captures (`lab/reuse/handlers`).
 
 Whether that is good enough, or views should only read state and return events, is being decided (thread 09).
 
