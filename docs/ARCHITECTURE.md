@@ -51,15 +51,15 @@ Input is routed by `NodeId`, along the ancestors of the topmost region under the
 
 The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
-**After a handler runs, the rest of the input pass is left out.** Each container skips its content from then on, so most views never see a state that changed under them. This is not complete protection:
+**A handler is a block that ends the input pass.** `ui.button("Remove") { items.remove(i) }?` runs the block when the button is clicked and then leaves every view by way of `fails { Done }`. The build that follows is the first code to see the changed state, so a list that shrank or an index that went stale cannot stop the program. Thread 09 wrote five small applications in three forms (`lab/api_stop`, `lab/api_ui`):
 
-- `for row in mut rows` is safe. The compiler refuses to change the list inside the loop, so the view records what to remove and does it afterwards.
-- `for i in 0..rows.len()` with a removal inside can still stop the program. The arguments of later calls, such as `ui.keyed(rows[i].id)`, are evaluated before the container can skip.
-- Code after the handler in the same block still runs, as it would in any function.
+- Changing state in place after `if ui.button(..)` is as short, but stops the program in both of those cases.
+- Returning events is as safe, but took about 1.7 times as many lines.
+- The chosen form costs 141 instructions per node against 136. Forgetting the `?` is a compile error.
+
+Its weakness is quiet: code after a handler does not run in that pass. "Record what to remove, then remove it after the loop" compiles and does nothing, so remove inside the handler. `pkg/ichor` still has the `if` form and is being changed.
 
 Handlers are not stored. Blood can keep a named function beside a payload, but refuses any closure with captures (`lab/reuse/handlers`).
-
-Whether that is good enough, or views should only read state and return events, is being decided (thread 09).
 
 **Identity** is the parent, the call site and a key inside loops. `@caller site: std.Site` supplies the site. The compiler supports it but its `std` does not declare the types yet, so `ichor.site` does.
 
@@ -82,5 +82,4 @@ Whether that is good enough, or views should only read state and return events, 
 
 ## Open
 
-- How handlers are written: changing state in place, as above, or returning events.
 - Which thread owns the GPU, and how frames follow the display.
