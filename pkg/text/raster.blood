@@ -20,6 +20,17 @@ pub struct Rasterizer {
     priv cells: Vec<i32>
     priv stride: u64
     priv rows: u64
+    /// Color glyphs are painted here.
+    priv canvas: Canvas
+}
+
+/// A rectangle of pixels. `left` and `top` count from the glyph's origin, with `y` down.
+@derive(Copy)
+priv struct PixelBox {
+    priv left: i32
+    priv top: i32
+    priv w: u32
+    priv h: u32
 }
 
 /// How many horizontal positions between two pixels a glyph is drawn at.
@@ -35,11 +46,11 @@ priv const FLATNESS: f32 = 0.05
 pub fn Bitmap.new() -> Bitmap { Bitmap { kind: .Mask, w: 0, h: 0, left: 0, top: 0, bytes: [] } }
 
 pub fn Rasterizer.new() -> Rasterizer {
-    Rasterizer { outline: Outline.new(), cells: [], stride: 0, rows: 0 }
+    Rasterizer { outline: Outline.new(), cells: [], stride: 0, rows: 0, canvas: new_canvas() }
 }
 
-/// Draws a glyph at `pixels` device pixels to the em, moved right by `phase` quarters of a pixel,
-/// into `out`. It allocates only when a glyph is larger than all before it.
+/// Draws a glyph at `pixels` device pixels to the em into `out`, moved right by `phase` quarters of a
+/// pixel. A color glyph stays where it is. It allocates only when a glyph is larger than all before it.
 pub fn Rasterizer.glyph(mut r: Rasterizer, face: Face, glyph: u32, pixels: f32, phase: u32, mut out: Bitmap) {
     out.kind = .Mask
     out.w = 0
@@ -47,54 +58,82 @@ pub fn Rasterizer.glyph(mut r: Rasterizer, face: Face, glyph: u32, pixels: f32, 
     out.left = 0
     out.top = 0
     out.bytes.clear()
-    face.outline(glyph, mut r.outline)
-    if r.outline.is_empty() || !(pixels > 0.0) { return }
+    if !(pixels > 0.0) { return }
     let k = pixels / face.units_per_em
-    let shift = phase.to_f32() / PHASES.to_f32()
-    let x0: f32 = std.f32.INFINITY
-    let y0: f32 = std.f32.INFINITY
-    let x1: f32 = 0.0 - std.f32.INFINITY
-    let y1: f32 = 0.0 - std.f32.INFINITY
-    // Into pixels, with y down.
-    for i in 0..r.outline.points.len() {
-        let p = r.outline.points[i]
-        let x = p.x * k + shift
-        let y = 0.0 - p.y * k
-        r.outline.points[i] = ichor.core.Point { x, y }
-        if x < x0 { x0 = x }
-        if x > x1 { x1 = x }
-        if y < y0 { y0 = y }
-        if y > y1 { y1 = y }
-    }
-    let limit = MAX_GLYPH_SIDE.to_f32()
-    if !(x1 - x0 < limit && y1 - y0 < limit && std.f32.abs(x0) < 100000.0 && std.f32.abs(y0) < 100000.0) { return }
-    let left = std.f32.floor(x0)
-    let top = std.f32.floor(y0)
-    out.w = (std.f32.ceil(x1) - left).to_u32()
-    out.h = (std.f32.ceil(y1) - top).to_u32()
-    out.left = left.to_i32()
-    out.top = 0 - top.to_i32()
-    if out.w == 0 || out.h == 0 {
-        out.w = 0
-        out.h = 0
+    if has_color(face, glyph) {
+        draw_color(mut r, face, glyph, k, mut out)
         return
     }
-    r.stride = out.w.to_u64() + 2
-    r.rows = out.h.to_u64()
-    r.cells.clear()
-    r.cells.reserve(r.stride * r.rows)
-    for _ in 0..r.stride * r.rows { r.cells.push(0) }
-    fill_outline(mut r, left, top)
+    face.outline(glyph, mut r.outline)
+    let .Some(box) = scan_outline(mut r, Affine { a: k, d: 0.0 - k, e: phase.to_f32() / PHASES.to_f32() }) else { return }
+    out.w = box.w
+    out.h = box.h
+    out.left = box.left
+    out.top = 0 - box.top
     for y in 0..r.rows {
         let sum: i32 = 0
         let row = y * r.stride
         for x in 0..out.w.to_u64() {
             sum += r.cells[row + x]
-            // 2 * 256 * 256 is a full pixel. Sums past it are overlapping contours.
-            let area = (if sum < 0 { 0 - sum } else { sum }) >> 9
-            out.bytes.push((if area > 255 { 255 } else { area }).to_u8())
+            out.bytes.push(coverage_of(sum).to_u8())
         }
     }
+}
+
+/// Moves the outline to pixels with `m`, which turns `y` down, and adds up its cells. Returns the
+/// pixels it touches, or `.None` when there are none or too many.
+priv fn scan_outline(mut r: Rasterizer, m: Affine) -> Option<PixelBox> {
+    if r.outline.is_empty() { return .None }
+    let x0: f32 = std.f32.INFINITY
+    let y0: f32 = std.f32.INFINITY
+    let x1: f32 = 0.0 - std.f32.INFINITY
+    let y1: f32 = 0.0 - std.f32.INFINITY
+    for i in 0..r.outline.points.len() {
+        let p = map_point(m, r.outline.points[i].x, r.outline.points[i].y)
+        r.outline.points[i] = p
+        if p.x < x0 { x0 = p.x }
+        if p.x > x1 { x1 = p.x }
+        if p.y < y0 { y0 = p.y }
+        if p.y > y1 { y1 = p.y }
+    }
+    let .Some(box) = pixels_around(x0, y0, x1, y1) else { return .None }
+    r.stride = box.w.to_u64() + 2
+    r.rows = box.h.to_u64()
+    r.cells.clear()
+    r.cells.reserve(r.stride * r.rows)
+    for _ in 0..r.stride * r.rows { r.cells.push(0) }
+    fill_outline(mut r, box.left.to_f32(), box.top.to_f32())
+    .Some(box)
+}
+
+/// The pixels that a rectangle touches, or `.None` when there are none or too many.
+priv fn pixels_around(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<PixelBox> {
+    let limit = MAX_GLYPH_SIDE.to_f32()
+    if !(x1 - x0 < limit && y1 - y0 < limit && std.f32.abs(x0) < 100000.0 && std.f32.abs(y0) < 100000.0) { return .None }
+    let left = std.f32.floor(x0)
+    let top = std.f32.floor(y0)
+    let w = std.f32.ceil(x1) - left
+    let h = std.f32.ceil(y1) - top
+    if !(w >= 1.0 && h >= 1.0) { return .None }
+    .Some(PixelBox { left: left.to_i32(), top: top.to_i32(), w: w.to_u32(), h: h.to_u32() })
+}
+
+/// The smallest box around two. An empty one does not count.
+priv fn join_boxes(a: PixelBox, b: PixelBox) -> PixelBox {
+    if a.w == 0 { return b }
+    let left = std.num.min(a.left, b.left)
+    let top = std.num.min(a.top, b.top)
+    let right = std.num.max(a.left + a.w.to_i32(), b.left + b.w.to_i32())
+    let bottom = std.num.max(a.top + a.h.to_i32(), b.top + b.h.to_i32())
+    PixelBox { left, top, w: (right - left).to_u32(), h: (bottom - top).to_u32() }
+}
+
+/// A running sum of cells as coverage. 2 * 256 * 256 is a full pixel, and sums past it are overlapping
+/// contours.
+@inline
+priv fn coverage_of(sum: i32) -> u32 {
+    let area = (if sum < 0 { 0 - sum } else { sum }) >> 9
+    if area > 255 { 255 } else { area.to_u32() }
 }
 
 /// Walks the outline as straight lines, moved so that (`left`, `top`) is the bitmap's corner.
