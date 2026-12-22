@@ -7,6 +7,8 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - Blood 0.0.19 is the only supported compiler.
 - One workspace with small packages. `ichor.core` holds geometry and identity and depends on nothing.
 - Every subsystem runs headless on Linux. Metal is one backend behind the scene format, checked against a CPU reference renderer.
+- `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).
+- Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
 
 ## Hypothesis H1: one view function, several interpreters
 
@@ -23,9 +25,9 @@ fn counter(mut n: u64) needs { Ui } {
 
 The sketch is not checked syntax. H1 stands only if experiments show that:
 
-1. A service can carry this API with nested containers, and generic components stay statically dispatched.
-2. A component can mutate its own state through `mut` while the UI service is provided.
-3. Identity is stable without hand-written keys in the common case, and wrong keys are caught.
+1. A service can carry this API with nested containers, and generic components stay statically dispatched. **Shown** in `lab/h1`: one function runs under two layers, and a call costs about 1 ns when the layer keeps its state in a `Cell`.
+2. A component can mutate its own state through `mut` while the UI service is provided. **Shown** in `lab/h1`, inside nested closures.
+3. Identity is stable without hand-written keys in the common case, and wrong keys are caught. **Partly shown** in `lab/site`: `@caller` gives each source line its own site once our package declares `std.Site` and `std.caller`. Calls on one line share a site and match in order. Wrong keys are not caught yet.
 4. Unchanged subtrees are skipped, so the cost follows what changed and not the size of the tree.
 5. Compiler errors in application code stay readable.
 
@@ -39,9 +41,18 @@ input -> state change -> view (changed parts) -> retained tree -> layout (dirty 
 
 Each arrow is plain data that a test can record, compare and replay. The tree, layout results and scene are arrays indexed by `ichor.core.NodeId.slot`.
 
+## Text, layout and rendering contract
+
+**Text to layout.** Layout asks for text sizes as data, in two batches: the natural width of each dirty text leaf, then its height and baseline at the width it was given. Text answers from its cache and also returns the range of widths that would give the same lines, so a resize inside that range asks nothing.
+
+**Text to rendering.** A glyph tile is a `u16` rectangle in texels on a numbered page. Mask pages hold 8-bit coverage and color pages hold premultiplied RGBA8.
+
+- The horizontal phase is chosen from the glyph's position in device pixels when it is painted. Scroll offsets snap to device pixels, so scrolling never changes a phase. Under an animated transform a glyph keeps the phase it has at rest.
+- A frame's atlas updates run in that frame's command buffer, before its draws. Writing to the texture from the CPU could change a slot that an earlier frame is still drawing.
+- The atlas has an `epoch` that changes whenever a slot is reused. A cached piece of a scene stores the epoch it was built with, and looks its glyphs up again when that is out of date. Without this, a part of the interface that was skipped could show another glyph's pixels.
+
 ## Open
 
 - Public API shape, and whether H1 holds.
 - Which state changes re-run which parts of the view.
-- Text shaping: CoreText and HarfBuzz behind one interface, or shaping in Blood.
 - Which thread owns the GPU, and how frames follow the display.
