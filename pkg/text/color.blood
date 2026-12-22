@@ -1,0 +1,628 @@
+/// Color glyphs: the layers and paint graphs of a font's `COLR` table, painted on a small canvas. Colors
+/// mix as sRGB bytes, as browsers do it, though the specification asks for linear light.
+namespace ichor.text
+
+/// Where a color glyph is painted.
+priv struct Canvas {
+    priv w: u64
+    priv h: u64
+    /// The pixel of its corner, counted from the glyph's origin with `y` down.
+    priv left: i32
+    priv top: i32
+    /// Layers of premultiplied RGBA, `w * h * 4` bytes each. Paint goes on the last one.
+    priv texels: Vec<u8>
+    /// The coverage of every `PaintGlyph` around the paint being drawn, one after another.
+    priv masks: Vec<u8>
+    /// The gradient being drawn.
+    priv stops: Vec<Stop>
+    /// Paints drawn so far, to stop a damaged font.
+    priv count: u32
+    /// Only find out how far the glyph reaches, for a font that does not say.
+    priv measuring: bool
+    priv reach: PixelBox
+}
+
+@derive(Copy)
+priv struct Stop {
+    priv at: f32
+    /// Red, green, blue and alpha, 0 to 1 and not premultiplied.
+    priv color: [f32; 4]
+}
+
+/// Where paint may land: a rectangle of the canvas and, unless it is `whole`, its coverage from `at` in
+/// `Canvas.masks`.
+@derive(Copy)
+priv struct Clip {
+    priv x0: u64
+    priv y0: u64
+    priv x1: u64
+    priv y1: u64
+    priv at: u64 = 0
+    priv whole: bool = true
+}
+
+/// Paints may nest this deep, and one glyph may draw this many.
+priv const MAX_PAINT_DEPTH: u32 = 32
+priv const MAX_PAINTS: u32 = 20000
+/// The palette entry that means the color of the text. It is drawn black: no font in use here needs it.
+priv const TEXT_COLOR: u32 = 0xFFFF
+priv const SRC_OVER: u32 = 3
+
+priv fn new_canvas() -> Canvas {
+    Canvas {
+        w: 0, h: 0, left: 0, top: 0, texels: [], masks: [], stops: [], count: 0, measuring: false,
+        reach: PixelBox { left: 0, top: 0, w: 0, h: 0 },
+    }
+}
+
+@inline
+priv fn u24_at(d: [u8], at: u64) -> u64 { ((u16_at(d, at) << 8) | u8_at(d, at + 2)).to_u64() }
+
+/// A 16.16 number.
+priv fn fixed_at(d: [u8], at: u64) -> f32 { u32_at(d, at).to_i32().to_f32() / 65536.0 }
+
+/// The row for a glyph among rows of `size` bytes that start with a glyph number and are sorted by it,
+/// or 0.
+priv fn find_row(d: [u8], at: u64, count: u64, size: u64, glyph: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = u16_at(d, at + mid * size)
+        if g == glyph { return at + mid * size }
+        if g < glyph { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// Where a glyph's paint graph starts (`COLR` version 1), or 0.
+priv fn paint_of(f: Face, glyph: u32) -> u64 {
+    let d: [u8] = f.data
+    if f.colr.len < 34 || u16_at(d, f.colr.at) == 0 { return 0 }
+    let list = u32_at(d, f.colr.at + 14).to_u64()
+    if list == 0 { return 0 }
+    let row = find_row(d, f.colr.at + list + 4, u32_at(d, f.colr.at + list).to_u64(), 6, glyph)
+    if row == 0 { 0 } else { f.colr.at + list + u32_at(d, row + 2).to_u64() }
+}
+
+/// The row that lists a glyph's flat layers (`COLR` version 0), or 0.
+priv fn layers_of(f: Face, glyph: u32) -> u64 {
+    let d: [u8] = f.data
+    find_row(d, f.colr.at + u32_at(d, f.colr.at + 4).to_u64(), u16_at(d, f.colr.at + 2).to_u64(), 6, glyph)
+}
+
+/// Whether a glyph has colors of its own.
+priv fn has_color(f: Face, glyph: u32) -> bool { f.color && (paint_of(f, glyph) != 0 || layers_of(f, glyph) != 0) }
+
+/// The box a font promises a glyph stays in, in pixels.
+priv fn promised_box(f: Face, glyph: u32, m: Affine) -> Option<PixelBox> {
+    let d: [u8] = f.data
+    if f.colr.len < 34 || u16_at(d, f.colr.at) == 0 { return .None }
+    let offset = u32_at(d, f.colr.at + 22).to_u64()
+    if offset == 0 { return .None }
+    let list = f.colr.at + offset
+    let lo: u64 = 0
+    let hi = u32_at(d, list + 1).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = list + 5 + mid * 7
+        if glyph < u16_at(d, row) {
+            hi = mid
+        } else if glyph > u16_at(d, row + 2) {
+            lo = mid + 1
+        } else {
+            let box = list + u24_at(d, row + 4)
+            let p = map_point(m, i16_at(d, box + 1).to_f32(), i16_at(d, box + 7).to_f32())
+            let q = map_point(m, i16_at(d, box + 5).to_f32(), i16_at(d, box + 3).to_f32())
+            return pixels_around(p.x, p.y, q.x, q.y)
+        }
+    }
+    .None
+}
+
+/// Paints a color glyph with `k` pixels to the font unit.
+priv fn draw_color(mut r: Rasterizer, f: Face, glyph: u32, k: f32, mut out: Bitmap) {
+    let m = Affine { a: k, d: 0.0 - k }
+    r.canvas.count = 0
+    r.canvas.masks.clear()
+    let box = promised_box(f, glyph, m) ?? measure(mut r, f, glyph, m)
+    if box.w == 0 || box.h == 0 { return }
+    r.canvas.w = box.w.to_u64()
+    r.canvas.h = box.h.to_u64()
+    r.canvas.left = box.left
+    r.canvas.top = box.top
+    r.canvas.texels.clear()
+    push_layer(mut r.canvas)
+    r.canvas.count = 0
+    paint_glyph(f, mut r, glyph, m, Clip { x0: 0, y0: 0, x1: r.canvas.w, y1: r.canvas.h }, 0)
+    out.kind = .Color
+    out.w = box.w
+    out.h = box.h
+    out.left = box.left
+    out.top = 0 - box.top
+    out.bytes.push_bytes(r.canvas.texels)
+}
+
+priv fn measure(mut r: Rasterizer, f: Face, glyph: u32, m: Affine) -> PixelBox {
+    r.canvas.reach = PixelBox { left: 0, top: 0, w: 0, h: 0 }
+    r.canvas.measuring = true
+    paint_glyph(f, mut r, glyph, m, Clip { x0: 0, y0: 0, x1: 0, y1: 0 }, 0)
+    r.canvas.measuring = false
+    let side = MAX_GLYPH_SIDE
+    if r.canvas.reach.w > side || r.canvas.reach.h > side { PixelBox { left: 0, top: 0, w: 0, h: 0 } } else { r.canvas.reach }
+}
+
+priv fn push_layer(mut c: Canvas) {
+    c.texels.reserve(c.w * c.h * 4)
+    for _ in 0..c.w * c.h * 4 { c.texels.push(0) }
+}
+
+/// Draws all of a color glyph.
+priv fn paint_glyph(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Clip, depth: u32) {
+    let at = paint_of(f, glyph)
+    if at != 0 {
+        paint(f, mut r, at, m, clip, depth)
+        return
+    }
+    let row = layers_of(f, glyph)
+    if row == 0 { return }
+    let d: [u8] = f.data
+    let first = f.colr.at + u32_at(d, f.colr.at + 8).to_u64() + u16_at(d, row + 2).to_u64() * 4
+    for i in 0..u16_at(d, row + 4).to_u64() {
+        let mark = r.canvas.masks.len()
+        if cut_out(f, mut r, u16_at(d, first + i * 4), m, clip) is .Some(inner) {
+            fill(mut r.canvas, inner, solid(palette_color(f, u16_at(d, first + i * 4 + 2), 1.0)))
+        }
+        r.canvas.masks.truncate(mark)
+    }
+}
+
+/// Narrows a clip to a glyph's outline. `.None` when nothing is left to paint.
+priv fn cut_out(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Clip) -> Option<Clip> {
+    f.outline(glyph, mut r.outline)
+    let .Some(box) = scan_outline(mut r, m) else { return .None }
+    if r.canvas.measuring {
+        r.canvas.reach = join_boxes(r.canvas.reach, box)
+        return .None
+    }
+    let .Some(inner) = overlap(r.canvas, clip, box) else { return .None }
+    // The outline can stick out of the canvas, and its rows still have to be summed from their start.
+    let dx = (box.left - r.canvas.left).to_i64()
+    let dy = (box.top - r.canvas.top).to_i64()
+    r.canvas.masks.reserve((inner.x1 - inner.x0) * (inner.y1 - inner.y0))
+    for y in inner.y0..inner.y1 {
+        let cell = (y.to_i64() - dy).to_u64() * r.stride
+        let sum: i32 = 0
+        for x in 0..(inner.x1.to_i64() - dx).to_u64() {
+            sum += r.cells[cell + x]
+            let on = x.to_i64() + dx
+            if on < inner.x0.to_i64() { continue }
+            r.canvas.masks.push(over_255(coverage_of(sum) * cover_at(r.canvas, clip, on.to_u64(), y)).to_u8())
+        }
+    }
+    .Some(inner)
+}
+
+/// Narrows a clip to a box.
+priv fn cut_box(mut c: Canvas, clip: Clip, box: PixelBox) -> Option<Clip> {
+    let .Some(inner) = overlap(c, clip, box) else { return .None }
+    if clip.whole { return .Some(Clip { whole: true, ..inner }) }
+    for y in inner.y0..inner.y1 { for x in inner.x0..inner.x1 { c.masks.push(cover_at(c, clip, x, y).to_u8()) } }
+    .Some(inner)
+}
+
+/// The part of a clip that lies in a box. Its mask has yet to be written, at the end of `masks`.
+priv fn overlap(c: Canvas, clip: Clip, box: PixelBox) -> Option<Clip> {
+    let dx = (box.left - c.left).to_i64()
+    let dy = (box.top - c.top).to_i64()
+    let x0 = std.num.max(clip.x0.to_i64(), dx)
+    let y0 = std.num.max(clip.y0.to_i64(), dy)
+    let x1 = std.num.min(clip.x1.to_i64(), dx + box.w.to_i64())
+    let y1 = std.num.min(clip.y1.to_i64(), dy + box.h.to_i64())
+    if x0 >= x1 || y0 >= y1 { return .None }
+    .Some(Clip { x0: x0.to_u64(), y0: y0.to_u64(), x1: x1.to_u64(), y1: y1.to_u64(), at: c.masks.len(), whole: false })
+}
+
+@inline
+priv fn cover_at(c: Canvas, clip: Clip, x: u64, y: u64) -> u32 {
+    if clip.whole { 255 } else { c.masks[clip.at + (y - clip.y0) * (clip.x1 - clip.x0) + x - clip.x0].to_u32() }
+}
+
+/// A product of two bytes, back in the range of a byte and rounded.
+@inline
+priv fn over_255(product: u32) -> u32 { (product + 128 + ((product + 128) >> 8)) >> 8 }
+
+/// Draws a paint table and what it leads to. `m` goes from font units to pixels.
+priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth: u32) {
+    r.canvas.count += 1
+    if depth > MAX_PAINT_DEPTH || r.canvas.count > MAX_PAINTS { return }
+    let d: [u8] = f.data
+    let raw = u8_at(d, at)
+    // Every kind that a variable font can vary comes twice. The varying one adds numbers at its end.
+    let varies = (raw & 1) != 0 && raw > 2 && raw != 11
+    let format = if varies { raw - 1 } else { raw }
+    let child = at + u24_at(d, at + 1)
+    match format {
+        1 => {
+            let list = f.colr.at + u32_at(d, f.colr.at + 18).to_u64()
+            let first = u32_at(d, at + 2).to_u64()
+            for i in first..first + u8_at(d, at + 1).to_u64() {
+                if i >= u32_at(d, list).to_u64() { return }
+                paint(f, mut r, list + u32_at(d, list + 4 + i * 4).to_u64(), m, clip, depth + 1)
+            }
+        }
+        2 => fill(mut r.canvas, clip, solid(palette_color(f, u16_at(d, at + 1), f2dot14(d, at + 3)))),
+        4 | 6 | 8 => {
+            if r.canvas.measuring { return }
+            read_stops(f, mut r.canvas.stops, child, varies)
+            if gradient(d, at, format, m, r.canvas, u8_at(d, child)) is .Some(shade) { fill(mut r.canvas, clip, shade) }
+        }
+        10 => {
+            let mark = r.canvas.masks.len()
+            if cut_out(f, mut r, u16_at(d, at + 4), m, clip) is .Some(inner) { paint(f, mut r, child, m, inner, depth + 1) }
+            r.canvas.masks.truncate(mark)
+        }
+        11 => {
+            let glyph = u16_at(d, at + 1)
+            let mark = r.canvas.masks.len()
+            let inner: Option<Clip> = .Some(clip)
+            if !r.canvas.measuring && promised_box(f, glyph, m) is .Some(box) { inner = cut_box(mut r.canvas, clip, box) }
+            if inner is .Some(part) { paint_glyph(f, mut r, glyph, m, part, depth + 1) }
+            r.canvas.masks.truncate(mark)
+        }
+        32 => {
+            let backdrop = at + u24_at(d, at + 5)
+            if r.canvas.measuring {
+                paint(f, mut r, backdrop, m, clip, depth + 1)
+                paint(f, mut r, child, m, clip, depth + 1)
+                return
+            }
+            // Both sides are drawn apart from what is there and from the mask, which counts once, at the end.
+            let open = Clip { at: 0, whole: true, ..clip }
+            push_layer(mut r.canvas)
+            paint(f, mut r, backdrop, m, open, depth + 1)
+            push_layer(mut r.canvas)
+            paint(f, mut r, child, m, open, depth + 1)
+            merge_layer(mut r.canvas, u8_at(d, at + 4), open)
+            merge_layer(mut r.canvas, SRC_OVER, clip)
+        }
+        _ => if format >= 12 && format <= 30 { paint(f, mut r, child, compose_maps(m, transform(d, at, format)), clip, depth + 1) },
+    }
+}
+
+/// The map of a paint that moves, scales, turns or skews another.
+priv fn transform(d: [u8], at: u64, format: u32) -> Affine {
+    if format == 12 {
+        let t = at + u24_at(d, at + 4)
+        return Affine {
+            a: fixed_at(d, t), b: fixed_at(d, t + 4), c: fixed_at(d, t + 8), d: fixed_at(d, t + 12), e: fixed_at(d, t + 16),
+            f: fixed_at(d, t + 20),
+        }
+    }
+    if format == 14 { return Affine { e: i16_at(d, at + 4).to_f32(), f: i16_at(d, at + 6).to_f32() } }
+    let first = f2dot14(d, at + 4)
+    let second = f2dot14(d, at + 6)
+    let (t, center): (Affine, u64) = match format {
+        16 => (Affine { a: first, d: second }, 0),
+        18 => (Affine { a: first, d: second }, at + 8),
+        20 => (Affine { a: first, d: first }, 0),
+        22 => (Affine { a: first, d: first }, at + 6),
+        24 | 26 => {
+            let (sin, cos) = std.f32.sin_cos(first * std.f32.PI)
+            (Affine { a: cos, b: sin, c: 0.0 - sin, d: cos }, if format == 26 { at + 6 } else { 0 })
+        }
+        _ => {
+            let skew = Affine { c: 0.0 - std.f32.tan(first * std.f32.PI), b: std.f32.tan(second * std.f32.PI) }
+            (skew, if format == 30 { at + 8 } else { 0 })
+        }
+    }
+    if center == 0 { return t }
+    let x = i16_at(d, center).to_f32()
+    let y = i16_at(d, center + 2).to_f32()
+    let moved = map_point(t, x, y)
+    Affine { e: x - moved.x, f: y - moved.y, ..t }
+}
+
+/// An entry of the font's first palette with its alpha scaled.
+priv fn palette_color(f: Face, index: u32, alpha: f32) -> [f32; 4] {
+    let d: [u8] = f.data
+    let scale = std.f32.max(0.0, std.f32.min(1.0, alpha))
+    if index == TEXT_COLOR || index >= u16_at(d, f.cpal.at + 2) { return [0.0, 0.0, 0.0, scale] }
+    let at = f.cpal.at + u32_at(d, f.cpal.at + 8).to_u64() + (u16_at(d, f.cpal.at + 12) + index).to_u64() * 4
+    [
+        u8_at(d, at + 2).to_f32() / 255.0, u8_at(d, at + 1).to_f32() / 255.0, u8_at(d, at).to_f32() / 255.0,
+        u8_at(d, at + 3).to_f32() / 255.0 * scale,
+    ]
+}
+
+/// Reads a color line's stops in order of their place on it.
+priv fn read_stops(f: Face, mut stops: Vec<Stop>, line: u64, varies: bool) {
+    let d: [u8] = f.data
+    stops.clear()
+    let size: u64 = if varies { 10 } else { 6 }
+    for i in 0..u16_at(d, line + 1).to_u64() {
+        let at = line + 3 + i * size
+        if at + size > d.len() { return }
+        stops.push(Stop { at: f2dot14(d, at), color: palette_color(f, u16_at(d, at + 2), f2dot14(d, at + 4)) })
+        let k = stops.len() - 1
+        while k > 0 && stops[k - 1].at > stops[k].at {
+            let before = stops[k - 1]
+            stops[k - 1] = stops[k]
+            stops[k] = before
+            k -= 1
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ShadeKind { Solid, Linear, Radial, Sweep }
+
+/// How to color a pixel.
+@derive(Copy)
+priv struct Shade {
+    priv kind: ShadeKind
+    /// A solid color, premultiplied, in bytes.
+    priv bytes: [u32; 4]
+    /// 0 keeps the end colors past the ends, 1 starts over and 2 goes back and forth.
+    priv extend: u32 = 0
+    /// From the canvas's pixels to the space of the gradient. `x` is the place on a linear one, and the
+    /// first circle's center or the sweep's is the origin of the others.
+    priv to: Affine = Affine {}
+    /// From the first circle's center to the second's, then its radius and how much it grows.
+    priv dx: f32 = 0.0
+    priv dy: f32 = 0.0
+    priv radius: f32 = 0.0
+    priv grow: f32 = 0.0
+    /// Where a sweep starts and ends, in half turns.
+    priv start: f32 = 0.0
+    priv end: f32 = 0.0
+}
+
+priv fn solid(color: [f32; 4]) -> Shade { Shade { kind: .Solid, bytes: to_bytes(color) } }
+
+priv fn to_bytes(c: [f32; 4]) -> [u32; 4] {
+    let a = c[3] * 255.0
+    [(c[0] * a + 0.5).to_u32(), (c[1] * a + 0.5).to_u32(), (c[2] * a + 0.5).to_u32(), (a + 0.5).to_u32()]
+}
+
+/// Reads a gradient's geometry. `.None` when it covers nothing.
+priv fn gradient(d: [u8], at: u64, format: u32, m: Affine, c: Canvas, extend: u32) -> Option<Shade> {
+    if c.stops.len() == 0 { return .None }
+    // A pattern of no length has nothing to repeat.
+    if extend != 0 && c.stops[0].at == c.stops[c.stops.len() - 1].at { return .None }
+    let x0 = i16_at(d, at + 4).to_f32()
+    let y0 = i16_at(d, at + 6).to_f32()
+    // Pixel (0, 0) of the canvas has its center half a pixel in.
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 { return .None }
+    let ox = c.left.to_f32() + 0.5 - m.e
+    let oy = c.top.to_f32() + 0.5 - m.f
+    let back = Affine { a: m.d / det, b: 0.0 - m.b / det, c: 0.0 - m.c / det, d: m.a / det }
+    back.e = back.a * ox + back.c * oy - x0
+    back.f = back.b * ox + back.d * oy - y0
+    let shade = Shade { kind: .Solid, bytes: [0; 4], extend, to: back }
+    if format == 4 {
+        shade.kind = .Linear
+        let px = i16_at(d, at + 8).to_f32() - x0
+        let py = i16_at(d, at + 10).to_f32() - y0
+        // The colors run along the part of p0-p1 that is square to p0-p2.
+        let nx = i16_at(d, at + 14).to_f32() - y0
+        let ny = x0 - i16_at(d, at + 12).to_f32()
+        let along = px * nx + py * ny
+        if along == 0.0 { return .None }
+        shade.to = Affine {
+            a: (back.a * nx + back.b * ny) / along, c: (back.c * nx + back.d * ny) / along, e: (back.e * nx + back.f * ny) / along,
+        }
+    } else if format == 6 {
+        shade.kind = .Radial
+        shade.radius = u16_at(d, at + 8).to_f32()
+        shade.dx = i16_at(d, at + 10).to_f32() - x0
+        shade.dy = i16_at(d, at + 12).to_f32() - y0
+        shade.grow = u16_at(d, at + 14).to_f32() - shade.radius
+    } else {
+        shade.kind = .Sweep
+        shade.start = f2dot14(d, at + 8) + 1.0
+        shade.end = f2dot14(d, at + 10) + 1.0
+        if extend != 0 && shade.start == shade.end { return .None }
+    }
+    .Some(shade)
+}
+
+/// The place on the color line for a pixel, or `.None` where a radial gradient does not reach.
+@inline
+priv fn place_on_line(s: Shade, x: f32, y: f32) -> Option<f32> {
+    let p = map_point(s.to, x, y)
+    match s.kind {
+        .Radial => {
+            // The largest t whose circle, with a radius of at least 0, goes through the point.
+            let a = s.dx * s.dx + s.dy * s.dy - s.grow * s.grow
+            let b = p.x * s.dx + p.y * s.dy + s.radius * s.grow
+            let c = p.x * p.x + p.y * p.y - s.radius * s.radius
+            if a == 0.0 {
+                if b == 0.0 { return .None }
+                let t = c / (2.0 * b)
+                return if s.radius + t * s.grow >= 0.0 { .Some(t) } else { .None }
+            }
+            let square = b * b - a * c
+            if square < 0.0 { return .None }
+            let root = std.f32.sqrt(square)
+            let one = (b + root) / a
+            let two = (b - root) / a
+            let far = std.f32.max(one, two)
+            if s.radius + far * s.grow >= 0.0 { return .Some(far) }
+            let near = std.f32.min(one, two)
+            if s.radius + near * s.grow >= 0.0 { .Some(near) } else { .None }
+        }
+        .Sweep => {
+            let turn = std.f32.atan2(p.y, p.x) / std.f32.PI
+            if turn < 0.0 { turn += 2.0 }
+            if s.start == s.end { return .Some(if turn < s.start { -1.0e6 } else { 1.0e6 }) }
+            .Some((turn - s.start) / (s.end - s.start))
+        }
+        _ => .Some(p.x),
+    }
+}
+
+/// The color at a place on the color line.
+priv fn color_on_line(stops: [Stop], extend: u32, place: f32) -> [f32; 4] {
+    let first = stops[0].at
+    let last = stops[stops.len() - 1].at
+    let t = place
+    let span = last - first
+    if extend != 0 && span > 0.0 {
+        let turns = (t - first) / span
+        let whole = std.f32.floor(turns)
+        let part = turns - whole
+        // Every other round goes back.
+        if extend == 2 && whole - 2.0 * std.f32.floor(whole * 0.5) != 0.0 { part = 1.0 - part }
+        t = first + part * span
+    }
+    if t < first { return stops[0].color }
+    for i in 1..stops.len() {
+        let b = stops[i]
+        if t >= b.at { continue }
+        let a = stops[i - 1]
+        let k = (t - a.at) / (b.at - a.at)
+        let color: [f32; 4] = [0.0; 4]
+        for n in 0..4 { color[n] = a.color[n] + (b.color[n] - a.color[n]) * k }
+        return color
+    }
+    stops[stops.len() - 1].color
+}
+
+/// Paints the clip with a color or a gradient, over what is there.
+priv fn fill(mut c: Canvas, clip: Clip, shade: Shade) {
+    if c.measuring { return }
+    let layer = c.texels.len() - c.w * c.h * 4
+    for y in clip.y0..clip.y1 {
+        for x in clip.x0..clip.x1 {
+            let cover = cover_at(c, clip, x, y)
+            if cover == 0 { continue }
+            let s = shade.bytes
+            if shade.kind != .Solid {
+                let .Some(t) = place_on_line(shade, x.to_f32(), y.to_f32()) else { continue }
+                s = to_bytes(color_on_line(c.stops, shade.extend, t))
+            }
+            let at = layer + (y * c.w + x) * 4
+            let under = 255 - over_255(s[3] * cover)
+            for n in 0..4 {
+                c.texels[at + n] = std.num.min(over_255(s[n] * cover) + over_255(c.texels[at + n].to_u32() * under), 255).to_u8()
+            }
+        }
+    }
+}
+
+/// Puts the last layer on the one below it, inside the clip, and drops it.
+priv fn merge_layer(mut c: Canvas, mode: u32, clip: Clip) {
+    let size = c.w * c.h * 4
+    let top = c.texels.len() - size
+    for y in clip.y0..clip.y1 {
+        for x in clip.x0..clip.x1 {
+            let from = top + (y * c.w + x) * 4
+            let to = from - size
+            let cover = cover_at(c, clip, x, y).to_f32() / 65025.0
+            let s: [f32; 4] = [0.0; 4]
+            let b: [f32; 4] = [0.0; 4]
+            for n in 0..4 {
+                s[n] = c.texels[from + n].to_f32() * cover
+                b[n] = c.texels[to + n].to_f32() / 255.0
+            }
+            let mixed = composite(mode, s, b)
+            for n in 0..4 { c.texels[to + n] = (std.f32.max(0.0, std.f32.min(1.0, mixed[n])) * 255.0 + 0.5).to_u8() }
+        }
+    }
+    c.texels.truncate(top)
+}
+
+/// Puts a premultiplied source on a backdrop with one of the modes of `PaintComposite`.
+priv fn composite(mode: u32, s: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    let sa = s[3]
+    let ba = b[3]
+    if mode >= 13 && mode <= 27 {
+        let blended: [f32; 3] = [0.0; 3]
+        if sa > 0.0 && ba > 0.0 {
+            let below: [f32; 3] = [b[0] / ba, b[1] / ba, b[2] / ba]
+            let above: [f32; 3] = [s[0] / sa, s[1] / sa, s[2] / sa]
+            blended = match mode {
+                24 => with_light(with_spread(above, spread(below)), light(below)),
+                25 => with_light(with_spread(below, spread(above)), light(below)),
+                26 => with_light(above, light(below)),
+                27 => with_light(below, light(above)),
+                _ => [blend(mode, below[0], above[0]), blend(mode, below[1], above[1]), blend(mode, below[2], above[2])],
+            }
+        }
+        for n in 0..3 { out[n] = s[n] * (1.0 - ba) + b[n] * (1.0 - sa) + sa * ba * blended[n] }
+        out[3] = sa + ba - sa * ba
+        return out
+    }
+    let (keep_s, keep_b): (f32, f32) = match mode {
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        4 => (1.0 - ba, 1.0),
+        5 => (ba, 0.0),
+        6 => (0.0, sa),
+        7 => (1.0 - ba, 0.0),
+        8 => (0.0, 1.0 - sa),
+        9 => (ba, 1.0 - sa),
+        10 => (1.0 - ba, sa),
+        11 => (1.0 - ba, 1.0 - sa),
+        12 => (1.0, 1.0),
+        3 => (1.0, 1.0 - sa),
+        _ => (0.0, 0.0),
+    }
+    for n in 0..4 { out[n] = s[n] * keep_s + b[n] * keep_b }
+    out
+}
+
+/// One channel of the blend modes in W3C Compositing and Blending Level 1. `b` is the backdrop's and `s`
+/// the source's, neither premultiplied.
+priv fn blend(mode: u32, b: f32, s: f32) -> f32 {
+    match mode {
+        13 => b + s - b * s,
+        14 => blend(19, s, b),
+        15 => std.f32.min(b, s),
+        16 => std.f32.max(b, s),
+        17 => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f32.min(1.0, b / (1.0 - s)) },
+        18 => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f32.min(1.0, (1.0 - b) / s) },
+        19 => if s <= 0.5 { b * 2.0 * s } else { blend(13, b, 2.0 * s - 1.0) },
+        20 => {
+            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { std.f32.sqrt(b) }
+            b + (2.0 * s - 1.0) * (d - b)
+        }
+        21 => std.f32.abs(b - s),
+        22 => b + s - 2.0 * b * s,
+        _ => b * s,
+    }
+}
+
+// Lum, SetLum, Sat and SetSat of the same specification.
+
+priv fn light(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+priv fn least(c: [f32; 3]) -> f32 { std.f32.min(c[0], std.f32.min(c[1], c[2])) }
+
+priv fn most(c: [f32; 3]) -> f32 { std.f32.max(c[0], std.f32.max(c[1], c[2])) }
+
+priv fn spread(c: [f32; 3]) -> f32 { most(c) - least(c) }
+
+priv fn with_spread(c: [f32; 3], to: f32) -> [f32; 3] {
+    let lo = least(c)
+    let from = spread(c)
+    if from <= 0.0 { return [0.0; 3] }
+    [(c[0] - lo) * to / from, (c[1] - lo) * to / from, (c[2] - lo) * to / from]
+}
+
+/// Moves a color to another lightness, and toward gray as far as it takes to stay a color.
+priv fn with_light(c: [f32; 3], to: f32) -> [f32; 3] {
+    let by = to - light(c)
+    let out: [f32; 3] = [c[0] + by, c[1] + by, c[2] + by]
+    let lo = least(out)
+    let hi = most(out)
+    let keep: f32 = 1.0
+    if lo < 0.0 { keep = to / (to - lo) }
+    if hi > 1.0 { keep = std.f32.min(keep, (1.0 - to) / (hi - to)) }
+    for n in 0..3 { out[n] = to + (out[n] - to) * keep }
+    out
+}

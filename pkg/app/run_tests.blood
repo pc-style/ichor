@@ -25,7 +25,7 @@ struct Shown { boxes: u64, glyphs: u64, new_textures: u64, new_glyphs: u64 }
 priv fn session(click: bool, move fonts: Vec<ichor.app.FontFile>, refuse: u64 = 0) -> (u64, Vec<Shown>) needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError } {
     let shown: Vec<Shown> = []
     let options = ichor.platform.WindowOptions { title: "Counter", size: ichor.core.Size { w: 200.0, h: 100.0 } }
-    let n = ichor.app.run(options, 9u64, counter, move fonts) { _, scene, textures, _, _ =>
+    let n = ichor.app.run(options, 9u64, counter, ichor.app.Setup { fonts: move fonts }) { _, scene, textures, _, _ =>
         if shown.is_empty() {
             for i in 0..4 { pointer(.Move, 150.0, 80.0 + i.to_f32()) }
             if click {
@@ -87,5 +87,83 @@ test "a bad font is refused before a window opens" {
         }
         assert refused
         assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
+
+@derive(Copy, Hash, ichor.Action)
+priv enum Act { Add }
+
+priv fn bind_chord(mut ui: ichor.Ui) {
+    ui.bind([ichor.input.Stroke { key: .Char(' ') }, ichor.input.Stroke { key: .Char('x') }], Act.Add)
+}
+
+priv fn key(name: ichor.event.KeyName, text: str) needs { ichor.platform.HeadlessControl } {
+    ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Key(ichor.event.Key { down: true, name, base: text.clone(), text: text.clone() }) })
+}
+
+/// What an assistive tool has heard is in the window.
+priv fn names() -> Vec<str> needs { ichor.platform.HeadlessControl } {
+    let out: Vec<str> = []
+    let .Some(m) = ichor.platform.HeadlessControl.mirror(FIRST) else { return out }
+    if !m.contains(m.root()) { return out }
+    let found: Vec<ichor.core.NodeId> = []
+    m.children(m.root(), mut found)
+    for id in found { out.push(m.entry(id).name.clone()) }
+    out
+}
+
+test "a key held back for a chord arrives when its time is up, and assistive tools hear of it" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let options = ichor.platform.WindowOptions { title: "Counter", size: ichor.core.Size { w: 200.0, h: 100.0 } }
+        let drawn = false
+        let heard: Vec<str> = []
+        let n = ichor.app.run(options, 0u64, counter, ichor.app.Setup { start: bind_chord }) { _, _, _, _, _ =>
+            heard = names()
+            if !drawn {
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Access(.Listen) })
+                key(.Tab, "")
+                key(.Char, " ")
+            }
+            drawn = true
+            true
+        }?
+        // The space pressed the focused button, one second after it was typed.
+        assert n == 1 && heard == ["Add", "1"]
+        let now = ichor.platform.Platform.now()
+        assert now >= 1_000_000_000 && now < 1_000_001_000
+    }
+}
+
+/// Reads the button through the platform, as an assistive tool does, and returns its name and a press.
+priv fn read_button() -> (str, Option<ichor.access.Ask>) needs { ichor.platform.HeadlessControl } {
+    let .Some(m) = ichor.platform.HeadlessControl.mirror(FIRST) else { return ("", .None) }
+    if !m.contains(m.root()) { return ("", .None) }
+    let found: Vec<ichor.core.NodeId> = []
+    m.children(m.root(), mut found)
+    for id in found { if m.entry(id).role is .Button { return (m.entry(id).name.clone(), m.act(id, .Press)) } }
+    ("", .None)
+}
+
+test "an assistive tool finds the button and presses it" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let pictures: u64 = 0
+        let heard: Vec<str> = []
+        let options = ichor.platform.WindowOptions { title: "Counter", size: ichor.core.Size { w: 200.0, h: 100.0 } }
+        let n = ichor.app.run(options, 9u64, counter, ichor.app.Setup {}) { _, _, _, _, _ =>
+            pictures += 1
+            let (name, press) = read_button()
+            heard.push(name)
+            if pictures == 1 {
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Access(.Listen) })
+                // Makes a second picture, for which the tool has heard of the button.
+                pointer(.Down { button: .Left, clicks: 1 }, 10.0, 10.0)
+                pointer(.Up { button: .Left }, 10.0, 10.0)
+            } else if pictures == 2 && press is .Some(ask) {
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Access(ask.clone()) })
+            }
+            true
+        }?
+        assert n == 11
+        assert heard[0] == "" && heard[heard.len() - 1] == "Add"
     }
 }
