@@ -1,0 +1,138 @@
+namespace lab.access_mac
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct Thing { priv raw: u64 }
+
+/// What a tool sends, in the end, to the view and its elements.
+@target(os: "macos")
+pub extern service Ax {
+    @objc("delegate") fn view_of(layer: Thing) -> Option<Thing>;
+    @objc("accessibilityChildren") fn children(o: Thing) -> Option<Thing>;
+    @objc("accessibilityFocusedUIElement") fn focused(view: Thing) -> Option<Thing>;
+    @objc("accessibilityHitTest:") fn hit(view: Thing, move at: objc.CgPoint) -> Option<Thing>;
+    @objc("accessibilityRole") fn role(o: Thing) -> Option<Thing>;
+    @objc("accessibilityTitle") fn title(o: Thing) -> Option<Thing>;
+    @objc("accessibilityValue") fn value(o: Thing) -> Option<Thing>;
+    @objc("accessibilityParent") fn parent(o: Thing) -> Option<Thing>;
+    @objc("accessibilityFrame") fn frame(o: Thing) -> objc.CgRect;
+    @objc("accessibilityPerformPress") fn press(o: Thing) -> bool;
+    @objc("accessibilityPerformAction:") fn perform(o: Thing, name: Thing);
+    @objc("accessibilityActionNames") fn actions(o: Thing) -> Option<Thing>;
+    @objc("setAccessibilityFocused:") fn focus(o: Thing, on: bool);
+    @objc("isAccessibilityFocused") fn has_focus(o: Thing) -> bool;
+    @objc("isAccessibilitySelectorAllowed:") fn allows(o: Thing, sel: objc.ObjcSel) -> bool;
+    @objc("count") fn count(list: Thing) -> u64;
+    @objc("objectAtIndex:") fn item(list: Thing, at: u64) -> Thing;
+    @objc("description") fn description(o: Thing) -> Thing;
+    @objc("UTF8String") fn utf8(o: Thing) -> Option<str>;
+    @objc("retain") fn retain(o: Thing) -> Thing;
+    fn selector(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName";
+}
+
+priv fn screen(mut ui: ichor.Ui, mut n: u64) {
+    ui.column(height: .Fill(1.0)) { ui =>
+        if ui.button("Add $n") { n += 1 }
+        ui.column(height: .Fixed(90.0), scroll_y: true) { ui =>
+            for i in 0..12 { ui.keyed(i) { ui => if ui.button("Row $i") { n += 10 } } }
+        }
+        ui.text("total $n")
+    }
+}
+
+priv fn say(o: Option<Thing>) -> str needs { Ax } {
+    let .Some(thing) = o else { return "" }
+    Ax.utf8(Ax.description(thing)) ?? ""
+}
+
+priv fn items(o: Thing) -> Vec<Thing> needs { Ax } {
+    let out: Vec<Thing> = []
+    if Ax.children(o) is .Some(list) { for i in 0..Ax.count(list) { out.push(Ax.item(list, i)) } }
+    out
+}
+
+/// Prints one answer and counts the wrong ones.
+priv fn check(mut wrong: u64, what: str, got: str, want: str) needs { std.sys.Stdio } {
+    let ok = got == want
+    if !ok { wrong += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok   " } else { "WRONG" }} $what: $got${if ok { "" } else { ", expected $want" }}")
+}
+
+/// Lets the platform run for a moment, and brings the interface and the tools up to date.
+priv fn turn(window: ichor.platform.Window, mut ui: ichor.Ui, mut n: u64, mut asks: u64) needs { ichor.platform.Platform } {
+    let out = ichor.access.Changes {}
+    ichor.platform.Platform.pump(ichor.platform.Platform.now() + 100_000_000, { e =>
+        if e is .Window { what, .. } {
+            if what is .Access(_) { asks += 1 }
+            ui.handle(mut n, what, screen)
+            ui.report(mut out)
+            if !out.is_empty() { ichor.platform.Platform.publish(window, out) }
+        }
+    })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { Ax, ichor.platform.Mac } {
+        let wrong = run() catch { ichor.platform.Refused { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        } }
+        std.sys.Stdio.eprintln("$wrong wrong")
+        if wrong == 0 { 0 } else { 1 }
+    } }
+}
+
+priv fn run() -> u64 needs { Ax, ichor.platform.Platform, std.sys.Stdio } fails { ichor.platform.Refused } {
+    let size = ichor.core.Size { w: 400.0, h: 300.0 }
+    let (window, surface) = ichor.platform.Platform.open(ichor.platform.WindowOptions { title: "Access", size })?
+    let ui = ichor.Ui.new(size)
+    let n: u64 = 0
+    let asks: u64 = 0
+    let wrong: u64 = 0
+    ui.build(mut n, screen)
+    turn(window, mut ui, mut n, mut asks)
+    let layer: u64 = match surface.native() { .Metal { layer } => layer, .None => 0 }
+    if Ax.view_of(Thing { raw: layer }) is .Some(view) { ask(window, view, mut ui, mut n, mut asks, mut wrong) } else {
+        std.sys.Stdio.eprintln("the layer has no view")
+        wrong = 1
+    }
+    ichor.platform.Platform.close(move window, move surface)
+    wrong
+}
+
+priv fn ask(window: ichor.platform.Window, view: Thing, mut ui: ichor.Ui, mut n: u64, mut asks: u64, mut wrong: u64) needs { Ax, ichor.platform.Platform, std.sys.Stdio } {
+    // Something else on this Mac may have asked already.
+    if asks == 0 { check(mut wrong, "nothing before the program told", "${items(view).len()}", "0") }
+    turn(window, mut ui, mut n, mut asks)
+    check(mut wrong, "the first question starts the telling, once", "$asks", "1")
+    let top = items(view)
+    check(mut wrong, "nodes in the view", "${top.len()}", "3")
+    if top.len() != 3 { return }
+    let add = Ax.retain(top[0])
+    let list = top[1]
+    check(mut wrong, "roles", "${say(Ax.role(add))} ${say(Ax.role(list))} ${say(Ax.role(top[2]))}", "AXButton AXScrollArea AXStaticText")
+    check(mut wrong, "title of a button", say(Ax.title(add)), "Add 0")
+    check(mut wrong, "value of a text", say(Ax.value(top[2])), "total 0")
+    check(mut wrong, "parent of a top node is the view", "${Ax.parent(add) == .Some(view)}", "true")
+    check(mut wrong, "a press is allowed", "${Ax.allows(add, Ax.selector(c"accessibilityPerformPress"))}", "true")
+    check(mut wrong, "writing a button is not", "${Ax.allows(add, Ax.selector(c"setAccessibilityValue:"))}", "false")
+    check(mut wrong, "press is taken", "${Ax.press(add)}", "true")
+    turn(window, mut ui, mut n, mut asks)
+    check(mut wrong, "title after the press, same element", say(Ax.title(add)), "Add 1")
+    let f = Ax.frame(add)
+    let inside = objc.CgPoint.new(f.origin.x + 4.0, f.origin.y + 4.0)
+    check(mut wrong, "hit test finds the button", "${Ax.hit(view, move inside) == .Some(add)}", "true")
+    Ax.focus(add, true)
+    turn(window, mut ui, mut n, mut asks)
+    check(mut wrong, "focus", "${Ax.has_focus(add)} ${Ax.focused(view) == .Some(add)}", "true true")
+    let rows = items(list)
+    check(mut wrong, "rows, also those out of sight", "${rows.len()}", "12")
+    let last = rows[rows.len() - 1]
+    let before = Ax.frame(last)
+    // The names are the press and then the one that scrolls into view.
+    if Ax.actions(last) is .Some(names) && Ax.count(names) == 2 { Ax.perform(last, Ax.item(names, 1)) } else { wrong += 1 }
+    turn(window, mut ui, mut n, mut asks)
+    let after = Ax.frame(last)
+    let seen = Ax.frame(list)
+    // The screen's y axis points up.
+    check(mut wrong, "scrolled into view", "${after.origin.y > before.origin.y && after.origin.y >= seen.origin.y}", "true")
+}
