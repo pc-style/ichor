@@ -1,0 +1,112 @@
+/// Text is made of blocks half as wide as the text size, in lines 1.5 times as tall, so every
+/// number here can be worked out by hand.
+namespace ichor.tests
+
+struct Log { lines: u64, title: str = "log" }
+
+fn log(mut ui: ichor.Ui, mut me: Log) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.layout.Edges.all(10.0), gap: 5.0) { ui =>
+        ui.text(me.title, text_size: 20.0)
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true) { ui =>
+            for i in 0..me.lines { ui.keyed(i) { ui => ui.text("line $i", text_size: 10.0) } }
+        }
+    }
+}
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> ichor.core.Rect { ichor.core.Rect { x, y, w, h } }
+
+priv fn text_at(ui: ichor.Ui, name: str) -> ichor.core.Rect needs { std.test.Asserts } {
+    let id = ui.find(.Text, name)
+    assert id.is_some()
+    ui.rect(id ?? ui.tree.root())
+}
+
+/// The scrolling column: the parent of the first line.
+priv fn pane(ui: ichor.Ui) -> ichor.core.NodeId {
+    let line = ui.find(.Text, "line 0") ?? ui.tree.root()
+    ui.tree.id_at(ui.tree.parent_of(line.slot))
+}
+
+priv const WINDOW: ichor.core.Size = ichor.core.Size { w: 200.0, h: 100.0 }
+
+test "boxes are in window coordinates and follow a change" {
+    let ui = ichor.Ui.new()
+    let app = Log { lines: 3 }
+    ui.build(mut app, log)
+    ui.arrange(WINDOW)
+    assert text_at(ui, "log") == box(10.0, 10.0, 30.0, 30.0)
+    assert ui.rect(pane(ui)) == box(10.0, 45.0, 180.0, 45.0)
+    assert text_at(ui, "line 2") == box(10.0, 75.0, 30.0, 15.0)
+
+    // 20 characters of 10 points do not fit in 180, so the title takes a second line.
+    app.title = "a title of 20 blocks"
+    ui.build(mut app, log)
+    ui.arrange(WINDOW)
+    assert ui.rect(pane(ui)) == box(10.0, 75.0, 180.0, 15.0)
+    assert text_at(ui, "line 2") == box(10.0, 105.0, 30.0, 15.0)
+}
+
+test "a scroll target counts content added in the same step, and shorter content pulls it back" {
+    let ui = ichor.Ui.new()
+    let app = Log { lines: 3 }
+    ui.build(mut app, log)
+    ui.arrange(WINDOW)
+    app.lines = 20
+    ui.build(mut app, log)
+    ui.scroll_to(pane(ui), 7.0, 1.0e9)
+    ui.arrange(WINDOW)
+    // 20 lines are 300 tall and 45 show. The pane does not scroll sideways.
+    assert ui.scroll(pane(ui)) == ichor.core.Point { x: 0.0, y: 255.0 }
+    assert text_at(ui, "line 19") == box(10.0, 75.0, 35.0, 15.0)
+
+    app.lines = 5
+    ui.build(mut app, log)
+    ui.arrange(WINDOW)
+    assert ui.scroll(pane(ui)).y == 30.0
+    assert text_at(ui, "line 4") == box(10.0, 75.0, 30.0, 15.0)
+}
+
+fn swatch(mut ui: ichor.Ui, mut on: bool) {
+    let fill = ichor.scene.Color.hex(if on { 0xff0000 } else { 0x0000ff })
+    ui.stack(fill: fill, scroll_y: true, height: .Fixed(20.0), width: .Fixed(50.0)) { ui =>
+        ui.text("a b", text_size: 20.0)
+    }
+}
+
+test "paint draws a fill below its text, and cuts the text off where the node scrolls" {
+    let ui = ichor.Ui.new()
+    let on = true
+    ui.build(mut on, swatch)
+    ui.arrange(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    assert scene.quads.len() == 3
+    assert scene.quads[0].fill == ichor.scene.Paint.Solid(ichor.scene.Color.hex(0xff0000))
+    assert scene.quads[0].scope == ichor.scene.ScopeId.window()
+    // The space draws nothing, and "b" stands two blocks to the right.
+    assert scene.quads[2].x - scene.quads[1].x == 20.0
+    let clip = scene.clips[scene.scopes[scene.quads[1].scope.raw].clip.raw]
+    assert clip.w == 50.0 && clip.h == 20.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn frame(mut ui: ichor.Ui, mut app: Log, mut scene: ichor.scene.Scene, size: ichor.core.Size) {
+    ui.build(mut app, log)
+    ui.arrange(size)
+    scene.begin(size)
+    ui.paint(mut scene)
+}
+
+test "a warm frame allocates nothing, also when everything moves" {
+    let ui = ichor.Ui.new()
+    let app = Log { lines: 200 }
+    let scene = ichor.scene.Scene.new(WINDOW)
+    for w in [200.0f32, 60.0f32, 200.0f32] {
+        ui.build(mut app, log)
+        ui.arrange(ichor.core.Size { w, h: 4000.0 })
+        scene.begin(ichor.core.Size { w, h: 4000.0 })
+        ui.paint(mut scene)
+    }
+    frame(mut ui, mut app, mut scene, ichor.core.Size { w: 60.0, h: 4000.0 })
+    frame(mut ui, mut app, mut scene, ichor.core.Size { w: 200.0, h: 4000.0 })
+}
