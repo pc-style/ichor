@@ -1,0 +1,98 @@
+/// What a code editor and a chat cost to run in full, with and without parts, and what each kind of
+/// check costs. Run `blood run --release lab.state.apps.main`.
+namespace lab.state.apps
+
+priv struct Time { best: u64 = 0xFFFF_FFFF_FFFF, all: Vec<u64> = [], allocs: u64 = 0, nodes: u64 = 0, runs: u64 = 0 }
+
+priv fn Time.add(mut t: Time, ns: u64, allocs: u64) {
+    if ns < t.best { t.best = ns }
+    t.all.push(ns)
+    t.allocs = allocs
+}
+
+priv fn Time.show(mut t: Time) -> str {
+    t.all.sort()
+    let mid = t.all[t.all.len() / 2]
+    "best ${t.best / 1000}.${t.best / 100 % 10} us, median ${mid / 1000}.${mid / 100 % 10} us, ${t.allocs} allocs"
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+priv fn editor(lines: u64, parts: bool, what: u64) -> Time needs { std.sys.Clock } {
+    let me = lab.state.editor.Editor.sample(lines)
+    let cx = lab.state.Cx.new()
+    let t = Time {}
+    for i in 0..400u64 {
+        if what == 1 { me.left.edit { mut b => b.lines[b.line].push("x"); b.column += 1 } }
+        if what == 2 { me.left.edit { mut b => b.top += if i % 2 == 0 { 3 } else { 1 } } }
+        if what == 3 { me.open_file = i % 40 }
+        let heap = std.perf.heap_allocs()
+        let a = std.sys.Clock.now()
+        cx.begin()
+        lab.state.editor.view(mut cx, mut me, parts)
+        cx.tree.finish()
+        let ns = std.sys.Clock.now() - a
+        if i > 20 { t.add(ns, std.perf.heap_allocs() - heap) }
+        // Keep the edited line at a realistic length.
+        if what == 1 && i % 40 == 39 { me.left.edit { mut b => b.lines[b.line] = "    let x = 1"; b.column = 13 } }
+    }
+    t.nodes = cx.tree.len().to_u64()
+    t.runs = cx.runs
+    t
+}
+
+priv fn chat(count: u64, parts: bool, what: u64) -> Time needs { std.sys.Clock } {
+    let me = lab.state.chat.Chat.sample(count)
+    let cx = lab.state.Cx.new()
+    let t = Time {}
+    for i in 0..400u64 {
+        if what == 1 { if i % 60 == 0 { me.draft = "" }; me.draft.push("x") }
+        if what == 2 { me.messages.edit { mut m => m[count - 3].likes += 1 } }
+        let heap = std.perf.heap_allocs()
+        let a = std.sys.Clock.now()
+        cx.begin()
+        lab.state.chat.view(mut cx, mut me, parts)
+        cx.tree.finish()
+        let ns = std.sys.Clock.now() - a
+        if i > 20 { t.add(ns, std.perf.heap_allocs() - heap) }
+    }
+    t.nodes = cx.tree.len().to_u64()
+    t.runs = cx.runs
+    t
+}
+
+/// Nanoseconds to hash `v` once, best of 40 batches.
+priv fn hash_cost<T: std.Hash>(v: T, reps: u64) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    let sum: u64 = 0
+    for _ in 0..40 {
+        let a = std.sys.Clock.now()
+        for _ in 0..reps { sum = std.u64.black_box(sum) ^ ichor.state.stamp(v, sum) }
+        let ns = (std.sys.Clock.now() - a) * 10 / reps
+        if ns < best { best = ns }
+    }
+    let _ = std.u64.black_box(sum)
+    best
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let changes = ["nothing changed", "typed in the left pane", "scrolled the left pane", "picked another file"]
+    for parts in [false, true] {
+        for what in 0..4u64 {
+            let t = editor(10_000, parts, what)
+            out("editor, 10,000 lines a pane, ${if parts { "pane parts" } else { "full run" }}, ${changes[what]}: ${t.show()}, ${t.nodes} nodes, ${t.runs} parts ran")?
+        }
+    }
+    let news = ["nothing changed", "typed in the composer", "one message liked"]
+    for parts in [false, true] {
+        for what in 0..3u64 {
+            let t = chat(10_000, parts, what)
+            out("chat, 10,000 messages, ${if parts { "list part" } else { "full run" }}, ${news[what]}: ${t.show()}, ${t.nodes} nodes, ${t.runs} parts ran")?
+        }
+    }
+    let item = lab.state.App.sample(4)
+    let doc = lab.state.editor.Buffer.sample("tree.blood", 10_000)
+    let all = lab.state.chat.Chat.sample(10_000)
+    let rev = ichor.state.Rev.new(lab.state.editor.Buffer.sample("tree.blood", 10_000))
+    out("check, tenths of ns: author's u64 key ${hash_cost(7u64, 100_000)}, revision ${hash_cost(rev, 100_000)}, theme ${hash_cost(item.theme, 100_000)}, 64-byte item ${hash_cost(item.items[1], 100_000)}, 30 messages ${hash_cost(lab.state.chat.Chat.sample(30).messages.value, 2000)}, 10,000 lines ${hash_cost(doc, 20)}, 10,000 messages ${hash_cost(all.messages.value, 5)}")?
+}

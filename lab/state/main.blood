@@ -1,0 +1,125 @@
+namespace lab.state
+
+priv struct Sample { ns: u64 = 0, allocs: u64 = 0, runs: u64 = 0, skips: u64 = 0, changed: u64 = 0 }
+
+/// Which way of deciding what to run.
+@derive(Copy, Eq)
+priv enum Way { Full, Hash, Copied, Rev, Graph, Pull }
+
+/// What changes before each timed run.
+@derive(Copy, Eq)
+priv enum Change { Nothing, OneRow, Selection, ThreeWrites, FilterSame, FilterFew, Theme }
+
+priv struct Bench {
+    cx: Cx
+    app: App
+    last: Vec<Item>
+    revs: Revs
+    links: Links
+    graph: Graph
+    pull: Pull
+}
+
+priv fn Bench.new(rows: u64) -> Bench {
+    Bench { cx: Cx.new(), app: App.sample(rows), last: [], revs: Revs.new(rows), links: Links.new(rows), graph: Graph.with_capacity(rows + 8), pull: Pull.new(rows) }
+}
+
+/// Changes one item, and tells every candidate in the way its application code would.
+priv fn write_row(mut b: Bench, at: u64, count: u64) {
+    b.app.items[at].count = count
+    b.revs.row[at] += 1
+    b.revs.any += 1
+    b.graph.mark(b.links.row[at], 0)
+    b.pull.row[at] = b.pull.now
+}
+
+priv fn write_selected(mut b: Bench, id: u64) {
+    b.graph.mark(b.links.selected, b.app.selected.to_u32())
+    b.graph.mark(b.links.selected, id.to_u32())
+    b.app.selected = id
+    b.pull.selected = b.pull.now
+}
+
+priv fn write_filter(mut b: Bench, words: str) {
+    b.app.filter = words.clone()
+    b.graph.mark(b.links.filter, 0)
+    b.pull.filter = b.pull.now
+}
+
+priv fn write_theme(mut b: Bench, accent: u32) {
+    b.app.theme.accent = accent
+    b.revs.theme += 1
+    b.graph.mark(b.links.theme, 0)
+    b.pull.theme = b.pull.now
+}
+
+/// Applies `change` and answers whether the sums over all rows may have moved.
+priv fn apply(mut b: Bench, change: Change, i: u64) -> bool {
+    let n = b.app.items.len()
+    b.pull.now += 1
+    match change {
+        .Nothing => false
+        .OneRow => { write_row(mut b, n / 2, i); true }
+        .Selection => { write_selected(mut b, i % n + 1); false }
+        .ThreeWrites => { write_row(mut b, 1, i); write_row(mut b, n - 1, i); write_selected(mut b, i % n + 1); true }
+        .FilterSame => { write_filter(mut b, if i % 2 == 0 { "item" } else { "" }); true }
+        .FilterFew => { write_filter(mut b, if i % 2 == 0 { "7" } else { "" }); true }
+        .Theme => { write_theme(mut b, 0x3B82F6FF + (i % 7).to_u32() * 256); false }
+    }
+}
+
+priv fn walk(mut b: Bench, way: Way, sums: bool) -> Sample needs { std.sys.Clock } {
+    let heap = std.perf.heap_allocs()
+    let a = std.sys.Clock.now()
+    b.cx.begin()
+    match way {
+        .Full => view_full(mut b.cx, b.app)
+        .Hash => view_hash(mut b.cx, b.app)
+        .Copied => view_copy(mut b.cx, b.app, mut b.last)
+        .Rev => view_rev(mut b.cx, b.app, mut b.revs)
+        .Graph => view_graph(mut b.cx, b.graph, b.app, mut b.links, sums)
+        .Pull => view_pull(mut b.cx, b.app, mut b.pull)
+    }
+    b.cx.tree.finish()
+    let ns = std.sys.Clock.now() - a
+    Sample { ns, allocs: std.perf.heap_allocs() - heap, runs: b.cx.runs, skips: b.cx.skips, changed: b.cx.changed.len() }
+}
+
+priv fn name_of(w: Way) -> str {
+    match w { .Full => "full", .Hash => "hash", .Copied => "copy", .Rev => "revision", .Graph => "graph", .Pull => "pull" }
+}
+priv fn change_name(c: Change) -> str {
+    match c { .Nothing => "nothing", .OneRow => "one row", .Selection => "selection", .ThreeWrites => "three writes", .FilterSame => "filter, same rows", .FilterFew => "filter, fewer rows", .Theme => "theme" }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("way | change | rows | nodes | best us | median us | runs | skips | allocs | nodes changed | stale runs of 8\n")?
+    for rows in [125u64, 1000, 10_000] {
+        for way in [Way.Full, .Hash, .Copied, .Rev, .Graph, .Pull] {
+            for change in [Change.Nothing, .OneRow, .Selection, .ThreeWrites, .FilterSame, .FilterFew, .Theme] {
+                let b = Bench.new(rows)
+                for _ in 0..3 { let _ = walk(mut b, way, true) }
+                let best = Sample { ns: std.u64.MAX }
+                let times: Vec<u64> = []
+                let stale: u64 = 0
+                for i in 0..200_000 / rows + 6 {
+                    let sums = apply(mut b, change, i)
+                    let s = walk(mut b, way, sums)
+                    if i > 1 { times.push(s.ns) }
+                    if i > 1 && s.ns < best.ns { best = move s }
+                    if i < 8 {
+                        let fresh = Cx.new()
+                        fresh.begin()
+                        view_full(mut fresh, b.app)
+                        fresh.tree.finish()
+                        if !b.cx.same(fresh, 0, 0) { stale += 1 }
+                    }
+                }
+                times.sort()
+                let mid = times[times.len() / 2]
+                let nodes = b.cx.tree.len().to_u64()
+                std.sys.Stdio.write_out("${name_of(way)} | ${change_name(change)} | $rows | $nodes | ${best.ns / 1000}.${best.ns % 1000 / 100} | ${mid / 1000}.${mid % 1000 / 100} | ${best.runs} | ${best.skips} | ${best.allocs} | ${best.changed} | $stale\n")?
+            }
+        }
+    }
+}
