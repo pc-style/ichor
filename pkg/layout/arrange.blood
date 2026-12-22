@@ -1,7 +1,7 @@
 /// The parts of a pass that work on one node and its children along one axis.
 namespace ichor.layout
 
-priv fn bounded(length: i32, r: Rule) -> i32 { longer(r.low, shorter(r.high, length)) }
+priv fn bounded(length: i32, t: Terms) -> i32 { longer(t.low, shorter(t.high, length)) }
 
 /// Where a box's children start and how much room they have. Padding gives way when the box is
 /// too short for it.
@@ -12,24 +12,27 @@ priv fn inside(r: Rule, length: i32) -> (i32, i64) {
 }
 
 /// The length of a box that has `room` to itself.
-priv fn fit(r: Rule, natural: i32, room: i64) -> i32 {
-    if r.want is .Fill { return bounded(capped(room), r) }
-    if natural.to_i64() <= room { natural } else { longer(r.low, capped(room)) }
+priv fn fit(s: Side, room: i64) -> i32 {
+    if s.terms.want is .Fill { return bounded(capped(room), s.terms) }
+    if s.natural.to_i64() <= room { s.natural } else { longer(s.terms.low, capped(room)) }
 }
 
-priv fn claim_of(r: Rule, natural: i32) -> Claim {
-    Claim { want: r.want, weight: if r.want is .Fill { r.weight } else { 1.0 }, low: r.low, high: r.high, natural: natural }
+priv fn claim_of(t: Terms, natural: i32) -> Claim {
+    Claim { want: t.want, weight: t.weight, low: t.low, high: t.high, natural: natural }
 }
 
-/// Collects the claims of the children from `first` up to `stop`, without pinned ones.
-priv fn gather(axis: Axis, tree: ichor.tree.Tree, first: u32, stop: u32, mut claims: Vec<Claim>) {
+/// Collects the claims of the children from `first` up to `stop`. Pinned ones make none, and the
+/// result says whether there are any.
+priv fn gather(sides: [Side], tree: ichor.tree.Tree, first: u32, stop: u32, mut claims: Vec<Claim>) -> bool {
     claims.clear()
+    let pins = false
     let c = first
     while c != stop {
-        let r = axis.rules[c]
-        if !r.pinned { claims.push(claim_of(r, axis.sides[c].natural)) }
+        let s = sides[c]
+        if s.terms.pinned { pins = true } else { claims.push(claim_of(s.terms, s.natural)) }
         c = tree.next_sibling(c)
     }
+    pins
 }
 
 /// The room that children in a line need.
@@ -38,12 +41,12 @@ priv fn line_need(claims: Vec<Claim>, gap: i32) -> i64 {
 }
 
 /// The longest natural length among the children.
-priv fn widest(axis: Axis, tree: ichor.tree.Tree, n: u32) -> i64 {
+priv fn widest(sides: [Side], tree: ichor.tree.Tree, n: u32) -> i64 {
     let most: i32 = 0
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
-        let natural = axis.sides[c].natural
-        if natural > most && !axis.rules[c].pinned { most = natural }
+        let s = sides[c]
+        if s.natural > most && !s.terms.pinned { most = s.natural }
         c = tree.next_sibling(c)
     }
     most.to_i64()
@@ -75,14 +78,14 @@ priv fn place(at: i64) -> i32 {
     if at > most { LONGEST } else if at < 0 - most { 0 - LONGEST } else { at.to_i32() }
 }
 
-/// Puts the children from `first` up to `stop` one after another.
+/// Puts the children from `first` up to `stop` one after another. `work.claims` holds what they
+/// claim, from `gather`.
 priv fn place_line(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, first: u32, stop: u32, from: i32, room: i64, gap: i32, align: Align) {
-    gather(axis, tree, first, stop, mut work.claims)
     line_up(mut work.claims, room, gap, align)
     let k: u64 = 0
     let c = first
     while c != stop {
-        if !axis.rules[c].pinned {
+        if !axis.sides[c].terms.pinned {
             let got = work.claims[k]
             settle(mut axis, mut work, c, from.to_i64() + got.start.to_i64(), got.length)
             k += 1
@@ -98,10 +101,10 @@ priv fn break_lines(axis: Axis, mut work: Work, tree: ichor.tree.Tree, first: u3
     let used: i64 = -1
     let c = first
     while c != ichor.tree.NONE {
-        let r = axis.rules[c]
+        let s = axis.sides[c]
         let breaks = false
-        if !r.pinned {
-            let length = std.num.max(r.low.to_i64(), std.num.min(axis.sides[c].natural.to_i64(), room))
+        if !s.terms.pinned {
+            let length = std.num.max(s.terms.low.to_i64(), std.num.min(s.natural.to_i64(), room))
             let after = used + gap.to_i64() + length
             breaks = used >= 0 && after > room
             used = if used < 0 || breaks { length } else { after }
@@ -129,8 +132,8 @@ priv fn next_cell(mut at: u64, span: u32, columns: u64) -> (u64, u64, bool) {
 }
 
 priv fn track_claim(t: Track) -> Claim {
-    let r = rule(t.length, t.min, t.max)
-    claim_of(r, if r.want is .Fixed { r.size } else { r.low })
+    let own = terms(t.length, t.min, t.max)
+    claim_of(own, if own.want is .Fixed { size_of(t.length, t.min, t.max) } else { own.low })
 }
 
 /// Collects one claim for each column of a `Grid`. A child in one column makes that column as
@@ -146,12 +149,11 @@ priv fn gather_columns(l: Layout, tree: ichor.tree.Tree, n: u32, mut claims: Vec
         let at: u64 = 0
         let c = tree.first_child(n)
         while c != ichor.tree.NONE {
-            let r = l.x.rules[c]
-            if !r.pinned {
+            let s = l.x.sides[c]
+            if !s.terms.pinned {
                 let (first, takes, _) = next_cell(mut at, l.shapes[c].span, claims.len())
-                let natural = l.x.sides[c].natural
-                if wide && takes > 1 { widen(mut claims, first, takes, natural, l.shapes[n].gap) }
-                if !wide && takes == 1 { claims[first] = holding(claims[first], natural, r.low) }
+                if wide && takes > 1 { widen(mut claims, first, takes, s.natural, l.shapes[n].gap) }
+                if !wide && takes == 1 { claims[first] = holding(claims[first], s.natural, s.terms.low) }
             }
             c = tree.next_sibling(c)
         }
@@ -187,13 +189,14 @@ priv fn widen(mut claims: Vec<Claim>, first: u64, takes: u64, natural: i32, gap:
 /// Places the children of a `Grid` along the horizontal axis, in the columns that `work.claims`
 /// holds, and marks where rows start. Rows depend only on styles, tracks and the list of children,
 /// and a change to any of those already has the heights worked out again.
-priv fn place_cells(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, room: i64) {
+priv fn place_cells(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, room: i64) -> bool {
     line_up(mut l.work.claims, room, l.shapes[n].gap, .Start)
+    let pins = false
     let at: u64 = 0
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
         let breaks = false
-        if !l.x.rules[c].pinned {
+        if l.x.sides[c].terms.pinned { pins = true } else {
             let (first, takes, new_row) = next_cell(mut at, l.shapes[c].span, l.work.claims.len())
             breaks = new_row
             let left = l.work.claims[first].start.to_i64()
@@ -204,37 +207,42 @@ priv fn place_cells(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, roo
         let _ = mark_break(mut l.work, c, breaks)
         c = tree.next_sibling(c)
     }
+    pins
 }
 
 /// Puts one box in room of its own.
 priv fn place_alone(mut axis: Axis, mut work: Work, c: u32, from: i64, room: i64, align: Align) {
-    let r = axis.rules[c]
-    let length = fit(r, axis.sides[c].natural, room)
-    settle(mut axis, mut work, c, from + offset(r.own ?? align, room - length.to_i64(), 0, 1), length)
+    let s = axis.sides[c]
+    let length = fit(s, room)
+    settle(mut axis, mut work, c, from + offset(s.terms.own ?? align, room - length.to_i64(), 0, 1), length)
 }
 
-/// Puts every child in the same room.
-priv fn place_each(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, n: u32, from: i32, room: i64, align: Align) {
+/// Puts every child in the same room. Leaves pinned ones and says whether there are any.
+priv fn place_each(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, n: u32, from: i32, room: i64, align: Align) -> bool {
+    let pins = false
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
-        if !axis.rules[c].pinned { place_alone(mut axis, mut work, c, from.to_i64(), room, align) }
+        if axis.sides[c].terms.pinned { pins = true } else { place_alone(mut axis, mut work, c, from.to_i64(), room, align) }
         c = tree.next_sibling(c)
     }
+    pins
 }
 
 /// Puts the pinned children at their distances from the edges of a box of this length.
 priv fn place_pinned(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, n: u32, box: i32) {
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
-        let r = axis.rules[c]
-        if r.pinned {
+        let s = axis.sides[c]
+        if s.terms.pinned {
+            let r = axis.rules[c]
             let lead = (r.pin_lead ?? 0).to_i64()
             let room = box.to_i64() - lead - (r.pin_trail ?? 0).to_i64()
-            let length = if r.want is .Fill { bounded(capped(room), r) } else { axis.sides[c].natural }
+            let length = if s.terms.want is .Fill { bounded(capped(room), s.terms) } else { s.natural }
             let slack = room - length.to_i64()
+            let own = s.terms.own ?? .Start
             let start = if r.pin_lead.is_some() == r.pin_trail.is_some() {
                 // Centering works past the edges too, so a badge can sit across a corner.
-                lead + if (r.own ?? .Start) is .Center { slack / 2 } else { offset(r.own ?? .Start, slack, 0, 1) }
+                lead + if own is .Center { slack / 2 } else { offset(own, slack, 0, 1) }
             } else if r.pin_lead.is_some() { lead } else { lead + slack }
             settle(mut axis, mut work, c, start, length)
         }
@@ -243,8 +251,8 @@ priv fn place_pinned(mut axis: Axis, mut work: Work, tree: ichor.tree.Tree, n: u
 }
 
 /// Whether a child takes part in lining up first baselines. One that fills the height does not.
-priv fn on_baseline(r: Rule, align: Align) -> bool {
-    (r.own ?? align) is .Baseline && !(r.want is .Fill)
+priv fn on_baseline(t: Terms, align: Align) -> bool {
+    (t.own ?? align) is .Baseline && !(t.want is .Fill)
 }
 
 /// Collects one claim for each line of a `Row`, `Wrap` or `Grid`, along the vertical axis. A
@@ -258,20 +266,19 @@ priv fn gather_lines(l: Layout, tree: ichor.tree.Tree, n: u32, mut claims: Vec<C
     let drop: i64 = 0
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
-        let r = l.y.rules[c]
-        if !r.pinned {
-            if open && l.work.marks[c] & BREAK != 0 && !(flow is .Row) {
+        let s = l.y.sides[c]
+        if !s.terms.pinned {
+            if open && !(flow is .Row) && l.work.marks[c] & BREAK != 0 {
                 claims.push(closed_line(line, drop))
                 line = Claim { want: .Hug }
                 drop = 0
             }
             open = true
-            let natural = l.y.sides[c].natural
-            line.natural = longer(line.natural, natural)
-            line.low = longer(line.low, r.low)
-            if on_baseline(r, align) {
+            line.natural = longer(line.natural, s.natural)
+            line.low = longer(line.low, s.terms.low)
+            if on_baseline(s.terms, align) {
                 line.ascent = longer(line.ascent, l.bases[c])
-                drop = std.num.max(drop, natural.to_i64() - l.bases[c].to_i64())
+                drop = std.num.max(drop, s.natural.to_i64() - l.bases[c].to_i64())
             }
         }
         c = tree.next_sibling(c)
@@ -295,23 +302,25 @@ priv fn closed_line(line: Claim, drop: i64) -> Claim {
     Claim { natural: longer(line.natural, capped(line.ascent.to_i64() + drop)), ..line }
 }
 
-/// Places the children of a `Row`, `Wrap` or `Grid` along the vertical axis.
-priv fn place_lines(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, room: i64) {
+/// Places the children of a `Row`, `Wrap` or `Grid` along the vertical axis, in the lines that
+/// `work.claims` holds. Leaves pinned ones and says whether there are any.
+priv fn place_lines(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, room: i64) -> bool {
     let flow = l.shapes[n].flow
     let align = l.y.rules[n].align
     line_up(mut l.work.claims, room, l.shapes[n].line_gap, .Start)
+    let pins = false
     let k: u64 = 0
     let open = false
     let c = tree.first_child(n)
     while c != ichor.tree.NONE {
-        let r = l.y.rules[c]
-        if !r.pinned {
-            if open && l.work.marks[c] & BREAK != 0 && !(flow is .Row) { k += 1 }
+        let s = l.y.sides[c]
+        if s.terms.pinned { pins = true } else {
+            if open && !(flow is .Row) && l.work.marks[c] & BREAK != 0 { k += 1 }
             open = true
             let line = l.work.claims[k]
             let top = from.to_i64() + line.start.to_i64()
-            if on_baseline(r, align) {
-                let length = fit(r, l.y.sides[c].natural, line.length.to_i64())
+            if on_baseline(s.terms, align) {
+                let length = fit(s, line.length.to_i64())
                 let down = (line.ascent - l.bases[c]).to_i64()
                 let most = (line.length - shorter(length, line.length)).to_i64()
                 settle(mut l.y, mut l.work, c, top + if down < most { down } else { most }, length)
@@ -321,11 +330,12 @@ priv fn place_lines(mut l: Layout, tree: ichor.tree.Tree, n: u32, from: i32, roo
         }
         c = tree.next_sibling(c)
     }
+    pins
 }
 
 /// The first child that is not pinned.
-priv fn first_in_flow(axis: Axis, tree: ichor.tree.Tree, n: u32) -> u32 {
+priv fn first_in_flow(sides: [Side], tree: ichor.tree.Tree, n: u32) -> u32 {
     let c = tree.first_child(n)
-    while c != ichor.tree.NONE && axis.rules[c].pinned { c = tree.next_sibling(c) }
+    while c != ichor.tree.NONE && sides[c].terms.pinned { c = tree.next_sibling(c) }
     c
 }

@@ -1,27 +1,34 @@
 namespace ichor.layout
 
-/// What a node's style asks for along one axis, in units.
+/// The part of a node's style along one axis that its parent reads, in units.
 @derive(Copy, Eq)
-priv struct Rule {
+priv struct Terms {
     want: Want = .Hug
-    /// How children sit, and how this box sits in its parent when that differs.
-    align: Align = .Start
-    own: Option<Align> = .None
-    scroll: bool = false
     pinned: bool = false
+    /// How the box sits in its parent when that differs from its siblings.
+    own: Option<Align> = .None
     weight: f32 = 1.0
-    size: i32 = 0
     low: i32 = 0
     high: i32 = LONGEST
+}
+
+/// The rest of a node's style along one axis: what it does with its own room.
+@derive(Copy, Eq)
+priv struct Rule {
+    align: Align = .Start
+    scroll: bool = false
+    size: i32 = 0
     lead: i32 = 0
     trail: i32 = 0
     pin_lead: Option<i32> = .None
     pin_trail: Option<i32> = .None
 }
 
-/// What layout found out about a node along one axis, in units.
+/// Everything a parent reads and writes about a child along one axis, in units. It is 32 bytes,
+/// so a pass over many children touches half a cache line for each.
 @derive(Copy)
 priv struct Side {
+    terms: Terms = Terms {}
     /// The length it wants, minimum and maximum applied.
     natural: i32 = 0
     /// Where it starts in its parent, and the length it got. A new node has no length yet.
@@ -141,8 +148,28 @@ pub fn Layout.new() -> Layout {
 pub fn Layout.set_style(mut l: Layout, id: ichor.core.NodeId, style: Style) requires l.stage is .Done {
     l.claim(id)
     let at = id.slot
-    let x = rule_x(style)
-    let y = rule_y(style)
+    let pin = style.pin ?? Pin {}
+    let pinned = style.pin.is_some()
+    let x = Rule {
+        align: style.align_x
+        scroll: style.scroll_x
+        size: size_of(style.width, style.min_width, style.max_width)
+        lead: units(style.padding.left)
+        trail: units(style.padding.right)
+        pin_lead: distance(pin.left)
+        pin_trail: distance(pin.right)
+    }
+    let y = Rule {
+        align: style.align_y
+        scroll: style.scroll_y
+        size: size_of(style.height, style.min_height, style.max_height)
+        lead: units(style.padding.top)
+        trail: units(style.padding.bottom)
+        pin_lead: distance(pin.top)
+        pin_trail: distance(pin.bottom)
+    }
+    let across = Terms { pinned: pinned, own: style.self_x, ..terms(style.width, style.min_width, style.max_width) }
+    let down = Terms { pinned: pinned, own: style.self_y, ..terms(style.height, style.min_height, style.max_height) }
     let shape = Shape {
         flow: style.flow
         gap: units(style.gap)
@@ -150,10 +177,13 @@ pub fn Layout.set_style(mut l: Layout, id: ichor.core.NodeId, style: Style) requ
         aspect: if style.aspect > 0.0 && std.f32.is_finite(style.aspect) { style.aspect } else { 0.0 }
         span: if style.span == 0 { 1 } else { style.span }
     }
-    if x == l.x.rules[at] && y == l.y.rules[at] && shape == l.shapes[at] { return }
+    if x == l.x.rules[at] && y == l.y.rules[at] && shape == l.shapes[at]
+        && across == l.x.sides[at].terms && down == l.y.sides[at].terms { return }
     if shape.flow != l.shapes[at].flow { l.contents[at] = Content {} }
     l.x.rules[at] = x
     l.y.rules[at] = y
+    l.x.sides[at].terms = across
+    l.y.sides[at].terms = down
     l.shapes[at] = shape
     l.work.marks[at] |= RESTYLED
     touch(mut l, at)
@@ -251,7 +281,8 @@ priv fn touch(mut l: Layout, slot: u32) {
     }
 }
 
-/// The node's box in points, relative to its parent's top left corner.
+/// The node's box in points, relative to its parent's top left corner. Its width is negative
+/// until a solve has placed the node.
 pub fn Layout.rect(l: Layout, id: ichor.core.NodeId) -> ichor.core.Rect requires l.contains(id) {
     let x = l.x.sides[id.slot]
     let y = l.y.sides[id.slot]
@@ -272,52 +303,23 @@ pub fn Layout.changed(l: Layout) -> [u32] { l.work.changed.view_of() }
 /// from it how far a change reached.
 pub fn Layout.steps(l: Layout) -> u64 { l.work.steps }
 
-priv fn rule(length: Length, low: f32, high: f32) -> Rule {
+priv fn terms(length: Length, low: f32, high: f32) -> Terms {
     let least = units(low)
-    let most = longer(least, units(high))
-    let r = Rule { low: least, high: most }
+    let t = Terms { low: least, high: longer(least, units(high)) }
     match length {
         .Hug => {}
-        .Fixed(n) => {
-            r.want = .Fixed
-            r.size = longer(least, shorter(most, units(n)))
-        }
+        .Fixed(_) => t.want = .Fixed
         .Fill(w) => {
-            r.want = .Fill
-            r.weight = if w > 0.0 && std.f32.is_finite(w) { w } else { 0.0 }
+            t.want = .Fill
+            t.weight = if w > 0.0 && std.f32.is_finite(w) { w } else { 0.0 }
         }
     }
-    r
+    t
 }
 
-priv fn rule_x(s: Style) -> Rule {
-    let pin = s.pin ?? Pin {}
-    Rule {
-        align: s.align_x
-        own: s.self_x
-        scroll: s.scroll_x
-        lead: units(s.padding.left)
-        trail: units(s.padding.right)
-        pinned: s.pin.is_some()
-        pin_lead: distance(pin.left)
-        pin_trail: distance(pin.right)
-        ..rule(s.width, s.min_width, s.max_width)
-    }
-}
-
-priv fn rule_y(s: Style) -> Rule {
-    let pin = s.pin ?? Pin {}
-    Rule {
-        align: s.align_y
-        own: s.self_y
-        scroll: s.scroll_y
-        lead: units(s.padding.top)
-        trail: units(s.padding.bottom)
-        pinned: s.pin.is_some()
-        pin_lead: distance(pin.top)
-        pin_trail: distance(pin.bottom)
-        ..rule(s.height, s.min_height, s.max_height)
-    }
+/// The length of a `Fixed` box, between its limits, and 0 for any other.
+priv fn size_of(length: Length, low: f32, high: f32) -> i32 {
+    if length is .Fixed(n) { bounded(units(n), terms(length, low, high)) } else { 0 }
 }
 
 priv fn distance(d: Option<f32>) -> Option<i32> {
