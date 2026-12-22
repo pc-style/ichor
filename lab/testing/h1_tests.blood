@@ -1,0 +1,82 @@
+/// Can a view that `needs` a UI service (hypothesis H1) be model checked? A trait method cannot
+/// declare `needs`, so a generic explorer cannot call such a view directly. An adapter that
+/// provides the service inside a pure trait method can, and this file measures what it costs.
+namespace lab.testing.h1
+
+pub service Ui {
+    fn button(name: str) -> bool;
+    fn text(value: str);
+}
+
+/// What one run of a view records, and the control it clicks.
+pub struct Frame {
+    pub names: Vec<str> = []
+    pub clicks: u64 = 0
+    pub target: u64 = std.u64.MAX
+}
+
+/// One layer for both jobs: it records every control and reports a click on `target`.
+pub layer Ui.On(frame: std.sync.Shared<std.sync.Mutex<Frame>>): Ui {
+    fn button(name: str) -> bool {
+        std.sync.Shared.with_mutex(frame) { mut f =>
+            f.names.push(name.clone())
+            f.clicks += 1
+            f.clicks - 1 == f.target
+        }
+    }
+    fn text(value: str) {
+        std.sync.Shared.with_mutex(frame) { mut f => f.names.push(value.clone()) }
+    }
+}
+
+/// What an explorer can call: pure, with the frame passed as a value.
+pub trait Viewed { fn run(mut a: Self, mut frame: Frame); }
+
+@derive(Copy, Eq, Hash, Default)
+pub struct Counter {
+    pub n: u64 = 0
+    pub open: bool = false
+}
+
+/// The component as H1 would have an application write it.
+pub fn counter(mut c: Counter) needs { Ui } {
+    if Ui.button("Add one") { c.n = (c.n + 1) % 50000 }
+    if Ui.button("Toggle") { c.open = !c.open }
+    if c.open && Ui.button("Reset") { c.n = 0 }
+    Ui.text("n = ${c.n}")
+}
+
+impl Viewed for Counter {
+    fn run(mut a: Self, mut frame: Frame) {
+        let shared = std.sync.Shared.new_mutex<Frame>(std.mem.replace<Frame>(mut frame, Frame {}))
+        provide { Ui.On(shared) } { counter(mut a) }
+        match move std.sync.Shared.try_unwrap_mutex<Frame>(move shared) {
+            .Ok(done) => { frame = done },
+            .Err(still) => std.sync.Shared.release_mutex(move still),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ViewModel<S> {}
+
+impl<S: Viewed + Default + std.Clone + std.Storable> verify.Model<S, u8> for ViewModel<S> {
+    fn init(_m: Self, mut out: Vec<S>) { out.push(Default.default<S>()) }
+    fn actions(_m: Self, s: S, mut out: Vec<u8>) {
+        let frame = Frame {}
+        let probe: S = s.clone()
+        Viewed.run(mut probe, mut frame)
+        for i in 0..frame.clicks { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: S, a: u8) -> Option<S> {
+        let frame = Frame { target: a.to_u64() }
+        let next: S = s.clone()
+        Viewed.run(mut next, mut frame);
+        .Some(next)
+    }
+}
+
+test "a service view is model checked through a pure adapter" {
+    let space = verify.spec<ViewModel<Counter>, Counter, u8>(ViewModel {}).explore(.{ name: "counter", max_states: .Some(200000) })
+    assert space.states_len() == 100000
+}

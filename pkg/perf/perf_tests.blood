@@ -1,0 +1,109 @@
+namespace ichor.perf.tests
+
+priv fn wait(ns: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(ns))
+}
+
+test "time goes to the phase that is running, also when it runs twice" {
+    provide { std.sys.Clock.Test, ichor.perf.Perf.Live } {
+        wait(1000)
+        ichor.perf.Perf.enter(.Input)
+        wait(5)
+        ichor.perf.Perf.enter(.View)
+        wait(70)
+        ichor.perf.Perf.enter(.Input)
+        wait(11)
+        let f = ichor.perf.Perf.end()
+        assert f.ns == [16, 70, 0, 0, 0]
+        assert f.total_ns() == 86
+    }
+}
+
+test "the time between frames belongs to neither" {
+    provide { std.sys.Clock.Test, ichor.perf.Perf.Live } {
+        ichor.perf.Perf.enter(.Paint)
+        ichor.perf.Perf.add(.Draws, 3)
+        wait(9)
+        let _ = ichor.perf.Perf.end()
+        wait(1000)
+        ichor.perf.Perf.enter(.Encode)
+        ichor.perf.Perf.add(.Uploaded, 2)
+        ichor.perf.Perf.add(.Uploaded, 5)
+        wait(4)
+        let f = ichor.perf.Perf.end()
+        assert f.ns == [0, 0, 0, 0, 4]
+        assert f.counts == [0, 0, 0, 7]
+    }
+}
+
+test "an allocation is charged to its phase" {
+    provide { std.sys.Clock.Test, ichor.perf.Perf.Live } {
+        ichor.perf.Perf.enter(.View)
+        let warm: Vec<u64> = Vec.with_capacity(4)
+        ichor.perf.Perf.enter(.Layout)
+        warm.push(1)
+        let f = ichor.perf.Perf.end()
+        assert f.allocs == [0, 1, 0, 0, 0]
+        assert warm.len() == 1
+    }
+}
+
+test "switched off, a frame costs and reports nothing" {
+    provide { ichor.perf.Perf.Off } {
+        ichor.perf.Perf.enter(.View)
+        ichor.perf.Perf.add(.Visited, 9)
+        assert !ichor.perf.Perf.on()
+        assert ichor.perf.Perf.end() == ichor.perf.Frame {}
+    }
+}
+
+test "every phase and count has its own index" {
+    for i in 0..ichor.perf.PHASES.len() { assert ichor.perf.PHASES[i].index() == i }
+    for i in 0..ichor.perf.COUNTS.len() { assert ichor.perf.COUNTS[i].index() == i }
+}
+
+priv fn view_ns(ns: u64) -> ichor.perf.Frame { ichor.perf.Frame { ns: [1, ns, 0, 0, 0] } }
+
+test "percentiles are values that happened" {
+    let w = ichor.perf.Window.new(100)
+    for i in 1..=100u64 { w.push(view_ns(i * 10)) }
+    assert w.phase(.View) == ichor.perf.Spread { p50: 500, p95: 950, p99: 990, max: 1000 }
+    assert w.total() == ichor.perf.Spread { p50: 501, p95: 951, p99: 991, max: 1001 }
+    assert w.over(951) == 5
+    assert w.phase(.Layout) == ichor.perf.Spread {}
+}
+
+test "one frame is every percentile" {
+    let w = ichor.perf.Window.new(3)
+    assert w.total() == ichor.perf.Spread {}
+    w.push(view_ns(7))
+    assert w.phase(.View) == ichor.perf.Spread { p50: 7, p95: 7, p99: 7, max: 7 }
+}
+
+test "a full window forgets its oldest frame" {
+    let w = ichor.perf.Window.new(3)
+    for i in [900u64, 20, 30, 40, 50] { w.push(view_ns(i)) }
+    assert w.frames().len() == 3
+    assert w.phase(.View) == ichor.perf.Spread { p50: 40, p95: 50, p99: 50, max: 50 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record(mut w: ichor.perf.Window, frames: u64) -> u64 needs { ichor.perf.Perf } {
+    let sum: u64 = 0
+    for _ in 0..frames {
+        ichor.perf.Perf.enter(.Input)
+        ichor.perf.Perf.enter(.View)
+        ichor.perf.Perf.add(.Visited, 1)
+        w.push(ichor.perf.Perf.end())
+        sum += w.total().p99
+    }
+    sum
+}
+
+test "recording and summarizing allocate nothing" {
+    let w = ichor.perf.Window.new(240)
+    provide { std.sys.Clock.Live, ichor.perf.Perf.Live } {
+        let _ = record(mut w, 500)
+    }
+    assert w.frames().len() == 240
+}

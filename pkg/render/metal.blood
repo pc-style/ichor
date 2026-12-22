@@ -1,0 +1,390 @@
+/// The Metal renderer. It draws what `CpuRenderer` draws, from the same scene and draw list.
+namespace ichor.render
+
+/// Why Metal refused, in its own words.
+@derive(Eq, Show)
+pub struct MetalError { pub reason: str }
+
+/// Frames the CPU may prepare while the GPU still draws earlier ones. Each has its own buffers.
+priv const FRAMES: u64 = 3
+
+// The buffers of one frame, one per array of the scene.
+priv const SLOTS: u64 = 0
+priv const SHADOWS: u64 = 1
+priv const QUADS: u64 = 2
+priv const IMAGES: u64 = 3
+priv const GLYPHS: u64 = 4
+priv const SCOPES: u64 = 5
+priv const CLIPS: u64 = 6
+priv const GRADIENTS: u64 = 7
+priv const STOPS: u64 = 8
+priv const TEXELS: u64 = 9
+priv const ARRAYS: u64 = 10
+
+// Metal's own numbers.
+priv const R8: u64 = 10
+priv const RGBA8: u64 = 70
+priv const BGRA8: u64 = 80
+priv const PRIVATE: u64 = 2
+priv const READ_AND_RENDER: u64 = 5
+priv const ONE_MINUS_SOURCE_ALPHA: u64 = 5
+priv const CLEAR: u64 = 2
+priv const STORE: u64 = 1
+priv const TRIANGLE_STRIP: u64 = 4
+priv const UTF8: u64 = 4
+
+@derive(Copy)
+priv struct MetalBuffer {
+    buffer: MetalRef = MetalRef { raw: 0 }
+    size: u64 = 0
+}
+
+/// A texture that groups are drawn into. It only grows, and is kept for the next frame.
+@derive(Copy)
+priv struct MetalLayer {
+    texture: MetalRef = MetalRef { raw: 0 }
+    w: u32 = 0
+    h: u32 = 0
+}
+
+/// Owns every GPU object that outlives a frame. Give it back with `release`.
+pub linear struct MetalRenderer {
+    priv device: MetalRef
+    priv queue: MetalRef
+    /// Counts finished frames.
+    priv done: MetalRef
+    priv shadows: MetalRef
+    priv quads: MetalRef
+    priv images: MetalRef
+    priv glyphs: MetalRef
+    priv group: MetalRef
+    /// Frames begun so far.
+    priv frame: u64
+    /// `ARRAYS` buffers for each of the `FRAMES` frames.
+    priv buffers: Vec<MetalBuffer>
+    priv textures: Map<ichor.scene.TextureId, MetalRef>
+    priv layers: Vec<MetalLayer>
+}
+
+/// Compiles the shaders for the system's GPU.
+pub fn MetalRenderer.new() -> MetalRenderer needs { MetalCalls } fails { MetalError } {
+    let pool = MetalCalls.pool_push()
+    defer MetalCalls.pool_pop(pool)
+    let .Some(device) = MetalCalls.default_device() else { fail MetalError { reason: "this machine has no Metal device" } }
+    errdefer MetalCalls.release(device)
+    let options = MetalCalls.new(MetalCalls.compile_options_class())
+    defer MetalCalls.release(options)
+    MetalCalls.set_fast_math(options, false)
+    let source = metal_string(metal_source())
+    defer MetalCalls.release(source)
+    let error: Option<MetalRef> = .None
+    let .Some(library) = MetalCalls.new_library(device, source, options, mut error) else { fail metal_error(error) }
+    defer MetalCalls.release(library)
+    let shadows = metal_pipeline(device, library, "shadow_fragment")?
+    errdefer MetalCalls.release(shadows)
+    let quads = metal_pipeline(device, library, "quad_fragment")?
+    errdefer MetalCalls.release(quads)
+    let images = metal_pipeline(device, library, "image_fragment")?
+    errdefer MetalCalls.release(images)
+    let glyphs = metal_pipeline(device, library, "glyph_fragment")?
+    errdefer MetalCalls.release(glyphs)
+    let group = metal_pipeline(device, library, "group_fragment")?
+    let buffers: Vec<MetalBuffer> = []
+    for _ in 0..FRAMES * ARRAYS { buffers.push(MetalBuffer {}) }
+    MetalRenderer {
+        device, queue: MetalCalls.new_queue(device), done: MetalCalls.new_event(device)
+        shadows, quads, images, glyphs, group, frame: 0, buffers
+        textures: Map.new<ichor.scene.TextureId, MetalRef>(), layers: []
+    }
+}
+
+/// Frees everything. Metal itself keeps what frames in flight still use.
+pub fn MetalRenderer.release(move r: MetalRenderer) needs { MetalCalls } {
+    let MetalRenderer { device, queue, done, shadows, quads, images, glyphs, group, frame: _, buffers, textures, layers } = r
+    for b in buffers { if b.size > 0 { MetalCalls.release(b.buffer) } }
+    textures.for_each() { _, t => MetalCalls.release(t) }
+    for l in layers { if l.w > 0 { MetalCalls.release(l.texture) } }
+    MetalCalls.release(group)
+    MetalCalls.release(glyphs)
+    MetalCalls.release(images)
+    MetalCalls.release(quads)
+    MetalCalls.release(shadows)
+    MetalCalls.release(done)
+    MetalCalls.release(queue)
+    MetalCalls.release(device)
+}
+
+priv fn metal_string(s: str) -> MetalRef needs { MetalCalls } {
+    let bytes = std.bytes.of_str(s)
+    MetalCalls.init_string(MetalCalls.alloc(MetalCalls.string_class()), bytes, bytes.len(), UTF8)
+}
+
+priv fn metal_error(error: Option<MetalRef>) -> MetalError needs { MetalCalls } {
+    let reason: Option<str> = match error { .Some(e) => MetalCalls.utf8(MetalCalls.description(e)), .None => .None }
+    MetalError { reason: reason ?? "Metal gave no reason" }
+}
+
+/// The pipeline that fills slots with what `fragment` returns, over what is there.
+priv fn metal_pipeline(device: MetalRef, library: MetalRef, fragment: str) -> MetalRef needs { MetalCalls } fails { MetalError } {
+    let vertex_name = metal_string("slot_vertex")
+    defer MetalCalls.release(vertex_name)
+    let fragment_name = metal_string(fragment)
+    defer MetalCalls.release(fragment_name)
+    let vertex_function = MetalCalls.new_function(library, vertex_name)
+    defer MetalCalls.release(vertex_function)
+    let fragment_function = MetalCalls.new_function(library, fragment_name)
+    defer MetalCalls.release(fragment_function)
+    let descriptor = MetalCalls.new(MetalCalls.pipeline_class())
+    defer MetalCalls.release(descriptor)
+    MetalCalls.set_vertex_function(descriptor, vertex_function)
+    MetalCalls.set_fragment_function(descriptor, fragment_function)
+    let color = MetalCalls.at(MetalCalls.colors(descriptor), 0)
+    MetalCalls.set_pixel_format(color, BGRA8)
+    // The ink is premultiplied and Metal's source factor is one unless told otherwise.
+    MetalCalls.set_blending(color, true)
+    MetalCalls.set_keep_rgb(color, ONE_MINUS_SOURCE_ALPHA)
+    MetalCalls.set_keep_alpha(color, ONE_MINUS_SOURCE_ALPHA)
+    let error: Option<MetalRef> = .None
+    let .Some(pipeline) = MetalCalls.new_pipeline(device, descriptor, mut error) else { fail metal_error(error) }
+    pipeline
+}
+
+/// What one offscreen picture cost, in nanoseconds.
+@derive(Copy)
+pub struct MetalTiming {
+    /// The CPU's time to copy the scene and record the commands.
+    pub encode_ns: u64
+    /// The GPU's time from start to end.
+    pub gpu_ns: u64
+}
+
+/// Applies `u`, draws `d`, and waits for the pixels. For tests and screenshots: a window uses `present`.
+pub fn MetalRenderer.render(mut r: MetalRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, mut out: Picture) -> MetalTiming
+    needs { MetalCalls } fails { MetalError }
+{
+    let pool = MetalCalls.pool_push()
+    defer MetalCalls.pool_pop(pool)
+    out.reset(d.width.to_u32(), d.height.to_u32())
+    if out.pixels.len() == 0 { return MetalTiming { encode_ns: 0, gpu_ns: 0 } }
+    let target = r.new_texture(BGRA8, out.w, out.h)
+    defer MetalCalls.release(target)
+    let pixels = MetalCalls.new_buffer(r.device, out.pixels.len(), 0)
+    defer MetalCalls.release(pixels)
+    let start = std.perf.now_ns()
+    let commands = r.encode(s, d, u, target, out.w, out.h)
+    let encode_ns = std.perf.now_ns() - start
+    let blit = MetalCalls.blit(commands)
+    let row = out.w.to_u64() * 4
+    MetalCalls.copy_to_buffer(blit, target, 0, 0, move MetalOrigin { x: 0, y: 0, z: 0 }, move MetalSize { width: out.w.to_u64(), height: out.h.to_u64(), depth: 1 }, pixels, 0, row, out.pixels.len())
+    MetalCalls.end(blit)
+    MetalCalls.commit(commands)
+    MetalCalls.wait_until_completed(commands)
+    if MetalCalls.error_of(commands) is .Some(e) { fail metal_error(.Some(e)) }
+    let bytes = std.ffi.CSize.from_u64(out.pixels.len())
+    MetalCalls.take_bytes(mut out.pixels, MetalCalls.contents(pixels), bytes)
+    let i: u64 = 0
+    while i < out.pixels.len() {
+        let blue = out.pixels[i]
+        out.pixels[i] = out.pixels[i + 2]
+        out.pixels[i + 2] = blue
+        i += 4
+    }
+    MetalTiming { encode_ns, gpu_ns: ((MetalCalls.gpu_end(commands) - MetalCalls.gpu_start(commands)) * 1e9).to_u64() }
+}
+
+/// Prepares a window's `CAMetalLayer`. Call it once, on the main thread.
+pub fn MetalRenderer.attach(r: MetalRenderer, layer: u64) needs { MetalCalls } {
+    MetalCalls.set_device(MetalRef { raw: layer }, r.device)
+    MetalCalls.set_pixel_format(MetalRef { raw: layer }, BGRA8)
+}
+
+/// Applies `u` and shows `d` in a window's `CAMetalLayer`, on the main thread and inside an autorelease
+/// pool. Set `live` while the window is being resized: the frame then appears together with the
+/// window's new size, at the price of a short wait.
+///
+/// Returns false when the layer has nothing to draw into. `u` is then not applied, so pass it again.
+pub fn MetalRenderer.present(mut r: MetalRenderer, layer: u64, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, live: bool) -> bool needs { MetalCalls } {
+    if d.width == 0 || d.height == 0 { return false }
+    let window = MetalRef { raw: layer }
+    MetalCalls.set_drawable_size(window, move MetalPoints { width: d.width.to_f64(), height: d.height.to_f64() })
+    let .Some(drawable) = MetalCalls.next_drawable(window) else { return false }
+    let commands = r.encode(s, d, u, MetalCalls.drawable_texture(drawable), d.width.to_u32(), d.height.to_u32())
+    if live {
+        MetalCalls.commit(commands)
+        MetalCalls.wait_until_scheduled(commands)
+        MetalCalls.present(drawable)
+    } else {
+        MetalCalls.present_when_done(commands, drawable)
+        MetalCalls.commit(commands)
+    }
+    true
+}
+
+/// Records one frame that ends in `target`, and returns its command buffer uncommitted.
+priv fn MetalRenderer.encode(mut r: MetalRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, target: MetalRef, w: u32, h: u32) -> MetalRef needs { MetalCalls } {
+    r.frame += 1
+    // The buffers used next were last read by the frame `FRAMES` before this one.
+    if r.frame > FRAMES { while !MetalCalls.wait_for(r.done, r.frame - FRAMES, 1000) {} }
+    r.upload(s, d, u)
+    let commands = MetalCalls.commands(r.queue)
+    r.update(commands, u)
+    while r.layers.len() < s.groups.len() { r.layers.push(MetalLayer {}) }
+    for pass in d.passes {
+        match pass.target {
+            .Window => r.run(commands, d, pass, target, w, h)
+            .Group { id } => {
+                let layer = r.room_for(id, (pass.pixels.x1 - pass.pixels.x0).to_u32(), (pass.pixels.y1 - pass.pixels.y0).to_u32())
+                r.run(commands, d, pass, layer.texture, layer.w, layer.h)
+            }
+        }
+    }
+    MetalCalls.signal(commands, r.done, r.frame)
+    commands
+}
+
+priv fn MetalRenderer.array(r: MetalRenderer, which: u64) -> MetalRef { r.buffers[(r.frame % FRAMES) * ARRAYS + which].buffer }
+
+/// The memory of this frame's buffer for one array, with room for `bytes`.
+priv fn MetalRenderer.room(mut r: MetalRenderer, which: u64, bytes: u64) -> std.ffi.MutPtr<u8> needs { MetalCalls } {
+    let i = (r.frame % FRAMES) * ARRAYS + which
+    let b = r.buffers[i]
+    if b.size < bytes || b.size == 0 {
+        if b.size > 0 { MetalCalls.release(b.buffer) }
+        b.size = std.num.max(bytes + bytes / 2, 4096)
+        b.buffer = MetalCalls.new_buffer(r.device, b.size, 0)
+        r.buffers[i] = b
+    }
+    MetalCalls.contents(b.buffer)
+}
+
+priv fn MetalRenderer.upload(mut r: MetalRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) needs { MetalCalls } {
+    let n = d.slots.len() * std.mem.size_of<ichor.scene.Slot>()
+    MetalCalls.put_slots(r.room(SLOTS, n), d.slots, std.ffi.CSize.from_u64(n))
+    n = s.shadows.len() * std.mem.size_of<ichor.scene.Shadow>()
+    MetalCalls.put_shadows(r.room(SHADOWS, n), s.shadows, std.ffi.CSize.from_u64(n))
+    n = s.quads.len() * std.mem.size_of<ichor.scene.Quad>()
+    MetalCalls.put_quads(r.room(QUADS, n), s.quads, std.ffi.CSize.from_u64(n))
+    n = s.images.len() * std.mem.size_of<ichor.scene.Image>()
+    MetalCalls.put_images(r.room(IMAGES, n), s.images, std.ffi.CSize.from_u64(n))
+    n = s.glyphs.len() * std.mem.size_of<ichor.scene.Glyph>()
+    MetalCalls.put_glyphs(r.room(GLYPHS, n), s.glyphs, std.ffi.CSize.from_u64(n))
+    n = d.scopes.len() * std.mem.size_of<ichor.scene.ScopeRow>()
+    MetalCalls.put_scopes(r.room(SCOPES, n), d.scopes, std.ffi.CSize.from_u64(n))
+    n = s.clips.len() * std.mem.size_of<ichor.scene.Clip>()
+    MetalCalls.put_clips(r.room(CLIPS, n), s.clips, std.ffi.CSize.from_u64(n))
+    n = s.gradients.len() * std.mem.size_of<ichor.scene.Gradient>()
+    MetalCalls.put_gradients(r.room(GRADIENTS, n), s.gradients, std.ffi.CSize.from_u64(n))
+    n = s.stops.len() * std.mem.size_of<ichor.scene.MixedStop>()
+    MetalCalls.put_stops(r.room(STOPS, n), s.stops, std.ffi.CSize.from_u64(n))
+    n = u.bytes.len()
+    MetalCalls.put_bytes(r.room(TEXELS, n), u.bytes, std.ffi.CSize.from_u64(n))
+}
+
+priv fn MetalRenderer.new_texture(r: MetalRenderer, format: u64, w: u32, h: u32) -> MetalRef needs { MetalCalls } {
+    let descriptor = MetalCalls.texture_descriptor(MetalCalls.texture_class(), format, w.to_u64(), h.to_u64(), false)
+    MetalCalls.set_usage(descriptor, READ_AND_RENDER)
+    MetalCalls.set_storage(descriptor, PRIVATE)
+    MetalCalls.new_texture(r.device, descriptor)
+}
+
+/// Records the texture changes, before anything is drawn. A texture that is replaced or removed lives
+/// on until the frames that use it are done.
+priv fn MetalRenderer.update(mut r: MetalRenderer, commands: MetalRef, u: ichor.scene.TextureUpdates) needs { MetalCalls } {
+    let blit: Option<MetalRef> = .None
+    for change in u.changes {
+        match change {
+            .Create { id, width, height } => {
+                let format = if id.kind() == .MaskPage { R8 } else { RGBA8 }
+                let texture = r.new_texture(format, width, height)
+                if r.textures.remove(id) is .Some(old) { MetalCalls.release(old) }
+                r.textures.insert(id, texture)
+                if blit is .Some(b) { MetalCalls.end(b) }
+                blit = .None
+                // An empty pass is the cheapest way to fill it with zeros.
+                MetalCalls.end(metal_pass(commands, texture))
+            }
+            .Write { id, tile, first_byte } => {
+                if r.textures.lookup(id) is .Some(texture) {
+                    let b = blit ?? MetalCalls.blit(commands)
+                    blit = .Some(b)
+                    let row = tile.w.to_u64() * id.kind().texel_bytes()
+                    MetalCalls.copy_to_texture(b, r.array(TEXELS), first_byte, row, row * tile.h.to_u64(), move MetalSize { width: tile.w.to_u64(), height: tile.h.to_u64(), depth: 1 }, texture, 0, 0, move MetalOrigin { x: tile.u.to_u64(), y: tile.v.to_u64(), z: 0 })
+                }
+            }
+            .Remove { id } => { if r.textures.remove(id) is .Some(old) { MetalCalls.release(old) } }
+        }
+    }
+    if blit is .Some(b) { MetalCalls.end(b) }
+}
+
+/// Starts drawing into `texture` from fully transparent.
+priv fn metal_pass(commands: MetalRef, texture: MetalRef) -> MetalRef needs { MetalCalls } {
+    let descriptor = MetalCalls.pass_descriptor(MetalCalls.pass_class())
+    let color = MetalCalls.at(MetalCalls.colors(descriptor), 0)
+    MetalCalls.set_target(color, texture)
+    MetalCalls.set_load(color, CLEAR)
+    MetalCalls.set_store(color, STORE)
+    MetalCalls.set_clear(color, move MetalColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 })
+    MetalCalls.render(commands, descriptor)
+}
+
+/// The texture for group `id`, at least `w` by `h`.
+priv fn MetalRenderer.room_for(mut r: MetalRenderer, id: u32, w: u32, h: u32) -> MetalLayer needs { MetalCalls } {
+    let layer = r.layers[id]
+    if layer.w < w || layer.h < h {
+        if layer.w > 0 { MetalCalls.release(layer.texture) }
+        layer.w = std.num.max(layer.w, w)
+        layer.h = std.num.max(layer.h, h)
+        layer.texture = r.new_texture(BGRA8, layer.w, layer.h)
+        r.layers[id] = layer
+    }
+    layer
+}
+
+/// Draws one pass into a texture of `w` by `h` pixels.
+priv fn MetalRenderer.run(r: MetalRenderer, commands: MetalRef, d: ichor.scene.DrawList, pass: ichor.scene.Pass, texture: MetalRef, w: u32, h: u32) needs { MetalCalls } {
+    let e = metal_pass(commands, texture)
+    let info = PassInfo { x: pass.pixels.x0.to_f32(), y: pass.pixels.y0.to_f32(), w: w.to_f32(), h: h.to_f32(), scale: d.scale }
+    let size = std.mem.size_of<PassInfo>()
+    MetalCalls.set_vertex_info(e, info, size, 0)
+    MetalCalls.set_vertex_buffer(e, r.array(SLOTS), 0, 1)
+    MetalCalls.set_fragment_info(e, info, size, 0)
+    MetalCalls.set_fragment_buffer(e, r.array(SCOPES), 0, 2)
+    MetalCalls.set_fragment_buffer(e, r.array(CLIPS), 0, 3)
+    MetalCalls.set_fragment_buffer(e, r.array(GRADIENTS), 0, 4)
+    MetalCalls.set_fragment_buffer(e, r.array(STOPS), 0, 5)
+    for i in pass.first_batch..pass.first_batch + pass.batch_count {
+        let batch = d.batches[i]
+        match batch.kind {
+            .Shadows => {
+                MetalCalls.use_pipeline(e, r.shadows)
+                MetalCalls.set_fragment_buffer(e, r.array(SHADOWS), 0, 1)
+            }
+            .Quads => {
+                MetalCalls.use_pipeline(e, r.quads)
+                MetalCalls.set_fragment_buffer(e, r.array(QUADS), 0, 1)
+            }
+            .Images { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                MetalCalls.use_pipeline(e, r.images)
+                MetalCalls.set_fragment_buffer(e, r.array(IMAGES), 0, 1)
+                MetalCalls.set_fragment_texture(e, t, 0)
+            }
+            .Glyphs { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                MetalCalls.use_pipeline(e, r.glyphs)
+                MetalCalls.set_fragment_buffer(e, r.array(GLYPHS), 0, 1)
+                MetalCalls.set_fragment_texture(e, t, 0)
+            }
+            .Group { id } => {
+                let place = d.slots[batch.first].pixels
+                let origin: [f32; 2] = [place.x0.to_f32(), place.y0.to_f32()]
+                MetalCalls.use_pipeline(e, r.group)
+                MetalCalls.set_fragment_floats(e, origin, 8, 1)
+                MetalCalls.set_fragment_texture(e, r.layers[id].texture, 0)
+            }
+        }
+        MetalCalls.draw(e, TRIANGLE_STRIP, 0, 4, batch.count.to_u64(), batch.first.to_u64())
+    }
+    MetalCalls.end(e)
+}
