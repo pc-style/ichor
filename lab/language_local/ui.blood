@@ -1,0 +1,87 @@
+namespace lab.language_local
+
+/// Where one node keeps its state. `shape` is 0 when it keeps none.
+@derive(Copy, Eq)
+priv struct Run { at: u32, width: u32, shape: u64 }
+priv const NO_RUN: Run = Run { at: 0, width: 0, shape: 0 }
+
+/// The state of every component, by node. It holds no handles and no type parameters, so a test
+/// can clone it and compare two of them.
+@derive(Eq)
+pub struct Locals {
+    cells: Vec<Cell>
+    /// By tree slot.
+    runs: Vec<Run>
+    /// Runs given back, by width.
+    free: Vec<Vec<u32>>
+    /// Requests whose component went away. The runtime takes them and cancels each.
+    pub orphans: Vec<Ticket>
+}
+
+pub fn Locals.new() -> Locals { Locals { cells: [], runs: [], free: [], orphans: [] } }
+
+/// How many cells hold something.
+pub fn Locals.used(s: Locals) -> u64 { let n: u64 = 0; for c in s.cells { if !(c is .Empty) { n += 1 } }; n }
+
+/// Moves out what `slot` kept, or answers the default for a new node or for another type.
+@inline
+priv fn Locals.take<T: Local + std.Default>(mut s: Locals, slot: u32) -> T {
+    let i = slot.to_u64()
+    if i < s.runs.len() && s.runs[i].shape == Local.shape<T>() { return Local.load<T>(mut s.cells, s.runs[i].at.to_u64()) }
+    s.reserve(slot, Local.width<T>().to_u32(), Local.shape<T>())
+    Default.default()
+}
+
+@inline
+priv fn Locals.put<T: Local>(mut s: Locals, slot: u32, mut v: T) { Local.save<T>(mut v, mut s.cells, s.runs[slot.to_u64()].at.to_u64()) }
+
+@cold
+priv fn Locals.reserve(mut s: Locals, slot: u32, width: u32, shape: u64) {
+    s.drop_run(slot)
+    while s.runs.len() <= slot.to_u64() { s.runs.push(NO_RUN) }
+    while s.free.len() <= width.to_u64() { s.free.push([]) }
+    let at = s.free[width.to_u64()].pop() ?? s.cells.len().to_u32()
+    while s.cells.len() < at.to_u64() + width.to_u64() { s.cells.push(.Empty) }
+    s.runs[slot.to_u64()] = Run { at, width, shape }
+}
+
+/// Drops what `slot` kept. Dropping needs no type: a cell owns its text.
+priv fn Locals.drop_run(mut s: Locals, slot: u32) {
+    if slot.to_u64() >= s.runs.len() { return }
+    let run = s.runs[slot.to_u64()]
+    if run.shape == 0 { return }
+    for k in 0..run.width.to_u64() {
+        if s.cells[run.at.to_u64() + k] is .Ask(t) { s.orphans.push(t) }
+        s.cells[run.at.to_u64() + k] = .Empty
+    }
+    s.free[run.width.to_u64()].push(run.at)
+    s.runs[slot.to_u64()] = NO_RUN
+}
+
+pub struct Ui { pub tree: ichor.tree.Tree, pub locals: Locals, pub seen: u64 }
+pub fn Ui.new() -> Ui { Ui { tree: ichor.tree.Tree.new(), locals: Locals.new(), seen: 0 } }
+
+/// Lends the state this component kept since the last run, together with the `Ui`. The value moves
+/// out of the `Ui` for the length of `body`, which is why both can be `mut` at once.
+@inline
+pub fn Ui.local<T: Local + std.Default>(mut ui: Ui, body: (mut Ui, mut T) -> (), @caller site: std.Site) {
+    let slot = ui.tree.open(site.raw).id.slot
+    let v: T = ui.locals.take<T>(slot)
+    body(mut ui, mut v)
+    ui.locals.put<T>(slot, mut v)
+    ui.tree.close()
+}
+
+@inline
+pub fn Ui.keyed(mut ui: Ui, key: u64, body: (mut Ui) -> (), @caller site: std.Site) {
+    let _ = ui.tree.open(ichor.tree.key_of(site.raw, key))
+    body(mut ui)
+    ui.tree.close()
+}
+
+pub fn Ui.run<S>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.tree.begin()
+    view(mut ui, mut state)
+    ui.tree.finish()
+    for i in 0..ui.tree.removed.len() { ui.locals.drop_run(ui.tree.removed[i].slot) }
+}
