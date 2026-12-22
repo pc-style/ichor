@@ -12,6 +12,9 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.
 - Animation takes absolute time. Each frame samples its tracks at `Frame.target`, the time it is expected on screen, so any frame can be replayed alone.
 - Every scene instance names an entry in a transform table that has no fixed limit, so a scroll changes one entry and no instances. Glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`).
+- Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
+- Layout resolves widths, then heights, and visits each node at most once in each of four passes (`research/06-layout.md`). A width never depends on a height.
+- A scene is rebuilt for each frame from what the runtime keeps. Its clips and transforms are values (`ScopeId`), so there is no push and pop to get wrong.
 - Text is shaped and rasterized in Blood on every platform. HarfBuzz and FreeType are test oracles only and never ship. CoreText may come later, chosen per face.
 
 ## Hypothesis H1: one view function, several interpreters
@@ -27,6 +30,8 @@ fn counter(mut n: u64) needs { Ui } {
 }
 ```
 
+Closure types, `fn` types and trait methods cannot declare `needs`, and services cannot be generic. So the runtime cannot provide a different layer for each pass to a view it receives as a parameter. Instead the application provides one layer around the runtime's loop, the runtime takes the view as a closure written there, and that layer has two modes: build and input. This costs one branch in each call.
+
 The sketch is not checked syntax. H1 stands only if experiments show that:
 
 1. A service can carry this API with nested containers, and generic components stay statically dispatched. **Shown** in `lab/h1`: one function runs under two layers, and a call costs about 1 ns when the layer keeps its state in a `Cell`.
@@ -36,6 +41,14 @@ The sketch is not checked syntax. H1 stands only if experiments show that:
 5. Compiler errors in application code stay readable.
 
 Competing designs must be compared fairly: typed messages with an `update` function (as `pkg/ui` does), fine-grained signals in an arena addressed by typed handles, and compile-time generated components through `@derive` or `std.meta`.
+
+## What the runtime guarantees to tests
+
+1. Everything that can change the application enters through one call that takes a plain event: input, time passing, a finished request. The same state and the same event always give the same state. Clocks, randomness, files and threads are reached only through services.
+2. Focus, scroll, capture, timers and pending requests are one plain value that can be cloned, compared and hashed. Caches such as shaped text and GPU handles live outside it and never change what is drawn. An application's own state needs those traits only in tests that explore it.
+3. A request is an entry with a stable id in a list of pending requests. Its answer is an event that names the id, and removing the component cancels it.
+4. Deadlines and animations are stored as absolute times. Before comparing two states, `rebase` moves the clock to zero and every stored time with it, so equal screens compare equal.
+5. After each event the runtime can list the controls in reading order with role, name, value, state, rectangle and parent. Accessibility, hit testing, focus and test queries all use that one list.
 
 ## Frame pipeline (draft contract)
 
