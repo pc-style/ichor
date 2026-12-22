@@ -1,0 +1,203 @@
+namespace lab.perf_traps
+
+/// Every case works on this many elements, so ns and instructions divide by it.
+pub const N: u64 = 1000
+
+priv fn f32s(seed: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let v: Vec<f32> = Vec.with_capacity(N)
+    for _ in 0..N { v.push(rng.below(1000).to_f32()) }
+    v
+}
+
+priv fn u32s(below: u64) -> Vec<u32> {
+    let rng = std.rand.seeded(3)
+    let v: Vec<u32> = Vec.with_capacity(N)
+    for _ in 0..N { v.push(rng.below(below).to_u32()) }
+    v
+}
+
+// ---- bounds checks: y[i] = y[i] + a * x[i] ----
+
+@inline(never)
+fn axpy_index(mut y: Vec<f32>, x: Vec<f32>, a: f32) {
+    for i in 0..y.len() { y[i] = y[i] + a * x[i] }
+}
+
+@inline(never)
+fn axpy_sliced(mut y: Vec<f32>, x: Vec<f32>, a: f32) {
+    let n = y.len()
+    let xs: [f32] = x.view_of()[0..n]
+    let ys: [f32] = y.view_of_mut()
+    for i in 0..n { ys[i] = ys[i] + a * xs[i] }
+}
+
+pub fn bench_bounds_two_vecs_index(mut b: std.perf.Bencher) -> u64 {
+    let x = f32s(1)
+    let y = f32s(2)
+    while b.step() { axpy_index(mut y, x, 0.5) }
+    if y[3].black_box() == 0.5 { 0 } else { 1 }
+}
+
+pub fn bench_bounds_two_vecs_sliced(mut b: std.perf.Bencher) -> u64 {
+    let x = f32s(1)
+    let y = f32s(2)
+    while b.step() { axpy_sliced(mut y, x, 0.5) }
+    if y[3].black_box() == 0.5 { 0 } else { 1 }
+}
+
+// ---- overflow checks: sum of u32 widths ----
+
+@inline(never)
+fn sum_checked(xs: [u32]) -> u32 {
+    let s: u32 = 0
+    for x in xs { s += x }
+    s
+}
+
+@inline(never)
+@overflow(wrap)
+fn sum_wrap(xs: [u32]) -> u32 {
+    let s: u32 = 0
+    for x in xs { s += x }
+    s
+}
+
+@inline(never)
+fn sum_f32(xs: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for x in xs { s += x }
+    s
+}
+
+pub fn bench_overflow_sum_checked(mut b: std.perf.Bencher) -> u64 {
+    let xs = u32s(1000)
+    let s: u32 = 0
+    while b.step() { s = sum_checked(xs).black_box() }
+    if s == 0 { 0 } else { 1 }
+}
+
+pub fn bench_overflow_sum_wrap(mut b: std.perf.Bencher) -> u64 {
+    let xs = u32s(1000)
+    let s: u32 = 0
+    while b.step() { s = sum_wrap(xs).black_box() }
+    if s == 0 { 0 } else { 1 }
+}
+
+pub fn bench_overflow_sum_f32(mut b: std.perf.Bencher) -> u64 {
+    let xs = f32s(1)
+    let s: f32 = 0.0
+    while b.step() { s = sum_f32(xs).black_box() }
+    if s == 0.0 { 0 } else { 1 }
+}
+
+// ---- a table's own vectors, read and written through `mut self` ----
+
+struct Tree { parent: Vec<u32> = [], x: Vec<f32> = [], ax: Vec<f32> = [], seen: u64 = 0 }
+
+priv fn tree() -> Tree {
+    let t = Tree {}
+    for i in 0..N {
+        t.parent.push(if i == 0 { 0 } else { ((i - 1) / 4).to_u32() })
+        t.x.push(1.0)
+        t.ax.push(0.0)
+    }
+    t
+}
+
+@inline(never)
+fn absolute_fields(mut t: Tree) {
+    for i in 0..t.x.len() {
+        let p = t.parent[i]
+        t.ax[i] = t.ax[p] + t.x[i]
+        t.seen += 1
+    }
+}
+
+@inline(never)
+fn absolute_views(mut t: Tree) {
+    let n = t.x.len()
+    let seen: u64 = 0
+    let x: [f32] = t.x.view_of()[0..n]
+    let parent: [u32] = t.parent.view_of()[0..n]
+    let ax: [f32] = t.ax.view_of_mut()
+    for i in 0..n {
+        ax[i] = ax[parent[i]] + x[i]
+        seen += 1
+    }
+    t.seen += seen
+}
+
+pub fn bench_table_fields(mut b: std.perf.Bencher) -> u64 {
+    let t = tree()
+    while b.step() { absolute_fields(mut t) }
+    if t.ax[N - 1].black_box() > 0.0 { 1 } else { 0 }
+}
+
+pub fn bench_table_views(mut b: std.perf.Bencher) -> u64 {
+    let t = tree()
+    while b.step() { absolute_views(mut t) }
+    if t.ax[N - 1].black_box() > 0.0 { 1 } else { 0 }
+}
+
+// ---- a length that comes from outside: every index is checked, every time round ----
+
+@inline(never)
+fn offset_extern(mut out: Vec<f32>, x: [f32], w: [f32], from: u64, n: u64) {
+    for i in from..from + n { out[i] = x[i] + w[i] * 0.5 }
+}
+
+@inline(never)
+fn offset_extern_sliced(mut out: Vec<f32>, x: [f32], w: [f32], from: u64, n: u64) {
+    let o: [f32] = out.slice_mut(from, from + n)
+    let xs: [f32] = x[from..from + n]
+    let ws: [f32] = w[from..from + n]
+    for i in 0..n { o[i] = xs[i] + ws[i] * 0.5 }
+}
+
+pub fn bench_bounds_range_index(mut b: std.perf.Bencher) -> u64 {
+    let x = f32s(1)
+    let w = f32s(2)
+    let out = f32s(3)
+    while b.step() { offset_extern(mut out, x, w, 0, N.black_box()) }
+    if out[3].black_box() == 0.5 { 0 } else { 1 }
+}
+
+pub fn bench_bounds_range_sliced(mut b: std.perf.Bencher) -> u64 {
+    let x = f32s(1)
+    let w = f32s(2)
+    let out = f32s(3)
+    while b.step() { offset_extern_sliced(mut out, x, w, 0, N.black_box()) }
+    if out[3].black_box() == 0.5 { 0 } else { 1 }
+}
+
+// ---- integer index arithmetic: 4 checked operations an element, or none ----
+
+@inline(never)
+fn index_math_checked(ids: [u32], cols: u32, gap: u32) -> u32 {
+    let s: u32 = 0
+    for id in ids { s ^= (id / cols) * gap + (id % cols) + 3 }
+    s
+}
+
+@inline(never)
+@overflow(wrap)
+fn index_math_wrap(ids: [u32], cols: u32, gap: u32) -> u32 {
+    let s: u32 = 0
+    for id in ids { s ^= (id / cols) * gap + (id % cols) + 3 }
+    s
+}
+
+pub fn bench_index_math_checked(mut b: std.perf.Bencher) -> u64 {
+    let ids = u32s(1000)
+    let s: u32 = 0
+    while b.step() { s = index_math_checked(ids, 7, 20).black_box() }
+    if s == 0 { 0 } else { 1 }
+}
+
+pub fn bench_index_math_wrap(mut b: std.perf.Bencher) -> u64 {
+    let ids = u32s(1000)
+    let s: u32 = 0
+    while b.step() { s = index_math_wrap(ids, 7, 20).black_box() }
+    if s == 0 { 0 } else { 1 }
+}
