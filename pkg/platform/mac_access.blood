@@ -1,0 +1,544 @@
+/// Accessibility on macOS. AppKit asks the view and one `NSAccessibilityElement` for each node about
+/// roles, names and boxes. They answer from a `Mirror` that `Platform.publish` keeps up to date, so no
+/// question ever reaches the program. The first one sends `Ask.Listen`, and an action sends `Ask.Act`.
+///
+/// An element is made when a tool first gets to see its node. It holds the handle of the window's
+/// `MacAccess` and the node's id. A tool can keep an element after its node is gone: the handle is 0
+/// then, and the element answers that it is nothing.
+namespace ichor.platform
+
+@target(os: "macos")
+pub extern service CocoaAccess {
+    @c_symbol("ichor_mac_access_post") priv fn announce_addr() -> std.ffi.CFn<fn(Obj, u32) -> ()>;
+    priv fn announce(o: Obj, what: u32) = "ichor_mac_access_post";
+    priv fn post(o: Obj, notice: Obj) = "NSAccessibilityPostNotification";
+    priv fn describe_role(role: Obj, subrole: Option<Obj>) -> Option<Obj> = "NSAccessibilityRoleDescription";
+    priv fn sel_name(sel: objc.ObjcSel) -> Option<str> = "sel_getName";
+
+    @objc_class("NSAccessibilityElement") priv fn ns_element() -> objc.ObjcClass;
+    /// `cls` is the class that makes the call, not its parent.
+    @objc_super("isAccessibilitySelectorAllowed:") priv fn super_allows(o: Obj, cls: objc.ObjcClass, sel: objc.ObjcSel) -> bool;
+    @objc("autorelease") priv fn autorelease(o: Obj) -> Obj;
+    @objc("arrayWithObjects:count:") priv fn array_of(cls: objc.ObjcClass, @ptr items: [Obj], count: u64) -> Obj;
+    @objc_class("NSNumber") priv fn ns_number() -> objc.ObjcClass;
+    @objc("numberWithInteger:") priv fn number(cls: objc.ObjcClass, n: i64) -> Obj;
+    @objc("convertPointFromScreen:") priv fn from_screen(window: Obj, move at: objc.CgPoint) -> objc.CgPoint;
+}
+
+/// AppKit's own strings. It may compare them by address, so a string with the same text is not enough.
+@target(os: "macos")
+priv extern service AccessNames {
+    @c_symbol("NSAccessibilityGroupRole") fn group() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityStaticTextRole") fn text() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityButtonRole") fn button() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityCheckBoxRole") fn check_box() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityScrollAreaRole") fn scroll_area() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilitySwitchSubrole") fn switch_subrole() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityPressAction") fn press() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityLayoutChangedNotification") fn arranged() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityUIElementDestroyedNotification") fn gone() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTitleChangedNotification") fn title() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityValueChangedNotification") fn value() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityFocusedUIElementChangedNotification") fn focused() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilitySelectedChildrenChangedNotification") fn selected() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRowExpandedNotification") fn expanded() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRowCollapsedNotification") fn collapsed() -> std.ffi.Ptr<Obj>;
+}
+
+priv const SAY_ARRANGED: u32 = 0
+priv const SAY_GONE: u32 = 1
+priv const SAY_TITLE: u32 = 2
+priv const SAY_VALUE: u32 = 3
+priv const SAY_FOCUSED: u32 = 4
+priv const SAY_SELECTED: u32 = 5
+priv const SAY_EXPANDED: u32 = 6
+priv const SAY_COLLAPSED: u32 = 7
+
+/// Tells the tools one of the things above about an object. A C function, because only one of those
+/// may take the `std.Unsafe` that reading AppKit's strings needs.
+@c_fn("ichor_mac_access_post")
+pub fn mac_access_post(o: Obj, what: u32) {
+    provide { std.Unsafe } { provide { CocoaAccess, AccessNames } {
+        let name = match what {
+            SAY_ARRANGED => AccessNames.arranged()
+            SAY_GONE => AccessNames.gone()
+            SAY_TITLE => AccessNames.title()
+            SAY_VALUE => AccessNames.value()
+            SAY_FOCUSED => AccessNames.focused()
+            SAY_SELECTED => AccessNames.selected()
+            SAY_EXPANDED => AccessNames.expanded()
+            _ => AccessNames.collapsed()
+        }
+        CocoaAccess.post(o, name.read())
+    } }
+}
+
+/// What a window's view and elements answer from. Like `MacState` it lives in a `std.hot` box, and no
+/// AppKit call is made while it is borrowed.
+priv struct MacAccess {
+    view: Obj
+    element: objc.ObjcClass
+    mirror: ichor.access.Mirror
+    /// By slot: the element of a node, of which we own one count, and the node it was made for.
+    objects: Vec<Option<Obj>>
+    nodes: Vec<ichor.core.NodeId>
+    asked: bool = false
+}
+
+priv fn access_with<R>(h: u64, f: (mut MacAccess) -> R from { f }) -> R { std.hot.with_box_mut<MacAccess, R>(h, f) }
+
+/// The handle of the box, or 0 for an object whose node or window is gone.
+priv fn access_handle(o: Obj) -> u64 needs { Cocoa } {
+    let h: u64 = 0
+    let _ = Cocoa.get_word(o, c"access", mut h)
+    h
+}
+
+// What the rest of the platform calls.
+
+/// Starts answering for `view`.
+priv fn mac_access_open(view: Obj) needs { Cocoa, objc.Runtime } {
+    let .Some(element) = objc.Runtime.get_class(c"IchorElement") else { return platform_check(false) }
+    let h = std.hot.box_new<MacAccess>(MacAccess { view, element, mirror: ichor.access.Mirror.new(), objects: [], nodes: [] })
+    let _ = Cocoa.set_word(view, c"access", h)
+}
+
+/// Stops answering for `view`.
+priv fn mac_access_close(slot: u64, view: Obj) needs { Cocoa } {
+    let h = access_handle(view)
+    if h == 0 { return }
+    let _ = Cocoa.set_word(view, c"access", 0)
+    let a = std.hot.box_into_inner<MacAccess>(h)
+    for o in a.objects { if o is .Some(o) { access_drop(slot, o) } }
+}
+
+/// Takes in what changed and tells the tools about it.
+priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) needs { Cocoa, CocoaAccess } {
+    let h = access_handle(view)
+    if h == 0 { return }
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    let gone: Vec<Obj> = access_with(h) { mut a => access_take_gone(mut a, changes) }
+    let notices: Vec<ichor.access.Notice> = access_with(h) { mut a =>
+        a.mirror.apply(changes)
+        a.mirror.notices.clone()
+    }
+    for o in gone {
+        CocoaAccess.announce(o, SAY_GONE)
+        access_drop(slot, o)
+    }
+    for n in notices {
+        match n {
+            .Arranged => CocoaAccess.announce(view, SAY_ARRANGED)
+            .Focused(_) => CocoaAccess.announce(access_object(h, access_with(h) { mut a => a.mirror.focused() }), SAY_FOCUSED)
+            .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
+            .Valued(id) => access_tell(h, id, SAY_VALUE)
+            .Selected(id) => access_tell(h, access_parent(h, id), SAY_SELECTED)
+            .Expanded(id) => access_tell(h, id, if access_is_open(h, id) { SAY_EXPANDED } else { SAY_COLLAPSED })
+        }
+    }
+}
+
+priv fn access_parent(h: u64, id: ichor.core.NodeId) -> ichor.core.NodeId { access_with(h) { mut a => a.mirror.parent(id) } }
+priv fn access_role_of(h: u64, id: ichor.core.NodeId) -> ichor.access.Role { access_with(h) { mut a => a.mirror.entry(id).role } }
+priv fn access_is_open(h: u64, id: ichor.core.NodeId) -> bool { access_with(h) { mut a => a.mirror.entry(id).expanded == .Some(true) } }
+
+/// Tells about a node only if it has an object. Without one, no tool ever heard what is different now.
+priv fn access_tell(h: u64, id: ichor.core.NodeId, what: u32) needs { CocoaAccess } {
+    if access_known(h, id) is .Some(o) { CocoaAccess.announce(o, what) }
+}
+
+priv fn access_take_gone(mut a: MacAccess, changes: ichor.access.Changes) -> Vec<Obj> {
+    let out: Vec<Obj> = []
+    for id in changes.gone {
+        if access_find(a, id) is .Some(o) {
+            a.objects[id.slot] = .None
+            out.push(o)
+        }
+    }
+    out
+}
+
+/// Lets go of an element. A tool may go on asking it, and AppKit may be using it right now, so it is
+/// released later with the objects of closed windows.
+priv fn access_drop(slot: u64, o: Obj) needs { Cocoa } {
+    let _ = Cocoa.set_word(o, c"access", 0)
+    mac_with(slot) { mut s => s.dead.push(o) }
+}
+
+// Nodes and their objects.
+
+priv fn access_find(a: MacAccess, id: ichor.core.NodeId) -> Option<Obj> {
+    if id.slot.to_u64() < a.objects.len() && a.nodes[id.slot] == id { a.objects[id.slot] } else { .None }
+}
+
+/// The object a tool already has for the node: the view for the root.
+priv fn access_known(h: u64, id: ichor.core.NodeId) -> Option<Obj> {
+    access_with(h) { mut a => if id == a.mirror.root() { .Some(a.view) } else { access_find(a, id) } }
+}
+
+/// The object that stands for the node, made if there is none yet.
+priv fn access_object(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa } {
+    if access_known(h, id) is .Some(o) { return o }
+    let o = Cocoa.new(access_with(h) { mut a => a.element })
+    let _ = Cocoa.set_word(o, c"access", h)
+    let _ = Cocoa.set_word(o, c"node", id.gen.to_u64() << 32 | id.slot.to_u64())
+    access_with(h) { mut a =>
+        while a.objects.len() <= id.slot.to_u64() {
+            a.objects.push(.None)
+            a.nodes.push(id)
+        }
+        a.objects[id.slot] = .Some(o)
+        a.nodes[id.slot] = id
+    }
+    o
+}
+
+/// The box and the node an element stands for, if both are still there.
+priv fn access_node(o: Obj) -> Option<(u64, ichor.core.NodeId)> needs { Cocoa } {
+    let h = access_handle(o)
+    if h == 0 { return .None }
+    let word: u64 = 0
+    let _ = Cocoa.get_word(o, c"node", mut word)
+    let id = ichor.core.NodeId { slot: word.to_u32(), gen: (word >> 32).to_u32() }
+    let there = access_with(h) { mut a => a.mirror.contains(id) }
+    if there { .Some((h, id)) } else { .None }
+}
+
+priv fn access_entry(o: Obj) -> Option<ichor.access.Entry> needs { Cocoa } {
+    let .Some((h, id)) = access_node(o) else { return .None }
+    .Some(access_with(h) { mut a => a.mirror.entry(id).to_owned() })
+}
+
+/// The objects in a node, as an autoreleased `NSArray`.
+priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } {
+    let ids: Vec<ichor.core.NodeId> = access_with(h) { mut a =>
+        let ids: Vec<ichor.core.NodeId> = []
+        if a.mirror.contains(id) { a.mirror.children(id, mut ids) }
+        ids
+    }
+    let list: Vec<Obj> = []
+    for c in ids { list.push(access_object(h, c)) }
+    CocoaAccess.array_of(Cocoa.ns_array(), list, list.len())
+}
+
+/// An autoreleased `NSString`.
+priv fn access_text(text: str) -> Obj needs { Cocoa, CocoaAccess } { CocoaAccess.autorelease(ns_text(text)) }
+
+/// The same, but nothing for no text.
+priv fn access_name(text: str) -> Option<Obj> needs { Cocoa, CocoaAccess } { if text.is_empty() { .None } else { .Some(access_text(text)) } }
+
+/// Hands what a tool asks for to the program, if the node takes it.
+priv fn access_act(o: Obj, action: ichor.access.Action) -> bool needs { Cocoa } {
+    let .Some((h, id)) = access_node(o) else { return false }
+    let ask: Option<ichor.access.Ask> = access_with(h) { mut a => a.mirror.act(id, action) }
+    let .Some(ask) = ask else { return false }
+    let view = access_with(h) { mut a => a.view }
+    mac_tell(mac_slot(view), view, mac_now(), .Access(ask.clone()))
+    true
+}
+
+/// A tool asked the view something. The first time, the program has to start telling.
+priv fn access_listen(view: Obj) -> u64 needs { Cocoa } {
+    let h = access_handle(view)
+    if h == 0 { return 0 }
+    let first = access_with(h) { mut a =>
+        let first = !a.asked
+        a.asked = true
+        first
+    }
+    if first { mac_tell(mac_slot(view), view, mac_now(), .Access(.Listen)) }
+    h
+}
+
+// What AppKit asks the view.
+
+@c_fn("ichor_mac_access_view_children")
+pub fn mac_access_view_children(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let h = access_listen(this)
+        if h == 0 { .None } else { .Some(access_children_of(h, access_with(h) { mut a => a.mirror.root() })) }
+    }
+}
+
+@c_fn("ichor_mac_access_view_focused")
+pub fn mac_access_view_focused(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa } {
+        let h = access_listen(this)
+        .Some(if h == 0 { this } else { access_object(h, access_with(h) { mut a => a.mirror.focused() }) })
+    }
+}
+
+/// The topmost element at a point of the screen.
+@c_fn("ichor_mac_access_view_hit")
+pub fn mac_access_view_hit(this: Obj, cmd: objc.ObjcSel, move at: objc.CgPoint) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let h = access_listen(this)
+        if h == 0 { return .Some(this) }
+        let .Some(window) = Cocoa.window(this) else { return .Some(this) }
+        let p = Cocoa.point_from_window(this, move CocoaAccess.from_screen(window, move at), .None)
+        let found: ichor.core.NodeId = access_with(h) { mut a =>
+            let root = a.mirror.root()
+            if a.mirror.contains(root) { a.mirror.hit(ichor.core.Point { x: p.x.to_f32(), y: p.y.to_f32() }) } else { root }
+        }
+        .Some(access_object(h, found))
+    }
+}
+
+// What AppKit asks an element.
+
+@c_fn("ichor_mac_access_role")
+pub fn mac_access_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { std.Unsafe } { provide { Cocoa, AccessNames } { access_role(this) } }
+}
+
+priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Unsafe } {
+    let .Some(e) = access_entry(this) else { return .None }
+    let name = match e.role {
+        .Group | .Item => AccessNames.group()
+        .Text => AccessNames.text()
+        .Button => AccessNames.button()
+        .Switch => AccessNames.check_box()
+        .Field => AccessNames.field()
+        .List => AccessNames.list()
+        .Scroll => AccessNames.scroll_area()
+    }
+    .Some(name.read())
+}
+
+@c_fn("ichor_mac_access_subrole")
+pub fn mac_access_subrole(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { std.Unsafe } { provide { Cocoa, AccessNames } { access_subrole(this) } }
+}
+
+priv fn access_subrole(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Unsafe } {
+    if access_entry(this) is .Some(e) && e.role is .Switch { .Some(AccessNames.switch_subrole().read()) } else { .None }
+}
+
+/// The role in the user's language.
+@c_fn("ichor_mac_access_description")
+pub fn mac_access_description(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { std.Unsafe } { provide { Cocoa, CocoaAccess, AccessNames } {
+        let .Some(role) = access_role(this) else { return .None }
+        CocoaAccess.describe_role(role, access_subrole(this))
+    } }
+}
+
+/// Buttons and switches are spoken by their title.
+@c_fn("ichor_mac_access_title")
+pub fn mac_access_title(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } { if access_entry(this) is .Some(e) && access_has_title(e.role) { access_name(e.name) } else { .None } }
+}
+
+/// The name of everything that has no title and whose value is not its name.
+@c_fn("ichor_mac_access_label")
+pub fn mac_access_label(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        if access_entry(this) is .Some(e) && !access_has_title(e.role) && !(e.role is .Text) { access_name(e.name) } else { .None }
+    }
+}
+
+priv fn access_has_title(role: ichor.access.Role) -> bool { role is .Button | .Switch }
+
+/// Text is spoken by its value. A check box has 0 for off, 1 for on and 2 for mixed.
+@c_fn("ichor_mac_access_value")
+pub fn mac_access_value(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some(e) = access_entry(this) else { return .None }
+        if e.role is .Text { return access_name(e.name) }
+        match e.value {
+            .None => .None
+            .Check(c) => .Some(CocoaAccess.number(CocoaAccess.ns_number(), match c { .Off => 0, .On => 1, .Mixed => 2 }))
+            // An empty field has a value, which a missing one would not say.
+            .Text(t) => .Some(access_text(t))
+        }
+    }
+}
+
+@c_fn("ichor_mac_access_set_value")
+pub fn mac_access_set_value(this: Obj, cmd: objc.ObjcSel, value: Option<Obj>) {
+    provide { Cocoa } {
+        if value is .Some(v) && Cocoa.is_kind(v, Cocoa.ns_string()) { let _ = access_act(this, .Write(read_text(.Some(v)))) }
+    }
+}
+
+@c_fn("ichor_mac_access_enabled")
+pub fn mac_access_enabled(this: Obj, cmd: objc.ObjcSel) -> bool {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { !e.disabled } else { false } }
+}
+
+@c_fn("ichor_mac_access_selected")
+pub fn mac_access_selected(this: Obj, cmd: objc.ObjcSel) -> bool {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { e.selected == .Some(true) } else { false } }
+}
+
+@c_fn("ichor_mac_access_expanded")
+pub fn mac_access_expanded(this: Obj, cmd: objc.ObjcSel) -> bool {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { e.expanded == .Some(true) } else { false } }
+}
+
+@c_fn("ichor_mac_access_focused")
+pub fn mac_access_focused(this: Obj, cmd: objc.ObjcSel) -> bool {
+    provide { Cocoa } {
+        let .Some((h, id)) = access_node(this) else { return false }
+        access_with(h) { mut a => a.mirror.focused() == id }
+    }
+}
+
+@c_fn("ichor_mac_access_set_focused")
+pub fn mac_access_set_focused(this: Obj, cmd: objc.ObjcSel, on: bool) {
+    provide { Cocoa } { if on { let _ = access_act(this, .Focus) } }
+}
+
+@c_fn("ichor_mac_access_parent")
+pub fn mac_access_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        .Some(access_object(h, access_parent(h, id)))
+    }
+}
+
+@c_fn("ichor_mac_access_children")
+pub fn mac_access_children(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        .Some(access_children_of(h, id))
+    }
+}
+
+/// The window that the element is in, which is also the topmost element around it.
+@c_fn("ichor_mac_access_window")
+pub fn mac_access_window(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let h = access_handle(this)
+        if h == 0 { .None } else { Cocoa.window(access_with(h) { mut a => a.view }) }
+    }
+}
+
+/// The node's box on the screen.
+@c_fn("ichor_mac_access_frame")
+pub fn mac_access_frame(this: Obj, cmd: objc.ObjcSel) -> objc.CgRect {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return objc.CgRect.zero() }
+        let r = access_with(h) { mut a => a.mirror.frame(id) }
+        let view = access_with(h) { mut a => a.view }
+        let .Some(window) = Cocoa.window(view) else { return objc.CgRect.zero() }
+        let rect = objc.CgRect.new(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+        Cocoa.rect_to_screen(window, move Cocoa.rect_to_window(view, move rect, .None))
+    }
+}
+
+@c_fn("ichor_mac_access_press")
+pub fn mac_access_press(this: Obj, cmd: objc.ObjcSel) -> bool { provide { Cocoa } { access_act(this, .Press) } }
+
+/// AppKit has no constant for this one.
+priv const REVEAL: str = "AXScrollToVisible"
+
+/// The actions by name. AppKit has no method for scrolling into view, only this name. Once a class
+/// answers with names, AppKit no longer adds the press by itself, so it has to be listed too.
+@c_fn("ichor_mac_access_actions")
+pub fn mac_access_actions(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { std.Unsafe } { provide { Cocoa, CocoaAccess, AccessNames } {
+        let list: Vec<Obj> = []
+        if access_entry(this) is .Some(e) {
+            if e.can.press { list.push(AccessNames.press().read()) }
+            list.push(access_text(REVEAL))
+        }
+        .Some(CocoaAccess.array_of(Cocoa.ns_array(), list, list.len()))
+    } }
+}
+
+@c_fn("ichor_mac_access_perform")
+pub fn mac_access_perform(this: Obj, cmd: objc.ObjcSel, name: Option<Obj>) {
+    provide { Cocoa } {
+        let action = read_text(name)
+        if action == "AXPress" { let _ = access_act(this, .Press) }
+        if action == REVEAL { let _ = access_act(this, .Reveal) }
+    }
+}
+
+/// Which questions and actions make sense for the node.
+@c_fn("ichor_mac_access_allows")
+pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> bool {
+    provide { Cocoa, CocoaAccess } {
+        let .Some(e) = access_entry(this) else { return false }
+        let name = CocoaAccess.sel_name(sel) ?? ""
+        if name == "accessibilityPerformPress" { return e.can.press }
+        if name == "setAccessibilityFocused:" { return e.can.focus }
+        if name == "setAccessibilityValue:" { return e.can.edit }
+        if name == "isAccessibilitySelected" { return e.selected.is_some() }
+        if name == "isAccessibilityExpanded" { return e.expanded.is_some() }
+        CocoaAccess.super_allows(this, access_with(access_handle(this)) { mut a => a.element }, sel)
+    }
+}
+
+/// The addresses of the functions above.
+priv extern service AccessMethods {
+    @c_symbol("ichor_mac_access_view_children") fn view_children() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_view_focused") fn view_focused() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_view_hit") fn view_hit() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.CgPoint) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_role") fn role() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_subrole") fn subrole() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_description") fn description() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_title") fn title() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_label") fn label() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_value") fn value() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_set_value") fn set_value() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
+    @c_symbol("ichor_mac_access_enabled") fn enabled() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
+    @c_symbol("ichor_mac_access_selected") fn selected() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
+    @c_symbol("ichor_mac_access_expanded") fn expanded() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
+    @c_symbol("ichor_mac_access_focused") fn focused() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
+    @c_symbol("ichor_mac_access_set_focused") fn set_focused() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
+    @c_symbol("ichor_mac_access_parent") fn parent() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_children") fn children() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_window") fn window() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_frame") fn frame() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> objc.CgRect>;
+    @c_symbol("ichor_mac_access_press") fn press() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
+    @c_symbol("ichor_mac_access_actions") fn actions() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_perform") fn perform() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
+    @c_symbol("ichor_mac_access_allows") fn allows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.ObjcSel) -> bool>;
+}
+
+priv fn access_word(mut b: objc.ClassBuilder, name: str) needs { objc.ClassRuntime } {
+    platform_check(objc.add_ivar(mut b, name, 8, 8, objc.ENC_U64).is_ok())
+}
+
+/// What `IchorView` adds.
+priv fn mac_access_view_methods(mut b: objc.ClassBuilder) needs { AccessMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    access_word(mut b, "access")
+    mac_method(mut b, c"accessibilityChildren", AccessMethods.view_children(), "@@:")
+    mac_method(mut b, c"accessibilityFocusedUIElement", AccessMethods.view_focused(), "@@:")
+    mac_method(mut b, c"accessibilityHitTest:", AccessMethods.view_hit(), "@@:{CGPoint=dd}")
+}
+
+/// `IchorElement`, under `NSAccessibilityElement`.
+priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, AccessMethods, CocoaAccess, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    // Reading the address is what makes the linker keep the function.
+    platform_check(!CocoaAccess.announce_addr().is_null())
+    access_word(mut b, "access")
+    access_word(mut b, "node")
+    mac_method(mut b, c"isAccessibilityElement", Methods.yes(), "B@:")
+    mac_method(mut b, c"accessibilityRole", AccessMethods.role(), "@@:")
+    mac_method(mut b, c"accessibilitySubrole", AccessMethods.subrole(), "@@:")
+    mac_method(mut b, c"accessibilityRoleDescription", AccessMethods.description(), "@@:")
+    mac_method(mut b, c"accessibilityTitle", AccessMethods.title(), "@@:")
+    mac_method(mut b, c"accessibilityLabel", AccessMethods.label(), "@@:")
+    mac_method(mut b, c"accessibilityValue", AccessMethods.value(), "@@:")
+    mac_method(mut b, c"setAccessibilityValue:", AccessMethods.set_value(), "v@:@")
+    mac_method(mut b, c"isAccessibilityEnabled", AccessMethods.enabled(), "B@:")
+    mac_method(mut b, c"isAccessibilitySelected", AccessMethods.selected(), "B@:")
+    mac_method(mut b, c"isAccessibilityExpanded", AccessMethods.expanded(), "B@:")
+    mac_method(mut b, c"isAccessibilityFocused", AccessMethods.focused(), "B@:")
+    mac_method(mut b, c"setAccessibilityFocused:", AccessMethods.set_focused(), "v@:B")
+    mac_method(mut b, c"accessibilityParent", AccessMethods.parent(), "@@:")
+    mac_method(mut b, c"accessibilityChildren", AccessMethods.children(), "@@:")
+    mac_method(mut b, c"accessibilityWindow", AccessMethods.window(), "@@:")
+    mac_method(mut b, c"accessibilityTopLevelUIElement", AccessMethods.window(), "@@:")
+    mac_method(mut b, c"accessibilityFrame", AccessMethods.frame(), "{CGRect={CGPoint=dd}{CGSize=dd}}@:")
+    mac_method(mut b, c"accessibilityPerformPress", AccessMethods.press(), "B@:")
+    mac_method(mut b, c"accessibilityActionNames", AccessMethods.actions(), "@@:")
+    mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
+    mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
+}

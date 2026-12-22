@@ -1,0 +1,456 @@
+namespace ichor.input.tests
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Cut, Copy, Save, Open, Find }
+
+priv const PANE: ichor.input.Tag = ichor.input.Tag { id: 1 }
+priv const EDITOR: ichor.input.Tag = ichor.input.Tag { id: 2 }
+priv const LIST: ichor.input.Tag = ichor.input.Tag { id: 3 }
+priv const VIM: ichor.input.Tag = ichor.input.Tag { id: 4 }
+
+/// The root holds a pane, node 1, with an editor, node 2, and a list, node 3. The editor has the focus.
+priv struct Desk {
+    t: ichor.input.Targets
+    i: ichor.input.Input
+    m: ichor.input.Keymap<Act>
+    /// The actions that some node does.
+    does: Vec<Act>
+    now: u64
+}
+
+priv fn desk(does: Vec<Act>) -> Desk {
+    let t = ichor.input.Targets.new()
+    t.link(id(0), .None)
+    t.link(id(1), .Some(id(0)))
+    for n in [2u32, 3] { t.link(id(n), .Some(id(1))) }
+    t.begin_controls()
+    for n in [2u32, 3] { t.control(ichor.input.Control { node: id(n) }) }
+    for (n, tag) in [(1u32, PANE), (2u32, EDITOR), (3u32, LIST)] { t.tag(id(n), tag) }
+    t.end_controls()
+    let d = Desk { t, i: ichor.input.Input.new(), m: ichor.input.Keymap.new(), does: does.clone(), now: 0 }
+    d.i.tab(false)
+    assert_empty(run(mut d))
+    d
+}
+
+priv fn assert_empty(said: str) requires said == "focus ->2" {}
+
+/// Takes all steps. `Save@2` is an action that belongs to node 2 and is done, `Save@2?` one that no
+/// node does, `a` a key delivered, `-a` its release, and `text` a commit.
+priv fn run(mut d: Desk) -> str {
+    let out = ""
+    while d.i.next(d.t, d.m) is .Some(step) {
+        let said = match step {
+            .Action { binding, node } => {
+                let act = d.m.binding(binding).action ?? Act.Cut
+                let done = d.does.contains(act)
+                if done { d.i.stop() }
+                "${bare("$act")}@${node.slot}${if done { "" } else { "?" }}"
+            }
+            .Key(k) => key_said(k)
+            .Event => "text"
+            .Focus { from, to } => "focus ${name(from)}>${name(to)}"
+            .Look => ""
+        }
+        if said.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(said)
+    }
+    out
+}
+
+priv fn key_said(k: ichor.event.Key) -> str {
+    let out = ""
+    if !k.down { out.push("-") }
+    if k.name is .Char { out.push(k.base) } else { out.push(bare("${k.name}")) }
+    out
+}
+
+/// A shown value without the name of its type.
+priv fn bare(shown: str) -> str {
+    for i in 0..shown.len() { if shown.byte(i) == '.' { return shown[i + 1..] } }
+    shown.clone()
+}
+
+priv fn feed(mut d: Desk, e: ichor.event.WindowEvent) -> str {
+    d.i.start(d.now, e)
+    run(mut d)
+}
+
+priv fn hit(mut d: Desk, k: ichor.event.Key) -> str { feed(mut d, .Key(k.clone())) }
+
+/// Lets time pass, with a call at `Input.deadline` when it comes up.
+priv fn wait(mut d: Desk, ms: u64) -> str {
+    d.now += ms * 1_000_000
+    if d.i.deadline() is .Some(at) && at <= d.now {
+        d.i.wake(at)
+        return run(mut d)
+    }
+    ""
+}
+
+/// A key that types a letter.
+priv fn typed(c: str) -> ichor.event.Key { ichor.event.Key { down: true, name: .Char, base: c.clone(), text: c.clone() } }
+/// The same key with Ctrl, which types nothing.
+priv fn ctrl(c: str) -> ichor.event.Key { ichor.event.Key { down: true, name: .Char, base: c.clone(), mods: CTRL } }
+
+priv const CTRL: ichor.event.Mods = ichor.event.Mods { ctrl: true }
+
+priv fn plain(c: u32) -> ichor.input.Stroke { ichor.input.Stroke { key: .Char(c) } }
+priv fn held(c: u32) -> ichor.input.Stroke { ichor.input.Stroke { key: .Char(c), mods: CTRL } }
+
+priv fn bind(mut d: Desk, chord: Vec<ichor.input.Stroke>, action: Option<Act>, at: Option<ichor.input.Tag>) {
+    d.m.add(ichor.input.Binding { chord: chord.clone(), action, at })
+}
+
+test "a stroke needs exactly its modifiers" {
+    let d = desk([.Save])
+    bind(mut d, [held('s')], .Some(.Save), .None)
+    assert hit(mut d, ctrl("s")) == "Save@0"
+    assert hit(mut d, typed("s")) == "s"
+    assert hit(mut d, ichor.event.Key { mods: ichor.event.Mods { ctrl: true, shift: true }, ..ctrl("s") }) == "s"
+    assert hit(mut d, ichor.event.Key { down: false, ..ctrl("s") }) == "-s"
+}
+
+test "a character that needs Shift can be written as itself or as its key" {
+    let shift = ichor.event.Mods { shift: true }
+    let question = ichor.event.Key { down: true, name: .Char, base: "/", shifted: "?", text: "?", mods: shift }
+    for stroke in [plain('?'), ichor.input.Stroke { key: .Char('/'), mods: shift }] {
+        let d = desk([.Find])
+        bind(mut d, [stroke], .Some(.Find), .None)
+        assert hit(mut d, question) == "Find@0"
+        assert hit(mut d, ichor.event.Key { shifted: "?", ..typed("/") }) == "/"
+        assert hit(mut d, ichor.event.Key { mods: ichor.event.Mods { shift: true, alt: true }, ..question.clone() }) == "/"
+    }
+}
+
+test "a letter is found by its place on a layout without Latin letters, and not on others" {
+    let d = desk([.Save])
+    bind(mut d, [held('s')], .Some(.Save), .None)
+    // The key right of A: Cyrillic on a Russian layout, O on Dvorak.
+    assert hit(mut d, ichor.event.Key { code: 0x16, ..ctrl("ы") }) == "Save@0"
+    assert hit(mut d, ichor.event.Key { code: 0x16, ..ctrl("o") }) == "o"
+    assert hit(mut d, ichor.event.Key { code: 0x33, ..ctrl("s") }) == "Save@0"
+}
+
+test "a key can be bound by name, or by place to tell the numeric pad from the digits" {
+    let d = desk([.Open, .Copy])
+    bind(mut d, [ichor.input.Stroke { key: .Name(.Function(5)) }], .Some(.Open), .None)
+    bind(mut d, [ichor.input.Stroke { key: .Code(0x59) }], .Some(.Copy), .None)
+    assert hit(mut d, ichor.event.Key { down: true, name: .Function(5) }) == "Open@0"
+    assert hit(mut d, ichor.event.Key { down: true, name: .Function(6) }) == "Function { 0: 6 }"
+    assert hit(mut d, ichor.event.Key { code: 0x59, ..typed("1") }) == "Copy@0"
+    assert hit(mut d, ichor.event.Key { code: 0x1E, ..typed("1") }) == "1"
+}
+
+test "when one chord begins another, the one added last decides whether to wait" {
+    let d = desk([.Cut, .Save])
+    bind(mut d, [held('k')], .Some(.Cut), .None)
+    bind(mut d, [held('k'), held('s')], .Some(.Save), .None)
+    assert hit(mut d, ctrl("k")) == ""
+    assert hit(mut d, ctrl("s")) == "Save@0"
+    assert hit(mut d, ctrl("k")) == "" && wait(mut d, 999) == "" && wait(mut d, 1) == "Cut@0"
+    assert d.i.deadline() is .None && hit(mut d, ctrl("s")) == "s"
+
+    let e = desk([.Cut, .Save])
+    bind(mut e, [held('k'), held('s')], .Some(.Save), .None)
+    bind(mut e, [held('k')], .Some(.Cut), .None)
+    assert hit(mut e, ctrl("k")) == "Cut@0"
+    assert e.i.deadline() is .None && hit(mut e, ctrl("s")) == "s"
+}
+
+test "a binding nearer to the focus outranks one added later" {
+    let d = desk([.Cut, .Save, .Copy])
+    bind(mut d, [held('k')], .Some(.Cut), .Some(EDITOR))
+    bind(mut d, [held('k'), held('s')], .Some(.Save), .Some(PANE))
+    bind(mut d, [held('k')], .Some(.Copy), .None)
+    assert hit(mut d, ctrl("k")) == "Cut@2"
+    // In the list the editor's binding does not count, and the pane's chord outranks the window's.
+    d.i.tab(false)
+    assert run(mut d) == "focus 2>3"
+    assert hit(mut d, ctrl("k")) == "" && hit(mut d, ctrl("s")) == "Save@1"
+    assert hit(mut d, ctrl("k")) == "" && wait(mut d, 1000) == "Copy@0"
+}
+
+test "an action that no node does goes to the next binding, then to a shorter chord, then the keys arrive" {
+    let d = desk([])
+    bind(mut d, [held('k'), held('s')], .Some(.Save), .None)
+    bind(mut d, [held('k')], .Some(.Cut), .None)
+    bind(mut d, [held('k'), held('s')], .Some(.Open), .Some(EDITOR))
+    assert hit(mut d, ctrl("k")) == ""
+    assert hit(mut d, ctrl("s")) == "Open@2? Save@0? Cut@0? k s"
+    d.does.push(.Cut)
+    assert hit(mut d, ctrl("k")) == ""
+    assert hit(mut d, ctrl("s")) == "Open@2? Save@0? Cut@0 s"
+}
+
+test "a binding without an action turns off that chord only, where it applies" {
+    let d = desk([.Cut, .Save, .Open])
+    bind(mut d, [held('k')], .Some(.Cut), .Some(EDITOR))
+    bind(mut d, [held('k'), held('s')], .Some(.Save), .None)
+    bind(mut d, [held('o')], .Some(.Open), .None)
+    assert hit(mut d, ctrl("k")) == "Cut@2"
+    // Without the editor's own Ctrl+K, the window's chord can begin with it, and nothing is held back.
+    bind(mut d, [held('k')], .None, .Some(EDITOR))
+    assert hit(mut d, ctrl("k")) == "" && d.i.deadline() is .None
+    assert hit(mut d, ctrl("s")) == "Save@0"
+    bind(mut d, [held('k'), held('s')], .None, .Some(EDITOR))
+    assert hit(mut d, ctrl("k")) == "k"
+    bind(mut d, [held('o')], .None, .Some(LIST))
+    assert hit(mut d, ctrl("o")) == "Open@0"
+    d.i.tab(false)
+    assert run(mut d) == "focus 2>3"
+    assert hit(mut d, ctrl("o")) == "o"
+    assert hit(mut d, ctrl("k")) == "" && hit(mut d, ctrl("s")) == "Save@0"
+}
+
+test "keys that turn out to be no chord are matched again without the first one" {
+    let d = desk([.Save, .Open])
+    bind(mut d, [plain('a'), plain('b'), plain('c')], .Some(.Save), .None)
+    bind(mut d, [plain('b'), plain('d')], .Some(.Open), .None)
+    for c in ["a", "b"] { assert hit(mut d, typed(c)) == "" }
+    assert hit(mut d, typed("d")) == "a Open@0"
+    for c in ["a", "b"] { assert hit(mut d, typed(c)) == "" }
+    assert hit(mut d, typed("x")) == "a b x"
+    for c in ["a", "b"] { assert hit(mut d, typed(c)) == "" }
+    assert hit(mut d, typed("a")) == "a b"
+    assert hit(mut d, typed("b")) == "" && hit(mut d, typed("c")) == "Save@0"
+}
+
+test "typed text appears after the timeout, and later keys do not join it" {
+    let d = desk([.Save, .Open])
+    bind(mut d, [plain('a'), plain('b'), plain('c')], .Some(.Save), .None)
+    bind(mut d, [plain('b'), plain('d')], .Some(.Open), .None)
+    assert hit(mut d, typed("a")) == "" && wait(mut d, 600) == ""
+    assert hit(mut d, typed("b")) == "" && wait(mut d, 999) == ""
+    // Both go at once. B could begin the other chord, but it has waited long enough.
+    assert wait(mut d, 1) == "a b"
+    // The next key may arrive before anyone calls `wake`.
+    assert hit(mut d, typed("b")) == ""
+    d.now += 1_000_000_000
+    assert hit(mut d, typed("d")) == "b d"
+}
+
+test "an unfinished chord that types nothing waits without a limit" {
+    let d = desk([.Save])
+    bind(mut d, [held('k'), plain('s')], .Some(.Save), .None)
+    assert hit(mut d, ctrl("k")) == "" && d.i.deadline() is .None
+    d.now += 60_000_000_000
+    assert hit(mut d, typed("s")) == "Save@0"
+}
+
+test "waiting keys reach the old focus before it moves, and before any later input" {
+    let d = desk([.Save])
+    bind(mut d, [plain('a'), plain('b')], .Some(.Save), .None)
+    assert hit(mut d, typed("a")) == ""
+    assert d.i.focus(d.t, .Some(id(3)))
+    assert run(mut d) == "a focus 2>3"
+    // Two keys wait, and the first one goes out alone. The second still belongs to the old focus.
+    assert d.i.focus(d.t, .Some(id(2))) && run(mut d) == "focus 3>2"
+    bind(mut d, [plain('a'), plain('a'), plain('b')], .Some(.Save), .None)
+    for _ in 0..2 { assert hit(mut d, typed("a")) == "" }
+    assert d.i.focus(d.t, .Some(id(3)))
+    assert run(mut d) == "a a focus 2>3"
+    for e in [ichor.event.WindowEvent.Commit("é"), .Compose(ichor.event.Composition { text: "e" })] {
+        assert hit(mut d, typed("a")) == ""
+        assert feed(mut d, e) == "a text"
+    }
+    d.t.region(id(2), WINDOW, WINDOW)
+    assert hit(mut d, typed("a")) == ""
+    assert feed(mut d, move_to(UPPER_LEFT)) == "text"
+    assert feed(mut d, down(UPPER_LEFT)) == "a focus 3>2 text"
+    assert hit(mut d, typed("a")) == "" && feed(mut d, .Focused(true)) == "" && feed(mut d, .Focused(false)) == "a"
+}
+
+test "an action that moves the focus sends the keys after it to the new one" {
+    let d = desk([.Cut])
+    bind(mut d, [plain('a')], .Some(.Cut), .Some(EDITOR))
+    bind(mut d, [plain('a'), plain('b'), plain('c')], .Some(.Save), .Some(EDITOR))
+    bind(mut d, [plain('x')], .Some(.Cut), .Some(LIST))
+    for c in ["a", "b"] { assert hit(mut d, typed(c)) == "" }
+    d.i.start(d.now, .Key(typed("x")))
+    assert d.i.next(d.t, d.m) is .Some(.Action { .. })
+    d.i.stop()
+    assert d.i.focus(d.t, .Some(id(3)))
+    assert run(mut d) == "focus 2>3 b Cut@3"
+}
+
+test "releases and modifiers neither join a chord nor end it" {
+    let d = desk([.Save])
+    bind(mut d, [held('k'), held('s')], .Some(.Save), .None)
+    let control = ichor.event.Key { down: true, name: .Ctrl, mods: CTRL }
+    assert hit(mut d, control) == "Ctrl" && hit(mut d, ctrl("k")) == ""
+    assert hit(mut d, ichor.event.Key { down: false, ..ctrl("k") }) == "-k"
+    assert hit(mut d, ichor.event.Key { down: false, ..control.clone() }) == "-Ctrl"
+    assert hit(mut d, control) == "Ctrl" && hit(mut d, ctrl("s")) == "Save@0"
+}
+
+test "holding a key down repeats what it means, and never finishes or follows a chord" {
+    let d = desk([.Cut, .Save, .Copy])
+    bind(mut d, [held('k'), held('k')], .Some(.Save), .None)
+    bind(mut d, [held('c')], .Some(.Copy), .None)
+    bind(mut d, [held('k'), held('c')], .Some(.Cut), .None)
+    let again = ichor.event.Key { repeat: true, ..ctrl("c") }
+    assert hit(mut d, ctrl("c")) == "Copy@0" && hit(mut d, again) == "Copy@0"
+    assert hit(mut d, ctrl("k")) == "" && hit(mut d, ichor.event.Key { repeat: true, ..ctrl("k") }) == ""
+    // Copy must not run because Ctrl+C is still down after Ctrl+K Ctrl+C.
+    assert hit(mut d, ctrl("c")) == "Cut@0" && hit(mut d, again) == "" && hit(mut d, again) == ""
+    let x = ichor.event.Key { repeat: true, ..typed("x") }
+    assert hit(mut d, typed("x")) == "x" && hit(mut d, x) == "x"
+}
+
+test "holding a key that types and begins a chord types it again and again" {
+    let d = desk([.Save])
+    bind(mut d, [plain('j'), plain('k')], .Some(.Save), .None)
+    let again = ichor.event.Key { repeat: true, ..typed("j") }
+    assert hit(mut d, typed("j")) == "" && hit(mut d, again) == "j j" && hit(mut d, again) == "j"
+    assert hit(mut d, typed("k")) == "k"
+}
+
+test "a condition looks at the binding's node and at all of the focus path" {
+    let d = desk([.Save])
+    let normal = ichor.input.When.All(.Here(VIM), .Not(.Within(LIST)))
+    d.m.add(ichor.input.Binding { chord: [plain('w')], action: .Some(.Save), at: .Some(EDITOR), when: normal })
+    d.m.add(ichor.input.Binding { chord: [plain('v')], action: .Some(.Save), at: .Some(EDITOR), when: .Any(.Within(LIST), .Within(PANE)) })
+    assert hit(mut d, typed("w")) == "w" && hit(mut d, typed("v")) == "Save@2"
+    // The tag on another node of the path is not enough for `Here`.
+    d.t.tag(id(1), VIM)
+    assert hit(mut d, typed("w")) == "w"
+    d.t.tag(id(2), VIM)
+    assert hit(mut d, typed("w")) == "Save@2"
+    d.t.tag(id(0), LIST)
+    assert hit(mut d, typed("w")) == "w"
+}
+
+test "tags stay until they are listed again" {
+    let d = desk([.Save])
+    bind(mut d, [plain('w')], .Some(.Save), .Some(EDITOR))
+    assert hit(mut d, typed("w")) == "Save@2"
+    list_controls(mut d.t, [2, 3])
+    assert hit(mut d, typed("w")) == "Save@2"
+    d.t.begin_tags()
+    assert hit(mut d, typed("w")) == "w"
+}
+
+test "without a focus keys belong to the modal, or else to the root, and without a root to nobody" {
+    let d = desk([.Save, .Open])
+    bind(mut d, [plain('w')], .Some(.Save), .None)
+    bind(mut d, [plain('w')], .Some(.Open), .Some(LIST))
+    assert d.i.focus(d.t, .None) && run(mut d) == "focus 2>-"
+    assert hit(mut d, typed("w")) == "Save@0"
+    d.t.begin_controls()
+    d.t.open_scope(ichor.input.Scope { node: id(3), trap: true })
+    d.t.close_scope()
+    d.t.tag(id(3), LIST)
+    d.t.end_controls()
+    assert hit(mut d, typed("w")) == "Open@3"
+    d.t.unlink(id(0))
+    d.t.unlink(id(1))
+    d.t.unlink(id(3))
+    assert hit(mut d, typed("w")) == ""
+}
+
+test "states that differ only in when they were reached are equal once rebased" {
+    let ends: Vec<ichor.input.State> = []
+    for start in [0u64, 7_000_000_000] {
+        let d = desk([.Save])
+        bind(mut d, [plain('a'), plain('b')], .Some(.Save), .None)
+        d.now = start
+        let _ = hit(mut d, typed("a"))
+        d.now += 400_000_000
+        d.i.wake(d.now)
+        assert run(mut d) == ""
+        d.i.rebase(d.now)
+        ends.push(d.i.state.clone())
+        // The key goes on waiting for the rest of its second.
+        d.now = 0
+        assert run(mut d) == "" && wait(mut d, 599) == "" && wait(mut d, 1) == "a"
+    }
+    assert ends[0] == ends[1]
+}
+
+/// The letters of a chord, or of one key.
+priv fn letters(m: ichor.input.Keymap<Act>, binding: u32) -> str {
+    let out = ""
+    for s in m.binding(binding).chord { if s.key is .Char(c) { out.push(if c == 'a' { "a" } else if c == 'b' { "b" } else { "c" }) } }
+    out
+}
+
+/// Whatever the keymap and whoever does what, the keys come out in the order they were typed, each
+/// once, and after the timeout none is left.
+test "no key is lost, doubled or overtaken" (seed: u64) {
+    let state: u64 = seed * 0x9E37_79B9 + 1
+    for _ in 0..60 {
+        let d = desk([])
+        for a in [Act.Cut, .Copy, .Save] { if random(mut state, 3) != 0 { d.does.push(a) } }
+        for _ in 0..random(mut state, 7) {
+            let chord: Vec<ichor.input.Stroke> = [plain('a' + random(mut state, 3).to_u32()) for _ in 0..1 + random(mut state, 3)]
+            let action: Option<Act> = match random(mut state, 5) { 0 => .None, 1 => .Some(.Cut), 2 => .Some(.Copy), 3 => .Some(.Save), _ => .Some(.Open) }
+            let at: Option<ichor.input.Tag> = match random(mut state, 3) { 0 => .None, 1 => .Some(PANE), _ => .Some(EDITOR) }
+            bind(mut d, chord, action, at)
+        }
+        let sent = ""
+        let got = ""
+        for _ in 0..12 {
+            let step = random(mut state, 5)
+            if step < 3 {
+                let c = if step == 0 { "a" } else if step == 1 { "b" } else { "c" }
+                sent.push(c)
+                d.i.start(d.now, .Key(typed(c)))
+            } else {
+                d.now += random(mut state, 3) * 600_000_000
+                d.i.wake(d.now)
+            }
+            collect(mut d, mut got)
+            assert sent.starts_with(got)
+        }
+        d.i.wake(d.now + 2_000_000_000)
+        collect(mut d, mut got)
+        assert sent == got
+        assert d.i.deadline() is .None
+    }
+}
+
+priv fn collect(mut d: Desk, mut got: str) {
+    while d.i.next(d.t, d.m) is .Some(step) {
+        match step {
+            .Key(k) => got.push(k.base)
+            .Action { binding, .. } => {
+                if !d.does.contains(d.m.binding(binding).action ?? Act.Open) { continue }
+                d.i.stop()
+                got.push(letters(d.m, binding))
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 20) % below
+}
+
+@budget(max_heap_allocs: 0)
+priv fn type_all(mut d: Desk, events: Vec<ichor.event.WindowEvent>) -> u64 {
+    let steps: u64 = 0
+    for e in events {
+        d.i.start(d.now, e)
+        while d.i.next(d.t, d.m) is .Some(step) {
+            steps += 1
+            if step is .Action { binding, .. } && d.m.binding(binding).action == .Some(Act.Save) { d.i.stop() }
+        }
+    }
+    steps
+}
+
+test "matching keys allocates nothing once warm" {
+    let d = desk([.Save])
+    bind(mut d, [plain('a'), plain('b'), plain('c')], .Some(.Save), .Some(EDITOR))
+    bind(mut d, [plain('a'), plain('b')], .Some(.Cut), .Some(PANE))
+    let events: Vec<ichor.event.WindowEvent> = [.Key(typed(c)) for c in ["a", "b", "c", "a", "b", "x"]]
+    for e in events { let _ = feed(mut d, e) }
+    // Save, then Cut that nobody does, and three keys.
+    assert type_all(mut d, events) == 5
+}

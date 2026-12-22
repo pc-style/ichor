@@ -40,11 +40,13 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
-`ichor.app.run(options, state, view, fonts) { surface, scene, textures, metrics, frame => .. }` loads the fonts, opens the window, owns the state, delivers events and asks for a frame only while `dirty` is set. `textures` holds the glyphs that are new since the last picture. It returns the state at the end. Every generic function that such a loop reaches with the state needs the bound `S: std.Storable`, or the compiler refuses to capture it (`view_escapes`). The price is that a state cannot hold borrows, closures or `fn` values.
+`ichor.app.run(options, state, view, setup) { surface, scene, textures, metrics, frame => .. }` loads the fonts in `setup`, calls its `start` for the key bindings, opens the window, owns the state, delivers events and asks for a frame only while `dirty` is set. `textures` holds the glyphs that are new since the last picture. It returns the state at the end. Every generic function that such a loop reaches with the state needs the bound `S: std.Storable`, or the compiler refuses to capture it (`view_escapes`). The price is that a state cannot hold borrows, closures or `fn` values.
 
 **Component state** will be kept as plain cells, a number, a text or a request ticket each, and lent out by `ui.local<Field>() { ui, field => .. }` (`lab/language_local`). It costs 3 to 20 ns for each call and can be cloned and compared without knowing the type, which replay and tests need. The type needs a derive, and cannot hold a list or an enum whose variants have fields: those belong in the application's state.
 
 **Work off the main thread** starts from data as well. A handler records a job, the loop hands it to a worker, and the answer lands by ticket (`lab/language_work`). Asking again or removing the component cancels the job. The main thread never joins a running task, because Blood then runs that task on the main thread.
+
+**Keys become actions.** An application lists its actions in an enum, ties chords to them with `ui.bind` before the first build, and says in the view who does them: `ui.on_action(Act.Save) { file.save() }?`. The innermost container around the focus that has a handler runs it. A key that begins a chord and also means something alone is held back for one second at most, so a loop of its own has to call `Ui.wake` at `Ui.deadline`.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 

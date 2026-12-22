@@ -15,11 +15,14 @@ pub struct WindowState {
 
 /// Plays the part of the user and the system for `Platform.Headless`.
 pub service HeadlessControl {
-    /// Queues an event for the next `pump`. The clock moves to its time if that is later. One for a
-    /// closed window is dropped, as a real platform would.
+    /// Queues an event for the next `pump`. When its time is later than now, the clock moves there,
+    /// through every refresh that a window asked for on the way. One for a closed window is dropped, as
+    /// a real platform would.
     fn send(event: ichor.event.Event)
     /// The window's state, or `.None` when it is closed.
     fn window(id: ichor.event.WindowId) -> Option<WindowState>
+    /// What an assistive tool would find in the window, or `.None` when it is closed.
+    fn mirror(id: ichor.event.WindowId) -> Option<ichor.access.Mirror>
     fn open_count() -> u64
     fn set_appearance(appearance: ichor.event.Appearance)
 }
@@ -27,7 +30,11 @@ pub service HeadlessControl {
 priv struct HeadlessState {
     slots: Slots
     windows: Vec<WindowState>
+    mirrors: Vec<ichor.access.Mirror>
+    /// What the script sends, in order.
     queue: Queue
+    /// Frames of the refresh that is happening.
+    frames: Queue
     now: u64
     period: u64
     appearance: ichor.event.Appearance
@@ -39,7 +46,7 @@ priv struct HeadlessState {
 
 priv fn headless_new(period: u64) -> Shared<Mutex<HeadlessState>> {
     Shared.new_mutex(HeadlessState {
-        slots: slots_new(), windows: [], queue: queue_new(), now: 0, period, appearance: .Light
+        slots: slots_new(), windows: [], mirrors: [], queue: queue_new(), frames: queue_new(), now: 0, period, appearance: .Light
         clipboard: .None, woken: false, pumping: false, over: false
     })
 }
@@ -49,7 +56,13 @@ priv fn platform_check(ok: bool) requires ok {}
 priv fn headless_open(mut s: HeadlessState, options: WindowOptions) -> ichor.event.WindowId {
     let id = slots_take(mut s.slots)
     let w = WindowState { title: options.title.clone(), metrics: ichor.event.Metrics { size: options.size }, min_size: options.min_size }
-    if id.slot < s.windows.len() { s.windows[id.slot] = w } else { s.windows.push(w) }
+    if id.slot < s.windows.len() {
+        s.windows[id.slot] = w
+        s.mirrors[id.slot] = ichor.access.Mirror.new()
+    } else {
+        s.windows.push(w)
+        s.mirrors.push(ichor.access.Mirror.new())
+    }
     id
 }
 
@@ -57,50 +70,74 @@ priv fn headless_window(s: HeadlessState, id: ichor.event.WindowId) -> Option<Wi
     if slots_has(s.slots, id) { .Some(s.windows[id.slot].clone()) } else { .None }
 }
 
-/// The next event to deliver, or `.None` when none waits.
-priv fn headless_waiting(mut s: HeadlessState) -> Option<ichor.event.Event> {
-    while queue_pop(mut s.queue) is .Some(e) {
-        if e.at() > s.now { s.now = e.at() }
-        match e {
-            .App { what, .. } => { if what is .Appearance(a) { s.appearance = a } }
-            .Window { id, what, .. } => {
-                if !slots_has(s.slots, id) { continue }
-                if what is .Resized(m) { s.windows[id.slot].metrics = m }
-            }
+/// The next thing to deliver, moving the clock to it. `.None` ends the pump: something was delivered
+/// (`any`), and what comes next lies after `until` or was not asked for yet.
+///
+/// Time runs as on a real display. What is due comes first, then whichever is next of the deadline, a
+/// refresh that a window waits for, and the next event of the script.
+priv fn headless_next(mut s: HeadlessState, until: u64, any: bool) -> Option<ichor.event.Event> {
+    loop {
+        if queue_pop(mut s.frames) is .Some(e) {
+            if headless_accepts(mut s, e) { return .Some(e) }
+            continue
         }
-        return .Some(e)
+        let next = queue_next_at(s.queue) ?? NEVER
+        if next <= s.now {
+            if queue_pop(mut s.queue) is .Some(e) && headless_accepts(mut s, e) { return .Some(e) }
+            continue
+        }
+        if s.woken {
+            s.woken = false
+            return .Some(.App { at: s.now, what: .Wake })
+        }
+        // With no event left, the frames an animation asks for are for the next pump.
+        if any && next == NEVER { return .None }
+        let vsync = if headless_wants_frame(s) { (s.now / s.period + 1) * s.period } else { NEVER }
+        let first = if vsync <= next { vsync } else { next }
+        if until < first {
+            if any { return .None }
+            if until > s.now { s.now = until }
+            return .Some(.App { at: s.now, what: .Wake })
+        }
+        if first == NEVER {
+            // A real platform would wait forever here. The script is over, so ask the program to end,
+            // and stop one that does not.
+            platform_check(!s.over)
+            s.over = true
+            return .Some(.App { at: s.now, what: .QuitRequested })
+        }
+        s.now = first
+        if vsync == first { headless_refresh(mut s) }
     }
-    if s.woken {
-        s.woken = false
-        return .Some(.App { at: s.now, what: .Wake })
-    }
-    .None
 }
 
-/// Moves the clock to the next refresh or to the deadline, whichever comes first, and queues what
-/// happens then.
-priv fn headless_wait(mut s: HeadlessState, until: u64) {
-    let wants = false
-    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].wants_frame { wants = true } }
-    let vsync = (s.now / s.period + 1) * s.period
-    if wants && vsync <= until {
-        s.now = vsync
-        for i in 0..s.windows.len() {
-            if s.slots.open[i] && s.windows[i].wants_frame {
-                s.windows[i].wants_frame = false
-                let id = ichor.event.WindowId { slot: i.to_u32(), gen: s.slots.gens[i] }
-                queue_push(mut s.queue, .Window { id, at: vsync, what: .Frame(ichor.event.Frame { target: vsync + s.period, period: s.period }) })
-            }
+/// Lets an event change the state it is about. False for an event of a closed window.
+priv fn headless_accepts(mut s: HeadlessState, e: ichor.event.Event) -> bool {
+    match e {
+        .App { what, .. } => { if what is .Appearance(a) { s.appearance = a } }
+        .Window { id, what, .. } => {
+            if !slots_has(s.slots, id) { return false }
+            if what is .Resized(m) { s.windows[id.slot].metrics = m }
         }
-    } else if until != NEVER {
-        if until > s.now { s.now = until }
-        s.woken = true
-    } else {
-        // A real platform would wait forever here. The script is over, so ask the program to end, and
-        // stop one that does not.
-        platform_check(!s.over)
-        s.over = true
-        queue_push(mut s.queue, .App { at: s.now, what: .QuitRequested })
+    }
+    true
+}
+
+priv fn headless_wants_frame(s: HeadlessState) -> bool {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].wants_frame { return true } }
+    false
+}
+
+/// The display refreshes now: every window that waits for a frame gets one.
+priv fn headless_refresh(mut s: HeadlessState) {
+    let now = s.now
+    let period = s.period
+    for i in 0..s.windows.len() {
+        if s.slots.open[i] && s.windows[i].wants_frame {
+            s.windows[i].wants_frame = false
+            let id = ichor.event.WindowId { slot: i.to_u32(), gen: s.slots.gens[i] }
+            queue_push(mut s.frames, .Window { id, at: now, what: .Frame(ichor.event.Frame { target: now + period, period }) })
+        }
     }
 }
 
@@ -131,6 +168,9 @@ pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
     fn request_frame(window: Window) {
         Shared.with_mutex(state, { mut s => s.windows[window.id.slot].wants_frame = true })
     }
+    fn publish(window: Window, changes: ichor.access.Changes) {
+        Shared.with_mutex(state, { mut s => s.mirrors[window.id.slot].apply(changes) })
+    }
     fn clipboard() -> Option<str> { Shared.with_mutex(state, { mut s => s.clipboard.clone() }) }
     fn set_clipboard(text: str) { Shared.with_mutex(state, { mut s => s.clipboard = .Some(text.clone()) }) }
     fn appearance() -> ichor.event.Appearance { Shared.with_mutex(state, { mut s => s.appearance }) }
@@ -142,15 +182,10 @@ pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
         })
         let any = false
         loop {
-            let next: Option<ichor.event.Event> = Shared.with_mutex(state, { mut s => headless_waiting(mut s) })
-            if next is .Some(e) {
-                any = true
-                on(e)
-            } else if any {
-                break
-            } else {
-                Shared.with_mutex(state, { mut s => headless_wait(mut s, until) })
-            }
+            let next: Option<ichor.event.Event> = Shared.with_mutex(state, { mut s => headless_next(mut s, until, any) })
+            let .Some(e) = next else { break }
+            any = true
+            on(e)
         }
         Shared.with_mutex(state, { mut s => s.pumping = false })
     }
@@ -159,6 +194,9 @@ pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
 
     fn send(event: ichor.event.Event) { Shared.with_mutex(state, { mut s => queue_push(mut s.queue, event.clone()) }) }
     fn window(id: ichor.event.WindowId) -> Option<WindowState> { Shared.with_mutex(state, { mut s => headless_window(s, id) }) }
+    fn mirror(id: ichor.event.WindowId) -> Option<ichor.access.Mirror> {
+        Shared.with_mutex(state, { mut s => if slots_has(s.slots, id) { .Some(s.mirrors[id.slot].clone()) } else { .None } })
+    }
     fn open_count() -> u64 {
         Shared.with_mutex(state, { mut s =>
             let n: u64 = 0
