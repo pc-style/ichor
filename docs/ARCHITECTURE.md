@@ -24,15 +24,19 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 A component is an ordinary function that takes the interface and its state, both as `mut`:
 
 ```blood
-fn counter(mut ui: Ui, mut n: u64) {
-    ui.row() { ui =>
-        if ui.button("Add one") { n += 1 }
-        ui.text("$n")
-    }
+fn counter(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.row() { ui =>
+            ui.button("Add one") { n += 1 }?
+            ui.text("$n")
+        }
+    } catch { ichor.Done {} => {} }
 }
 ```
 
-The runtime calls the same function in two kinds of pass. A build pass matches it against the retained tree. An input pass finds the control that owns an event, and that control's call returns true. A build pass always follows an input pass, so no frame shows half a change.
+The runtime calls the same function in two kinds of pass. A build pass matches it against the retained tree. An input pass finds the control that owns an event, runs that control's handler and ends there. A build pass always follows an input pass, so no frame shows half a change.
+
+Only the view of a whole window needs the `try`, because Blood does not let a stored `fn` fail. A component inside it is declared `fails { ichor.Done }` and passes the end of the pass on with `?`.
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
@@ -62,7 +66,9 @@ The last row is a guarantee other frameworks lack. A view is passed as a `fn` va
 - Returning events is as safe, but took about 1.7 times as many lines.
 - The chosen form costs 141 instructions per node against 136. Forgetting the `?` is a compile error.
 
-Its weakness is quiet: code after a handler does not run in that pass. "Record what to remove, then remove it after the loop" compiles and does nothing, so remove inside the handler. `pkg/ichor` still has the `if` form and is being changed.
+Its weakness is quiet: code after a handler does not run in that pass. "Record what to remove, then remove it after the loop" compiles and does nothing, so remove inside the handler. In a test, `Ui.probe` tells such lost work from a click that had nothing to do. It misses a handler that changes something and leaves the rest for later.
+
+A component that wraps content with handlers in it uses `ui.open` and `ui.close` instead of `ui.column() { .. }`, because Blood refuses to call a block that may fail inside another block. `open` returns a linear token, so a missing `close` does not compile.
 
 Handlers are not stored. Blood can keep a named function beside a payload, but refuses any closure with captures (`lab/reuse/handlers`).
 
