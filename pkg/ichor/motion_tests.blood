@@ -169,9 +169,11 @@ test "what a slab leaves behind travels, but not when the window changes size" {
 }
 
 /// A label and a mark at the right end of a box that travels.
-fn bar(mut ui: ichor.Ui, mut w: f32) {
-    ui.row(width: .Fixed(w), fill: GRAY) { ui =>
-        ui.animate(moves: true)
+struct Bar { w: f32, moves: bool = true }
+
+fn bar(mut ui: ichor.Ui, mut me: Bar) {
+    ui.row(width: .Fixed(me.w), fill: GRAY) { ui =>
+        ui.animate(moves: me.moves)
         ui.text("abcdefgh", width: .Fill(1.0), text_size: 10.0)
         ui.column(width: .Fixed(10.0), height: .Fixed(10.0), fill: RED) { _ => {} }
     }
@@ -180,20 +182,122 @@ fn bar(mut ui: ichor.Ui, mut w: f32) {
 test "what is inside a box travels with it, and text is set for the width it will have" {
     let ui = ichor.Ui.new(WINDOW)
     let scene = ichor.scene.Scene.new(WINDOW)
-    let w: f32 = 30.0
-    ui.build(mut w, bar)
+    let me = Bar { w: 30.0 }
+    ui.build(mut me, bar)
     ui.paint(mut scene, .Some(T0))
     // The bar, four letters on each of two lines, and the mark.
     assert scene.quads.len() == 10 && scene.quads[8].y > scene.quads[1].y
-    w = 150.0
-    ui.build(mut w, bar)
+    me.w = 150.0
+    ui.build(mut me, bar)
     ui.paint(mut scene, .Some(T0))
     assert seen(scene, RED) == .Some(box(20.0, 0.0, 10.0, 10.0))
+    assert scene.quads[8].y == scene.quads[1].y
     ui.paint(mut scene, .Some(T0 + 8 * TICK))
     let mark = seen(scene, RED) ?? box(0.0, 0.0, 0.0, 0.0)
-    let bar = seen(scene, GRAY) ?? box(0.0, 0.0, 0.0, 0.0)
-    assert mark.x > 25.0 && mark.x < 135.0 && (bar.w - mark.x - 10.0).abs() < 0.001
-    assert scene.quads[8].y == scene.quads[1].y
+    let bar_now = seen(scene, GRAY) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert mark.x > 25.0 && mark.x < 135.0 && (bar_now.w - mark.x - 10.0).abs() < 0.001
+
+    // Once the box travels no more, nothing in it does.
+    ui.paint(mut scene)
+    me = Bar { w: 50.0, moves: false }
+    ui.build(mut me, bar)
+    ui.paint(mut scene, .Some(2 * T0))
+    assert seen(scene, RED) == .Some(box(40.0, 0.0, 10.0, 10.0)) && !ui.dirty
+}
+
+test "a box fades as a whole and shrinks around its middle, and what comes after it does not" {
+    let s = show(Shelf { slabs: [Slab { id: 1, rows: [9] }, Slab { id: 2 }] })
+    let _ = rest(mut s)
+    s.me.slabs[0].rows.clear()
+    build(mut s)
+    for _ in 0..8 { let _ = picture(mut s, 9) }
+    let row = seen(s.scene, named(9)) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert row.w > 16.0 && row.w < 29.0
+    assert (row.x + row.w / 2.0 - 15.0).abs() < 0.001 && (row.y + row.h / 2.0 - 25.0).abs() < 0.001
+    // Only the row is in the group.
+    let open = s.scene.items.find_index({ it => it.kind is .Open })
+    assert open is .Some(_) && s.scene.groups.len() == 1
+    let at = open ?? 0
+    assert s.scene.items[at + 1].kind is .Quad && s.scene.items[at + 1].count == 1 && s.scene.items[at + 2].kind is .Close
+}
+
+/// A list that scrolls, with a mark in each row.
+struct List { rows: Vec<u64>, top: f32 = 0.0 }
+
+fn list(mut ui: ichor.Ui, mut me: List) {
+    ui.column(pad: ichor.layout.Edges { top: me.top }) { ui =>
+        ui.column(height: .Fixed(50.0), scroll_y: true) { ui =>
+            for r in me.rows {
+                ui.keyed(r) { ui =>
+                    ui.row(height: .Fixed(40.0)) { ui =>
+                        ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                        ui.column(width: .Fixed(10.0), height: .Fixed(10.0), fill: named(r)) { _ => {} }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "what leaves a list stays where it was in the content, also when the list moves or scrolls" {
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let me = List { rows: [1, 2, 3, 4] }
+    ui.build(mut me, list)
+    ui.paint(mut scene, .Some(T0))
+    let _ = try me.rows.remove(1)
+    me.top = 5.0
+    ui.build(mut me, list)
+    ui.paint(mut scene, .Some(T0 + TICK))
+    assert seen(scene, named(2)) == .Some(box(0.0, 45.0, 10.0, 10.0))
+    let pane = ui.tree.id_at(ui.tree.first_child(ui.tree.first_child(0)))
+    ui.scroll_to(pane, 0.0, 30.0)
+    ui.paint(mut scene, .Some(T0 + 2 * TICK))
+    assert seen(scene, named(2)) == .Some(box(0.0, 15.0, 10.0, 10.0))
+}
+
+/// Boxes whose fill fades, and that come and go at once.
+struct Tiles { ids: Vec<u64>, fade: f32 = 0.2, clear: bool = false, paint: ichor.scene.Color = ichor.scene.Color { rgba: 0x8000_0064 } }
+
+fn tiles(mut ui: ichor.Ui, mut me: Tiles) {
+    for id in me.ids {
+        ui.keyed(id) { ui =>
+            ui.column(width: .Fixed(10.0), height: .Fixed(10.0), fill: if me.clear { ichor.scene.Color {} } else { me.paint }, fade: me.fade, border: 1.0) { _ => {} }
+        }
+    }
+}
+
+priv fn first_fill(mut ui: ichor.Ui, mut scene: ichor.scene.Scene, at: u64) -> u32 {
+    ui.paint(mut scene, .Some(at))
+    match scene.quads[0].fill { .Solid(c) => c.rgba, _ => 0 }
+}
+
+test "a fade from clear keeps its hue, and starts only from a fill that this box just had" {
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let me = Tiles { ids: [1], clear: true }
+    ui.build(mut me, tiles)
+    assert first_fill(mut ui, mut scene, T0) == 0
+    me.clear = false
+    ui.build(mut me, tiles)
+    assert first_fill(mut ui, mut scene, T0) == 0
+    let half = first_fill(mut ui, mut scene, T0 + 5 * TICK)
+    assert half & 0xff_ffff == 0x64 && half >> 24 > 0x20 && half >> 24 < 0x7f
+
+    // Another box in the same slot does not start from that.
+    me.ids = [2]
+    me.paint = RED
+    ui.build(mut me, tiles)
+    assert first_fill(mut ui, mut scene, T0 + 6 * TICK) == RED.rgba
+    // Nor does one that did not fade in between.
+    me.paint = GRAY
+    me.fade = 0.0
+    ui.build(mut me, tiles)
+    assert first_fill(mut ui, mut scene, T0 + 7 * TICK) == GRAY.rgba
+    me.paint = named(5)
+    me.fade = 0.2
+    ui.build(mut me, tiles)
+    assert first_fill(mut ui, mut scene, T0 + 8 * TICK) == named(5).rgba
 }
 
 test "a fill fades through the color halfway" {
