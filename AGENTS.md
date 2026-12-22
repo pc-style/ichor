@@ -19,6 +19,11 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Commit tests for behavior callers rely on. Delete scratch experiments, or keep them in `lab/` when a report cites them.
 - Follow `~/ref/blood/docs/blood-style.md`: `pub` on exports, `priv` on helpers, a `///` doc on each public item.
 
+## Traps
+
+- In generic code, call a trait method by its trait: `Measure.width(m, ..)`, not `m.width(..)`. A dot call becomes ambiguous as soon as any trait in the workspace has a method of that name, also in a package you do not depend on.
+- `blood check` does not find everything that a build does. Run `blood test` too.
+
 ## Hot loops
 
 Measured in `research/12-performance.md`, section 1.
@@ -41,7 +46,7 @@ Measured in `research/12-performance.md`, section 1.
 
 - Each thread has its own machine. Only pushed commits reach other threads.
 - Work on the branch `t/TOPIC` named in your brief and push it often. The lead thread merges to `main`; do not push `main` yourself.
-- Rebase on `origin/main` before you report. Edit only the paths your brief gives you. To change another area, message the lead.
+- Merge `origin/main` into your branch before you report. Never rebase or amend a commit you have pushed, and never force-push, also not on your own branch. Edit only the paths your brief gives you. To change another area, message the lead.
 - Do the work yourself. Do not use the Task tool or create threads.
 - Use only the user's Claude subscription and included orb time. Never enable or buy a paid service. Included orb time covers a Mac satellite, but at a much higher rate than Linux, so only the rendering and platform threads start one. Ask the lead if you need something run on a Mac.
 - A `.Blood` dependency changes the root `package.lock`. Run `blood pkg lock` and commit the result with the dependency. The lead runs it again on every merge, so do not resolve lock conflicts by hand.

@@ -1,0 +1,218 @@
+namespace ichor.text
+
+/// Where a line may break (UAX 14, Unicode 18.0): what holds before a character.
+priv const BREAK_NO: u8 = 0
+priv const BREAK_ALLOWED: u8 = 1
+priv const BREAK_REQUIRED: u8 = 2
+
+// What the rules need to know about a token beyond its class.
+priv const TOKEN_WIDE: u32 = 0x100
+priv const TOKEN_INITIAL_QUOTE: u32 = 0x200
+priv const TOKEN_FINAL_QUOTE: u32 = 0x400
+priv const TOKEN_PICTOGRAPH: u32 = 0x800
+priv const TOKEN_DOTTED_CIRCLE: u32 = 0x1000
+/// Its last character is a zero width joiner.
+priv const TOKEN_JOINS: u32 = 0x2000
+/// It continues a number: `NU (SY | IS)*`.
+priv const TOKEN_NUMBER: u32 = 0x4000
+/// It closes a number: `NU (SY | IS)* (CL | CP)`.
+priv const TOKEN_NUMBER_CLOSE: u32 = 0x8000
+/// It is the first regional indicator of a pair.
+priv const TOKEN_FLAG_START: u32 = 0x1_0000
+
+/// A base character with the marks that rule LB9 attaches to it.
+@derive(Copy)
+priv struct LineToken {
+    priv bits: u32
+    priv at: u32
+}
+
+/// Working memory for `line_breaks`, kept to avoid allocating.
+pub struct LineBreaker {
+    priv tokens: Vec<LineToken>
+}
+
+pub fn LineBreaker.new() -> LineBreaker { LineBreaker { tokens: [] } }
+
+@inline
+priv fn any_of(class: u32, set: u64) -> bool { ((set >> class) & 1) != 0 }
+
+@inline
+priv fn bit(class: u32) -> u64 { 1u64 << class }
+
+/// BK, CR, LF, NL.
+priv const SET_HARD: u64 = 0x3C
+/// BK, CR, LF, NL, SP, ZW: what LB9 does not attach a mark to.
+priv const SET_NO_ATTACH: u64 = 0xFC
+/// LB13: CL, CP, EX, SY.
+priv const SET_CLOSERS: u64 = 0x100E_0000
+/// LB15a: BK, CR, LF, NL, OP, QU, GL, SP, ZW.
+priv const SET_BEFORE_OPEN_QUOTE: u64 = 0xC0_04FC
+/// LB15b: SP, GL, WJ, CL, QU, CP, EX, IS, SY, BK, CR, LF, NL, ZW.
+priv const SET_AFTER_CLOSE_QUOTE: u64 = 0x118E_06FC
+/// LB20a: BK, CR, LF, NL, SP, ZW, CB, GL.
+priv const SET_BEFORE_WORD_HYPHEN: u64 = 0x1_04FC
+/// LB21: BA, HH, HY, NS.
+priv const SET_BREAK_AFTER: u64 = 0x20_3800
+/// AL, HL.
+priv const SET_LETTERS: u64 = 0x40_0000_0001
+/// ID, EB, EM.
+priv const SET_IDEOGRAPHS: u64 = 0x8C_0000_0000
+/// JL, JV, JT, H2, H3.
+priv const SET_HANGUL: u64 = 0x730_0000_0000
+/// PO, PR.
+priv const SET_AFFIXES: u64 = 0xC00_0000
+
+/// Writes one entry per character of `scalars` to `out`: whether a line may, must or must not
+/// break before it. The first entry is always `BREAK_NO`.
+pub fn LineBreaker.breaks(mut b: LineBreaker, scalars: [u32], mut out: Vec<u8>) {
+    out.clear()
+    b.tokens.clear()
+    let last: u32 = LB_BK
+    for i in 0..scalars.len() {
+        out.push(BREAK_NO)
+        let c = scalars[i]
+        let props = properties(c)
+        let class = line_class(props)
+        let n = b.tokens.len()
+        if (class == LB_CM || class == LB_ZWJ) && n > 0 && !any_of(last, SET_NO_ATTACH) {
+            // LB9: the mark joins the character before it.
+            let joined = b.tokens[n - 1].bits & ~TOKEN_JOINS
+            b.tokens[n - 1].bits = if class == LB_ZWJ { joined | TOKEN_JOINS } else { joined }
+            continue
+        }
+        let bits: u32 = class
+        if class == LB_CM || class == LB_ZWJ {
+            // LB10: a mark with nothing to join is a letter.
+            bits = if class == LB_ZWJ { LB_AL | TOKEN_JOINS } else { LB_AL }
+        } else {
+            if (props & PROP_WIDE) != 0 { bits |= TOKEN_WIDE }
+            if (props & PROP_INITIAL_QUOTE) != 0 { bits |= TOKEN_INITIAL_QUOTE }
+            if (props & PROP_FINAL_QUOTE) != 0 { bits |= TOKEN_FINAL_QUOTE }
+            if (props & PROP_UNASSIGNED_PICTOGRAPH) != 0 { bits |= TOKEN_PICTOGRAPH }
+            if c == 0x25CC { bits |= TOKEN_DOTTED_CIRCLE }
+        }
+        let before: u32 = if n > 0 { b.tokens[n - 1].bits } else { LB_BK }
+        if class == LB_NU {
+            bits |= TOKEN_NUMBER
+        } else if (before & TOKEN_NUMBER) != 0 {
+            if class == LB_SY || class == LB_IS { bits |= TOKEN_NUMBER }
+            if class == LB_CL || class == LB_CP { bits |= TOKEN_NUMBER_CLOSE }
+        }
+        if class == LB_RI && !((before & 63) == LB_RI && (before & TOKEN_FLAG_START) != 0) {
+            bits |= TOKEN_FLAG_START
+        }
+        last = bits & 63
+        b.tokens.push(LineToken { bits, at: i.to_u32() })
+    }
+    // The last token that is not a space, for the rules that look past spaces.
+    let solid: u64 = 0
+    for i in 1..b.tokens.len() {
+        if (b.tokens[i - 1].bits & 63) != LB_SP { solid = i - 1 }
+        out[b.tokens[i].at] = break_between(b.tokens, i, solid)
+    }
+}
+
+/// The rules in order, for the gap before token `i`. `solid` is the last token before the gap that
+/// is not a space, or token 0.
+priv fn break_between(t: [LineToken], i: u64, solid: u64) -> u8 {
+    let left = t[i - 1].bits
+    let right = t[i].bits
+    let l = left & 63
+    let r = right & 63
+    // Two letters side by side are most of any text, and LB28 is the only rule that applies.
+    if l == LB_AL && r == LB_AL && (left & TOKEN_JOINS) == 0 && ((left | right) & TOKEN_DOTTED_CIRCLE) == 0 {
+        return BREAK_NO
+    }
+    let next: u32 = if i + 1 < t.len() { t[i + 1].bits } else { LB_BK }
+    let at_end = i + 1 == t.len()
+    // LB4, LB5
+    if l == LB_CR && r == LB_LF { return BREAK_NO }
+    if any_of(l, SET_HARD) { return BREAK_REQUIRED }
+    // LB6, LB7
+    if any_of(r, SET_HARD) || r == LB_SP || r == LB_ZW { return BREAK_NO }
+    let past = t[solid].bits
+    let p = past & 63
+    // LB8
+    if p == LB_ZW { return BREAK_ALLOWED }
+    // LB8a
+    if (left & TOKEN_JOINS) != 0 { return BREAK_NO }
+    // LB11, LB12, LB12a
+    if l == LB_WJ || r == LB_WJ || l == LB_GL { return BREAK_NO }
+    if r == LB_GL && l != LB_SP && l != LB_HY && l != LB_HH { return BREAK_NO }
+    // LB13, LB14
+    if any_of(r, SET_CLOSERS) || p == LB_OP { return BREAK_NO }
+    // LB15a
+    if (past & TOKEN_INITIAL_QUOTE) != 0 && (solid == 0 || any_of(t[solid - 1].bits & 63, SET_BEFORE_OPEN_QUOTE)) {
+        return BREAK_NO
+    }
+    // LB15b
+    if (right & TOKEN_FINAL_QUOTE) != 0 && (at_end || any_of(next & 63, SET_AFTER_CLOSE_QUOTE)) { return BREAK_NO }
+    // LB15c, LB15d
+    if r == LB_IS { return if l == LB_SP && !at_end && (next & 63) == LB_NU { BREAK_ALLOWED } else { BREAK_NO } }
+    // LB16, LB17
+    if r == LB_NS && (p == LB_CL || p == LB_CP) { return BREAK_NO }
+    if r == LB_B2 && p == LB_B2 { return BREAK_NO }
+    // LB18
+    if l == LB_SP { return BREAK_ALLOWED }
+    // LB19, LB19a
+    if r == LB_QU {
+        if (right & TOKEN_INITIAL_QUOTE) == 0 { return BREAK_NO }
+        if (left & TOKEN_WIDE) == 0 || at_end || (next & TOKEN_WIDE) == 0 { return BREAK_NO }
+    }
+    if l == LB_QU {
+        if (left & TOKEN_FINAL_QUOTE) == 0 { return BREAK_NO }
+        if (right & TOKEN_WIDE) == 0 || i == 1 || (t[i - 2].bits & TOKEN_WIDE) == 0 { return BREAK_NO }
+    }
+    // LB20
+    if l == LB_CB || r == LB_CB { return BREAK_ALLOWED }
+    let hyphen = l == LB_HY || l == LB_HH
+    // LB20a
+    if hyphen && any_of(r, SET_LETTERS) && (i == 1 || any_of(t[i - 2].bits & 63, SET_BEFORE_WORD_HYPHEN)) {
+        return BREAK_NO
+    }
+    // LB21, LB21a, LB21b, LB22
+    if any_of(r, SET_BREAK_AFTER) || l == LB_BB { return BREAK_NO }
+    if hyphen && r != LB_HL && i > 1 && (t[i - 2].bits & 63) == LB_HL { return BREAK_NO }
+    if l == LB_SY && r == LB_HL { return BREAK_NO }
+    if r == LB_IN { return BREAK_NO }
+    // LB23, LB23a, LB24
+    let letter_left = any_of(l, SET_LETTERS)
+    let letter_right = any_of(r, SET_LETTERS)
+    if (letter_left && r == LB_NU) || (l == LB_NU && letter_right) { return BREAK_NO }
+    if (l == LB_PR && any_of(r, SET_IDEOGRAPHS)) || (any_of(l, SET_IDEOGRAPHS) && r == LB_PO) { return BREAK_NO }
+    if (any_of(l, SET_AFFIXES) && letter_right) || (letter_left && any_of(r, SET_AFFIXES)) { return BREAK_NO }
+    // LB25
+    if any_of(r, SET_AFFIXES) && (left & (TOKEN_NUMBER | TOKEN_NUMBER_CLOSE)) != 0 { return BREAK_NO }
+    if any_of(l, SET_AFFIXES) && r == LB_OP && !at_end {
+        if (next & 63) == LB_NU { return BREAK_NO }
+        if (next & 63) == LB_IS && i + 2 < t.len() && (t[i + 2].bits & 63) == LB_NU { return BREAK_NO }
+    }
+    if r == LB_NU && (any_of(l, SET_AFFIXES) || l == LB_HY || l == LB_IS || (left & TOKEN_NUMBER) != 0) { return BREAK_NO }
+    // LB26, LB27
+    if l == LB_JL && (r == LB_JL || r == LB_JV || r == LB_H2 || r == LB_H3) { return BREAK_NO }
+    if (l == LB_JV || l == LB_H2) && (r == LB_JV || r == LB_JT) { return BREAK_NO }
+    if (l == LB_JT || l == LB_H3) && r == LB_JT { return BREAK_NO }
+    if (any_of(l, SET_HANGUL) && r == LB_PO) || (l == LB_PR && any_of(r, SET_HANGUL)) { return BREAK_NO }
+    // LB28
+    if letter_left && letter_right { return BREAK_NO }
+    // LB28a
+    let base_left = l == LB_AK || l == LB_AS || (left & TOKEN_DOTTED_CIRCLE) != 0
+    let base_right = r == LB_AK || r == LB_AS || (right & TOKEN_DOTTED_CIRCLE) != 0
+    if l == LB_AP && base_right { return BREAK_NO }
+    if base_left && (r == LB_VF || r == LB_VI) { return BREAK_NO }
+    if l == LB_VI && base_right && r != LB_AS && i > 1 {
+        let b = t[i - 2].bits
+        if (b & 63) == LB_AK || (b & 63) == LB_AS || (b & TOKEN_DOTTED_CIRCLE) != 0 { return BREAK_NO }
+    }
+    if base_left && base_right && !at_end && (next & 63) == LB_VF { return BREAK_NO }
+    // LB29, LB30
+    if l == LB_IS && letter_right { return BREAK_NO }
+    if (letter_left || l == LB_NU) && r == LB_OP && (right & TOKEN_WIDE) == 0 { return BREAK_NO }
+    if l == LB_CP && (left & TOKEN_WIDE) == 0 && (letter_right || r == LB_NU) { return BREAK_NO }
+    // LB30a, LB30b
+    if l == LB_RI && r == LB_RI && (left & TOKEN_FLAG_START) != 0 { return BREAK_NO }
+    if r == LB_EM && (l == LB_EB || (left & TOKEN_PICTOGRAPH) != 0) { return BREAK_NO }
+    // LB31
+    BREAK_ALLOWED
+}

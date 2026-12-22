@@ -1,0 +1,178 @@
+namespace ichor.text
+
+// Between a point and a place in the text, both ways.
+
+/// Where a cluster's left edge is in the paragraph.
+priv fn cluster_left(s: Shaped, p: Piece, k: u64) -> f32 {
+    let c = s.clusters[k]
+    let r = s.runs[p.run]
+    if !(r.kind is .Text) { return p.left }
+    if ((p.level ^ r.level) & 1) == 0 { return p.x + c.x }
+    // Spaces that hang against the direction of their run.
+    p.left + p.width - (p.x + c.x - p.left) - c.width
+}
+
+@inline
+priv fn cluster_width(s: Shaped, p: Piece, k: u64) -> f32 {
+    if s.runs[p.run].kind is .Text { s.clusters[k].width } else { p.width }
+}
+
+/// The line at height `y`, or the nearest one.
+pub fn Lines.line_at(l: Lines, y: f32) -> u32 {
+    let lo: u64 = 0
+    let hi = l.lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if l.lines[mid].top <= y { lo = mid } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+/// The last place on a line that a caret can be: before its newline, or after its last cluster.
+priv fn line_end(s: Shaped, line: Line) -> Position {
+    let end = line.end
+    if line.cluster_end > line.cluster_start {
+        let last = s.clusters[line.cluster_end - 1]
+        if (last.flags & Cluster.NEWLINE) != 0 { end = last.start }
+    }
+    Position { byte: end, side: if end > line.start { .Before } else { .After } }
+}
+
+/// The caret position nearest to a point. Above the text it is on the first line and below it on
+/// the last. Beyond either end of a line it is that end of the line's text.
+pub fn Paragraph.hit(p: Paragraph, at: ichor.core.Point) -> Position {
+    p.hit_line(p.lines.line_at(at.y), at.x)
+}
+
+/// The caret position on `line` nearest to `x`. Moving a caret up or down is this with the next
+/// line's number and the `x` the caret set out from.
+pub fn Paragraph.hit_line(p: Paragraph, line: u32, x: f32) -> Position {
+    let l = p.lines.lines[line]
+    let s = p.shaped
+    let end = line_end(s, l)
+    let start = Position { byte: l.start, side: .After }
+    let rtl = (s.level & 1) == 1
+    let found: Option<u64> = .None
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for i in l.piece_start..l.piece_end {
+        let piece = p.lines.pieces[i]
+        let kind = s.runs[piece.run].kind
+        if kind is .Newline || kind is .Ellipsis { continue }
+        if found.is_none() { left = piece.left }
+        if found.is_none() || x >= piece.left { found = .Some(i.to_u64()) }
+        right = piece.left + piece.width
+    }
+    let .Some(chosen) = found else { return end }
+    if x < left { return if rtl { end } else { start } }
+    if x > right { return if rtl { start } else { end } }
+    let piece = p.lines.pieces[chosen]
+    // Clusters lie in text order, or in the reverse of it at an odd level.
+    let backward = (piece.level & 1) == 1
+    let lo = piece.cluster_start.to_u64()
+    let hi = piece.cluster_end.to_u64()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let here = if backward { x <= cluster_left(s, piece, mid) + cluster_width(s, piece, mid) } else { x >= cluster_left(s, piece, mid) }
+        if here { lo = mid } else { hi = mid }
+    }
+    let near_left = x < cluster_left(s, piece, lo) + cluster_width(s, piece, lo) * 0.5
+    if near_left != backward {
+        Position { byte: s.clusters[lo].start, side: .After }
+    } else {
+        Position { byte: byte_at(s, lo + 1), side: .Before }
+    }
+}
+
+/// The line a position is on. At a wrap, `Before` is the end of the upper line and `After` is the
+/// start of the lower one. After a newline there is only the lower one.
+pub fn Paragraph.line_of(p: Paragraph, at: Position) -> u32 {
+    let lines = p.lines.lines.view_of()
+    let lo: u64 = 0
+    let hi = lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if lines[mid].start <= at.byte { lo = mid } else { hi = mid }
+    }
+    if at.side is .Before && lo > 0 && lines[lo].start == at.byte && line_end(p.shaped, lines[lo - 1]).byte == at.byte { lo -= 1 }
+    lo.to_u32()
+}
+
+/// Where to draw a caret. A byte inside a cluster counts as the cluster's start, and one that an
+/// ellipsis hides as the end of the visible text.
+pub fn Paragraph.caret(p: Paragraph, at: Position) -> Caret {
+    let s = p.shaped
+    let number = p.line_of(at)
+    let line = p.lines.lines[number]
+    let end = line_end(s, line)
+    let byte = std.num.min(at.byte, end.byte)
+    let before = (at.side is .Before || byte == end.byte) && byte > line.start
+    let k = s.cluster_at(byte)
+    if before && k > 0 && byte_at(s, k) == byte { k -= 1 } else { before = false }
+    let x = line.x + (if (s.level & 1) == 1 { line.width } else { 0.0 })
+    for i in line.piece_start..line.piece_end {
+        let piece = p.lines.pieces[i]
+        if k >= piece.cluster_start.to_u64() && k < piece.cluster_end.to_u64() {
+            x = cluster_left(s, piece, k)
+            if before != ((piece.level & 1) == 1) { x += cluster_width(s, piece, k) }
+            break
+        }
+    }
+    Caret { x, top: line.top, height: line.height, line: number }
+}
+
+/// The index of the cluster that holds `byte`, or the number of clusters at the end of the text.
+pub fn Shaped.cluster_at(s: Shaped, byte: u32) -> u64 {
+    if byte >= s.text.len().to_u32() { return s.clusters.len() }
+    let lo: u64 = 0
+    let hi = s.clusters.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.clusters[mid].start <= byte { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The cluster boundary after `byte`, or the text's end.
+pub fn Shaped.next_boundary(s: Shaped, byte: u32) -> u32 { byte_at(s, std.num.min(s.cluster_at(byte) + 1, s.clusters.len())) }
+
+/// The cluster boundary before `byte`, or 0.
+pub fn Shaped.previous_boundary(s: Shaped, byte: u32) -> u32 {
+    let k = s.cluster_at(byte)
+    if k < s.clusters.len() && s.clusters[k].start < byte { return s.clusters[k].start }
+    if k == 0 { 0 } else { s.clusters[k - 1].start }
+}
+
+/// Adds the rectangles that cover bytes `from..to`, as tall as their lines. Text of mixed direction
+/// can need several on one line.
+pub fn Paragraph.selection(p: Paragraph, from: u32, to: u32, mut out: Vec<ichor.core.Rect>) {
+    if from >= to { return }
+    let s = p.shaped
+    let first = p.line_of(Position { byte: from, side: .After }).to_u64()
+    for n in first..p.lines.lines.len() {
+        let line = p.lines.lines[n]
+        if line.start >= to { break }
+        let open = false
+        for i in line.piece_start..line.piece_end {
+            let piece = p.lines.pieces[i]
+            let lo = std.num.max(piece.cluster_start.to_u64(), s.cluster_at(from))
+            let hi = std.num.min(piece.cluster_end.to_u64(), if to >= s.text.len().to_u32() { s.clusters.len() } else { s.cluster_at(to) })
+            if lo >= hi {
+                open = false
+                continue
+            }
+            let a = cluster_left(s, piece, lo)
+            let b = cluster_left(s, piece, hi - 1)
+            let left = std.num.min(a, b)
+            let right = if b >= a { b + cluster_width(s, piece, hi - 1) } else { a + cluster_width(s, piece, lo) }
+            let last = out.len()
+            // Pieces that touch make one rectangle.
+            if open && (out[last - 1].x + out[last - 1].w - left).abs() < SLACK {
+                out[last - 1].w = right - out[last - 1].x
+            } else if right > left {
+                out.push(ichor.core.Rect { x: left, y: line.top, w: right - left, h: line.height })
+                open = true
+            }
+        }
+    }
+}
