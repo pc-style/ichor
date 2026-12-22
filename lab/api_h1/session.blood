@@ -1,0 +1,289 @@
+namespace ui
+
+/// What the current walk over the view is for.
+priv enum Pass { Idle, Build, Input }
+
+/// Component state the framework keeps, as a type-checked box.
+@derive(Copy)
+priv struct Slot { box: u64, part: u64, stamp: u64 }
+
+/// A subtree with declared inputs. It is skipped while its hash holds and nothing inside was touched.
+@derive(Copy)
+priv struct Part { hash: u64, parent: u64, stamp: u64, ran: u64, touched: bool, first: u32, count: u32 }
+
+/// Everything one application's view talks to.
+pub struct Session {
+    priv tree: kit.Tree = kit.Tree {}
+    priv old: kit.Tree = kit.Tree {}
+    priv pass: Pass = .Idle
+    priv stamp: u64 = 1
+    priv ids: Vec<u64> = []
+    priv seen: Map<u64, u64> = Map.new()
+    priv path: Vec<u64> = []
+    priv event: kit.Event = .None
+    priv taken: bool = true
+    priv slots: Map<u64, Slot> = Map.new()
+    priv dead: Vec<u64> = []
+    priv parts: Map<u64, Part> = Map.new()
+    priv open_parts: Vec<u64> = []
+    priv ready: Vec<u64> = []
+    priv tasks: u64 = 0
+    priv drawn: u64 = 0
+    priv strict: bool = false
+    /// Parts that strict mode re-ran although their inputs held, with where they sat last frame.
+    priv checks: Vec<Part> = []
+    priv first_draw: str = ""
+}
+
+/// The service every component needs. Application code calls the functions around it.
+pub service Ui {
+    fn enter(kind: kit.Kind, site: u64, key: Option<u64>, label: str, value: str, style: kit.Style) -> kit.Event;
+    fn leave();
+    fn take(want: kit.Event) -> bool;
+    fn state(site: u64) -> (u64, u64);
+    fn keep_state(id: u64, box: u64);
+    fn dead_state(at: u64) -> Option<u64>;
+    fn forget_state(box: u64);
+    fn enter_part(site: u64, hash: u64) -> bool;
+    fn leave_part();
+    fn new_task() -> u64;
+    fn landed(task: u64) -> bool;
+}
+
+/// The other side of the same session: what a window, or a test, does to it.
+pub service Drive {
+    fn start_build();
+    fn start_input(label: str, nth: u64, move event: kit.Event) -> bool;
+    fn finish() -> bool;
+    fn land_tasks();
+    fn outline() -> str;
+    fn faults() -> Vec<str>;
+    fn drawn() -> u64;
+    fn live_state() -> u64;
+    fn set_strict(on: bool);
+}
+
+priv fn child_id(mut s: Session, site: u64, key: Option<u64>) -> u64 {
+    let parent = if s.ids.len() == 0 { 0 } else { s.ids[s.ids.len() - 1] }
+    let base = kit.mix(parent, site)
+    if key is .Some(k) {
+        let id = kit.mix(base, kit.mix(k, 1))
+        if s.seen.contains(id) && s.pass is .Build { s.tree.faults.push("two rows share key $k") }
+        s.seen.insert(id, 1)
+        return id
+    }
+    let n = s.seen.get_cloned(base) ?? 0
+    s.seen.insert(base, n + 1)
+    if n == 0 { base } else { kit.mix(base, n) }
+}
+
+priv fn enter_node(mut s: Session, kind: kit.Kind, site: u64, key: Option<u64>, label: str, value: str, style: kit.Style) -> kit.Event {
+    let id = child_id(mut s, site, key)
+    s.ids.push(id)
+    if s.pass is .Build {
+        s.tree.open(kind, id, label, value, style)
+        s.drawn += 1
+        return .None
+    }
+    if s.pass is .Input && !s.taken && s.path.len() > 0 && s.path[0] == id && !style.disabled {
+        let hit = match s.event { .Click | .Edit(_) | .Insert(_) | .Drag { .. } | .Scroll(_) => true, .Press(_) | .None => false }
+        // Text and containers leave the event for `clicked()`, so a button inside a row wins over the row.
+        if hit && kind is .Button | .Field | .Canvas | .Editor | .List {
+            s.taken = true
+            return s.event.clone()
+        }
+    }
+    .None
+}
+
+priv fn leave_node(mut s: Session) {
+    s.ids.truncate(s.ids.len() - 1)
+    if s.pass is .Build { s.tree.close() }
+}
+
+/// Whether the container being drawn holds the event's target, and nothing has used the event yet.
+priv fn take_event(mut s: Session, want: kit.Event) -> bool {
+    if !(s.pass is .Input) || s.taken || s.ids.len() == 0 { return false }
+    if !s.path.contains(s.ids[s.ids.len() - 1]) || s.event != want { return false }
+    s.taken = true
+    true
+}
+
+priv fn find_state(mut s: Session, site: u64) -> (u64, u64) {
+    let id = child_id(mut s, kit.mix(site, 2), .None)
+    let part = top_part(s)
+    let stamp = s.stamp
+    if s.slots.contains(id) {
+        let slot = s.slots.get_cloned(id) ?? Slot { box: 0, part, stamp }
+        s.slots.insert(id, Slot { stamp, part, ..slot })
+        return (id, slot.box)
+    }
+    (id, 0)
+}
+
+priv fn top_part(s: Session) -> u64 { if s.open_parts.len() == 0 { 0 } else { s.open_parts[s.open_parts.len() - 1] } }
+
+priv fn part_enter(mut s: Session, site: u64, hash: u64) -> bool {
+    let id = child_id(mut s, site, .None)
+    let parent = top_part(s)
+    let stamp = s.stamp
+    if s.pass is .Input {
+        if !s.path.contains(id) { return false }
+        s.ids.push(id)
+        s.open_parts.push(id)
+        return true
+    }
+    if s.parts.get_cloned(id) is .Some(p) {
+        if p.hash == hash && !p.touched && s.strict {
+            s.checks.push(Part { hash: id, ..p })
+        } else if p.hash == hash && !p.touched {
+            let first = s.tree.nodes.len().to_u32()
+            reuse(mut s, p)
+            s.parts.insert(id, Part { stamp, first, parent, ..p })
+            return false
+        }
+    }
+    s.ids.push(id)
+    s.open_parts.push(id)
+    s.parts.insert(id, Part { hash, parent, stamp, ran: stamp, touched: false, first: s.tree.nodes.len().to_u32(), count: 0 })
+    true
+}
+
+/// Copies a skipped part's nodes from the last frame. A retained slab would keep them in place.
+priv fn reuse(mut s: Session, p: Part) {
+    let shift = s.tree.nodes.len().to_i64() - p.first.to_i64()
+    for i in p.first.to_u64()..p.first.to_u64() + p.count.to_u64() {
+        let n = s.old.nodes[i].clone()
+        if n.parent is .Some(up) { n.parent = .Some((up.to_i64() + shift).to_u32()) }
+        s.tree.nodes.push(move n)
+    }
+}
+
+priv fn part_leave(mut s: Session) {
+    let id = top_part(s)
+    s.ids.truncate(s.ids.len() - 1)
+    s.open_parts.truncate(s.open_parts.len() - 1)
+    if s.pass is .Build && s.parts.get_cloned(id) is .Some(p) {
+        let now = Part { count: s.tree.nodes.len().to_u32() - p.first, ..p }
+        s.parts.insert(id, now)
+        for i in 0..s.checks.len() {
+            if s.checks[i].hash == id {
+                let was = s.old.lines(s.checks[i].first, s.checks[i].count)
+                let is_now = s.tree.lines(now.first, now.count)
+                if was != is_now {
+                    s.tree.faults.push("a `ui.part` drew something new with the same input. It reads state it does not list:\n- $was+ $is_now")
+                }
+                s.checks.swap_remove(i) ?? return
+                return
+            }
+        }
+    }
+}
+
+/// Drops state whose component is gone: its part ran, or is gone itself, and nobody asked for it.
+priv fn sweep(mut s: Session) {
+    let stamp = s.stamp
+    let gone: Vec<u64> = []
+    s.parts.for_each { id, p => if p.stamp != stamp { gone.push(id) } }
+    // A nested part inside a skipped part was not visited, so it lives while its ancestors do.
+    let lost: Vec<u64> = []
+    for id in gone { if !held(s, id) { lost.push(id) } }
+    let dead: Vec<u64> = []
+    s.slots.for_each { id, slot =>
+        if slot.stamp != stamp && (slot.part == 0 || lost.contains(slot.part) || ran_now(s.parts, slot.part, stamp)) { dead.push(id) }
+    }
+    for id in dead { if s.slots.remove(id) is .Some(slot) { s.dead.push(slot.box) } }
+    for id in lost { let _ = s.parts.remove(id) }
+}
+
+priv fn ran_now(parts: Map<u64, Part>, id: u64, stamp: u64) -> bool {
+    if parts.get_cloned(id) is .Some(p) { p.ran == stamp } else { true }
+}
+
+/// Whether an unvisited part sits inside a part that was skipped this frame.
+priv fn held(s: Session, id: u64) -> bool {
+    let at = id
+    while s.parts.get_cloned(at) is .Some(p) {
+        if p.parent == 0 { return false }
+        if s.parts.get_cloned(p.parent) is .Some(up) {
+            if up.stamp == s.stamp { return up.ran != s.stamp }
+        }
+        at = p.parent
+    }
+    false
+}
+
+priv fn aim(mut s: Session, label: str, nth: u64, move event: kit.Event) -> bool {
+    s.path.clear()
+    let .Some(at) = s.tree.find(label, nth) else { return false }
+    let i: Option<u32> = .Some(at.to_u32())
+    while i is .Some(n) {
+        s.path.push(s.tree.nodes[n.to_u64()].id)
+        i = s.tree.nodes[n.to_u64()].parent
+    }
+    // Parts draw no node, so add every part whose nodes include the target.
+    let inside: Vec<u64> = []
+    s.parts.for_each { id, p => if at >= p.first.to_u64() && at < p.first.to_u64() + p.count.to_u64() { inside.push(id) } }
+    for id in inside {
+        s.path.push(id)
+        if s.parts.get_cloned(id) is .Some(p) { s.parts.insert(id, Part { touched: true, ..p }) }
+    }
+    s.pass = .Input
+    s.event = move event
+    s.taken = false
+    s.ids.clear()
+    s.seen.clear()
+    true
+}
+
+/// One live session: every pass goes through this layer, and `Drive` says which pass runs.
+pub layer Ui.Headless: Ui, Drive {
+    let all: Shared<Mutex<Session>> = Shared.new_mutex<Session>(Session {})
+    fn enter(kind: kit.Kind, site: u64, key: Option<u64>, label: str, value: str, style: kit.Style) -> kit.Event {
+        all.with_mutex { mut s => enter_node(mut s, kind, site, key, label, value, style) }
+    }
+    fn leave() { all.with_mutex { mut s => leave_node(mut s) } }
+    fn take(want: kit.Event) -> bool { all.with_mutex { mut s => take_event(mut s, want) } }
+    fn state(site: u64) -> (u64, u64) { all.with_mutex { mut s => find_state(mut s, site) } }
+    fn keep_state(id: u64, box: u64) {
+        all.with_mutex { mut s => s.slots.insert(id, Slot { box, part: top_part(s), stamp: s.stamp }) }
+    }
+    fn dead_state(at: u64) -> Option<u64> { all.with_mutex { mut s => s.dead.get_cloned(at) } }
+    fn forget_state(box: u64) { all.with_mutex { mut s => s.dead.retain { b => b != box } } }
+    fn enter_part(site: u64, hash: u64) -> bool { all.with_mutex { mut s => part_enter(mut s, site, hash) } }
+    fn leave_part() { all.with_mutex { mut s => part_leave(mut s) } }
+    fn new_task() -> u64 { all.with_mutex { mut s => s.tasks += 1; s.tasks } }
+    fn landed(task: u64) -> bool { all.with_mutex { mut s => s.ready.contains(task) } }
+
+    fn start_build() { all.with_mutex { mut s => begin_build(mut s) } }
+    fn start_input(label: str, nth: u64, move event: kit.Event) -> bool {
+        all.with_mutex { mut s => aim(mut s, label, nth, event.clone()) }
+    }
+    fn finish() -> bool { all.with_mutex { mut s => finish_pass(mut s) } }
+    fn land_tasks() { all.with_mutex { mut s => for i in 1..=s.tasks { s.ready.push(i) } } }
+    fn outline() -> str { all.with_mutex { mut s => s.tree.outline() } }
+    fn faults() -> Vec<str> { all.with_mutex { mut s => s.tree.faults.clone() } }
+    fn drawn() -> u64 { all.with_mutex { mut s => s.drawn } }
+    fn live_state() -> u64 { all.with_mutex { mut s => s.slots.len() } }
+    fn set_strict(on: bool) { all.with_mutex { mut s => s.strict = on } }
+}
+
+priv fn begin_build(mut s: Session) {
+    std.mem.swap(mut s.tree, mut s.old)
+    s.tree.reset()
+    s.pass = .Build
+    s.stamp += 1
+    s.drawn = 0
+    s.ids.clear()
+    s.seen.clear()
+}
+
+/// Ends the pass. For input, says whether anything used the event.
+priv fn finish_pass(mut s: Session) -> bool {
+    let used = s.pass is .Input && s.taken
+    if s.pass is .Build { sweep(mut s) }
+    s.pass = .Idle
+    s.taken = true
+    s.event = .None
+    used
+}
