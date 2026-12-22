@@ -1,0 +1,37 @@
+# Ichor
+
+Ichor is a GPU-accelerated native UI framework written in Blood, an alternative to GPUI and Rune meant for code editors, terminals and complex desktop apps. Blood is early pre-alpha, so every design decision rests on what the pinned compiler does, shown by a compiled experiment.
+
+## Toolchain
+
+- Blood is pinned to `0.0.19`. `.agents/setup` installs it with Clang 19 and puts `blood` on `PATH`.
+- Reference sources are in `~/ref/{blood,gpui,rune}` at pinned commits. Cite them as `gpui/crates/gpui/src/window.rs:120`.
+- Read `~/ref/blood/skills/blood/SKILL.md` before writing Blood, and `references/{language,errors,traps}.md` beside it when the compiler refuses something. `blood guide TOPIC` works offline.
+- Inner loop: `blood test pkg/NAME`. Before each push: `blood check && blood test && blood lint`.
+
+## Rules
+
+- The framework is written in Blood. Foreign code is limited to thin platform bridges and shaders, and `docs/FOREIGN.md` lists every such file with its reason.
+- No dependency on `pkg/ui`, GPUI or Rune. Low-level Blood packages such as `objc`, `gpu`, `shader`, `verify` and `motion` are fine when the reason is written down.
+- Never assume a feature works because another language has it. Compile it. Mark each claim in a report as verified (with the experiment) or unverified.
+- Logical points are `f32`. Device pixels exist only in the renderer.
+- Code that runs every frame allocates nothing once warm, and a test proves it.
+- Commit tests for behavior callers rely on. Delete scratch experiments, or keep them in `lab/` when a report cites them.
+- Follow `~/ref/blood/docs/blood-style.md`: `pub` on exports, `priv` on helpers, a `///` doc on each public item.
+
+## Layout
+
+| Path | Holds |
+|---|---|
+| `pkg/NAME` | A framework package named `ichor.NAME` |
+| `lab/NAME` | Compiled experiments a report cites, in a package named `lab.NAME` |
+| `research/NN-topic.md` | Findings, at most about 250 lines |
+| `docs/ARCHITECTURE.md` | Current decisions and open questions, owned by the lead thread |
+
+## Working together
+
+- Each thread has its own machine. Only pushed commits reach other threads.
+- Work on the branch `t/TOPIC` named in your brief and push it often. The lead thread merges to `main`; do not push `main` yourself.
+- Rebase on `origin/main` before you report. Edit only the paths your brief gives you. To change another area, message the lead.
+- Do the work yourself. Do not use the Task tool or create threads.
+- Use only the user's Claude subscription and included orb time. Never enable or buy a paid service.
