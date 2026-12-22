@@ -1,0 +1,588 @@
+/// The methods AppKit calls: an `NSView` subclass that takes input and text, and one delegate for the
+/// application, its windows and their display links.
+namespace ichor.platform
+
+priv const FLAG_CAPS: u64 = 1 << 16
+priv const FLAG_SHIFT: u64 = 1 << 17
+priv const FLAG_CTRL: u64 = 1 << 18
+priv const FLAG_ALT: u64 = 1 << 19
+priv const FLAG_META: u64 = 1 << 20
+
+/// The handle of the state, or 0 for an object whose window or platform is gone.
+priv fn mac_slot(o: Obj) -> u64 needs { Cocoa } {
+    let slot: u64 = 0
+    let _ = Cocoa.get_word(o, c"ichor", mut slot)
+    slot
+}
+
+priv fn mac_find(s: MacState, view: Obj) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].view == view { return .Some(i) } }
+    .None
+}
+
+priv fn mac_find_window(s: MacState, window: Obj) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].window == window { return .Some(i) } }
+    .None
+}
+
+priv fn mac_find_link(s: MacState, link: Obj) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].link == link { return .Some(i) } }
+    .None
+}
+
+priv fn mac_id(s: MacState, i: u64) -> ichor.event.WindowId { ichor.event.WindowId { slot: i.to_u32(), gen: s.slots.gens[i] } }
+
+/// Queues an event for the window that shows `view`.
+priv fn mac_tell(slot: u64, view: Obj, at: u64, move what: ichor.event.WindowEvent) needs { Cocoa } {
+    let id: Option<ichor.event.WindowId> = mac_with(slot) { mut s => if mac_find(s, view) is .Some(i) { .Some(mac_id(s, i)) } else { .None } }
+    if id is .Some(id) { mac_push(slot, .Window { id, at, what }) }
+}
+
+priv fn mac_event_time(e: Obj) -> u64 needs { Cocoa } { (Cocoa.time(e) * 1.0e9).to_u64() }
+
+priv fn mac_mods(flags: u64) -> ichor.event.Mods {
+    ichor.event.Mods { shift: flags & FLAG_SHIFT != 0, ctrl: flags & FLAG_CTRL != 0, alt: flags & FLAG_ALT != 0, meta: flags & FLAG_META != 0 }
+}
+
+priv fn mac_point(view: Obj, e: Obj) -> ichor.core.Point needs { Cocoa } {
+    let p = Cocoa.point_from_window(view, move Cocoa.location(e), .None)
+    ichor.core.Point { x: p.x.to_f32(), y: p.y.to_f32() }
+}
+
+// Size, scale and appearance.
+
+@c_fn("ichor_mac_yes")
+pub fn mac_yes(this: Obj, cmd: objc.ObjcSel) -> bool { true }
+
+@c_fn("ichor_mac_make_layer")
+pub fn mac_make_layer(this: Obj, cmd: objc.ObjcSel) -> Obj {
+    provide { Cocoa } { Cocoa.layer_new(Cocoa.ca_metal_layer()) }
+}
+
+/// Draws the new size before returning, so the content and the window edge reach the screen in one
+/// transaction.
+@c_fn("ichor_mac_set_frame_size")
+pub fn mac_set_frame_size(this: Obj, cmd: objc.ObjcSel, move size: objc.CgSize) {
+    provide { Cocoa, objc.Runtime } {
+        // A super call names the class it is made from.
+        if objc.Runtime.get_class(c"IchorView") is .Some(cls) { Cocoa.super_set_frame_size(this, cls, move size) }
+        mac_resized(this, true)
+    }
+}
+
+@c_fn("ichor_mac_backing")
+pub fn mac_backing(this: Obj, cmd: objc.ObjcSel) { provide { Cocoa } { mac_resized(this, false) } }
+
+priv fn mac_resized(view: Obj, live: bool) needs { Cocoa } {
+    let slot = mac_slot(view)
+    if slot == 0 { return }
+    let .Some(window) = Cocoa.window(view) else { return }
+    let metrics = mac_measure(window, view)
+    let now = mac_now()
+    let layer = mac_with(slot) { mut s => mac_set_metrics(mut s, view, metrics, now, live) }
+    let .Some((layer, changed)) = layer else { return }
+    if !changed { return }
+    Cocoa.set_contents_scale(layer, metrics.scale.to_f64())
+    if live {
+        Cocoa.set_presents_with_transaction(layer, true)
+        Cocoa.deliver(slot)
+        Cocoa.set_presents_with_transaction(layer, false)
+    }
+}
+
+/// Records the new size and queues what follows from it. The layer, and whether anything changed.
+priv fn mac_set_metrics(mut s: MacState, view: Obj, metrics: ichor.event.Metrics, now: u64, live: bool) -> Option<(Obj, bool)> {
+    let .Some(i) = mac_find(s, view) else { return .None }
+    let layer = s.windows[i].layer
+    if s.windows[i].metrics == metrics { return .Some((layer, false)) }
+    s.windows[i].metrics = metrics
+    let id = mac_id(s, i)
+    queue_push(mut s.queue, .Window { id, at: now, what: .Resized(metrics) })
+    if live && s.windows[i].visible {
+        s.windows[i].wants_frame = false
+        let period = s.windows[i].period
+        queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target: now + period, period, live: true }) })
+    }
+    .Some((layer, true))
+}
+
+@c_fn("ichor_mac_appearance")
+pub fn mac_on_appearance(this: Obj, cmd: objc.ObjcSel) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let a = mac_appearance(this)
+        let changed = mac_with(slot) { mut s =>
+            let changed = s.appearance != a
+            s.appearance = a
+            changed
+        }
+        if changed { mac_push(slot, .App { at: mac_now(), what: .Appearance(a) }) }
+    }
+}
+
+// Pointer and wheel.
+
+@c_fn("ichor_mac_mouse")
+pub fn mac_mouse(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let at = mac_point(this, e)
+        let mods = mac_mods(Cocoa.flags(e))
+        let kind = Cocoa.kind(e)
+        // NSEventType: 1 to 4 left and right down and up, 25 and 26 for the others, the rest are moves.
+        let down = kind == 1 || kind == 3 || kind == 25
+        let up = kind == 2 || kind == 4 || kind == 26
+        let n = if down || up { Cocoa.button(e) } else { 0 }
+        let clicks = if down { Cocoa.clicks(e).to_u8() } else { 0 }
+        let what: ichor.event.PointerKind = if down { .Down { button: mac_button(n), clicks } } else if up { .Up { button: mac_button(n) } } else { .Move }
+        let bit: u32 = 1 << (n.to_u32() & 31)
+        // AppKit sends a plain move only while no button is held, so a press it has not ended is lost.
+        let (lost, send): (bool, bool) = mac_with(slot) { mut s => mac_track_press(mut s, this, at, bit, down, up, kind == 5) }
+        let time = mac_event_time(e)
+        if lost { mac_tell(slot, this, time, .Pointer(ichor.event.Pointer { kind: .Cancel, at, mods })) }
+        if send { mac_tell(slot, this, time, .Pointer(ichor.event.Pointer { kind: what, at, mods })) }
+    }
+}
+
+priv fn mac_button(n: i64) -> ichor.event.Button {
+    match n { 0 => .Left, 1 => .Right, 2 => .Middle, _ => .Other(n.to_u8()) }
+}
+
+/// Follows which buttons the program thinks are held. Answers whether they were lost, and whether to
+/// send the event: the release of a press that was cancelled is not sent.
+priv fn mac_track_press(mut s: MacState, view: Obj, at: ichor.core.Point, bit: u32, down: bool, up: bool, plain_move: bool) -> (bool, bool) {
+    let .Some(i) = mac_find(s, view) else { return (false, false) }
+    s.windows[i].pointer = at
+    let held = s.windows[i].pressed
+    if up {
+        s.windows[i].pressed = held & ~bit
+        return (false, held & bit != 0)
+    }
+    let lost = held != 0 && (plain_move || (down && held & bit != 0))
+    if lost { s.windows[i].pressed = 0 }
+    if down { s.windows[i].pressed |= bit }
+    (lost, true)
+}
+
+@c_fn("ichor_mac_enter")
+pub fn mac_enter(this: Obj, cmd: objc.ObjcSel, e: Obj) { provide { Cocoa } { mac_hover(this, true) } }
+
+@c_fn("ichor_mac_exit")
+pub fn mac_exit(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        mac_hover(this, false)
+        mac_tell(slot, this, mac_event_time(e), .Pointer(ichor.event.Pointer { kind: .Leave, at: mac_point(this, e), mods: mac_mods(Cocoa.flags(e)) }))
+    }
+}
+
+@c_fn("ichor_mac_cursor")
+pub fn mac_cursor_update(this: Obj, cmd: objc.ObjcSel, e: Obj) { provide { Cocoa } { mac_hover(this, true) } }
+
+priv fn mac_hover(view: Obj, on: bool) needs { Cocoa } {
+    let slot = mac_slot(view)
+    if slot == 0 { return }
+    mac_with(slot) { mut s => if mac_find(s, view) is .Some(i) { s.windows[i].hovered = on } }
+    mac_show_cursor(slot, view)
+}
+
+/// Shows the window's cursor while the pointer is over it, and brings a hidden one back otherwise.
+priv fn mac_show_cursor(slot: u64, view: Obj) needs { Cocoa } {
+    let (cursor, was_hidden): (Option<Cursor>, bool) = mac_with(slot) { mut s =>
+        let cursor: Option<Cursor> = if mac_find(s, view) is .Some(i) && s.windows[i].hovered { .Some(s.windows[i].cursor) } else { .None }
+        let was = s.cursor_hidden
+        s.cursor_hidden = cursor is .Some(.Hidden)
+        (cursor, was)
+    }
+    let hide = cursor is .Some(.Hidden)
+    // AppKit counts these calls, so they have to come in pairs.
+    if hide && !was_hidden { Cocoa.cursor_hide(Cocoa.ns_cursor()) }
+    if !hide && was_hidden { Cocoa.cursor_unhide(Cocoa.ns_cursor()) }
+    if cursor is .Some(c) && !hide { Cocoa.cursor_set(mac_cursor(c)) }
+}
+
+priv fn mac_cursor(c: Cursor) -> Obj needs { Cocoa } {
+    let cls = Cocoa.ns_cursor()
+    match c {
+        .Arrow | .Hidden => Cocoa.cursor_arrow(cls)
+        .Hand => Cocoa.cursor_hand(cls)
+        .Text => Cocoa.cursor_text(cls)
+        .Crosshair => Cocoa.cursor_crosshair(cls)
+        .Grab => Cocoa.cursor_grab(cls)
+        .Grabbing => Cocoa.cursor_grabbing(cls)
+        .NotAllowed => Cocoa.cursor_not_allowed(cls)
+        // Edges are bits: top 1, left 2, bottom 4, right 8. Directions 3 is both ways.
+        .ResizeX => Cocoa.cursor_resize(cls, 8, 3)
+        .ResizeY => Cocoa.cursor_resize(cls, 4, 3)
+        .ResizeDown => Cocoa.cursor_resize(cls, 4 | 8, 3)
+        .ResizeUp => Cocoa.cursor_resize(cls, 1 | 8, 3)
+    }
+}
+
+@c_fn("ichor_mac_wheel")
+pub fn mac_wheel(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let phase = wheel_phase(Cocoa.wheel_phase(e), Cocoa.wheel_momentum(e))
+        let unit: ichor.event.WheelUnit = if Cocoa.wheel_precise(e) { .Points } else { .Lines }
+        let wheel = ichor.event.Wheel {
+            at: mac_point(this, e), dx: Cocoa.wheel_x(e).to_f32(), dy: Cocoa.wheel_y(e).to_f32()
+            unit, phase, mods: mac_mods(Cocoa.flags(e))
+        }
+        mac_tell(slot, this, mac_event_time(e), .Wheel(wheel))
+    }
+}
+
+/// `NSEventPhase` bits: began 1, stationary 2, changed 4, ended 8, cancelled 16, may begin 32.
+priv fn wheel_phase(phase: u64, momentum: u64) -> ichor.event.WheelPhase {
+    if momentum & 1 != 0 { return .MomentumBegan }
+    if momentum & (8 | 16) != 0 { return .MomentumEnded }
+    if momentum != 0 { return .MomentumMoved }
+    if phase & 32 != 0 { return .Rest }
+    if phase & 1 != 0 { return .Began }
+    if phase & 8 != 0 { return .Ended }
+    if phase & 16 != 0 { return .Cancelled }
+    if phase != 0 { return .Moved }
+    .Notch
+}
+
+// Keys.
+
+priv fn held_has(held: [u64; 2], code: u16) -> bool { code < 128 && held[code >> 6] >> (code & 63).to_u64() & 1 != 0 }
+
+priv fn held_set(mut held: [u64; 2], code: u16, on: bool) {
+    if code >= 128 { return }
+    let bit: u64 = 1 << (code & 63).to_u64()
+    if on { held[code >> 6] |= bit } else { held[code >> 6] &= ~bit }
+}
+
+/// What the key types with `flags` held. With Command or Ctrl down, a layout that has no Latin
+/// letters answers with those of its Latin partner, which is what macOS matches shortcuts with.
+priv fn mac_types(e: Obj, flags: u64, shortcut: bool) -> str needs { Cocoa } {
+    let text = typed_text(read_text(Cocoa.characters_with(e, flags)))
+    if shortcut && text.len() > 0 && text.byte(0) >= 0x80 {
+        let latin = typed_text(read_text(Cocoa.characters_with(e, flags | FLAG_META)))
+        if latin.len() == 1 { return latin }
+    }
+    text
+}
+
+priv fn mac_key(e: Obj, down: bool) -> ichor.event.Key needs { Cocoa } {
+    let code = mac_usage(Cocoa.key_code(e))
+    let mods = mac_mods(Cocoa.flags(e))
+    let name = key_name(code)
+    let typed = name is .Char | .Unknown
+    let shortcut = mods.meta || mods.ctrl
+    ichor.event.Key {
+        down, repeat: down && Cocoa.is_repeat(e), name, code, mods
+        base: if typed { mac_types(e, 0, shortcut) } else { "" }
+        shifted: if typed { mac_types(e, FLAG_SHIFT, shortcut) } else { "" }
+    }
+}
+
+@c_fn("ichor_mac_key_down")
+pub fn mac_key_down(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let key = mac_key(e, true)
+        let code = Cocoa.key_code(e)
+        let time = mac_event_time(e)
+        let (input, composing): (bool, bool) = mac_with(slot) { mut s =>
+            if mac_find(s, this) is .Some(i) { (s.windows[i].input is .Some(_), s.windows[i].marked.len() > 0) } else { (false, false) }
+        }
+        // A held key goes to the input method only during a composition: outside one, macOS would
+        // offer accents instead of repeating the key.
+        let direct = !input || key.mods.meta || (key.repeat && !composing)
+        let context: Option<Obj> = if direct { .None } else { Cocoa.input_context(this) }
+        if context is .Some(c) {
+            mac_with(slot) { mut s => s.typing = Typing { active: true, composing } }
+            let _ = Cocoa.handle_event(c, e)
+            let t: Typing = mac_with(slot) { mut s => std.mem.replace(mut s.typing, Typing {}) }
+            if t.taken && !t.command { return }
+            key.text = t.text.clone()
+        } else if !key.mods.meta {
+            key.text = typed_text(read_text(.Some(Cocoa.characters(e))))
+        }
+        mac_with(slot) { mut s => held_set(mut s.held, code, true) }
+        mac_tell(slot, this, time, .Key(move key))
+    }
+}
+
+@c_fn("ichor_mac_key_up")
+pub fn mac_key_up(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let code = Cocoa.key_code(e)
+        // The program gets no release for a press the input method took.
+        let seen = mac_with(slot) { mut s =>
+            let seen = held_has(s.held, code)
+            held_set(mut s.held, code, false)
+            seen
+        }
+        if seen { mac_tell(slot, this, mac_event_time(e), .Key(mac_key(e, false))) }
+    }
+}
+
+/// A modifier went down or up. AppKit says which key changed and which kinds are held, so a key that
+/// was held is now up, and any other is down if its kind is.
+@c_fn("ichor_mac_flags")
+pub fn mac_flags(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let code = Cocoa.key_code(e)
+        let flags = Cocoa.flags(e)
+        let name = key_name(mac_usage(code))
+        let kind = match name { .Shift => FLAG_SHIFT, .Ctrl => FLAG_CTRL, .Alt => FLAG_ALT, .Meta => FLAG_META, .CapsLock => FLAG_CAPS, _ => return }
+        let (was, down): (bool, bool) = mac_with(slot) { mut s =>
+            let was = held_has(s.held, code)
+            let down = !was && flags & kind != 0
+            held_set(mut s.held, code, down)
+            (was, down)
+        }
+        if !was && !down { return }
+        let key = ichor.event.Key { down, name, code: mac_usage(code), mods: mac_mods(flags) }
+        mac_tell(slot, this, mac_event_time(e), .Key(move key))
+    }
+}
+
+// NSTextInputClient. Offsets are UTF-16 units into the composition, since the program's own text is
+// not visible to the input method.
+
+/// The text of an `NSString` or an `NSAttributedString`.
+priv fn mac_ime_text(o: Obj) -> str needs { Cocoa } {
+    read_text(.Some(if Cocoa.is_kind(o, Cocoa.ns_attributed()) { Cocoa.plain(o) } else { o }))
+}
+
+@c_fn("ichor_mac_insert_text")
+pub fn mac_insert_text(this: Obj, cmd: objc.ObjcSel, text: Obj, move replace: TextRange) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let text = mac_ime_text(text)
+        let commit = mac_with(slot) { mut s => mac_insert(mut s, this, text) }
+        if commit { mac_tell(slot, this, mac_now(), .Commit(move text)) }
+    }
+}
+
+/// Ends the composition. Answers whether the text is a commit; if not, it became the text of the key
+/// that is being pressed, or there is no text input to take it.
+priv fn mac_insert(mut s: MacState, view: Obj, text: str) -> bool {
+    let .Some(i) = mac_find(s, view) else { return false }
+    if s.windows[i].input is .None { return false }
+    s.windows[i].marked = ""
+    if s.typing.active && !s.typing.composing && !s.typing.taken && s.typing.text.len() == 0 && typed_text(text).len() > 0 {
+        s.typing.text = text.clone()
+        return false
+    }
+    s.typing.taken = true
+    text.len() > 0
+}
+
+@c_fn("ichor_mac_set_marked")
+pub fn mac_set_marked(this: Obj, cmd: objc.ObjcSel, text: Obj, move selected: TextRange, move replace: TextRange) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let text = mac_ime_text(text)
+        let from = if selected.at == NOWHERE.at { text.len().to_u32() } else { utf16_to_byte(text, selected.at) }
+        let to = if selected.at == NOWHERE.at { from } else { utf16_to_byte(text, selected.at + selected.len) }
+        let changed = mac_with(slot) { mut s => mac_mark(mut s, this, text, from, to) }
+        if changed { mac_tell(slot, this, mac_now(), .Compose(ichor.event.Composition { text, from, to })) }
+    }
+}
+
+priv fn mac_mark(mut s: MacState, view: Obj, text: str, from: u32, to: u32) -> bool {
+    s.typing.taken = true
+    let .Some(i) = mac_find(s, view) else { return false }
+    if s.windows[i].input is .None || (text.len() == 0 && s.windows[i].marked.len() == 0) { return false }
+    s.windows[i].marked = text.clone()
+    s.windows[i].marked_from = from
+    s.windows[i].marked_to = to
+    true
+}
+
+/// AppKit asks to keep the composition as ordinary text.
+@c_fn("ichor_mac_unmark")
+pub fn mac_unmark(this: Obj, cmd: objc.ObjcSel) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let text: str = mac_with(slot) { mut s => if mac_find(s, this) is .Some(i) { std.mem.take(mut s.windows[i].marked) } else { "" } }
+        if text.len() > 0 { mac_tell(slot, this, mac_now(), .Commit(move text)) }
+    }
+}
+
+@c_fn("ichor_mac_command")
+pub fn mac_command(this: Obj, cmd: objc.ObjcSel, what: objc.ObjcSel) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot != 0 { mac_with(slot) { mut s => s.typing.command = true } }
+    }
+}
+
+@c_fn("ichor_mac_has_marked")
+pub fn mac_has_marked(this: Obj, cmd: objc.ObjcSel) -> bool { provide { Cocoa } { mac_ranges(this).0 != NOWHERE } }
+
+@c_fn("ichor_mac_marked_range")
+pub fn mac_marked_range(this: Obj, cmd: objc.ObjcSel) -> TextRange { provide { Cocoa } { mac_ranges(this).0 } }
+
+@c_fn("ichor_mac_selected_range")
+pub fn mac_selected_range(this: Obj, cmd: objc.ObjcSel) -> TextRange { provide { Cocoa } { mac_ranges(this).1 } }
+
+/// The composition, and the selection in it. Without one the caret is at 0.
+priv fn mac_ranges(view: Obj) -> (TextRange, TextRange) needs { Cocoa } {
+    let none: (TextRange, TextRange) = (NOWHERE, TextRange { at: 0, len: 0 })
+    let slot = mac_slot(view)
+    if slot == 0 { return none }
+    mac_with(slot) { mut s =>
+        if mac_find(s, view) is .Some(i) && s.windows[i].marked.len() > 0 { mac_marked(s.windows[i]) } else { none }
+    }
+}
+
+priv fn mac_marked(w: MacWindow) -> (TextRange, TextRange) {
+    let from = byte_to_utf16(w.marked, w.marked_from)
+    let to = byte_to_utf16(w.marked, w.marked_to)
+    (TextRange { at: 0, len: byte_to_utf16(w.marked, w.marked.len().to_u32()) }, TextRange { at: from, len: to - from })
+}
+
+@c_fn("ichor_mac_substring")
+pub fn mac_substring(this: Obj, cmd: objc.ObjcSel, move range: TextRange, actual: u64) -> Option<Obj> { .None }
+
+@c_fn("ichor_mac_attributes")
+pub fn mac_attributes(this: Obj, cmd: objc.ObjcSel) -> Obj { provide { Cocoa } { Cocoa.empty_array(Cocoa.ns_array()) } }
+
+@c_fn("ichor_mac_character_at")
+pub fn mac_character_at(this: Obj, cmd: objc.ObjcSel, move at: objc.CgPoint) -> u64 { NOWHERE.at }
+
+/// The caret on the screen: the input method puts its candidate list there.
+@c_fn("ichor_mac_first_rect")
+pub fn mac_first_rect(this: Obj, cmd: objc.ObjcSel, move range: TextRange, actual: u64) -> objc.CgRect {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return objc.CgRect.zero() }
+        let caret: Option<TextInput> = mac_with(slot) { mut s => if mac_find(s, this) is .Some(i) { s.windows[i].input } else { .None } }
+        let .Some(input) = caret else { return objc.CgRect.zero() }
+        let .Some(window) = Cocoa.window(this) else { return objc.CgRect.zero() }
+        let c = input.caret
+        let rect = objc.CgRect.new(c.x.to_f64(), c.y.to_f64(), c.w.to_f64(), c.h.to_f64())
+        Cocoa.rect_to_screen(window, move Cocoa.rect_to_window(this, move rect, .None))
+    }
+}
+
+// The delegate.
+
+@c_fn("ichor_mac_tick")
+pub fn mac_tick(this: Obj, cmd: objc.ObjcSel, link: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let target = (Cocoa.target_time(link) * 1.0e9).to_u64()
+        let shown = (Cocoa.time(link) * 1.0e9).to_u64()
+        let now = mac_now()
+        let due = mac_with(slot) { mut s => mac_queue_frame(mut s, link, target, if target > shown { target - shown } else { 0 }, now) }
+        if due { Cocoa.deliver(slot) }
+        // An animation asked again while it drew. Otherwise nothing runs until the next request.
+        let stop = mac_with(slot) { mut s =>
+            if mac_find_link(s, link) is .Some(i) && !s.windows[i].wants_frame {
+                s.windows[i].ticking = false
+                true
+            } else { false }
+        }
+        if stop { Cocoa.link_pause(link, true) }
+    }
+}
+
+priv fn mac_queue_frame(mut s: MacState, link: Obj, target: u64, period: u64, now: u64) -> bool {
+    let .Some(i) = mac_find_link(s, link) else { return false }
+    if period > 0 { s.windows[i].period = period }
+    if !s.windows[i].wants_frame { return false }
+    s.windows[i].wants_frame = false
+    let id = mac_id(s, i)
+    queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target, period: s.windows[i].period }) })
+    true
+}
+
+@c_fn("ichor_mac_should_close")
+pub fn mac_should_close(this: Obj, cmd: objc.ObjcSel, window: Obj) -> bool {
+    provide { Cocoa } { mac_tell_window(this, window, .CloseRequested) }
+    false
+}
+
+@c_fn("ichor_mac_key_window")
+pub fn mac_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) { provide { Cocoa } { mac_tell_window(this, Cocoa.notice_object(notice), .Focused(true)) } }
+
+@c_fn("ichor_mac_not_key_window")
+pub fn mac_not_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        // The releases go to another window from here on.
+        mac_with(slot) { mut s => s.held = [0, 0] }
+        mac_tell_window(this, Cocoa.notice_object(notice), .Focused(false))
+    }
+}
+
+priv fn mac_tell_window(delegate: Obj, window: Obj, move what: ichor.event.WindowEvent) needs { Cocoa } {
+    let slot = mac_slot(delegate)
+    if slot == 0 { return }
+    let id: Option<ichor.event.WindowId> = mac_with(slot) { mut s => if mac_find_window(s, window) is .Some(i) { .Some(mac_id(s, i)) } else { .None } }
+    if id is .Some(id) { mac_push(slot, .Window { id, at: mac_now(), what }) }
+}
+
+@c_fn("ichor_mac_occlusion")
+pub fn mac_occlusion(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
+    provide { Cocoa, objc.Runtime } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let window = Cocoa.notice_object(notice)
+        let visible = Cocoa.occlusion(window) & 2 != 0
+        let now = mac_now()
+        let found: Option<(MacWindow, Obj)> = mac_with(slot) { mut s => mac_set_visible(mut s, window, visible, now) }
+        let .Some((w, modes)) = found else { return }
+        mac_push(slot, .Window { id: mac_with(slot) { mut s => mac_id(s, mac_find_window(s, window) ?? 0) }, at: now, what: .Visible(visible) })
+        if !visible { return }
+        // After its display slept or came back, a link can stay silent for ever. A new one works.
+        Cocoa.link_end(w.link)
+        Cocoa.release(w.link)
+        let link = mac_link(w.view, this, modes)
+        let wants = mac_with(slot) { mut s =>
+            if mac_find_window(s, window) is .Some(i) {
+                s.windows[i].link = link
+                s.windows[i].ticking = s.windows[i].wants_frame
+                s.windows[i].wants_frame
+            } else { false }
+        }
+        if wants { Cocoa.link_pause(link, false) }
+    }
+}
+
+/// Records whether the window can be seen. `.None` when that is no change. A window that disappears
+/// loses the button that was held in it.
+priv fn mac_set_visible(mut s: MacState, window: Obj, visible: bool, now: u64) -> Option<(MacWindow, Obj)> {
+    let .Some(i) = mac_find_window(s, window) else { return .None }
+    if s.windows[i].visible == visible { return .None }
+    s.windows[i].visible = visible
+    if !visible && s.windows[i].pressed != 0 {
+        s.windows[i].pressed = 0
+        let id = mac_id(s, i)
+        queue_push(mut s.queue, .Window { id, at: now, what: .Pointer(ichor.event.Pointer { kind: .Cancel, at: s.windows[i].pointer }) })
+    }
+    .Some((s.windows[i].clone(), s.common_modes))
+}
+
+/// The Dock, a logout or `terminate:` asks the program to quit. The program decides.
+@c_fn("ichor_mac_should_quit")
+pub fn mac_should_quit(this: Obj, cmd: objc.ObjcSel, app: Obj) -> u64 {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot != 0 { mac_push(slot, .App { at: mac_now(), what: .QuitRequested }) }
+    }
+    0
+}

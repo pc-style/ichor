@@ -1,0 +1,313 @@
+/// The macOS platform, on AppKit. Blood owns the loop: `pump` takes events from AppKit one at a time.
+///
+/// AppKit calls back into `mac_view.blood`, sometimes from a loop of its own that runs until the user
+/// lets go of a window edge. A callback only writes to `MacState` and queues events. The queue reaches the
+/// program from `mac_deliver`, which three callbacks also use directly because they cannot wait for
+/// `pump`: a resize step, a display refresh and a wake.
+namespace ichor.platform
+
+priv struct MacWindow {
+    window: Obj
+    view: Obj
+    layer: Obj
+    link: Obj
+    metrics: ichor.event.Metrics
+    cursor: Cursor = .Arrow
+    hovered: bool = false
+    /// Where the pointer was last, and the buttons the program thinks are held, by number.
+    pointer: ichor.core.Point = ichor.core.Point {}
+    pressed: u32 = 0
+    visible: bool = false
+    /// The program waits for a frame.
+    wants_frame: bool = false
+    /// The display link is not paused.
+    ticking: bool = false
+    period: u64 = 16_666_667
+    input: Option<TextInput> = .None
+    marked: str = ""
+    marked_from: u32 = 0
+    marked_to: u32 = 0
+}
+
+/// The key press the input method is looking at, and what it did with it.
+priv struct Typing {
+    active: bool = false
+    /// Text was being composed when the key went down.
+    composing: bool = false
+    /// The input method used the key for a composition.
+    taken: bool = false
+    /// The input method gave the key back as a command, such as Enter.
+    command: bool = false
+    text: str = ""
+}
+
+/// Everything the platform knows. It lives in a `std.hot` box whose handle is in the `ichor` variable
+/// of each of our Objective-C objects. No AppKit call is made while the box is borrowed, because
+/// AppKit may call back before it returns.
+priv struct MacState {
+    app: Obj
+    delegate: Obj
+    default_mode: Obj
+    common_modes: Obj
+    text_type: Obj
+    /// An event of our own that makes AppKit's wait return.
+    nudge: Obj
+    slots: Slots
+    windows: Vec<MacWindow>
+    queue: Queue
+    /// Objects of closed windows, released once no AppKit call can still be using them.
+    dead: Vec<Obj>
+    appearance: ichor.event.Appearance
+    cursor_hidden: bool = false
+    typing: Typing = Typing {}
+    /// Keys whose press the program saw, by macOS key code.
+    held: [u64; 2] = [0, 0]
+    /// The handler given to `pump`: a code pointer, 0 when `pump` is not running, and its context.
+    on: u64 = 0
+    ctx: u64 = 0
+    /// The handler runs now.
+    inside: bool = false
+    /// AppKit waits for an event, and no loop of its own runs.
+    waiting: bool = false
+    nudged: bool = false
+    delivered: u64 = 0
+}
+
+priv extern service Handler { @indirect fn call(code: u64, ctx: u64); }
+
+/// Uses the state. `f` must not call AppKit.
+priv fn mac_with<R>(slot: u64, f: (mut MacState) -> R from { f }) -> R { std.hot.with_box_mut<MacState, R>(slot, f) }
+
+priv fn mac_now() -> u64 needs { Cocoa } { Cocoa.clock(8) }
+
+/// Queues an event, and makes a waiting `pump` look at the queue.
+priv fn mac_push(slot: u64, move e: ichor.event.Event) needs { Cocoa } {
+    let s = std.hot.box_take<MacState>(slot)
+    queue_push(mut s.queue, move e)
+    let nudge = mac_needs_nudge(mut s)
+    std.hot.box_put<MacState>(slot, move s)
+    if nudge is .Some(n) { Cocoa.post_event(n.0, n.1, false) }
+}
+
+priv fn mac_needs_nudge(mut s: MacState) -> Option<(Obj, Obj)> {
+    if !s.waiting || s.nudged { return .None }
+    s.nudged = true
+    .Some((s.app, s.nudge))
+}
+
+/// The next event for the program. Events of a window that closed meanwhile are dropped.
+priv fn mac_take(slot: u64) -> Option<ichor.event.Event> {
+    mac_with(slot) { mut s => mac_pop(mut s) }
+}
+
+priv fn mac_pop(mut s: MacState) -> Option<ichor.event.Event> {
+    while queue_pop(mut s.queue) is .Some(e) {
+        if e is .Window { id, .. } && !slots_has(s.slots, id) { continue }
+        s.delivered += 1
+        return .Some(e)
+    }
+    .None
+}
+
+/// Gives every queued event to the program, unless its handler is running already: that one empties
+/// the queue itself.
+///
+/// Called as `Cocoa.deliver`: only a C function may take `std.Unsafe`, which calling the handler by its
+/// address needs, without asking it from every program.
+@c_fn("ichor_mac_deliver")
+pub fn mac_deliver(slot: u64) {
+    let (on, ctx): (u64, u64) = mac_with(slot) { mut s =>
+        if s.on == 0 || s.inside { (0, 0) } else {
+            s.inside = true
+            (s.on, s.ctx)
+        }
+    }
+    if on == 0 { return }
+    provide { std.Unsafe } { provide { Handler, Cocoa } {
+        Handler.call(on, ctx)
+        let nudge = mac_with(slot) { mut s =>
+            s.inside = false
+            mac_needs_nudge(mut s)
+        }
+        if nudge is .Some(n) { Cocoa.post_event(n.0, n.1, false) }
+    } }
+}
+
+/// Runs AppKit until the program has seen at least one event and none waits.
+@c_fn("ichor_mac_pump")
+pub fn mac_pump(slot: u64, until: u64, on: std.ffi.CFn<fn(u64) -> ()>, ctx: u64) {
+    provide { Cocoa } {
+        let (app, mode, before): (Obj, Obj, u64) = mac_with(slot) { mut s =>
+            platform_check(s.on == 0)
+            s.on = on.raw()
+            s.ctx = ctx
+            (s.app, s.default_mode, s.delivered)
+        }
+        loop {
+            let pool = Cocoa.pool_push()
+            let idle = mac_with(slot) { mut s =>
+                s.waiting = s.delivered == before && s.queue.events.len() == 0
+                s.waiting
+            }
+            let deadline = if !idle { Cocoa.distant_past(Cocoa.ns_date()) }
+                else if until == NEVER { Cocoa.distant_future(Cocoa.ns_date()) }
+                else { mac_date(until) }
+            let event = Cocoa.next_event(app, std.u64.MAX, deadline, mode, true)
+            mac_with(slot) { mut s =>
+                s.waiting = false
+                s.nudged = false
+            }
+            if event is .Some(e) { mac_dispatch(app, e) }
+            else if idle && until != NEVER && mac_now() >= until { mac_push(slot, .App { at: mac_now(), what: .Wake }) }
+            Cocoa.deliver(slot)
+            mac_bury(slot)
+            let done = mac_with(slot) { mut s => s.delivered != before && s.queue.events.len() == 0 }
+            Cocoa.pool_pop(pool)
+            if done && event is .None { break }
+        }
+        mac_with(slot) { mut s => s.on = 0 }
+    }
+}
+
+priv fn mac_date(until: u64) -> Obj needs { Cocoa } {
+    let now = mac_now()
+    if until <= now { return Cocoa.distant_past(Cocoa.ns_date()) }
+    Cocoa.date_in(Cocoa.ns_date(), (until - now).to_f64() / 1.0e9)
+}
+
+priv const EVENT_KEY_UP: u64 = 11
+priv const EVENT_OURS: u64 = 15
+
+priv fn mac_dispatch(app: Obj, e: Obj) needs { Cocoa } {
+    let kind = Cocoa.kind(e)
+    if kind == EVENT_OURS { return }
+    // AppKit drops the release of a key while Command is held.
+    if kind == EVENT_KEY_UP && Cocoa.flags(e) & FLAG_META != 0 {
+        if Cocoa.window(e) is .Some(w) { return Cocoa.send_event(w, e) }
+    }
+    Cocoa.send_event(app, e)
+}
+
+priv fn mac_bury(slot: u64) needs { Cocoa } {
+    let dead: Vec<Obj> = mac_with(slot) { mut s =>
+        if s.dead.len() == 0 { [] } else { std.mem.take(mut s.dead) }
+    }
+    for o in dead { Cocoa.release(o) }
+}
+
+/// Runs on the main thread some time after `Waker.wake`.
+@c_fn("ichor_mac_wake")
+pub fn mac_on_wake(unused: u64) {
+    provide { Cocoa } {
+        // The platform may be gone by now, and its delegate with it.
+        let .Some(delegate) = Cocoa.delegate(Cocoa.shared_app(Cocoa.ns_application())) else { return }
+        let slot = mac_slot(delegate)
+        if slot == 0 { return }
+        mac_push(slot, .App { at: mac_now(), what: .Wake })
+        Cocoa.deliver(slot)
+    }
+}
+
+priv fn mac_start() -> u64 needs { Cocoa } {
+    // Reading these addresses is also what makes the linker keep the functions.
+    platform_check(!Cocoa.register_addr().is_null() && !Cocoa.pump_addr().is_null() && !Cocoa.deliver_addr().is_null() && !Cocoa.common_modes_addr().is_null())
+    let pool = Cocoa.pool_push()
+    let app = Cocoa.shared_app(Cocoa.ns_application())
+    let delegate = Cocoa.register()
+    let appearance = mac_appearance(app)
+    let slot = std.hot.box_new<MacState>(MacState {
+        app, delegate
+        default_mode: ns_text("kCFRunLoopDefaultMode"), common_modes: Cocoa.common_modes()
+        text_type: ns_text("public.utf8-plain-text")
+        nudge: Cocoa.retain(Cocoa.other_event(Cocoa.ns_event(), EVENT_OURS, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0, 0, 0))
+        slots: slots_new(), windows: [], queue: queue_new(), dead: [], appearance
+    })
+    let _ = Cocoa.set_word(delegate, c"ichor", slot)
+    let _ = Cocoa.set_policy(app, 0)
+    Cocoa.set_delegate(app, .Some(delegate))
+    Cocoa.allow_tabs(Cocoa.ns_window(), false)
+    Cocoa.finish_launching(app)
+    Cocoa.activate(app, true)
+    Cocoa.pool_pop(pool)
+    slot
+}
+
+priv fn mac_stop(slot: u64) needs { Cocoa } {
+    mac_bury(slot)
+    let s = std.hot.box_into_inner<MacState>(slot)
+    Cocoa.set_delegate(s.app, .None)
+    let _ = Cocoa.set_word(s.delegate, c"ichor", 0)
+    for o in [s.delegate, s.default_mode, s.text_type, s.nudge] { Cocoa.release(o) }
+}
+
+priv fn mac_appearance(o: Obj) -> ichor.event.Appearance needs { Cocoa } {
+    if read_text(.Some(Cocoa.name(Cocoa.effective_appearance(o)))).contains("Dark") { .Dark } else { .Light }
+}
+
+priv fn mac_measure(window: Obj, view: Obj) -> ichor.event.Metrics needs { Cocoa } {
+    let size = Cocoa.bounds(view).size
+    ichor.event.Metrics { size: ichor.core.Size { w: size.width.to_f32(), h: size.height.to_f32() }, scale: Cocoa.scale(window).to_f32() }
+}
+
+/// Titled, closable and miniaturizable, and resizable when asked.
+priv const STYLE_FIXED: u64 = 1 | 2 | 4
+priv const STYLE_RESIZABLE: u64 = 8
+
+priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.WindowId, u64)> needs { Cocoa, objc.Runtime } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    let rect = objc.CgRect.new(0.0, 0.0, options.size.w.to_f64(), options.size.h.to_f64())
+    let style = if options.resizable { STYLE_FIXED | STYLE_RESIZABLE } else { STYLE_FIXED }
+    let .Some(window) = Cocoa.window_init(Cocoa.alloc(Cocoa.ns_window()), move rect, style, 2, false) else { return .None }
+    Cocoa.set_released_when_closed(window, false)
+    Cocoa.set_min_size(window, move objc.CgSize.new(options.min_size.w.to_f64(), options.min_size.h.to_f64()))
+    let title = ns_text(options.title)
+    Cocoa.set_title(window, title)
+    Cocoa.release(title)
+
+    let (delegate, common): (Obj, Obj) = mac_with(slot) { mut s => (s.delegate, s.common_modes) }
+    let .Some(view_class) = objc.Runtime.get_class(c"IchorView") else { return .None }
+    let view = Cocoa.view_init(Cocoa.alloc(view_class), move rect)
+    // The program draws each size itself, so old content stays at the top left and is never stretched.
+    Cocoa.set_redraw_policy(view, 0)
+    Cocoa.set_placement(view, 11)
+    Cocoa.set_wants_layer(view, true)
+    // Follow the visible part: enter and exit, moves, the cursor, while the app is active.
+    let area = Cocoa.tracking_init(Cocoa.alloc(Cocoa.ns_tracking_area()), move objc.CgRect.zero(), 0x01 | 0x02 | 0x04 | 0x40 | 0x200, view, .None)
+    Cocoa.add_tracking_area(view, area)
+    Cocoa.release(area)
+    Cocoa.set_content_view(window, view)
+    let _ = Cocoa.make_first_responder(window, view)
+    let layer = Cocoa.layer(view)
+    let metrics = mac_measure(window, view)
+    Cocoa.set_contents_scale(layer, metrics.scale.to_f64())
+    // The renderer writes sRGB. Without this a wide-gamut display shows it too saturated.
+    let srgb = ns_text("kCGColorSpaceSRGB")
+    if Cocoa.color_space(srgb) is .Some(space) {
+        Cocoa.set_color_space(layer, space)
+        Cocoa.release(space)
+    }
+    Cocoa.release(srgb)
+
+    let w = MacWindow { window, view, layer, link: mac_link(view, delegate, common), metrics }
+    let id = mac_with(slot) { mut s => mac_keep(mut s, w) }
+    let _ = Cocoa.set_word(view, c"ichor", slot)
+    Cocoa.set_delegate(window, .Some(delegate))
+    Cocoa.center(window)
+    Cocoa.show(window, .None)
+    .Some((id, layer.raw))
+}
+
+priv fn mac_keep(mut s: MacState, w: MacWindow) -> ichor.event.WindowId {
+    let id = slots_take(mut s.slots)
+    if id.slot < s.windows.len() { s.windows[id.slot] = w.clone() } else { s.windows.push(w.clone()) }
+    id
+}
+
+/// A paused display link for the view, which follows it to whichever display it is on.
+priv fn mac_link(view: Obj, delegate: Obj, modes: Obj) -> Obj needs { Cocoa, objc.Runtime } {
+    let link = Cocoa.retain(Cocoa.display_link(view, delegate, objc.Runtime.sel_register(c"ichorTick:")))
+    Cocoa.link_pause(link, true)
+    Cocoa.link_add(link, Cocoa.main_run_loop(Cocoa.ns_run_loop()), modes)
+    link
+}
