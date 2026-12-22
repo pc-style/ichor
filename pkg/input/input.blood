@@ -36,6 +36,9 @@ pub struct State {
     priv first: u32
     /// The focused node and its ancestors, or empty.
     pub focus: Vec<ichor.core.NodeId>
+    /// The position of the focus in tab order. When its control goes away and nothing takes the focus
+    /// over, Tab goes on from here.
+    priv place: u64
     /// The user was last seen using the keyboard, so the focus is worth showing.
     pub keyboard: bool
     /// The node that is drawn as focused.
@@ -86,7 +89,7 @@ pub struct Visit {
 
 /// What is left to do for the current event.
 @derive(Copy, Eq)
-priv enum Task { Press, Deliver, Release, Scroll(ichor.event.WheelPhase) }
+priv enum Task { Press, Deliver, Release, Scroll(ichor.event.WheelPhase), Type }
 
 /// What a handler asked for.
 @derive(Copy, Eq)
@@ -115,8 +118,9 @@ pub struct Input {
     priv releasing: bool
     /// Hover, press and focus ring have to be worked out again.
     priv look: bool
-    /// The version of `Targets` last seen.
+    /// The version of `Targets` last seen, and its count of control lists.
     priv seen: u64
+    priv lists: u64
     priv path: Vec<ichor.core.NodeId>
 }
 
@@ -131,6 +135,7 @@ pub fn Input.new() -> Input {
             held: 0
             first: 0
             focus: []
+            place: 0
             keyboard: false
             ring: .None
             traps: []
@@ -150,6 +155,7 @@ pub fn Input.new() -> Input {
         releasing: false
         look: false
         seen: 0
+        lists: 0
         path: []
     }
 }
@@ -164,6 +170,14 @@ pub fn Input.start(mut i: Input, e: ichor.event.WindowEvent) requires i.todo.is_
             i.look = true
             i.todo.push(.Scroll(w.phase))
         }
+        .Key(k) => {
+            if k.down && !(k.name is .Shift | .Ctrl | .Alt | .Meta | .CapsLock) && !i.state.keyboard {
+                i.state.keyboard = true
+                i.look = true
+            }
+            i.todo.push(.Type)
+        }
+        .Compose(_) | .Commit(_) => i.todo.push(.Type)
         _ => {}
     }
 }
@@ -219,7 +233,7 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
             let _ = i.asked.try_remove(0)
             let to = match request {
                 .Focus(node) => node
-                .Tab { back } => tab_from(t, last_of(i.state.focus), back, i.trap())
+                .Tab { back } => tab_from(t, i.focused(), i.state.place, back, i.trap())
             }
             if i.move_focus(t, to) is .Some(step) { return .Some(step) }
             continue
@@ -258,6 +272,11 @@ pub fn Input.next(mut i: Input, t: Targets) -> Option<Step> {
                     i.state.first = 0
                     i.look = true
                 }
+            }
+            .Type => {
+                aim_at_focus(t, i.state.focus, i.trap(), mut i.route)
+                i.reach = i.route.len() * 2
+                if !i.route.is_empty() { return .Some(.Event) }
             }
             .Scroll(phase) => {
                 let starts = phase is .Notch | .Rest | .Began || i.state.gesture is .None
@@ -332,6 +351,9 @@ pub fn Input.focus(mut i: Input, t: Targets, node: Option<ichor.core.NodeId>) ->
 /// ends and stays inside a modal.
 pub fn Input.tab(mut i: Input, back: bool) { i.asked.push(.Tab { back }) }
 
+/// The node that has the focus.
+pub fn Input.focused(i: Input) -> Option<ichor.core.NodeId> { last_of(i.state.focus) }
+
 /// Whether to draw `node` as focused: it has the focus, and the user is using the keyboard.
 pub fn Input.shows_focus(i: Input, node: ichor.core.NodeId) -> bool { i.state.ring == .Some(node) }
 
@@ -389,6 +411,7 @@ priv fn Input.move_focus(mut i: Input, t: Targets, to: Option<ichor.core.NodeId>
     let from = last_of(i.state.focus)
     if to == from || !i.allows(t, to) { return .None }
     path_to(t, to, mut i.state.focus)
+    i.remember_place(t)
     i.look = true
     .Some(.Focus { from, to })
 }
@@ -426,9 +449,18 @@ priv fn Input.settle_focus(mut i: Input, t: Targets) -> Option<Step> {
         i.find_survivor(t)
     }
     let to = last_of(i.state.focus)
+    if t.lists != i.lists {
+        i.lists = t.lists
+        i.state.place = gap_now(t, i.state.place)
+    }
+    i.remember_place(t)
     if from == to { return .None }
     i.look = true
     .Some(.Focus { from, to })
+}
+
+priv fn Input.remember_place(mut i: Input, t: Targets) {
+    if i.focused() is .Some(node) { i.state.place = place_in_tabs(t, node) ?? i.state.place }
 }
 
 priv fn Input.holds_focus(i: Input, node: ichor.core.NodeId) -> bool {
@@ -441,7 +473,16 @@ priv fn Input.holds_focus(i: Input, node: ichor.core.NodeId) -> bool {
 priv fn Input.find_survivor(mut i: Input, t: Targets) {
     let trap = i.trap()
     while last_of(i.state.focus) is .Some(node) && !can_focus(t, node, trap) { i.state.focus.truncate(i.state.focus.len() - 1) }
-    if i.state.focus.is_empty() && trap is .Some(_) { path_to(t, tab_from(t, .None, false, trap), mut i.state.focus) }
+    if i.state.focus.is_empty() && trap is .Some(_) { path_to(t, tab_from(t, .None, 0, false, trap), mut i.state.focus) }
+}
+
+/// Fills `out` with the path that keys take: to the focus, or to the modal or the root when nothing
+/// has it.
+priv fn aim_at_focus(t: Targets, focus: Vec<ichor.core.NodeId>, trap: Option<ichor.core.NodeId>, mut out: Vec<ichor.core.NodeId>) {
+    let to = last_of(focus)
+    if to is .None { to = trap }
+    if to is .None { to = t.root }
+    path_to(t, to, mut out)
 }
 
 priv fn last_of(path: Vec<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {

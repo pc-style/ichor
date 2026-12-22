@@ -39,6 +39,8 @@ pub struct Ui {
     priv scrolls: Vec<ichor.core.Point>
     priv clips: Vec<ichor.core.Rect>
     priv scopes: Vec<ichor.scene.ScopeId>
+    /// The controls have to be listed again: one came, went, moved or was disabled.
+    priv relist: bool
     priv pass: Pass
     priv target: ichor.core.NodeId
     /// A handler ran in this pass, so what follows is left out.
@@ -64,6 +66,7 @@ pub fn Ui.new(size: ichor.core.Size) -> Ui {
         scrolls: [ichor.core.Point {}]
         clips: [ichor.core.Rect {}]
         scopes: [ichor.scene.ScopeId.window()]
+        relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
         handled: false
@@ -90,11 +93,24 @@ pub fn Ui.handle<S>(mut ui: Ui, mut state: S, what: ichor.event.WindowEvent, vie
     ui.input.start(what)
     while ui.input.next(ui.targets) is .Some(step) {
         match step {
-            .Look | .Focus { .. } => { ui.dirty = true }
-            .Event => while ui.input.visit() is .Some(v) {
-                if v.phase is .Capture { continue }
-                let took = if what is .Wheel(w) { ui.scroll_by(v.node, w) } else { ui.input.clicks(v.node) && ui.activate(mut state, v.node, view) }
-                if took { ui.input.stop() }
+            .Look => { ui.dirty = true }
+            .Focus { to, .. } => {
+                ui.dirty = true
+                if to is .Some(id) && ui.input.state.keyboard { ui.reveal(id) }
+            }
+            .Event => {
+                let took = false
+                while ui.input.visit() is .Some(v) {
+                    if v.phase is .Capture { continue }
+                    took = match what {
+                        .Pointer(_) => ui.input.clicks(v.node) && ui.activate(mut state, v.node, view)
+                        .Wheel(w) => ui.scroll_by(v.node, w)
+                        .Key(k) => presses_control(k) && ui.activate(mut state, v.node, view)
+                        _ => false
+                    }
+                    if took { ui.input.stop() }
+                }
+                if !took && what is .Key(k) && moves_focus(k) { ui.input.tab(k.mods.shift) }
             }
         }
     }
@@ -152,7 +168,10 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.layout.sync(ui.tree)
     for id in ui.tree.removed { ui.targets.unlink(id) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
-    if !(ui.changed.is_empty() && ui.tree.added.is_empty() && ui.tree.removed.is_empty() && ui.tree.reshaped.is_empty()) { ui.dirty = true }
+    let moved = !(ui.tree.added.is_empty() && ui.tree.removed.is_empty() && ui.tree.reshaped.is_empty())
+    if moved || !ui.changed.is_empty() { ui.dirty = true }
+    if moved || ui.relist { ui.list_controls() }
+    ui.relist = false
 }
 
 /// Children from left to right.
@@ -273,6 +292,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
         let resized = ui.nodes[i].style.text_size != node.style.text_size
+        if ui.nodes[i].disabled != node.disabled || ui.nodes[i].role != node.role { ui.relist = true }
         ui.nodes[i] = node
         ui.layout.set_style(found.id, node.style.layout(node.flow))
         if resized && node.flow is .Measured { ui.layout.content_changed(found.id) }
