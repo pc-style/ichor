@@ -1,0 +1,346 @@
+/// The Metal shaders. The structs they read come from the Blood declarations through `abi.Metal`, which
+/// also makes the shader compiler check every offset. The functions are written by hand and repeat
+/// `shape.blood` and `cpu.blood` name for name.
+namespace ichor.render
+
+/// What one pass tells every draw: where its target lies in the window, and how large it is.
+@repr(C, nopad) @derive(abi.Metal, Copy)
+priv struct PassInfo {
+    /// The window pixel at the target's top left corner.
+    x: f32
+    y: f32
+    /// The size of the target's texture in pixels.
+    w: f32
+    h: f32
+    /// Pixels per point.
+    scale: f32
+}
+
+priv fn metal_of<T: abi.Metal>() -> str {
+    let probe: Option<T> = .None
+    abi.Metal.metal_decl(probe)
+}
+
+/// The whole program, with declarations before their uses.
+priv fn metal_source() -> str {
+    let parts: Vec<str> = [
+        "#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp contract(off)\n"
+        metal_of<ichor.scene.PixelBox>()
+        metal_of<ichor.scene.Slot>()
+        metal_of<ichor.scene.Corners>()
+        metal_of<ichor.scene.Edges>()
+        metal_of<ichor.scene.Color>()
+        metal_of<ichor.scene.GradientId>()
+        metal_of<ichor.scene.ScopeId>()
+        metal_of<ichor.scene.ClipId>()
+        metal_of<ichor.scene.TextureId>()
+        metal_of<ichor.scene.Paint>()
+        metal_of<ichor.scene.Quad>()
+        metal_of<ichor.scene.Shadow>()
+        metal_of<ichor.scene.Tile>()
+        metal_of<ichor.scene.Glyph>()
+        metal_of<ichor.scene.Crop>()
+        metal_of<ichor.scene.Image>()
+        metal_of<ichor.scene.GradientShape>()
+        metal_of<ichor.scene.Mix>()
+        metal_of<ichor.scene.Gradient>()
+        metal_of<ichor.scene.MixedStop>()
+        metal_of<ichor.scene.Transform>()
+        metal_of<ichor.scene.Clip>()
+        metal_of<ichor.scene.ScopeRow>()
+        metal_of<PassInfo>()
+        FUNCTIONS.clone()
+    ]
+    std.text.join(parts, "\n")
+}
+
+priv const FUNCTIONS: str = """
+    struct Varying {
+        float4 position [[position]];
+        uint index [[flat]];
+        float opacity [[flat]];
+    };
+
+    // Every kind of primitive is drawn as the box of pixels its slot names.
+    vertex Varying slot_vertex(uint corner [[vertex_id]], uint instance [[instance_id]],
+                               constant PassInfo &pass [[buffer(0)]], const device Slot *slots [[buffer(1)]]) {
+        Slot s = slots[instance];
+        float x = float((corner & 1) != 0 ? s.pixels.x1 : s.pixels.x0) - pass.x;
+        float y = float((corner & 2) != 0 ? s.pixels.y1 : s.pixels.y0) - pass.y;
+        return Varying { float4(x / pass.w * 2.0 - 1.0, 1.0 - y / pass.h * 2.0, 0.0, 1.0), s.index, s.opacity };
+    }
+
+    struct Lens {
+        Transform map;
+        float kx;
+        float ky;
+    };
+
+    static Lens lens(Transform t, float scale) {
+        Transform map = Transform { t.a / scale, t.b / scale, t.c / scale, t.d / scale, t.tx, t.ty };
+        return Lens { map, 1.0f / sqrt(map.a * map.a + map.c * map.c), 1.0f / sqrt(map.b * map.b + map.d * map.d) };
+    }
+
+    static float2 apply(Transform t, float2 p) {
+        return float2(t.a * p.x + t.c * p.y + t.tx, t.b * p.x + t.d * p.y + t.ty);
+    }
+
+    static float unit(float x) { return min(max(x, 0.0f), 1.0f); }
+
+    static float arc(Lens l, float straight, float x, float y, float rx, float ry) {
+        if (rx <= 0.0f || ry <= 0.0f) return straight;
+        float ux = x / rx;
+        float uy = y / ry;
+        float k = sqrt(ux * ux + uy * uy);
+        float nx = ux / rx;
+        float ny = uy / ry;
+        float gx = l.map.a * nx + l.map.b * ny;
+        float gy = l.map.c * nx + l.map.d * ny;
+        return min(straight, unit(0.5f - k * (k - 1.0f) / sqrt(gx * gx + gy * gy)));
+    }
+
+    static float rounded(Lens l, float x, float y, float w, float h, Corners r, Edges inset) {
+        float across = unit((x - inset.left) * l.kx + 0.5f) + unit((w - inset.right - x) * l.kx + 0.5f) - 1.0f;
+        float down = unit((y - inset.top) * l.ky + 0.5f) + unit((h - inset.bottom - y) * l.ky + 0.5f) - 1.0f;
+        if (across <= 0.0f || down <= 0.0f) return 0.0f;
+        float straight = across * down;
+        if (x < r.tl && y < r.tl) return arc(l, straight, x - r.tl, y - r.tl, r.tl - inset.left, r.tl - inset.top);
+        if (x > w - r.tr && y < r.tr) return arc(l, straight, x - w + r.tr, y - r.tr, r.tr - inset.right, r.tr - inset.top);
+        if (x > w - r.br && y > h - r.br) return arc(l, straight, x - w + r.br, y - h + r.br, r.br - inset.right, r.br - inset.bottom);
+        if (x < r.bl && y > h - r.bl) return arc(l, straight, x - r.bl, y - h + r.bl, r.bl - inset.left, r.bl - inset.bottom);
+        return straight;
+    }
+
+    constant float SQRT_HALF = 0.70710678f;
+    constant float NODES[3] = { 0.23861919f, 0.66120939f, 0.93246951f };
+    constant float WEIGHTS[3] = { 0.46791393f, 0.36076157f, 0.17132449f };
+
+    static float erf(float x) {
+        float a = abs(x);
+        float p = 1.0f + (0.278393f + (0.230389f + (0.000972f + 0.078108f * a) * a) * a) * a;
+        float q = p * p;
+        float v = 1.0f - 1.0f / (q * q);
+        return x < 0.0f ? -v : v;
+    }
+
+    static float indent(float r, float v) {
+        if (v >= r) return 0.0f;
+        return r - sqrt(max(v * (2.0f * r - v), 0.0f));
+    }
+
+    static float row(float x, float y, float w, float h, Corners r, float sx, float sy, float v) {
+        float left = max(indent(r.tl, v), indent(r.bl, h - v));
+        float right = w - max(indent(r.tr, v), indent(r.br, h - v));
+        float d = (y - v) * sy;
+        return exp(-d * d) * (erf((x - left) * sx) - erf((x - right) * sx));
+    }
+
+    static float band(float x, float y, float w, float h, Corners r, float sx, float sy, float from, float to) {
+        float reach = 3.0f * SQRT_HALF / sy;
+        float a = max(from, y - reach);
+        float b = min(to, y + reach);
+        if (a >= b) return 0.0f;
+        float half_width = (b - a) * 0.5f;
+        float mid = (a + b) * 0.5f;
+        float sum = 0.0f;
+        for (int i = 0; i < 3; i++) {
+            sum += WEIGHTS[i] * (row(x, y, w, h, r, sx, sy, mid - NODES[i] * half_width) + row(x, y, w, h, r, sx, sy, mid + NODES[i] * half_width));
+        }
+        return sum * half_width * sy * 0.5f * 0.56418958f;
+    }
+
+    static float blurred_by_rows(float x, float y, float w, float h, Corners r, float sx, float sy) {
+        float top = max(r.tl, r.tr);
+        float bottom = max(top, h - max(r.bl, r.br));
+        float middle = 0.25f * (erf((y - top) * sy) - erf((y - bottom) * sy)) * (erf(x * sx) - erf((x - w) * sx));
+        return unit(middle + band(x, y, w, h, r, sx, sy, 0.0f, top) + band(x, y, w, h, r, sx, sy, bottom, h));
+    }
+
+    static float blurred(Lens l, float x, float y, float w, float h, Corners r, float sigma) {
+        float sx = SQRT_HALF / sqrt(sigma * sigma + 1.0f / (12.0f * l.kx * l.kx));
+        float sy = SQRT_HALF / sqrt(sigma * sigma + 1.0f / (12.0f * l.ky * l.ky));
+        bool left = x < w * 0.5f;
+        bool above = y < h * 0.5f;
+        float near = above ? (left ? r.tl : r.tr) : (left ? r.bl : r.br);
+        float out_x = near - (left ? x : w - x);
+        float out_y = near - (above ? y : h - y);
+        if (out_y > out_x) return blurred_by_rows(y, x, h, w, Corners { r.tl, r.bl, r.br, r.tr }, sy, sx);
+        return blurred_by_rows(x, y, w, h, r, sx, sy);
+    }
+
+    static float4 channels(Color c) { return float4(c & 255, (c >> 8) & 255, (c >> 16) & 255, c >> 24) / 255.0f; }
+
+    static float4 tint(Color color, float amount) {
+        float4 c = channels(color);
+        float a = c.a * amount;
+        return float4(c.rgb * a, a);
+    }
+
+    constant Edges NO_INSET = Edges { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    static float clip_at(const device Clip *clips, ClipId id, float scale, float2 pixel) {
+        float amount = 1.0f;
+        while (id != 0 && amount > 0.0f) {
+            Clip clip = clips[id];
+            Lens l = lens(clip.to_local, scale);
+            float2 p = apply(l.map, pixel);
+            amount *= rounded(l, p.x - clip.x, p.y - clip.y, clip.w, clip.h, clip.radii, NO_INSET);
+            id = clip.parent;
+        }
+        return amount;
+    }
+
+    static float encode(float x) {
+        float v = unit(x);
+        return v <= 0.0031308f ? v * 12.92f : 1.055f * pow(v, 1.0f / 2.4f) - 0.055f;
+    }
+
+    static float4 oklab_to_srgb(float4 c) {
+        if (c.a <= 0.0f) return float4(0.0f);
+        float3 lab = c.rgb / c.a;
+        float l = lab.x + 0.3963377774f * lab.y + 0.2158037573f * lab.z;
+        float m = lab.x - 0.1055613458f * lab.y - 0.0638541728f * lab.z;
+        float s = lab.x - 0.0894841775f * lab.y - 1.2914855480f * lab.z;
+        float l3 = l * l * l;
+        float m3 = m * m * m;
+        float s3 = s * s * s;
+        return float4(encode(4.0767416621f * l3 - 3.3077115913f * m3 + 0.2309699292f * s3) * c.a,
+                      encode(-1.2684380046f * l3 + 2.6097574011f * m3 - 0.3413193965f * s3) * c.a,
+                      encode(-0.0041960863f * l3 - 0.7034186147f * m3 + 1.7076147010f * s3) * c.a,
+                      c.a);
+    }
+
+    static float4 stop_channels(MixedStop s) { return float4(s.c0, s.c1, s.c2, s.a); }
+
+    static float4 gradient_at(const device MixedStop *stops, Gradient g, float x, float y, float w, float h) {
+        float dx = (g.x1 - g.x0) * w;
+        float dy = (g.y1 - g.y0) * h;
+        float fx = x - g.x0 * w;
+        float fy = y - g.y0 * h;
+        float length = dx * dx + dy * dy;
+        float t = 1.0f;
+        if (length > 0.0f) t = g.shape == GradientShape_Linear ? (fx * dx + fy * dy) / length : sqrt((fx * fx + fy * fy) / length);
+        uint first = g.first_stop;
+        uint end = first + g.stop_count;
+        uint i = first;
+        while (i < end && t >= stops[i].at) i++;
+        float4 c;
+        if (i == first) c = stop_channels(stops[first]);
+        else if (i == end) c = stop_channels(stops[end - 1]);
+        else {
+            MixedStop a = stops[i - 1];
+            MixedStop b = stops[i];
+            float k = (t - a.at) / (b.at - a.at);
+            c = stop_channels(a) + (stop_channels(b) - stop_channels(a)) * k;
+        }
+        return g.mix == Mix_Oklab ? oklab_to_srgb(c) : c;
+    }
+
+    // The average of four texels. Reading them one by one keeps the weights exact, where a sampler
+    // rounds them to 1/256.
+    static float4 smooth(texture2d<float> t, float2 at, float2 lo, float2 hi, bool outside) {
+        float2 f = floor(at - 0.5f);
+        float2 k = at - 0.5f - f;
+        float4 out = float4(0.0f);
+        for (int j = 0; j < 2; j++) {
+            for (int i = 0; i < 2; i++) {
+                float2 texel = f + float2(i, j);
+                if (outside && (any(texel < lo) || any(texel > hi))) continue;
+                float weight = (i == 1 ? k.x : 1.0f - k.x) * (j == 1 ? k.y : 1.0f - k.y);
+                out += t.read(uint2(clamp(texel, lo, hi))) * weight;
+            }
+        }
+        return out;
+    }
+
+    fragment float4 shadow_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                    const device Shadow *shadows [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                    const device Clip *clips [[buffer(3)]]) {
+        Shadow it = shadows[in.index];
+        ScopeRow scope = scopes[it.scope];
+        float2 pixel = in.position.xy + float2(pass.x, pass.y);
+        Lens l = lens(scope.to_local, pass.scale);
+        float2 p = apply(l.map, pixel) - float2(it.x, it.y);
+        float amount = it.blur > 0.0f ? blurred(l, p.x, p.y, it.w, it.h, it.radii, it.blur * 0.5f)
+                                      : rounded(l, p.x, p.y, it.w, it.h, it.radii, NO_INSET);
+        return tint(it.color, amount * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+    }
+
+    fragment float4 quad_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                  const device Quad *quads [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                  const device Clip *clips [[buffer(3)]], const device Gradient *gradients [[buffer(4)]],
+                                  const device MixedStop *stops [[buffer(5)]]) {
+        Quad q = quads[in.index];
+        ScopeRow scope = scopes[q.scope];
+        float2 pixel = in.position.xy + float2(pass.x, pass.y);
+        Lens l = lens(scope.to_local, pass.scale);
+        float2 p = apply(l.map, pixel) - float2(q.x, q.y);
+        float outer = rounded(l, p.x, p.y, q.w, q.h, q.radii, NO_INSET);
+        if (outer <= 0.0f) return float4(0.0f);
+        float4 ink = q.fill.tag == Paint_Solid ? tint(q.fill.payload.Solid.color, 1.0f)
+                                               : gradient_at(stops, gradients[q.fill.payload.Gradient.id], p.x, p.y, q.w, q.h);
+        if (q.border.top != 0.0f || q.border.right != 0.0f || q.border.bottom != 0.0f || q.border.left != 0.0f) {
+            float inner = rounded(l, p.x, p.y, q.w, q.h, q.radii, q.border);
+            float4 edge = tint(q.border_color, 1.0f - min(inner / outer, 1.0f));
+            ink = edge + ink * (1.0f - edge.a);
+        }
+        return ink * (outer * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+    }
+
+    fragment float4 image_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                   const device Image *images [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                   const device Clip *clips [[buffer(3)]], texture2d<float> texture [[texture(0)]]) {
+        Image it = images[in.index];
+        ScopeRow scope = scopes[it.scope];
+        float2 pixel = in.position.xy + float2(pass.x, pass.y);
+        Lens l = lens(scope.to_local, pass.scale);
+        float2 p = apply(l.map, pixel) - float2(it.x, it.y);
+        float amount = it.opacity * rounded(l, p.x, p.y, it.w, it.h, it.radii, NO_INSET);
+        float2 size = float2(texture.get_width(), texture.get_height());
+        float2 from = float2(it.crop.u0, it.crop.v0);
+        float2 to = float2(it.crop.u1, it.crop.v1);
+        float2 lo = floor(min(from, to) * size + 0.001f);
+        float2 hi = ceil(max(from, to) * size - 0.001f) - 1.0f;
+        float4 texel = smooth(texture, (from + (to - from) * (p / float2(it.w, it.h))) * size, lo, hi, false);
+        return texel * (amount * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+    }
+
+    static bool is_native(Glyph g, Transform t, float scale) {
+        float k = g.texel * scale;
+        return t.b == 0.0f && t.c == 0.0f && abs(t.a * k - 1.0f) < 0.001f && abs(t.d * k - 1.0f) < 0.001f;
+    }
+
+    static float snap(float x) { return floor(x + 0.515625f); }
+
+    static float4 glyph_texel(texture2d<float> page, Glyph it, ScopeRow scope, float scale, float2 pixel) {
+        float2 origin = float2(it.tile.u, it.tile.v);
+        float2 size = float2(it.tile.w, it.tile.h);
+        if (is_native(it, scope.to_window, scale)) {
+            float2 at = pixel - float2(snap((scope.to_window.a * it.x + scope.to_window.tx) * scale),
+                                       snap((scope.to_window.d * it.y + scope.to_window.ty) * scale));
+            if (any(at < 0.0f) || any(at >= size)) return float4(0.0f);
+            return page.read(uint2(origin + at));
+        }
+        float2 p = apply(lens(scope.to_local, scale).map, pixel);
+        return smooth(page, origin + (p - float2(it.x, it.y)) / it.texel, origin, origin + size - 1.0f, true);
+    }
+
+    fragment float4 glyph_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                   const device Glyph *glyphs [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                   const device Clip *clips [[buffer(3)]], texture2d<float> page [[texture(0)]]) {
+        Glyph it = glyphs[in.index];
+        ScopeRow scope = scopes[it.scope];
+        float2 pixel = in.position.xy + float2(pass.x, pass.y);
+        float4 texel = glyph_texel(page, it, scope, pass.scale, pixel);
+        float amount = clip_at(clips, scope.clip, pass.scale, pixel) * in.opacity;
+        // The top two bits of a texture id are zero for a page of coverage, which has one channel.
+        if ((it.texture >> 30) == 0) return tint(it.color, texel.r * amount);
+        return texel * (channels(it.color).a * amount);
+    }
+
+    // A group's picture lies pixel on pixel over its place in the target. `origin` is that place.
+    fragment float4 group_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                   constant float2 &origin [[buffer(1)]], texture2d<float> picture [[texture(0)]]) {
+        return picture.read(uint2(in.position.xy + float2(pass.x, pass.y) - origin)) * in.opacity;
+    }
+    """
