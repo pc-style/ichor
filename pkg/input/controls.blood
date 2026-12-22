@@ -1,0 +1,154 @@
+/// What can hold the focus, and in which order Tab goes through it.
+namespace ichor.input
+
+/// A node that can hold the focus.
+@derive(Copy, Eq)
+pub struct Control {
+    pub node: ichor.core.NodeId
+    /// Tab stops here. Without it only `Input.focus` and a press bring the focus here.
+    pub tab: bool = true
+    /// Pressing it moves the focus here. A button in a toolbar turns this off, so that the focus
+    /// stays in the editor.
+    pub press: bool = true
+    /// Place among the controls and scopes around it. Equal places keep the order of the list.
+    pub order: i32 = 0
+}
+
+/// A group of controls that stay together in tab order.
+@derive(Copy, Eq)
+pub struct Scope {
+    pub node: ichor.core.NodeId
+    /// For a modal. When the scope appears the focus moves in, it cannot leave, and it returns to
+    /// where it was once the scope is gone. The newest of several counts.
+    pub trap: bool = false
+    /// Place of the whole group among the controls and scopes around it.
+    pub order: i32 = 0
+}
+
+@derive(Copy)
+priv struct Listed<T> {
+    item: T
+    /// The scope around it, as an index, or `NONE`.
+    scope: u32
+    /// Counts controls and scopes together in the order of the list.
+    seq: u32
+}
+
+/// Drops all controls and scopes, to list them again.
+pub fn Targets.begin_controls(mut t: Targets) {
+    for c in t.controls {
+        let at = c.item.node.slot.to_u64()
+        if at < t.links.len() { t.links[at].control = NONE }
+    }
+    t.controls.clear()
+    t.scopes.clear()
+    t.open.clear()
+    t.tabs.clear()
+    t.version += 1
+}
+
+/// Lists a control in the innermost open scope.
+pub fn Targets.control(mut t: Targets, c: Control) requires t.contains(c.node) {
+    t.links[c.node.slot.to_u64()].control = t.controls.len().to_u32()
+    let listed = Listed { item: c, scope: innermost(t), seq: next_seq(t) }
+    t.controls.push(listed)
+}
+
+pub fn Targets.open_scope(mut t: Targets, s: Scope) requires t.contains(s.node) {
+    let listed = Listed { item: s, scope: innermost(t), seq: next_seq(t) }
+    t.scopes.push(listed)
+    t.open.push((t.scopes.len() - 1).to_u32())
+}
+
+pub fn Targets.close_scope(mut t: Targets) requires !t.open.is_empty() { t.open.truncate(t.open.len() - 1) }
+
+/// Ends the list and works out the tab order.
+pub fn Targets.end_controls(mut t: Targets) requires t.open.is_empty() {
+    let placed = false
+    for i in 0..t.controls.len() {
+        t.tabs.push(i.to_u32())
+        if t.controls[i].item.order != 0 { placed = true }
+    }
+    for s in t.scopes { if s.item.order != 0 { placed = true } }
+    // The list already is the tab order unless something asks for another place.
+    if placed {
+        let tabs = std.mem.take(mut t.tabs)
+        tabs.sort_unstable_by { a, b => compare(t, a, b) }
+        t.tabs = tabs
+    }
+    t.version += 1
+}
+
+priv fn next_seq(t: Targets) -> u32 { (t.controls.len() + t.scopes.len()).to_u32() }
+
+priv fn innermost(t: Targets) -> u32 { if t.open.is_empty() { NONE } else { t.open[t.open.len() - 1] } }
+
+/// How many scopes lie around an entry of `scope`.
+priv fn depth_of(t: Targets, scope: u32) -> u32 {
+    let n: u32 = 0
+    let at = scope
+    while at != NONE {
+        n += 1
+        at = t.scopes[at.to_u64()].scope
+    }
+    n
+}
+
+/// Orders two controls by their places in the innermost scope that holds both.
+priv fn compare(t: Targets, a: u32, b: u32) -> Ordering {
+    let x = place_of(t.controls[a.to_u64()].item.order, t.controls[a.to_u64()])
+    let y = place_of(t.controls[b.to_u64()].item.order, t.controls[b.to_u64()])
+    while x.scope != y.scope {
+        if depth_of(t, x.scope) >= depth_of(t, y.scope) {
+            x = place_of(t.scopes[x.scope.to_u64()].item.order, t.scopes[x.scope.to_u64()])
+        } else {
+            y = place_of(t.scopes[y.scope.to_u64()].item.order, t.scopes[y.scope.to_u64()])
+        }
+    }
+    if x.item != y.item { x.item.cmp(y.item) } else { x.seq.cmp(y.seq) }
+}
+
+priv fn place_of<T: std.Copy>(order: i32, l: Listed<T>) -> Listed<i32> { Listed { item: order, scope: l.scope, seq: l.seq } }
+
+/// The control `node` is listed as, if it still exists.
+priv fn control_of(t: Targets, node: ichor.core.NodeId) -> Option<Control> {
+    if !t.contains(node) { return .None }
+    let at = t.links[node.slot.to_u64()].control
+    if at == NONE { .None } else { .Some(t.controls[at.to_u64()].item) }
+}
+
+/// Whether the focus may be on `node` while `trap` holds it.
+priv fn can_focus(t: Targets, node: ichor.core.NodeId, trap: Option<ichor.core.NodeId>) -> bool {
+    if !t.contains(node) { return false }
+    let at = t.links[node.slot.to_u64()].control
+    if at == NONE { return false }
+    let .Some(holder) = trap else { return true }
+    let scope = t.controls[at.to_u64()].scope
+    while scope != NONE {
+        if t.scopes[scope.to_u64()].item.node == holder { return true }
+        scope = t.scopes[scope.to_u64()].scope
+    }
+    false
+}
+
+priv fn is_trap(t: Targets, node: ichor.core.NodeId) -> bool {
+    for s in t.scopes { if s.item.trap && s.item.node == node { return t.contains(node) } }
+    false
+}
+
+/// The next control for Tab after `from`, or before it when `back`. It goes around at the ends, and
+/// starts at one of them when `from` is none.
+priv fn tab_from(t: Targets, from: Option<ichor.core.NodeId>, back: bool, trap: Option<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {
+    let n = t.tabs.len()
+    if n == 0 { return .None }
+    // Kept above `n`, so that going back never passes zero.
+    let start = if back { n } else { n * 2 - 1 }
+    if from is .Some(node) {
+        for k in 0..n { if t.controls[t.tabs[k].to_u64()].item.node == node { start = n + k } }
+    }
+    for k in 1..=n {
+        let c = t.controls[t.tabs[(if back { start - k } else { start + k }) % n].to_u64()].item
+        if c.tab && can_focus(t, c.node, trap) { return .Some(c.node) }
+    }
+    .None
+}
