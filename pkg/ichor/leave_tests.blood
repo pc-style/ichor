@@ -1,0 +1,144 @@
+namespace ichor.tests
+
+struct Memo { id: u64, unsaved: bool = true, leaving: ichor.Leaving = .No }
+
+/// One window with several memos.
+struct Memos {
+    memos: Vec<Memo>
+    /// The view puts the questions before the calls that open them.
+    early: bool = false
+    /// The view shows something else, where nothing is unsaved.
+    elsewhere: bool = false
+}
+
+fn memos_of(n: u64) -> Memos { Memos { memos: [Memo { id: i } for i in 0..n] } }
+
+fn memo_call(mut ui: ichor.Ui, mut l: Memo) { ui.before_close(mut l.leaving, l.unsaved) }
+
+fn memo_question(mut ui: ichor.Ui, mut d: Memos, i: u64) fails { ichor.Done } {
+    if !(d.memos[i].leaving is .Asks) { return }
+    ui.modal("Save ${d.memos[i].id}?") { ui =>
+        ui.on_dismiss() { d.memos[i].leaving = .No }?
+        ui.button("Save") { d.memos[i].unsaved = false }?
+        ui.button("Don't Save") { d.memos[i].leaving = .Yes }?
+        ui.button("Throw away") { let _ = try d.memos.remove(i) }?
+        ui.button("Elsewhere") { d.elsewhere = true }?
+    }
+}
+
+fn memo_view(mut ui: ichor.Ui, mut d: Memos) {
+    if d.elsewhere { return ui.text("Nothing to save") }
+    try {
+        ui.column() { ui =>
+            ui.button("Close") { d.memos[0].leaving = .Asks }?
+            ui.button("Close without asking") { d.memos[0].leaving = .Yes }?
+            for i in 0..d.memos.len() {
+                ui.keyed(d.memos[i].id) { ui =>
+                    if !d.early { memo_call(mut ui, mut d.memos[i]) }
+                    memo_question(mut ui, mut d, i)?
+                    if d.early { memo_call(mut ui, mut d.memos[i]) }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn opened_memos(mut d: Memos) -> ichor.Ui {
+    let ui = ichor.Ui.new(ichor.Size { w: 400.0, h: 300.0 })
+    ui.build(mut d, memo_view)
+    ui
+}
+
+fn ask_to_close(mut ui: ichor.Ui, mut d: Memos) { ui.handle(mut d, 0, .CloseRequested, memo_view) }
+
+/// Clicks an answer. False when no question with it is open.
+fn answer_memo(mut ui: ichor.Ui, mut d: Memos, name: str) -> bool {
+    let .Some(id) = ui.find(.Button, name) else { return false }
+    ui.click(mut d, id, memo_view)
+}
+
+fn cancel_memo(mut ui: ichor.Ui, mut d: Memos) {
+    ui.handle(mut d, 0, .Key(ichor.event.Key { down: true, name: .Escape }), memo_view)
+}
+
+/// The questions on screen.
+fn questions(ui: ichor.Ui) -> str {
+    let out = ""
+    for i in 0u64..4 { if ui.find(.Dialog, "Save $i?") is .Some(_) { out.push("$i") } }
+    out
+}
+
+test "a window without unsaved work agrees at once, and one with it asks, also when the view asks first" {
+    for early in [false, true] {
+        let d = memos_of(1)
+        d.early = early
+        let ui = opened_memos(mut d)
+        assert ui.take_leave() is .None && questions(ui) == ""
+        ask_to_close(mut ui, mut d)
+        assert questions(ui) == "0" && ui.take_leave() is .Waits
+        // The second request changes nothing.
+        ask_to_close(mut ui, mut d)
+        assert questions(ui) == "0" && ui.take_leave() is .Waits
+        assert answer_memo(mut ui, mut d, "Save") && questions(ui) == ""
+        assert ui.take_leave() is .Agreed && ui.take_leave() is .None
+        ask_to_close(mut ui, mut d)
+        assert questions(ui) == "" && ui.take_leave() is .Agreed
+    }
+}
+
+test "after a no nothing is asked until somebody wants the window closed again" {
+    let d = memos_of(1)
+    let ui = opened_memos(mut d)
+    ask_to_close(mut ui, mut d)
+    cancel_memo(mut ui, mut d)
+    assert questions(ui) == "" && ui.take_leave() is .Refused && ui.take_leave() is .None
+    ui.build(mut d, memo_view)
+    assert questions(ui) == "" && ui.take_leave() is .None && d.memos[0].unsaved
+    ask_to_close(mut ui, mut d)
+    assert questions(ui) == "0" && ui.take_leave() is .Waits
+}
+
+test "several documents in one window are asked about in turn, and one no keeps the work of all" {
+    let d = memos_of(4)
+    d.memos[1].unsaved = false
+    let ui = opened_memos(mut d)
+    ask_to_close(mut ui, mut d)
+    assert questions(ui) == "0"
+    assert answer_memo(mut ui, mut d, "Don't Save") && questions(ui) == "2"
+    // This one takes its call with it.
+    assert answer_memo(mut ui, mut d, "Throw away") && questions(ui) == "3" && ui.take_leave() is .Waits
+    cancel_memo(mut ui, mut d)
+    assert questions(ui) == "" && ui.take_leave() is .Refused
+    assert d.memos.len() == 3 && d.memos[0].unsaved && d.memos[0].leaving == .No
+    // So the first one is asked about again.
+    ask_to_close(mut ui, mut d)
+    assert questions(ui) == "0"
+    assert answer_memo(mut ui, mut d, "Save") && questions(ui) == "3"
+    assert answer_memo(mut ui, mut d, "Don't Save") && questions(ui) == "" && ui.take_leave() is .Agreed
+}
+
+test "a view that stops telling about its work lets the window close" {
+    let d = memos_of(2)
+    let ui = opened_memos(mut d)
+    ask_to_close(mut ui, mut d)
+    assert answer_memo(mut ui, mut d, "Elsewhere") && ui.take_leave() is .Agreed
+}
+
+test "a handler can close the window, with a question or without" {
+    let d = memos_of(1)
+    let ui = opened_memos(mut d)
+    assert answer_memo(mut ui, mut d, "Close") && questions(ui) == "0" && ui.take_leave() is .Waits
+    assert answer_memo(mut ui, mut d, "Save") && ui.take_leave() is .Agreed
+    d.memos[0].unsaved = true
+    assert answer_memo(mut ui, mut d, "Close without asking") && questions(ui) == "" && ui.take_leave() is .Agreed
+}
+
+test "what is kept tells a question that Ichor asked from one that only the state has" {
+    let d = memos_of(1)
+    let ui = opened_memos(mut d)
+    let before = ui.kept()
+    ask_to_close(mut ui, mut d)
+    assert !before.closes && ui.kept().closes
+    cancel_memo(mut ui, mut d)
+    assert !ui.kept().closes && ui.kept().locals == before.locals
+}

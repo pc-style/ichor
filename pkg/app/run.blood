@@ -21,7 +21,7 @@ priv fn no_start() -> fn(mut ichor.Ui) -> () { nothing }
 priv fn nothing(mut _ui: ichor.Ui) {}
 
 /// Opens a window, shows `view` of `state` in it, and returns what the user left of the state once they
-/// close the window or quit.
+/// close the window or quit. `ichor.Ui.before_close` lets the view ask about unsaved work first.
 ///
 /// `draw` puts a finished scene on the surface, after it applied `textures`, which holds the glyphs that
 /// are new since the last scene. It returns false when no picture came about. Nothing of that call may then
@@ -68,7 +68,7 @@ linear struct Shell {
     again: Option<u64>
     /// How long that is after the last try.
     pause: u64
-    /// Nobody asked the window to close.
+    /// The user has not closed the window.
     open: bool
     /// Where typed text goes, as the platform was last told.
     typing: Option<ichor.TextPlace>
@@ -114,11 +114,16 @@ fn Shell.turn<S: std.Storable>(
     woken: (mut Shell, mut S) -> ()
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
 ) needs { ichor.platform.Platform } {
+    // An answer to a job may have ended the wait for it.
+    sh.settle_leave()
+    if !sh.open { return }
     sh.ask_frame()
     ichor.platform.Platform.pump(sh.due(until), { e =>
+        // The view has agreed to close, and what comes now would be lost with it.
+        if !sh.open { return }
         match e {
             .App { what, at } => {
-                if what is .QuitRequested { sh.open = false }
+                if what is .QuitRequested { sh.ask_to_close(mut state, at, view) }
                 if what is .ReduceMotion(on) { sh.ui.reduce_motion(on) }
                 if what is .Wake {
                     sh.ui.wake(mut state, at, view)
@@ -127,14 +132,29 @@ fn Shell.turn<S: std.Storable>(
                     sh.publish()
                 }
             }
-            .Window { what, at, .. } => {
-                if what is .CloseRequested { sh.open = false }
-                sh.take(mut state, at, what, view, draw)
-            }
+            .Window { what, at, .. } => sh.take(mut state, at, what, view, draw)
         }
+        sh.settle_leave()
         // Not only before the next `pump`: while the user holds a window's edge, this one does not return.
         sh.ask_frame()
     })
+}
+
+/// Asks the view whether the window may close. The user may be elsewhere, and has to see the question.
+fn Shell.ask_to_close<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(mut ichor.Ui, mut S) -> ()) needs { ichor.platform.Platform } {
+    sh.ui.handle(mut state, at, .CloseRequested, view)
+    if sh.ui.leave is .Waits { ichor.platform.Platform.raise(sh.window) }
+    sh.serve(mut state, at, view)
+    sh.publish()
+}
+
+/// Carries out what came of the wish to close the window.
+priv fn Shell.settle_leave(mut sh: Shell) needs { ichor.platform.Platform } {
+    match sh.ui.take_leave() {
+        .None | .Waits => {}
+        .Agreed => { sh.open = false }
+        .Refused => ichor.platform.Platform.refuse_quit()
+    }
 }
 
 /// When the window has something to do even if nothing happens, or `until` if that is earlier.
@@ -168,6 +188,7 @@ fn Shell.take<S: std.Storable>(
         // The new size may be what was missing.
         sh.again = .None
     }
+    if what is .CloseRequested { return sh.ask_to_close(mut state, at, view) }
     if what is .Frame(frame) {
         sh.asked = false
         if !sh.has_pixels() { return }
