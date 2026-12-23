@@ -1,0 +1,217 @@
+/// The lines under what a check has found in an editor.
+namespace ichor.note_tests
+
+priv const WINDOW: ichor.Size = ichor.Size { w: 100.0, h: 90.0 }
+priv const COLORS: ichor.NoteColors = ichor.NoteColors { error: ichor.Color.hex(1), warning: ichor.Color.hex(2), hint: ichor.Color.hex(3) }
+priv const KINDS: [ichor.edit.NoteKind; 3] = [.Error, .Warning, .Hint]
+
+priv struct Checked { body: ichor.edit.Document, disabled: bool = false }
+
+fn checked(mut ui: ichor.Ui, mut me: Checked) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), text_size: 10.0) { ui =>
+            ui.editor("Code", mut me.body, style: ichor.Style { pad: ichor.Edges {}, border: 0.0, radius: 0.0, ..ichor.EDITOR }, note_colors: COLORS, disabled: me.disabled)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Desk { ui: ichor.Ui, me: Checked, scene: ichor.scene.Scene }
+
+priv fn desk(text: str, scale: f32 = 1.0) -> Desk {
+    let ui = ichor.Ui.new(WINDOW, scale, false)
+    let me = Checked { body: ichor.edit.Document.new(text) }
+    ui.build(mut me, checked)
+    Desk { ui: move ui, me: move me, scene: ichor.scene.Scene.new(WINDOW) }
+}
+fn Desk.build(mut d: Desk) { d.ui.build(mut d.me, checked) }
+fn Desk.send(mut d: Desk, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, e, checked) }
+fn Desk.press(mut d: Desk, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(.Key(ichor.event.Key { down: true, name, mods })) }
+
+/// A line in the picture: its left end, its top, its length and its color, 1 to 3.
+@derive(Copy, Eq, Show)
+priv struct Line { x: f32, y: f32, w: f32, kind: u64 }
+
+/// The lines in the picture, from the last one drawn.
+priv fn Desk.lines(mut d: Desk) -> Vec<Line> {
+    d.ui.paint(mut d.scene)
+    let out: Vec<Line> = []
+    for q in d.scene.quads {
+        for k in 0..3 { if q.fill == .Solid(ichor.Color.hex(k.to_u32() + 1)) { out.push(Line { x: q.x, y: q.y, w: q.w, kind: k + 1 }) } }
+    }
+    out.reverse()
+    out
+}
+
+/// Where they should be, from the characters of the text one by one. `at` is where the input method writes, and
+/// `more` how many characters it has there. A character is 5 points wide, and a line 15 high.
+priv fn Desk.wanted(d: Desk, at: u32, more: u64) -> Vec<Line> {
+    let text = d.me.body.read()
+    let out: Vec<Line> = []
+    for kind in 0..3 { for n in d.me.body.notes() {
+        if n.kind != KINDS[kind] { continue }
+        for r in d.ui.lists[0].rows {
+            let slot = d.ui.tree.first_child(r.id.slot).to_u64()
+            let box = d.ui.text_box(slot)
+            let fit = (box.w / 5.0).to_u64()
+            // Goes through the line and collects the cells that the note is about.
+            let cells: Vec<u64> = []
+            let byte = d.me.body.text().line_start(r.index.to_u32())
+            let cell: u64 = 0
+            let place: Option<u64> = .None
+            loop {
+                let inside = byte >= n.from && byte < n.to
+                if n.from == n.to && byte == n.from { place = .Some(cell) }
+                if byte == at {
+                    for _ in 0..more {
+                        if n.from < at && n.to > at { cells.push(cell) }
+                        cell += 1
+                    }
+                }
+                let ends = byte.to_u64() == text.len() || text[byte.to_u64()..].starts_with("\n")
+                if ends && byte == n.from && n.from != n.to { place = .Some(cell) }
+                if ends { break }
+                if inside { cells.push(cell) }
+                cell += 1
+                byte += text.decode_char(byte.to_u64()).len.to_u32()
+            }
+            if cells.is_empty() {
+                let .Some(c) = place else { continue }
+                // At the end of a line that goes on below, it is still on the upper one.
+                let row = if c > 0 && c % fit == 0 { c / fit - 1 } else { c / fit }
+                push_line(mut out, Line { x: box.x + (c - row * fit).to_f32() * 5.0, y: box.y + row.to_f32() * 15.0, w: 5.0, kind: kind + 1 })
+                continue
+            }
+            let i: u64 = 0
+            while i < cells.len() {
+                let j = i
+                while j < cells.len() && cells[j] / fit == cells[i] / fit { j += 1 }
+                push_line(mut out, Line { x: box.x + (cells[i] % fit).to_f32() * 5.0, y: box.y + (cells[i] / fit).to_f32() * 15.0, w: (j - i).to_f32() * 5.0, kind: kind + 1 })
+                i = j
+            }
+        }
+    } }
+    out
+}
+
+/// Adds a line by the top of its text, unless it is out of view.
+priv fn push_line(mut out: Vec<Line>, l: Line) {
+    // It is 2 high, and at the end of its line, because the text is small.
+    let y = l.y + 13.0
+    if y + 2.0 > 0.0 && y < WINDOW.h { out.push(Line { y, ..l }) }
+}
+
+/// Whether both have the same lines, in any order.
+priv fn same(a: Vec<Line>, b: Vec<Line>) -> bool {
+    if a.len() != b.len() { return false }
+    let left = b.clone()
+    for l in a {
+        let k: u64 = 0
+        while k < left.len() && left[k] != l { k += 1 }
+        if k == left.len() { return false }
+        let _ = left.swap_remove(k) ?? l
+    }
+    true
+}
+
+priv const LETTERS: [str; 6] = ["a", "é", " ", "日", "\n", "b"]
+
+priv fn some_text(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) { out.push(LETTERS[t.pick(LETTERS.len())]) }
+    out
+}
+
+test "each note has a line under its letters, wherever they go" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t => lines_right(mut t) }
+}
+
+priv fn lines_right(mut t: std.Tape) -> bool {
+    let d = desk(some_text(mut t, 160))
+    d.press(.Tab)
+    for _ in 0..t.pick(20) {
+        let text = d.me.body.read()
+        let more: u64 = 0
+        match t.pick(9) {
+            0 | 1 => {
+                let found: Vec<ichor.edit.Note> = []
+                for _ in 0..t.pick(8) {
+                    let from = text.floor_char_boundary(t.pick(text.len() + 1))
+                    let to = text.floor_char_boundary(from + t.pick(std.num.min(text.len() - from, if t.pick(3) == 0 { 100 } else { 5 }) + 1))
+                    found.push(ichor.edit.Note { from: from.to_u32(), to: std.num.max(from, to).to_u32(), kind: KINDS[t.pick(3)] })
+                }
+                t.show("found", found)
+                if !d.me.body.put_notes(move found, d.me.body.text().revision) { return false }
+                d.build()
+            }
+            2 => { let s = LETTERS[t.pick(6)]; t.show("write", s); d.send(.Commit(s.clone())) }
+            3 => { t.show("press", "Backspace"); d.press(.Backspace) }
+            4 => { t.show("press", "Left"); d.press(.Left) }
+            5 => { t.show("press", "Up"); d.press(.Up) }
+            6 => { t.show("press", "PageDown"); d.press(.PageDown) }
+            7 => {
+                more = t.pick(3)
+                t.show("compose", more)
+                d.press(.Left)
+                d.send(.Compose(ichor.event.Composition { text: "é".repeat(more), from: 0, to: 0 }))
+            }
+            _ => { t.show("undo", d.me.body.undo()); d.build() }
+        }
+        let want = d.wanted(d.me.body.selection().caret, more)
+        let got = d.lines()
+        if !same(got, want) { t.show("got", got); t.show("want", want); return false }
+        // Errors are drawn last, so that they are on top.
+        for k in 0..got.len() { for l in got[..k] { if l.y == got[k].y && l.kind > got[k].kind { return false } } }
+        d.build()
+        if d.ui.dirty { t.show("dirty", true); return false }
+        if more > 0 { d.send(.Compose(ichor.event.Composition { text: "", from: 0, to: 0 })) }
+    }
+    true
+}
+
+test "a line under a letter is on whole pixels, and only a note that changes draws the picture again" {
+    provide { std.sys.Host } {
+        for scale in [1.0f32, 1.25, 2.0] {
+            let d = desk("let fig = 1\nlet nmae = 2", scale)
+            d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+            let _ = d.lines()
+            d.build()
+            assert !d.ui.dirty && d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20 }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], 0)
+            d.build()
+            assert d.ui.dirty
+            let all = d.lines()
+            assert all.len() == 2 && all[0].kind == 1 && all[1].kind == 3
+            for q in d.scene.quads {
+                if q.fill != .Solid(COLORS.error) { continue }
+                assert q.y * scale == std.f32.floor(q.y * scale + 0.5) && q.h * scale == std.f32.floor(q.h * scale + 0.5) && q.h >= 1.0
+                // Under the four letters of the name, and no lower than its row.
+                let first = d.ui.caret_box(d.ui.lists[0].rows[1].id, ichor.text.Position { byte: 0, side: .After })
+                assert q.w > 20.0 && q.w < 30.0 && q.y > 15.0 && q.y + q.h <= 30.0 && first.x == 0.0
+            }
+            d.build()
+            assert !d.ui.dirty
+            // The same notes in other words look the same.
+            d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20, message: "no such name" }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], 0)
+            d.build()
+            assert !d.ui.dirty
+        }
+    }
+}
+
+test "a line with thousands of notes shows 100 of them, and the errors before the others" {
+    let d = desk("ab".repeat(3000))
+    let found = [ichor.edit.Note { from: 2 * k.to_u32(), to: 2 * k.to_u32() + 1, kind: if k >= 2990 { .Error } else { .Hint } } for k in 0..3000]
+    assert d.me.body.put_notes(move found, 0) && d.me.body.notes().len() == 3000
+    d.build()
+    let unders = d.ui.unders.clone()
+    assert unders.len() == 100
+    for k in 0..10 { assert unders[k].from == 2 * (2990 + k.to_u32()) && unders[k].color == COLORS.error }
+}
+
+test "a note between the two bytes of a line break is shown at the end of its line, and once" {
+    let d = desk("ab\r\ncd")
+    for at in [2u32, 3, 4] {
+        assert d.me.body.put_notes([ichor.edit.Note { from: at, to: at }], 0)
+        d.build()
+        assert d.lines() == [if at < 4 { Line { x: 10.0, y: 13.0, w: 5.0, kind: 1 } } else { Line { x: 0.0, y: 28.0, w: 5.0, kind: 1 } }]
+    }
+}

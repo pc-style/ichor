@@ -21,6 +21,14 @@ struct Shop {
     query: str = ""
     /// Whether a search field keeps the focus.
     keeps: bool = false
+    /// Whether only one row can be chosen.
+    one: bool = false
+    /// The row whose menu is open, and where the pointer opened it.
+    menu: Option<(u64, ichor.Point)> = .None
+    /// Whether that is no menu, but a box with a button.
+    plain: bool = false
+    /// What the containers around the table hear.
+    log: str = ""
     opened: u64 = 0
     bought: u64 = 0
 }
@@ -44,29 +52,45 @@ const BUY: ichor.Style = ichor.Style { width: .Fixed(20.0), height: .Fixed(20.0)
 fn shop(mut ui: ichor.Ui, mut me: Shop) {
     let cells = ui.cells(me.columns, COLUMNS)
     try {
+        ui.on_key() { k => if k.name is .Char { me.log.push("<${k.text}>") }; false }?
+        ui.on_action(ichor.Edit.SelectAll) { me.log.push("all ") }?
         ui.field("Search", mut me.query, focus: me.keeps)?
         ui.table("Things", focus_on_click: !me.keeps) { ui =>
             ui.heads(mut me.columns, COLUMNS, cells) catch { done => {
                 me.sort()
                 fail done
             } }
-            ui.on_pick() { p => me.pick(p) }?
+            ui.on_pick(one: me.one) { p => me.pick(p) }?
+            ui.on_letters() { word => me.chosen.find(word, me.rows.len(), { i => me.names[me.rows[i]] }) { i => me.rows[i] } }?
             ui.list(mut me, me.rows.len(), { me, i => me.rows[i] }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
                 let key = me.rows[i]
                 ui.row(if me.chosen.has(key) { CHOSEN } else { LINE }) { ui =>
                     ui.role(.Row, me.names[key], selected: .Some(me.chosen.has(key)))
+                    ui.on_pointer(.Right) { p => if p.kind is .Down { me.menu = .Some((key, p.at)) } }?
                     ui.cell_box(cells, 0) { ui => ui.button("Buy", style: BUY) { me.bought += 1 }? }
                     ui.cell(cells, 1, me.names[key])
                     ui.cell(cells, 2, "none")
                     ui.write_cell(cells, 3) { out => out.push_u64(count_of(key)) }
                     ui.cell(cells, 4, "The shelf at the back")
+                    if me.menu is .Some(m) && m.0 == key { shelf_menu(mut ui, mut me, m.1)? }
                 }
             }
         }
     } catch { ichor.Done {} => {} }
 }
 
-struct Till { ui: ichor.Ui, me: Shop }
+fn shelf_menu(mut ui: ichor.Ui, mut me: Shop, at: ichor.Point) fails { ichor.Done } {
+    ui.popover(at: .Some(at), focus: true) { ui =>
+        ui.on_dismiss() { me.menu = .None }?
+        if me.plain { return ui.button("Fold") { me.menu = .None }? }
+        ui.entry("Throw away") {
+            me.rows.retain({ it => !me.chosen.has(it) })
+        }?
+        ui.entry("Turn over") { me.log.push("turned ") }?
+    }
+}
+
+struct Till { ui: ichor.Ui, me: Shop, now: u64 = 0 }
 
 priv fn stock(n: u64) -> Shop { Shop { names: ["Thing $i" for i in 0..n], rows: [i for i in 0..n] } }
 
@@ -76,7 +100,7 @@ priv fn till(move me: Shop, w: f32 = 640.0, mac: bool = false) -> Till {
     t
 }
 
-fn Till.send(mut t: Till, what: ichor.event.WindowEvent) { t.ui.handle(mut t.me, 0, what, shop) }
+fn Till.send(mut t: Till, what: ichor.event.WindowEvent) { t.ui.handle(mut t.me, t.now, what, shop) }
 
 fn Till.press(mut t: Till, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}, base: str = "", repeat: bool = false) {
     t.send(.Key(ichor.event.Key { down: true, name, base: base.clone(), mods, repeat }))
@@ -93,6 +117,21 @@ fn Till.point(mut t: Till, kind: ichor.event.PointerKind, x: f32, y: f32, mods: 
 fn Till.click(mut t: Till, x: f32, y: f32, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) {
     t.point(.Down { button: .Left, clicks }, x, y, mods)
     t.point(.Up { button: .Left }, x, y, mods)
+}
+
+fn Till.right_click(mut t: Till, x: f32, y: f32) {
+    t.point(.Down { button: .Right, clicks: 1 }, x, y)
+    t.point(.Up { button: .Right }, x, y)
+}
+
+/// Types letters a tenth of a second apart, and returns the chosen rows.
+fn Till.types(mut t: Till, letters: str) -> str {
+    for c in letters.chars() {
+        t.now += 100_000_000
+        let text = std.text.from_scalar(c)
+        t.send(.Key(ichor.event.Key { down: true, name: .Char, base: text.lower(), text }))
+    }
+    t.says()
 }
 
 fn Till.id(t: Till, role: ichor.access.Role, name: str) -> ichor.core.NodeId needs { std.test.Asserts } {
@@ -199,6 +238,40 @@ test "a click on a name sorts and another one turns the order around, and the fo
     wide.click_row("Thing 3")
     wide.click_head("Note")
     assert t.me.columns.sort is .Some(.Name) && t.says() == "3 at 3" && wide.says() == "3 at 3"
+}
+
+test "another order keeps the place in the list and not the row that was there" {
+    let t = till(stock(1000))
+    // From the top it stays at the top, whether a row is chosen or not.
+    t.click_head("Name")
+    t.click_head("Name")
+    assert t.me.columns.down && t.top() == "Thing 999"
+    t.click_row("Thing 998")
+    t.click_head("Name")
+    assert t.top() == "Thing 0" && t.says() == "998 at 998"
+    // Further down the same places are in view, to the point.
+    let row = t.box(.Row, "Thing 0")
+    t.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 100.0, y: row.y + 5.0 }, dx: 0.0, dy: -20.5 * row.h, unit: .Points, phase: .Notch }))
+    let y = t.box(.Row, "Thing 21").y
+    t.click_head("Name")
+    assert t.box(.Row, "Thing 978").y == y
+    // The program can turn it around as well, and there can be fewer rows by then.
+    t.me.columns.down = false
+    t.me.sort()
+    t.ui.build(mut t.me, shop)
+    assert t.box(.Row, "Thing 21").y == y
+    t.me.columns.down = true
+    t.me.rows.retain({ it => it < 12 })
+    t.me.sort()
+    t.ui.build(mut t.me, shop)
+    assert t.ui.find(.Row, "Thing 0").is_some() && t.box(.Row, "Thing 0").y > row.y
+    // Without another order the row stays, also when some come in above it.
+    let t = till(stock(1000))
+    t.me.rows.retain({ it => it != 0 })
+    t.ui.build(mut t.me, shop)
+    t.me.rows.insert(0, 0)?
+    t.ui.build(mut t.me, shop)
+    assert t.box(.Row, "Thing 1").y == row.y
 }
 
 test "Tab stops once in the header and once in the rows, and Left and Right pass over names that sort nothing" {
@@ -310,11 +383,123 @@ test "a press on a control in a row is for the control, and one below the rows c
     assert t.me.bought == 1 && t.says() == "2 at 2"
     // The header is no place to let go of the rows, also not beside a name.
     let name = t.box(.ColumnHeader, "Name")
-    t.point(.Down { button: .Right, clicks: 1 }, name.x + 5.0, row.y + 5.0)
+    t.right_click(name.x + 5.0, name.y + 5.0)
     t.click_head("Mark")
     assert t.says() == "2 at 2"
     t.click(100.0, 280.0)
     assert t.says() == ""
+}
+
+/// Chooses "Select All" from the menu bar. Returns whether that is enabled.
+fn Till.select_all(mut t: Till) -> bool {
+    let _ = t.ui.take_menu_bar()
+    let all = ichor.Action.code(ichor.Edit.SelectAll)
+    let on = t.ui.menu_parts().any({ it => it is .Entry(e) && e.action == all && e.enabled })
+    t.send(.Action(all))
+    on
+}
+
+test "the menu bar chooses all rows as the key does, and neither does where only one can be chosen" {
+    for mac in [false, true] {
+        let command = ichor.event.Mods { meta: mac, ctrl: !mac }
+        let t = till(stock(100), 640.0, mac)
+        // Nothing has the focus, so what is around the table answers.
+        assert t.select_all() && t.me.log == "all " && t.says() == ""
+        t.click_row("Thing 2")
+        assert t.select_all() && t.me.chosen.len() == 100 && t.me.log == "all "
+        t.click_row("Thing 2")
+        t.press(.Char, command, "a")
+        assert t.me.chosen.len() == 100 && t.me.log == "all "
+
+        let t = till(Shop { one: true, ..stock(100) }, 640.0, mac)
+        t.click_row("Thing 2")
+        assert !t.select_all() && t.says() == "2 at 2" && t.me.log == ""
+        t.press(.Char, command, "a")
+        assert t.says() == "2 at 2" && t.me.log == ""
+        t.click_row("Thing 4", 1, command)
+        assert t.says() == "4 at 4"
+        t.click_row("Thing 6", 1, ichor.event.Mods { shift: true })
+        assert t.says() == "6 at 6"
+        t.press(.Down, ichor.event.Mods { shift: true })
+        assert t.says() == "7 at 7"
+        t.send(.Access(.Act { node: t.id(.Row, "Thing 3"), action: .Select(.Add) }))
+        assert t.says() == "3 at 3"
+        t.right_click(100.0, t.box(.Row, "Thing 5").y + 5.0)
+        assert t.says() == "5 at 5"
+    }
+}
+
+test "the right button chooses the row before its menu opens, but keeps several that it is one of" {
+    let t = till(stock(100))
+    t.click_row("Thing 1")
+    t.click_row("Thing 3", 1, ichor.event.Mods { shift: true })
+    t.right_click(100.0, t.box(.Row, "Thing 2").y + 5.0)
+    assert t.says() == "1 2 3 at 3" && t.ui.find(.Button, "Throw away").is_some()
+    // The keys and the letters are for the menu now, and so is a press of the right button in it.
+    t.press(.Down)
+    assert t.types("t") == "1 2 3 at 3" && t.holder() == "Throw away" && t.me.log == ""
+    let r = t.box(.Button, "Turn over")
+    t.right_click(r.x + 5.0, r.y + 5.0)
+    assert t.says() == "1 2 3 at 3" && t.ui.find(.Button, "Throw away").is_some()
+    t.press(.Escape)
+    assert t.ui.find(.Button, "Throw away").is_none() && t.holder() == "Things"
+    // Another row is chosen alone.
+    t.right_click(100.0, t.box(.Row, "Thing 5").y + 5.0)
+    assert t.says() == "5 at 5"
+    t.press(.Enter)
+    assert !t.me.rows.contains(5) && t.me.rows.len() == 99 && t.ui.find(.Button, "Throw away").is_none() && t.holder() == "Things"
+    // A box without entries does not take letters, but the rows behind it do not get them either.
+    t.me.plain = true
+    t.right_click(100.0, t.box(.Row, "Thing 6").y + 5.0)
+    assert t.holder() == "Fold" && t.types("t") == "6 at 6" && t.me.log == "<t>"
+    t.press(.Escape)
+    // The arrows go on from there.
+    t.press(.Down)
+    assert t.me.chosen.len() == 1
+    // Below the rows it lets go of them, like the left one.
+    let few = till(stock(4))
+    few.click_row("Thing 2")
+    few.right_click(100.0, 280.0)
+    assert few.says() == ""
+}
+
+test "letters go to the row that begins with them, near or far, and a pause or an arrow begins a new word" {
+    let names = ["Apple", "apricot", "Banana", "new file", "New folder", "Écrire"]
+    let t = till(Shop { names: [if i < 6 { names[i].clone() } else if i == 900 { "Zebra" } else { "Thing $i" } for i in 0..1000u64], rows: [i for i in 0..1000u64] })
+    // Not while the focus is elsewhere.
+    assert t.types("b") == "" && t.me.log == "<b>"
+    t.me.log = ""
+    t.click_row("Banana")
+    assert t.types("a") == "0 at 0" && t.types("p") == "0 at 0" && t.types("r") == "1 at 1"
+    t.now += 1_000_000_000
+    assert t.types("é") == "5 at 5"
+    t.now += 1_000_000_000
+    assert t.types("new fo") == "4 at 4"
+    // It leaves out a letter that leads nowhere, and goes on.
+    t.now += 1_000_000_000
+    assert t.types("xaqp") == "0 at 0" && t.types("aaa") == "0 at 0"
+    t.press(.Down)
+    assert t.types("b") == "2 at 2"
+    t.now += 1_000_000_000
+    assert t.types("aaa") == "0 at 0"
+    t.click_row("Banana")
+    // Far below, where no row was drawn.
+    assert t.types("ze") == "900 at 900" && t.box(.Row, "Zebra").y < 300.0
+    assert t.me.log == ""
+    // Space alone is a key like any other.
+    t.now += 1_000_000_000
+    assert t.types(" ") == "900 at 900" && t.me.log == "< >"
+}
+
+test "a tool hears that a letter chose a row that was not drawn" {
+    let t = till(Shop { names: [if i == 900 { "Zebra" } else { "Thing $i" } for i in 0..1000u64], rows: [i for i in 0..1000u64] })
+    let tool = ichor.access.Mirror.new()
+    t.send(.Access(.Listen))
+    t.click_row("Thing 3")
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    let _ = t.types("z")
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    assert tool.notices.contains(.RowsSelected(t.id(.Table, "Things")))
 }
 
 test "a search field can keep the focus while the pointer chooses rows" {
