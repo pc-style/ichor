@@ -11,7 +11,8 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 Ichor is an early version, so check this list first.
 
 - Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
-- An app has to live in a checkout of this repository. Blood refuses Ichor as a dependency from elsewhere.
+- You need access to this repository. Its address asks you to sign in.
+- Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - There is no multi-line text editor. `ui.field` holds one line.
 - Few controls are ready: text, buttons, text fields, lists, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
@@ -20,15 +21,28 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Then run these in a checkout of this repository:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
-blood pkg fetch               # once, for the packages that Ichor uses
-blood test lab/guide          # the tests of the finished app
-blood run guide.books.main    # opens it, on a Mac
+git submodule add https://ampcode.com/@pcstyle/ichor ichor
+echo 'Workspace { members: ["app", "ichor/pkg/*"] }' > workspace.blood
+cp -r ichor/lab/guide_window app    # the program of section 1
+blood pkg lock
+blood pkg fetch                     # gets the packages that Ichor uses
+blood test app
 ```
 
-Put your own app in a new folder in `lab/`, which belongs to the workspace already. The easiest start is a copy of `lab/guide_window` with another `name`, `entry` and `namespace`.
+The `Workspace` line makes Ichor's packages part of your project, next to your own in `app`. Commit `package.lock`, and put `.blood/` into `.gitignore`. Whoever clones your app needs `git clone --recurse-submodules`.
+
+Always name the folder in `blood test app`. A bare `blood test` also runs Ichor's own tests, and 32 of them then fail because they look for their fonts in `pkg/text/fonts` of your repository.
+
+The finished app of this guide comes with the submodule. Run these in the folder `ichor`:
+
+```sh
+blood pkg fetch
+blood test lab/guide          # its tests
+blood run guide.books.main    # opens it, on a Mac
+```
 
 ## 1. Open a window
 
@@ -52,9 +66,9 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refus
 
 `books` is the **view**, an ordinary function that says what the window shows. It gets the interface, `ui`, and the state of the app, `Books`, which is still empty.
 
-`main` reads a font and opens the window. The path of the font starts at the folder you run the program in, so stay in the root of the repository. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
+`main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
 
-The program is a package, and this is all of its `package.blood`:
+The program is a package, and this is all of its `package.blood`. Give yours another `name`, and change `entry` together with the `namespace` in `main.blood`:
 
 ```blood lab/guide_window/package.blood
 Package {
@@ -114,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test lab/NAME` runs the tests of one app.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test app` runs the tests.
 
 ## 4. Take text
 

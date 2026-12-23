@@ -1,6 +1,6 @@
 # Ichor
 
-A GPU-accelerated native UI framework for [Blood](https://blood-lang.org), written in Blood. You can build and test a small app with it today. It is early: windows open only on a Mac, an app has to live in this repository, and few controls are ready.
+A GPU-accelerated native UI framework for [Blood](https://blood-lang.org), written in Blood. You can build and test a small app with it today. It is early: windows open only on a Mac, an app takes in Ichor as a [Git submodule](docs/GUIDE.md#set-up), and few controls are ready.
 
 ![A list of books with a text field and an open menu](lab/guide/books.png)
 
