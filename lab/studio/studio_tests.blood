@@ -6,7 +6,7 @@ fn job_name(job: Job) -> str {
     match job {
         .List(path) => "list $path"
         .Read(path) => "read $path"
-        .Write { path, text, .. } => "write $path: $text"
+        .Write { path, text, seen, .. } => "${if seen is .Some(_) { "write" } else { "write over" }} $path: $text"
     }
 }
 
@@ -16,12 +16,12 @@ fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
         .Failed(why) => match move job {
             .List(_) => .Listed(.Err(why))
             .Read(_) => .Read(.Err(why))
-            .Write { .. } => .Wrote(.Err(why))
+            .Write { .. } => .Wrote(.Err(if why == "changed" { .Changed } else { .Failed(why) }))
         }
         .Done(text) => match move job {
             .List(path) => .Listed(.Ok(Folder { path, files: text.lines() }))
-            .Read(_) => .Read(.Ok(ichor.edit.Document.new(text)))
-            .Write { stamp, .. } => .Wrote(.Ok(stamp))
+            .Read(_) => .Read(.Ok(File { text: ichor.edit.Document.new(text), seen: name_text(text) }))
+            .Write { text, stamp, .. } => .Wrote(.Ok((stamp, name_text(text))))
         }
     }
 }
@@ -113,14 +113,14 @@ test "a command from the palette does what its entry in the menu bar does" {
     assert s.find(.Tab, "disk.blood").selected == .Some(true)
     s.press("Main+Shift+p")
     s.click(.Item, "Show or Hide Files")
-    s.gone(.List, "Files")
+    s.gone(.Table, "Files")
 }
 
-test "a file that is not saved has a mark, and loses it once it is on the disk" {
+test "a file has a mark until all of it is on the disk" {
     let s = show_files(["main.blood"])
     assert !s.entry("Save").enabled
     s.type_text("a")
-    s.see(.Text, "●")
+    s.see(.Tab, "main.blood, not saved")
     s.press("Main+s")
     s.type_text("b")
     s.finish("write /app/main.blood: aone", .Failed("The disk is full."))
@@ -130,10 +130,29 @@ test "a file that is not saved has a mark, and loses it once it is on the disk" 
     s.type_text("c")
     s.finish("write /app/main.blood: abone", .Done(""))
     // The last letter came after that.
-    s.see(.Text, "●")
+    s.see(.Tab, "main.blood, not saved")
     s.press("Main+s")
     s.finish("write /app/main.blood: abcone", .Done(""))
-    s.gone(.Text, "●")
+    s.see(.Tab, "main.blood")
+}
+
+test "nothing that somebody else wrote into the file is lost, and nothing of the user" {
+    let s = show_files(["main.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.finish("write /app/main.blood: aone", .Failed("changed"))
+    s.click(.Button, "Read Again")
+    s.finish("read /app/main.blood", .Done("two"))
+    assert s.find(.TextField, "main.blood").value == "two" && !s.entry("Save").enabled
+    // What the user wrote is only one step away.
+    s.click(.TextField, "main.blood")
+    s.press("Main+z")
+    assert s.find(.TextField, "main.blood").value == "aone"
+    s.press("Main+s")
+    s.finish("write /app/main.blood: aone", .Failed("changed"))
+    s.click(.Button, "Save Anyway")
+    s.finish("write over /app/main.blood: aone", .Done(""))
+    s.see(.Tab, "main.blood")
 }
 
 test "a tab with unsaved work asks before it closes" {
@@ -143,14 +162,14 @@ test "a tab with unsaved work asks before it closes" {
     s.type_text("a")
     s.press("Main+w")
     s.press("Escape")
-    s.see(.Tab, "main.blood")
+    s.see(.Tab, "main.blood, not saved")
     s.press("Main+w")
     s.click(.Button, "Save")
     s.finish("write /app/main.blood: aone", .Failed("The disk is full."))
     s.see(.Alert, "The disk is full.", within: "Save changes to main.blood?")
     s.click(.Button, "Save")
     s.finish("write /app/main.blood: aone", .Done(""))
-    s.gone(.Tab, "main.blood")
+    s.gone(.TabList, "Open files")
 }
 
 test "the window asks about one file after the other" {
@@ -172,12 +191,12 @@ test "a folder comes from the dialog, and the one before stays when it cannot be
     s.pick(["/other"])
     s.finish("list /other", .Failed("Could not open /other."))
     s.see(.Text, "Could not open /other.")
-    s.see(.Item, "main.blood")
+    s.see(.Row, "main.blood")
     s.choose("Open Folder…")
     s.pick(["/other"])
     s.finish("list /other", .Done("a.md\nb.md"))
     s.gone(.Text, "Could not open /other.")
-    s.click(.Item, "b.md")
+    s.click(.Row, "b.md")
     s.finish("read /other/b.md", .Failed("Could not read b.md."))
     s.see(.Text, "Could not read b.md.")
 }
@@ -191,6 +210,16 @@ test "the keyboard goes through the list of files and into the text" {
     s.finish("read /app/disk.blood", .Done("one"))
     s.type_text("a")
     assert s.find(.TextField, "disk.blood").value == "aone"
+}
+
+test "Tab writes spaces in the text, and goes from control to control elsewhere" {
+    let s = show_files(["main.blood"])
+    s.press("Tab")
+    assert s.find(.TextField, "main.blood").value == "    one"
+    s.press("Shift+Tab")
+    assert s.find(.Tab, "main.blood, not saved").focused
+    s.press("Tab")
+    assert s.find(.TextField, "main.blood").value == "    one" && s.find(.TextField, "main.blood").focused
 }
 
 test "whatever the user does, no rule breaks" {

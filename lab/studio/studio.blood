@@ -7,10 +7,12 @@ struct Tab {
     id: u64
     path: str
     text: ichor.edit.Document
-    /// The answer is why the file could not be read. Until it is here, `text` is empty and nobody can edit it.
+    /// Names what the file said when it was last read or written.
+    seen: u64 = 0
+    /// The answer is why the file could not be read. Nobody can edit the text before it is here.
     reading: ichor.work.Fetch<Option<str>> = .Idle
     /// The answer is why the file could not be saved. It stays until the next try.
-    saving: ichor.work.Fetch<str> = .Idle
+    saving: ichor.work.Fetch<Trouble> = .Idle
     leaving: ichor.Leaving = .No
 }
 
@@ -46,24 +48,43 @@ fn name_of(path: str) -> view str { std.path.file_name_view(path) ?? path }
 /// Where a tab is in the bar.
 fn Studio.place(me: Studio, id: u64) -> Option<u64> { std.slice.find_index(me.tabs, { t => t.id == id }) }
 
-pub fn Studio.list(mut me: Studio, folder: str) { me.listing.ask(mut me.asks, .List(folder.clone())) }
+pub fn Studio.list(mut me: Studio, folder: str) {
+    me.side_open = true
+    me.listing.ask(mut me.asks, .List(folder.clone()))
+}
 
 /// Brings a file to the front, and reads it if it is not open yet.
 pub fn Studio.open(mut me: Studio, path: str) {
-    if std.slice.find_index(me.tabs, { t => t.path == path }) is .Some(i) {
-        me.front = me.tabs[i].id
-        return
+    let i = std.slice.find_index(me.tabs, { t => t.path == path }) ?? me.tabs.len()
+    if i == me.tabs.len() {
+        me.tabs.push(Tab { id: me.next, path: path.clone(), text: ichor.edit.Document.new("") })
+        me.next += 1
+        me.read(i)
     }
-    let tab = Tab { id: me.next, path: path.clone(), text: ichor.edit.Document.new("") }
-    tab.reading.ask(mut me.asks, .Read(path.clone()))
-    me.front = me.next
-    me.next += 1
-    me.tabs.push(move tab)
+    me.bring(i)
 }
 
-fn Studio.save(mut me: Studio, i: u64) {
+/// Reads a file, also one that is open.
+fn Studio.read(mut me: Studio, i: u64) {
+    me.tabs[i].saving.cancel(mut me.asks)
+    me.tabs[i].saving = .Idle
+    me.tabs[i].reading.ask(mut me.asks, .Read(me.tabs[i].path.clone()))
+}
+
+/// Shows a tab, and its file in the list.
+fn Studio.bring(mut me: Studio, i: u64) {
+    me.front = me.tabs[i].id
+    let path = std.path.relative(me.folder, me.tabs[i].path)
+    me.row.pick(match std.slice.find_index(me.files, { f => f == path }) { .Some(at) => .Only(at), .None => .Nothing }, me.files.len()) { at => key_of(me.files[at]) }
+}
+
+/// Saves a tab if it has to be. Without `over` it stops when somebody else has changed the file.
+fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
     if me.tabs[i].text.is_saved() { return }
-    let job = Job.Write { path: me.tabs[i].path.clone(), text: me.tabs[i].text.read(), stamp: me.tabs[i].text.stamp() }
+    let job = Job.Write {
+        path: me.tabs[i].path.clone(), text: me.tabs[i].text.read(), stamp: me.tabs[i].text.stamp()
+        seen: if over { .None } else { .Some(me.tabs[i].seen) }
+    }
     me.tabs[i].saving.ask(mut me.asks, move job)
 }
 
@@ -76,13 +97,13 @@ fn Studio.drop_tab(mut me: Studio, i: u64) {
     me.tabs[i].saving.cancel(mut me.asks)
     let gone = me.tabs[i].id
     let _ = me.tabs.try_remove(i)
-    if me.front == gone && !me.tabs.is_empty() { me.front = me.tabs[std.num.min(i, me.tabs.len() - 1)].id }
+    if me.front == gone && !me.tabs.is_empty() { me.bring(std.num.min(i, me.tabs.len() - 1)) }
 }
 
 /// Brings the tab to the front that is `by` further on, and goes around at the end.
 fn Studio.turn(mut me: Studio, by: u64) {
     let i = me.place(me.front) ?? return
-    me.front = me.tabs[(i + by) % me.tabs.len()].id
+    me.bring((i + by) % me.tabs.len())
 }
 
 impl ichor.work.Program<Job, Reply> for Studio {
@@ -93,14 +114,15 @@ impl ichor.work.Program<Job, Reply> for Studio {
             .Read(found) => {
                 let i = std.slice.find_index(me.tabs, { t => t.reading is .Waiting(w) && w.id == ticket.id }) ?? return
                 match move found {
-                    .Ok(text) => { me.tabs[i].text = move text; me.tabs[i].reading = .Ready(.None) }
+                    .Ok(file) => me.take_in(i, move file)
                     .Err(why) => me.tabs[i].reading = .Ready(.Some(move why))
                 }
             }
             .Wrote(done) => {
                 let i = std.slice.find_index(me.tabs, { t => t.saving is .Waiting(w) && w.id == ticket.id }) ?? return
                 match move done {
-                    .Ok(stamp) => {
+                    .Ok((stamp, seen)) => {
+                        me.tabs[i].seen = seen
                         me.tabs[i].text.mark_saved(stamp)
                         me.tabs[i].saving = .Idle
                         if me.closing == .Some(me.tabs[i].id) && me.tabs[i].text.is_saved() { me.drop_tab(i) }
@@ -109,6 +131,18 @@ impl ichor.work.Program<Job, Reply> for Studio {
                 }
             }
         }
+    }
+}
+
+/// Puts what was read into a tab. The user can undo that and have back what they wrote.
+fn Studio.take_in(mut me: Studio, i: u64, move file: File) {
+    let File { text, seen } = move file
+    let new = me.tabs[i].seen == 0
+    me.tabs[i].seen = seen
+    me.tabs[i].reading = .Ready(.None)
+    if new { me.tabs[i].text = move text } else {
+        me.tabs[i].text.edit([ichor.buffer.Edit { at: 0, cut: me.tabs[i].text.text().len(), add: text.read() }])
+        me.tabs[i].text.mark_saved(me.tabs[i].text.stamp())
     }
 }
 
