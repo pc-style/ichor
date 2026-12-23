@@ -12,6 +12,8 @@ pub struct Outline {
     priv raw: Vec<ContourPoint>
     /// Every point as TrueType numbers them, for composites that line up two points.
     priv numbered: Vec<ichor.core.Point>
+    /// The points, parts and charstring bytes read for it, also when they came to nothing.
+    priv steps: u64
 }
 
 @derive(Copy)
@@ -31,18 +33,21 @@ priv struct Affine {
     priv f: f32 = 0.0
 }
 
-/// Composite glyphs may nest this deep, and one glyph may use this many parts.
+/// Composite glyphs may nest this deep. One glyph may use this many parts and points, counting those of its
+/// parts; the largest of 303 sound fonts has 13,667 points. A glyph that needs more draws nothing.
 priv const MAX_GLYPH_DEPTH: u32 = 8
 priv const MAX_GLYPH_PARTS: u32 = 256
+priv const MAX_GLYPH_POINTS: u64 = 65536
 
-pub fn Outline.new() -> Outline { Outline { verbs: [], points: [], raw: [], numbered: [] } }
+pub fn Outline.new() -> Outline { Outline { verbs: [], points: [], raw: [], numbered: [], steps: 0 } }
 
 pub fn Outline.is_empty(o: Outline) -> bool { o.verbs.len() == 0 }
 
-priv fn Outline.clear(mut o: Outline) {
+priv fn clear_outline(mut o: Outline) {
     o.verbs.clear()
     o.points.clear()
     o.numbered.clear()
+    o.steps = 0
 }
 
 @inline
@@ -74,12 +79,15 @@ priv fn shift(mut p: ichor.core.Point, dx: f32, dy: f32) {
 }
 
 /// Reads a glyph's outline into `out`, replacing what was there. A glyph with no outline, such as a
-/// space, leaves it empty.
+/// space, leaves it empty, and so does one that is damaged beyond what the limits allow.
 pub fn Face.outline(f: Face, glyph: u32, mut out: Outline) {
-    out.clear()
+    clear_outline(mut out)
     if f.glyf.len > 0 {
         let parts: u32 = 0
         read_glyf(f, glyph, Affine {}, 0, mut parts, mut out)
+        let steps = parts.to_u64() + out.numbered.len()
+        if parts > MAX_GLYPH_PARTS { clear_outline(mut out) }
+        out.steps = steps
     } else {
         read_charstring(f, glyph, mut out)
     }
@@ -89,6 +97,7 @@ pub fn Face.outline(f: Face, glyph: u32, mut out: Outline) {
 priv fn glyf_range(f: Face, glyph: u32) -> Table {
     if glyph >= f.glyph_count { return Table {} }
     let g = glyph.to_u64()
+    if (g + 2) * (if f.loca_long { 4 } else { 2 }) > f.loca.len { return Table {} }
     let (from, to): (u64, u64) = if f.loca_long {
         (u32_at(f.data, f.loca.at + g * 4).to_u64(), u32_at(f.data, f.loca.at + g * 4 + 4).to_u64())
     } else {
@@ -107,21 +116,23 @@ priv fn is_blank(f: Face, glyph: u32) -> bool {
 priv fn read_glyf(f: Face, glyph: u32, m: Affine, depth: u32, mut parts: u32, mut out: Outline) {
     let range = glyf_range(f, glyph)
     if range.len < 10 { return }
-    parts += 1
-    if parts > MAX_GLYPH_PARTS { return }
     let contours = i16_at(f.data, range.at)
     if contours >= 0 {
-        read_simple(f.data, range, contours.to_u64(), m, mut out)
+        read_simple(f.data, range, contours.to_u64(), m, mut parts, mut out)
     } else if depth < MAX_GLYPH_DEPTH {
         read_composite(f, range, m, depth, mut parts, mut out)
     }
 }
 
-priv fn read_simple(d: [u8], range: Table, contours: u64, m: Affine, mut out: Outline) {
+priv fn read_simple(d: [u8], range: Table, contours: u64, m: Affine, mut parts: u32, mut out: Outline) {
     if contours == 0 { return }
     let end = range.at + range.len
     let ends = range.at + 10
     let count = u16_at(d, ends + contours * 2 - 2).to_u64() + 1
+    if out.numbered.len() + count > MAX_GLYPH_POINTS {
+        parts = MAX_GLYPH_PARTS + 1
+        return
+    }
     let at = ends + contours * 2
     at += 2 + u16_at(d, at).to_u64()
     // Flags first: `raw` holds them until the coordinates are known.
@@ -245,7 +256,9 @@ priv fn read_composite(f: Face, range: Table, m: Affine, depth: u32, mut parts: 
     let end = range.at + range.len
     let base = out.numbered.len()
     loop {
-        if at + 4 > end { return }
+        // An empty part counts too, or a long list of them would be free.
+        parts += 1
+        if at + 4 > end || parts > MAX_GLYPH_PARTS { return }
         let flags = u16_at(f.data, at)
         let glyph = u16_at(f.data, at + 2)
         at += 4

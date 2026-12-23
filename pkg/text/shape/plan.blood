@@ -72,7 +72,10 @@ priv const LAST_STAGE: u32 = 8
 priv fn substitution_rule(tag: u32, features: Features, rtl: bool, joins: bool) -> Option<FeatureRule> {
     if (tag >> 16) == 0x7373 {
         // Stylistic sets: `ss` and two digits.
-        let n = (((tag >> 8) & 255) - '0') * 10 + ((tag & 255) - '0')
+        let tens = (tag >> 8) & 255
+        let ones = tag & 255
+        if tens < '0' || tens > '9' || ones < '0' || ones > '9' { return .None }
+        let n = (tens - '0') * 10 + (ones - '0')
         if n < 1 || n > 20 || !features.has(Features.stylistic_set(n)) { return .None }
         return .Some(FeatureRule { tag, bit: 0, mask: MASK_ALL, stage: 8 })
     }
@@ -115,23 +118,30 @@ priv fn language_system(d: [u8], at: u64, script: u8) -> u64 {
     0
 }
 
+/// How much of a font's lookup tables one plan may read, in table entries. Sound fonts need less than a
+/// twentieth of it. Whatever is left when it runs out does not take part in shaping.
+priv const PLAN_STEPS: i64 = 2_000_000
+/// The most lookups that run one after another. Sound fonts have about a thousand.
+priv const MAX_LOOKUPS: u64 = 4096
+
 priv fn build_plan(f: Face, font: FontId, script: u8, rtl: bool, joins: bool, features: Features) -> Plan {
+    let left = PLAN_STEPS
     let plan = Plan { font, script, rtl, joins, features, gsub: new_lookup_set(), gpos: new_lookup_set(), kerns: false }
     if f.gsub.len >= 10 {
         if joins {
-            for stage in 0..LAST_STAGE + 1 { gather_lookups(f, mut plan, false, .Some(stage)) }
+            for stage in 0..LAST_STAGE + 1 { gather_lookups(f, mut plan, false, .Some(stage), mut left) }
         } else {
-            gather_lookups(f, mut plan, false, .None)
+            gather_lookups(f, mut plan, false, .None, mut left)
         }
     }
-    if f.gpos.len >= 10 { gather_lookups(f, mut plan, true, .None) }
-    index_starts(mut plan.gsub, f, false)
-    index_starts(mut plan.gpos, f, true)
+    if f.gpos.len >= 10 { gather_lookups(f, mut plan, true, .None, mut left) }
+    index_starts(mut plan.gsub, f, false, mut left)
+    index_starts(mut plan.gpos, f, true, mut left)
     plan
 }
 
 /// Adds the lookups of one stage, or of all of them, in the order the font lists them.
-priv fn gather_lookups(f: Face, mut plan: Plan, gpos: bool, stage: Option<u32>) {
+priv fn gather_lookups(f: Face, mut plan: Plan, gpos: bool, stage: Option<u32>, mut left: i64) {
     let d: [u8] = f.data
     let at = if gpos { f.gpos.at } else { f.gsub.at }
     let system = language_system(d, at, plan.script)
@@ -140,9 +150,11 @@ priv fn gather_lookups(f: Face, mut plan: Plan, gpos: bool, stage: Option<u32>) 
     let lookups = at + u16_at(d, at + 8).to_u64()
     let required = u16_at(d, system + 2)
     let count = u16_at(d, system + 4).to_u64()
-    // (lookup index, mask)
-    let found: Vec<(u32, u32)> = []
+    // For each lookup of the font, the slots it may change, or 0 when no feature runs it.
+    let masks: Vec<u32> = Vec.filled(u16_at(d, lookups).to_u64(), 0)
     for i in 0..count + 1 {
+        if left <= 0 { break }
+        left -= 1
         let index = if i == count { required } else { u16_at(d, system + 6 + i * 2) }
         if index >= u16_at(d, list) { continue }
         let row = list + 2 + index.to_u64() * 6
@@ -159,18 +171,16 @@ priv fn gather_lookups(f: Face, mut plan: Plan, gpos: bool, stage: Option<u32>) 
             if stage is .Some(s) && s != 1 { continue }
         }
         let table = list + u16_at(d, row + 4).to_u64()
-        for k in 0..u16_at(d, table + 2).to_u64() { found.push((u16_at(d, table + 4 + k * 2), mask)) }
-    }
-    found.sort_by { x, y => x.0.cmp(y.0) }
-    let k: u64 = 0
-    while k < found.len() {
-        let index = found[k].0
-        let mask: u32 = 0
-        while k < found.len() && found[k].0 == index {
-            mask |= found[k].1
-            k += 1
+        let named = u16_at(d, table + 2).to_u64()
+        left -= named.to_i64()
+        for k in 0..named {
+            let n = u16_at(d, table + 4 + k * 2)
+            if n.to_u64() < masks.len() { masks[n] |= mask }
         }
-        let .Some(l) = read_lookup(f, lookups, index, gpos, mask) else { continue }
+    }
+    for n in 0..masks.len() {
+        if masks[n] == 0 || plan.gsub.lookups.len() + plan.gpos.lookups.len() >= MAX_LOOKUPS { continue }
+        let .Some(l) = read_lookup(f, lookups, n.to_u32(), gpos, masks[n]) else { continue }
         if gpos { plan.gpos.lookups.push(l) } else { plan.gsub.lookups.push(l) }
     }
 }
@@ -181,6 +191,8 @@ priv fn apply_kern_table(f: Face, mut b: ShapeBuffer) {
     if f.kern.len < 4 || u16_at(d, f.kern.at) != 0 { return }
     let at = f.kern.at + 4
     for _ in 0..u16_at(d, f.kern.at + 2) {
+        b.left -= b.slots.len().to_i64() * TRY_STEPS * 4
+        if b.left < 0 { return }
         let coverage_bits = u16_at(d, at + 4)
         if (coverage_bits & 0xFF07) == 1 {
             let pairs = u16_at(d, at + 6).to_u64()
@@ -197,7 +209,7 @@ priv fn apply_kern_table(f: Face, mut b: ShapeBuffer) {
                     let row = at + 14 + mid * 6
                     let x = u32_at(d, row)
                     if x == key {
-                        b.slots[i].advance += i16_at(d, row + 4)
+                        b.slots[i].advance = b.slots[i].advance.wrapping_add(i16_at(d, row + 4))
                         break
                     }
                     if x < key { lo = mid + 1 } else { hi = mid }

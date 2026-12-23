@@ -24,7 +24,7 @@ priv fn substitute(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, dept
                 b.slots[i].info |= SLOT_DELETED
                 return true
             }
-            if count > 1 { insert_after(mut b, i, count - 1) }
+            if count > 1 && !insert_after(mut b, i, count - 1) { return false }
             for n in 0..count { replace_glyph(f, mut b, i + n, u16_at(d, sequence + 2 + n * 2)) }
             b.next = i + count
             true
@@ -43,7 +43,9 @@ priv fn substitute(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, dept
             // A set can hold hundreds of ligatures, and most fail on their second glyph.
             let plain = i + 1 < b.slots.len() && !skips(l, d, b.slots[i + 1]) && (b.slots[i + 1].info & SLOT_IGNORABLE) == 0
             let second = if plain { b.slots[i + 1].glyph } else { 0 }
-            for n in 0..u16_at(d, set).to_u64() {
+            let ligatures = u16_at(d, set).to_u64()
+            b.left -= ligatures.to_i64() * 4
+            for n in 0..ligatures {
                 let ligature = set + u16_at(d, set + 2 + n * 2).to_u64()
                 if plain && u16_at(d, ligature + 2) > 1 && u16_at(d, ligature + 4) != second { continue }
                 if join_ligature(f, mut b, l, ligature, i) { return true }
@@ -59,12 +61,14 @@ priv fn substitute(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, dept
             if covered >= u16_at(d, glyphs) { return false }
             let p = i
             for n in 0..back_count {
-                p = previous_match(d, b, l, p, .Coverage, at, u16_at(d, back + 2 + n * 2))
+                b.left -= TRY_STEPS
+                p = previous_match(d, mut b, l, p, .Coverage, at, u16_at(d, back + 2 + n * 2))
                 if p == NO_SLOT { return false }
             }
             p = i
             for n in 0..ahead_count {
-                p = next_match(d, b, l, p, .Coverage, at, u16_at(d, ahead + 2 + n * 2), std.u32.MAX, false)
+                b.left -= TRY_STEPS
+                p = next_match(d, mut b, l, p, .Coverage, at, u16_at(d, ahead + 2 + n * 2), std.u32.MAX, false)
                 if p == NO_SLOT { return false }
             }
             replace_glyph(f, mut b, i, u16_at(d, glyphs + 2 + k * 2))
@@ -72,6 +76,64 @@ priv fn substitute(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, dept
         }
         _ => false,
     }
+}
+
+/// Runs a lookup that turns one glyph into several (GSUB 2) over the whole buffer. No glyph's neighbors
+/// matter to it, so each slot moves once, from the back. One insertion after another would move the rest
+/// of the text for each letter that an Arabic font takes apart.
+priv fn expand_glyphs(f: Face, mut b: ShapeBuffer, set: LookupSet, l: Lookup) -> bool {
+    let d: [u8] = f.data
+    let from = b.slots.len()
+    let to = from
+    let applied = false
+    b.sequences.clear()
+    for i in 0..from {
+        let s = b.slots[i]
+        let sequence: u64 = 0
+        if can_start(set, l, s.glyph) && (s.mask & l.mask) != 0 && !skips(l, d, s) {
+            sequence = sequence_of(d, set, l, s.glyph)
+            let count = u16_at(d, sequence).to_u64()
+            if sequence != 0 && count > 1 {
+                if to + count - 1 > b.longest { sequence = 0 } else { to += count - 1 }
+            }
+            if sequence != 0 { applied = true }
+        }
+        b.sequences.push(sequence)
+    }
+    if !applied { return false }
+    b.left -= (to - from).to_i64() * TRY_STEPS
+    for _ in from..to { b.slots.push(b.slots[0]) }
+    while from > 0 {
+        from -= 1
+        let s = b.slots[from]
+        let sequence = b.sequences[from]
+        let count = if sequence == 0 { 0 } else { u16_at(d, sequence).to_u64() }
+        if count == 0 {
+            to -= 1
+            if sequence != 0 { s.info |= SLOT_DELETED }
+            b.slots[to] = s
+            continue
+        }
+        to -= count
+        for n in 0..count {
+            b.slots[to + n] = s
+            replace_glyph(f, mut b, to + n, u16_at(d, sequence + 2 + n * 2))
+        }
+    }
+    true
+}
+
+/// Where the glyphs that replace `glyph` are listed, or 0.
+priv fn sequence_of(d: [u8], set: LookupSet, l: Lookup, glyph: u32) -> u64 {
+    let row = set.rows[glyph].to_u64() * set.words
+    let k = next_column(set.starts, row, l.first, l.end)
+    while k < l.end {
+        let at = set.subtables[k].at
+        let covered = coverage(d, at + u16_at(d, at + 2).to_u64(), glyph)
+        if covered != NOT_COVERED && covered < u16_at(d, at + 4) { return at + u16_at(d, at + 6 + covered.to_u64() * 2).to_u64() }
+        k = next_column(set.starts, row, k + 1, l.end)
+    }
+    0
 }
 
 /// Puts another glyph in a slot and looks its class up again.
@@ -103,7 +165,7 @@ priv fn join_ligature(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64) -
     let only_marks = (b.slots[i].info & SLOT_MARK) != 0
     let on_base = !only_marks
     for n in 1..count {
-        k = next_match(d, b, l, k, .Glyph, 0, u16_at(d, at + 4 + (n - 1) * 2), l.mask, true)
+        k = next_match(d, mut b, l, k, .Glyph, 0, u16_at(d, at + 4 + (n - 1) * 2), l.mask, true)
         if k == NO_SLOT { return false }
         // Marks on one letter can join only if they sit on the same part of a ligature.
         if only_marks && (b.slots[k].ligature != b.slots[i].ligature || b.slots[k].component != b.slots[i].component) {
@@ -137,7 +199,8 @@ priv fn join_ligature(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64) -
         let s = b.slots[m.at[n]]
         last_id = s.ligature
         last_count = parts_of(s)
-        so_far += last_count
+        // A damaged font can join copies of ligatures again and again.
+        so_far = std.num.min(so_far + last_count, MAX_PARTS)
         b.slots[m.at[n]].info |= SLOT_DELETED
     }
     if real && last_id != 0 {
@@ -147,6 +210,7 @@ priv fn join_ligature(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64) -
             if b.slots[j].component == 0 { break }
             b.slots[j].ligature = id
             b.slots[j].component = so_far - last_count + std.num.min(b.slots[j].component, last_count)
+            b.left -= 1
             j += 1
         }
     }
@@ -159,6 +223,9 @@ priv fn join_ligature(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64) -
     b.next = k + 1
     true
 }
+
+/// The most parts a ligature counts.
+priv const MAX_PARTS: u32 = 0xFFFF
 
 /// How many parts a slot adds to a ligature.
 @inline

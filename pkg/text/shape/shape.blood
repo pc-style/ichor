@@ -6,11 +6,13 @@ namespace ichor.text
 /// fills the same `ShapeBuffer`; here they come out in typing order.
 pub struct Shaper {
     priv plans: Vec<Plan>
+    /// The bytes that the plans take.
+    priv held: u64
     priv last: u64
     priv buffer: ShapeBuffer
 }
 
-pub fn Shaper.new() -> Shaper { Shaper { plans: [], last: 0, buffer: ShapeBuffer.new() } }
+pub fn Shaper.new() -> Shaper { Shaper { plans: [], held: 0, last: 0, buffer: ShapeBuffer.new() } }
 
 /// The stretch of a paragraph to shape: characters `from..to` in one script and direction.
 @derive(Copy)
@@ -23,9 +25,14 @@ priv struct ShapeRequest {
     priv features: Features
 }
 
+/// The most that the plans may take together. Past it they are all built again as text needs them. A plan
+/// of a sound font takes 2 to 170 KB.
+priv const PLAN_BYTES: u64 = 33_554_432
+
 /// Forgets every plan. Call it when a font id starts to mean another face.
 priv fn Shaper.forget(mut s: Shaper) {
     s.plans.clear()
+    s.held = 0
     s.last = 0
 }
 
@@ -37,7 +44,11 @@ priv fn Shaper.plan(mut s: Shaper, f: Face, r: ShapeRequest, joins: bool) -> u64
             return i
         }
     }
-    s.plans.push(build_plan(f, r.font, r.script, r.rtl, joins, r.features))
+    let plan = build_plan(f, r.font, r.script, r.rtl, joins, r.features)
+    let size = set_bytes(plan.gsub) + set_bytes(plan.gpos)
+    if s.held + size > PLAN_BYTES { s.forget() }
+    s.held += size
+    s.plans.push(move plan)
     s.last = s.plans.len() - 1
     s.last
 }
@@ -54,6 +65,10 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
     s.buffer.rtl = r.rtl
     let joins = read_characters(f, mut s.buffer, scalars, r)
     if joins { join_letters(mut s.buffer, scalars, r) }
+    let count = s.buffer.slots.len()
+    let share = RUN_STEPS + SLOT_STEPS * count.to_i64()
+    s.buffer.left = std.num.min(share, MOST_STEPS)
+    s.buffer.longest = RUN_SLOTS + SLOT_SLOTS * count
     let p = s.plan(f, r, joins)
     run_lookups(f, s.plans[p].gsub, mut s.buffer, false)
     compact(mut s.buffer)
@@ -71,6 +86,14 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
         }
     }
     settle_attachments(mut s.buffer)
+    if s.buffer.left < 0 && share <= MOST_STEPS {
+        // The lookups go round in circles, and would for every run. Without them the glyphs are plain.
+        s.plans[p].gsub = new_lookup_set()
+        s.plans[p].gpos = new_lookup_set()
+        s.plans[p].kerns = true
+        shape_glyphs(mut s, f, scalars, r)
+        return
+    }
     if r.rtl { s.buffer.slots.reverse() }
 }
 

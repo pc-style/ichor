@@ -39,7 +39,7 @@ priv fn place_pair(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64) 
         if covered == NOT_COVERED { 0 } else if format == 1 { covered + 1 } else { class_in(d, at + u16_at(d, at + 8).to_u64(), glyph) + 1 }
     }
     if row == 0 { return false }
-    let j = next_seen(d, b, l, i)
+    let j = next_seen(d, mut b, l, i)
     if j == NO_SLOT { return false }
     let second = b.slots[j].glyph
     let first_values = u16_at(d, at + 4)
@@ -85,6 +85,7 @@ priv fn place_pair(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64) 
 priv fn value_size(format: u32) -> u64 { (format & 0xFF).popcount().to_u64() * 2 }
 
 /// Adds a value record to a slot. Its device tables, which tune for one pixel size, are not read.
+@overflow(wrap)
 priv fn add_value(d: [u8], mut s: Slot, value_at: u64, format: u32) {
     let at = value_at
     if (format & 1) != 0 {
@@ -99,31 +100,34 @@ priv fn add_value(d: [u8], mut s: Slot, value_at: u64, format: u32) {
 }
 
 /// The next slot the lookup sees, whatever it holds.
-priv fn next_seen(d: [u8], b: ShapeBuffer, l: Lookup, i: u64) -> u64 {
+priv fn next_seen(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64) -> u64 {
     let k = i + 1
     while k < b.slots.len() {
         let s = b.slots[k]
         if !skips(l, d, s) && (s.info & SLOT_IGNORABLE) == 0 { return k }
+        b.left -= 1
         k += 1
     }
     NO_SLOT
 }
 
-priv fn previous_seen(d: [u8], b: ShapeBuffer, l: Lookup, i: u64) -> u64 {
+priv fn previous_seen(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64) -> u64 {
     let k = i
     while k > 0 {
         k -= 1
         let s = b.slots[k]
         if !skips(l, d, s) && (s.info & SLOT_IGNORABLE) == 0 { return k }
+        b.left -= 1
     }
     NO_SLOT
 }
 
 /// Joins this glyph's entry point to the exit point of the one before it.
+@overflow(wrap)
 priv fn join_cursive(d: [u8], mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, k: u64) -> bool {
     let entry = u16_at(d, at + 6 + k * 4).to_u64()
     if entry == 0 { return false }
-    let j = previous_seen(d, b, l, i)
+    let j = previous_seen(d, mut b, l, i)
     if j == NO_SLOT { return false }
     let before = coverage(d, at + u16_at(d, at + 2).to_u64(), b.slots[j].glyph)
     if before == NOT_COVERED { return false }
@@ -161,7 +165,7 @@ priv fn attach_mark(d: [u8], mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, k: 
     if l.kind == 6 {
         // Flags that ignore whole classes do not apply to the mark below.
         let near = Lookup { flags: l.flags & 0xFFFF_FFF1, ..l }
-        to = previous_seen(d, b, near, i)
+        to = previous_seen(d, mut b, near, i)
         if to == NO_SLOT || (b.slots[to].info & SLOT_MARK) == 0 { return false }
         let m = b.slots[i]
         let n = b.slots[to]
@@ -178,6 +182,7 @@ priv fn attach_mark(d: [u8], mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, k: 
             let s = b.slots[p]
             if (s.info & (SLOT_DELETED | SLOT_MARK | SLOT_IGNORABLE)) == 0 { to = p }
         }
+        b.left -= (i - p).to_i64()
         if to == NO_SLOT { return false }
     }
     let row = coverage(d, at + u16_at(d, at + 4).to_u64(), b.slots[to].glyph)
@@ -217,6 +222,7 @@ priv fn settle_attachments(mut b: ShapeBuffer) {
     for i in 0..b.slots.len() { settle(mut b, i, 0) }
 }
 
+@overflow(wrap)
 priv fn settle(mut b: ShapeBuffer, i: u64, depth: u32) {
     let chain = b.slots[i].chain
     if chain == 0 { return }
@@ -228,6 +234,8 @@ priv fn settle(mut b: ShapeBuffer, i: u64, depth: u32) {
     if (b.slots[i].info & SLOT_CURSIVE) != 0 { return }
     let x = b.slots[i].x + b.slots[to].x
     if to < i {
+        b.left -= (i - to).to_i64()
+        if b.left < 0 { return }
         if b.rtl {
             for k in to + 1..i + 1 { x += b.slots[k].advance }
         } else {

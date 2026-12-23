@@ -20,6 +20,8 @@ pub struct Rasterizer {
     priv cells: Vec<i32>
     priv stride: u64
     priv rows: u64
+    /// The steps that the glyph being drawn may still take.
+    priv left: i64
     /// Color glyphs are painted here.
     priv canvas: Canvas
 }
@@ -38,6 +40,12 @@ pub const PHASES: u32 = 4
 /// The largest side of a glyph bitmap in pixels. Bigger glyphs come out empty: draw them as paths.
 pub const MAX_GLYPH_SIDE: u32 = 1024
 
+/// What one glyph may cost at any size, in points read and pixels passed, at about 3 ns each. At 1,000 pixels to
+/// the em, 303 sound fonts need at most a 28th of it. A glyph that takes more draws nothing.
+priv const GLYPH_STEPS: i64 = 8_388_608
+/// What a color glyph may cost besides, for each pixel of the em square. The flags of Noto Color Emoji need 140.
+priv const COLOR_STEPS: f32 = 512.0
+
 /// 1/256 pixel units in a pixel.
 priv const ONE: i32 = 256
 /// Curves are split until they stay this close to the true shape, in pixels.
@@ -46,7 +54,7 @@ priv const FLATNESS: f32 = 0.05
 pub fn Bitmap.new() -> Bitmap { Bitmap { kind: .Mask, w: 0, h: 0, left: 0, top: 0, bytes: [] } }
 
 pub fn Rasterizer.new() -> Rasterizer {
-    Rasterizer { outline: Outline.new(), cells: [], stride: 0, rows: 0, canvas: new_canvas() }
+    Rasterizer { outline: Outline.new(), cells: [], stride: 0, rows: 0, left: 0, canvas: new_canvas() }
 }
 
 /// Draws a glyph at `pixels` device pixels to the em into `out`, moved right by `phase` quarters of a
@@ -61,9 +69,12 @@ pub fn Rasterizer.glyph(mut r: Rasterizer, face: Face, glyph: u32, pixels: f32, 
     out.left = 0
     out.top = 0
     out.bytes.clear()
+    r.left = GLYPH_STEPS
     if !(pixels > 0.0) { return }
     let k = pixels / face.units_per_em
     if has_color(face, glyph) {
+        let side = std.f32.min(pixels, MAX_GLYPH_SIDE.to_f32())
+        r.left += (side * side * COLOR_STEPS).to_i64()
         draw_color(mut r, face, glyph, k, mut out)
         return
     }
@@ -77,7 +88,7 @@ pub fn Rasterizer.glyph(mut r: Rasterizer, face: Face, glyph: u32, pixels: f32, 
         let sum: i32 = 0
         let row = y * r.stride
         for x in 0..out.w.to_u64() {
-            sum += r.cells[row + x]
+            sum = sum.wrapping_add(r.cells[row + x])
             out.bytes.push(coverage_of(sum).to_u8())
         }
     }
@@ -86,14 +97,14 @@ pub fn Rasterizer.glyph(mut r: Rasterizer, face: Face, glyph: u32, pixels: f32, 
 /// Moves the outline to pixels with `m`, which turns `y` down, and adds up its cells. Returns the
 /// pixels it touches, or `.None` when there are none or too many.
 priv fn scan_outline(mut r: Rasterizer, m: Affine) -> Option<PixelBox> {
+    r.left -= r.outline.steps.to_i64()
     if r.outline.is_empty() { return .None }
     let x0: f32 = std.f32.INFINITY
     let y0: f32 = std.f32.INFINITY
     let x1: f32 = 0.0 - std.f32.INFINITY
     let y1: f32 = 0.0 - std.f32.INFINITY
-    for i in 0..r.outline.points.len() {
-        let p = map_point(m, r.outline.points[i].x, r.outline.points[i].y)
-        r.outline.points[i] = p
+    for p in mut r.outline.points {
+        p = map_point(m, p.x, p.y)
         if p.x < x0 { x0 = p.x }
         if p.x > x1 { x1 = p.x }
         if p.y < y0 { y0 = p.y }
@@ -102,17 +113,20 @@ priv fn scan_outline(mut r: Rasterizer, m: Affine) -> Option<PixelBox> {
     let .Some(box) = pixels_around(x0, y0, x1, y1) else { return .None }
     r.stride = box.w.to_u64() + 2
     r.rows = box.h.to_u64()
+    r.left -= (r.stride * r.rows / 4).to_i64()
+    if r.left < 0 { return .None }
     r.cells.clear()
     r.cells.reserve(r.stride * r.rows)
     for _ in 0..r.stride * r.rows { r.cells.push(0) }
     fill_outline(mut r, box.left.to_f32(), box.top.to_f32())
-    .Some(box)
+    if r.left < 0 { .None } else { .Some(box) }
 }
 
 /// The pixels that a rectangle touches, or `.None` when there are none or too many.
 priv fn pixels_around(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<PixelBox> {
     let limit = MAX_GLYPH_SIDE.to_f32()
-    if !(x1 - x0 < limit && y1 - y0 < limit && std.f32.abs(x0) < 100000.0 && std.f32.abs(y0) < 100000.0) { return .None }
+    // A tile keeps its corner in 16 bits.
+    if !(x1 - x0 < limit && y1 - y0 < limit && std.f32.abs(x0) < 30000.0 && std.f32.abs(y0) < 30000.0) { return .None }
     let left = std.f32.floor(x0)
     let top = std.f32.floor(y0)
     let w = std.f32.ceil(x1) - left
@@ -132,11 +146,12 @@ priv fn join_boxes(a: PixelBox, b: PixelBox) -> PixelBox {
 }
 
 /// A running sum of cells as coverage. 2 * 256 * 256 is a full pixel, and sums past it are overlapping
-/// contours.
+/// contours. More than 16,000 of those wrap around.
 @inline
+@overflow(wrap)
 priv fn coverage_of(sum: i32) -> u32 {
-    let area = (if sum < 0 { 0 - sum } else { sum }) >> 9
-    if area > 255 { 255 } else { area.to_u32() }
+    let area = (if sum < 0 { 0 - sum } else { sum }).to_u32() >> 9
+    if area > 255 { 255 } else { area }
 }
 
 /// Walks the outline as straight lines, moved so that (`left`, `top`) is the bitmap's corner.
@@ -144,16 +159,17 @@ priv fn fill_outline(mut r: Rasterizer, left: f32, top: f32) {
     let at: u64 = 0
     let start = Corner { x: 0, y: 0 }
     let from = Corner { x: 0, y: 0 }
+    let end = Corner { x: ((r.stride - 2) * 256).to_i32(), y: (r.rows * 256).to_i32() }
     for v in 0..r.outline.verbs.len() {
         match r.outline.verbs[v] {
             .Move => {
                 add_line(mut r, from, start)
-                start = to_fixed(r.outline.points[at], left, top)
+                start = to_fixed(r.outline.points[at], left, top, end)
                 from = start
                 at += 1
             }
             .Line => {
-                let to = to_fixed(r.outline.points[at], left, top)
+                let to = to_fixed(r.outline.points[at], left, top, end)
                 add_line(mut r, from, to)
                 from = to
                 at += 1
@@ -162,6 +178,7 @@ priv fn fill_outline(mut r: Rasterizer, left: f32, top: f32) {
                 let p0 = r.outline.points[at - 1]
                 let p1 = r.outline.points[at]
                 let p2 = r.outline.points[at + 1]
+                r.left -= 64
                 let steps = curve_steps(p0.x - 2.0 * p1.x + p2.x, p0.y - 2.0 * p1.y + p2.y, 0.25)
                 for i in 1..=steps {
                     let t = i.to_f32() / steps.to_f32()
@@ -170,7 +187,7 @@ priv fn fill_outline(mut r: Rasterizer, left: f32, top: f32) {
                     let b = 2.0 * u * t
                     let c = t * t
                     let p = ichor.core.Point { x: a * p0.x + b * p1.x + c * p2.x, y: a * p0.y + b * p1.y + c * p2.y }
-                    let to = to_fixed(if i == steps { p2 } else { p }, left, top)
+                    let to = to_fixed(if i == steps { p2 } else { p }, left, top, end)
                     add_line(mut r, from, to)
                     from = to
                 }
@@ -183,6 +200,7 @@ priv fn fill_outline(mut r: Rasterizer, left: f32, top: f32) {
                 let p3 = r.outline.points[at + 2]
                 let ax = std.f32.max(std.f32.abs(p0.x - 2.0 * p1.x + p2.x), std.f32.abs(p1.x - 2.0 * p2.x + p3.x))
                 let ay = std.f32.max(std.f32.abs(p0.y - 2.0 * p1.y + p2.y), std.f32.abs(p1.y - 2.0 * p2.y + p3.y))
+                r.left -= 64
                 let steps = curve_steps(ax, ay, 0.75)
                 for i in 1..=steps {
                     let t = i.to_f32() / steps.to_f32()
@@ -195,7 +213,7 @@ priv fn fill_outline(mut r: Rasterizer, left: f32, top: f32) {
                         x: a * p0.x + b * p1.x + c * p2.x + d * p3.x,
                         y: a * p0.y + b * p1.y + c * p2.y + d * p3.y,
                     }
-                    let to = to_fixed(if i == steps { p3 } else { p }, left, top)
+                    let to = to_fixed(if i == steps { p3 } else { p }, left, top, end)
                     add_line(mut r, from, to)
                     from = to
                 }
@@ -220,9 +238,13 @@ priv struct Corner {
     priv y: i32
 }
 
+/// Rounds a point, and keeps it between the bitmap's corner and `end`: far from the origin a curve can come
+/// out a hair beyond its own box.
 @inline
-priv fn to_fixed(p: ichor.core.Point, left: f32, top: f32) -> Corner {
-    Corner { x: std.f32.floor((p.x - left) * 256.0 + 0.5).to_i32(), y: std.f32.floor((p.y - top) * 256.0 + 0.5).to_i32() }
+priv fn to_fixed(p: ichor.core.Point, left: f32, top: f32, end: Corner) -> Corner {
+    let x = std.f32.floor((p.x - left) * 256.0 + 0.5).to_i32()
+    let y = std.f32.floor((p.y - top) * 256.0 + 0.5).to_i32()
+    Corner { x: std.num.max(0, std.num.min(x, end.x)), y: std.num.max(0, std.num.min(y, end.y)) }
 }
 
 /// Adds the area to the right of a line, row by row.
@@ -234,6 +256,8 @@ priv fn add_line(mut r: Rasterizer, from: Corner, to: Corner) {
     let sign: i32 = if down { 1 } else { -1 }
     let dx = (b.x - a.x).to_i64()
     let dy = (b.y - a.y).to_i64()
+    r.left -= 1 + (dy >> 8) + ((if dx < 0 { 0 - dx } else { dx }) >> 8)
+    if r.left < 0 { return }
     let y = a.y
     let x = a.x
     while y < b.y {
@@ -254,6 +278,7 @@ priv fn div_floor(a: i64, b: i64) -> i64 {
 
 /// Adds the part of a line inside one row: from `x0` to `x1` while covering `cover` of the row's
 /// height, signed by direction. `height` is `cover` without its sign.
+@overflow(wrap)
 priv fn add_span(mut r: Rasterizer, row: u64, x0: i32, x1: i32, cover: i32, height: i32) {
     let base = row * r.stride
     let lo = if x0 < x1 { x0 } else { x1 }
