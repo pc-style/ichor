@@ -1,0 +1,766 @@
+//! The screens of `main.blood` built with GPUI, for research/12-performance.md. `run.sh` puts this file into a
+//! copy of GPUI at 3a887c8 and builds it. Data, sizes, colors, font and events are the same in both files, so
+//! change both. The text field is the one from GPUI's `examples/input.rs`, which `run.sh` copies to `field.rs`.
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    borrow::Cow,
+    hint::black_box,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
+};
+
+use gpui::{
+    AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, Div, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    KeyBinding, Keystroke, LayoutId, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, PlatformInput, Point,
+    ScrollDelta, ScrollEvent, ScrollStrategy, ShapedLine, SharedString, Stateful, Style,
+    StyleRefinement, TestAppContext, TextRun, UTF16Selection, UnderlineStyle,
+    UniformListScrollHandle, Window, actions, div, fill, hsla, list, point, prelude::*, px,
+    relative, rgb, rgba, size, uniform_list, white,
+};
+use unicode_segmentation::*;
+
+include!("field.rs");
+
+/// Counts what is asked of the system's allocator, with a plain load and store so that it costs next to nothing.
+struct Counting;
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.store(ALLOCS.load(Relaxed) + 1, Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCS.store(ALLOCS.load(Relaxed) + 1, Relaxed);
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const FILES: usize = 10_000;
+const COLUMNS: usize = 20;
+const LINES: usize = 25;
+const REPS: usize = 9;
+const PANEL: u32 = 0x202020;
+const RAISED: u32 = 0x2c2c2c;
+const FAINT: u32 = 0x808080;
+const TEXT: u32 = 0xe6e6e6;
+const TINTS: [u32; 8] = [
+    0x7a3b3b, 0x3b7a3b, 0x3b3b7a, 0x7a7a3b, 0x7a3b7a, 0x3b7a7a, 0x5a5a5a, 0x8a5a2a,
+];
+const STATES: [&str; 3] = ["changed", "same", "new"];
+const LETTERS: &[u8; 26] = b"etaoinshrdlucmfwypvbgkjqxz";
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = (self.0 * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+        (self.0 >> 8) % n
+    }
+}
+
+struct File {
+    name: SharedString,
+    size: SharedString,
+    kind: usize,
+    state: usize,
+}
+
+fn files() -> Vec<File> {
+    let mut rng = Rng(7);
+    (0..FILES)
+        .map(|_| {
+            let mut name = String::new();
+            let mut left = 3 + rng.below(7);
+            for _ in 0..16 + rng.below(32) {
+                if left == 0 {
+                    name.push(' ');
+                    left = 3 + rng.below(7);
+                } else {
+                    let (a, b) = (rng.below(26), rng.below(26));
+                    name.push(LETTERS[a.min(b) as usize] as char);
+                    left -= 1;
+                }
+            }
+            let size = format!("{} KB", 100 + rng.below(900));
+            let kind = rng.below(8) as usize;
+            File {
+                name: name.into(),
+                size: size.into(),
+                kind,
+                state: rng.below(3) as usize,
+            }
+        })
+        .collect()
+}
+
+/// Which of GPUI's ways builds the screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// `uniform_list`: measures one row and takes all others to be as tall.
+    Uniform,
+    /// `list`: measures every row it draws, as `ui.list` does.
+    Any,
+    /// A cached view for each line of cells.
+    Cached,
+}
+
+struct Browser {
+    files: Vec<File>,
+    shown: Vec<u32>,
+    find: Entity<TextInput>,
+    picked: usize,
+    kind: Kind,
+    uniform: UniformListScrollHandle,
+    any: ListState,
+    renders: usize,
+}
+
+impl Browser {
+    fn new(kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let find = cx.new(|cx| TextInput {
+            focus_handle: cx.focus_handle(),
+            content: "".into(),
+            placeholder: "Search".into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+        });
+        let focus = find.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        let mut seen: SharedString = "".into();
+        cx.observe(&find, move |me: &mut Self, find, cx| {
+            let text = find.read(cx).content.clone();
+            if text != seen {
+                me.shown = filter(&me.files, &text);
+                me.any.reset(me.shown.len());
+                seen = text;
+            }
+            cx.notify();
+        })
+        .detach();
+        let files = files();
+        let shown = filter(&files, "");
+        Self {
+            files,
+            shown,
+            find,
+            picked: usize::MAX,
+            kind,
+            uniform: UniformListScrollHandle::new(),
+            // As much above and below the viewport as `ui.list` draws: a quarter of its height.
+            any: ListState::new(FILES, ListAlignment::Top, px(240.)),
+            renders: 0,
+        }
+    }
+
+    fn row(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = self.shown[i] as usize;
+        let file = &self.files[id];
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(12.))
+            .when(self.picked == id, |row| row.bg(rgb(RAISED)))
+            .hover(|style| style.bg(rgb(RAISED)))
+            .on_click(cx.listener(move |me, _, _, cx| {
+                me.picked = id;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .bg(rgb(TINTS[file.kind])),
+            )
+            .child(div().flex_1().child(file.name.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(80.))
+                    .text_color(rgb(FAINT))
+                    .child(file.size.clone()),
+            )
+            .child(div().flex_none().w(px(80.)).child(STATES[file.state]))
+    }
+}
+
+/// The work of the application, the same in both programs. Counted apart.
+#[inline(never)]
+fn filter(files: &[File], text: &str) -> Vec<u32> {
+    (0..files.len() as u32)
+        .filter(|&i| files[i as usize].name.contains(text))
+        .collect()
+}
+
+impl Render for Browser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let count = self.shown.len();
+        root()
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(40.))
+                    .px(px(12.))
+                    .py(px(3.))
+                    .child(self.find.clone()),
+            )
+            .child(match self.kind {
+                Kind::Uniform => uniform_list(
+                    "files",
+                    count,
+                    cx.processor(|me, range: Range<usize>, _, cx| {
+                        range.map(|i| me.row(i, cx)).collect()
+                    }),
+                )
+                .track_scroll(&self.uniform)
+                .flex_1()
+                .into_any_element(),
+                _ => list(
+                    self.any.clone(),
+                    cx.processor(|me, i: usize, _, cx| me.row(i, cx).into_any_element()),
+                )
+                .flex_1()
+                .into_any_element(),
+            })
+    }
+}
+
+struct Cells {
+    values: Vec<u64>,
+    turn: usize,
+    renders: usize,
+}
+
+impl Cells {
+    /// Always six digits, and no number twice in 1,800 turns.
+    fn value(turn: usize, i: usize) -> u64 {
+        ((turn * COLUMNS * LINES + i) as u64 * 7919) % 900_000 + 100_000
+    }
+}
+
+fn root() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(rgb(PANEL))
+        .font_family("Inter")
+        .text_size(px(14.))
+        .line_height(px(21.))
+        .text_color(rgb(TEXT))
+}
+
+fn cells(values: &[u64], line: usize, turn: usize) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .gap(px(4.))
+        .children((0..COLUMNS).map(|column| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(56.))
+                .h(px(36.))
+                .bg(rgb(TINTS[(line * COLUMNS + column + turn) % 8]))
+                .child(values[column].to_string())
+        }))
+}
+
+impl Render for Cells {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        root().gap(px(4.)).children(
+            self.values
+                .chunks(COLUMNS)
+                .enumerate()
+                .map(|(line, values)| cells(values, line, self.turn)),
+        )
+    }
+}
+
+/// The cells once more, with a view for each line that GPUI keeps until the line changes.
+struct Lines(Vec<Entity<Line>>);
+
+struct Line {
+    values: Vec<u64>,
+    line: usize,
+    turn: usize,
+}
+
+impl Render for Line {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        cells(&self.values, self.line, self.turn)
+    }
+}
+
+impl Render for Lines {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let style = || StyleRefinement::default().flex_none().w_full().h(px(36.));
+        root()
+            .gap(px(4.))
+            .children(self.0.iter().map(|line| line.clone().cached(style())))
+    }
+}
+
+enum Screen {
+    Browser(Entity<Browser>),
+    Cells(Entity<Cells>),
+    Lines(Entity<Lines>),
+}
+
+struct Rig {
+    case: &'static str,
+    screen: Screen,
+    window: AnyWindowHandle,
+    cx: TestAppContext,
+}
+
+struct Case {
+    name: &'static str,
+    steps: usize,
+}
+
+/// The same names and steps as in `main.blood`.
+const CASES: [Case; 8] = [
+    Case {
+        name: "wheel",
+        steps: 120,
+    },
+    Case {
+        name: "back",
+        steps: 120,
+    },
+    Case {
+        name: "jump",
+        steps: 60,
+    },
+    Case {
+        name: "type",
+        steps: 60,
+    },
+    Case {
+        name: "hover",
+        steps: 60,
+    },
+    Case {
+        name: "cells",
+        steps: 60,
+    },
+    Case {
+        name: "tints",
+        steps: 60,
+    },
+    Case {
+        name: "one",
+        steps: 60,
+    },
+];
+
+impl Rig {
+    fn new(case: &'static str, kind: Kind) -> Self {
+        let mut cx = TestAppContext::builder()
+            .with_text_system(gpui_platform::current_text_system())
+            .build();
+        cx.text_system()
+            .add_fonts(vec![Cow::Borrowed(
+                include_bytes!("Inter-Regular.ttf").as_slice(),
+            )])
+            .unwrap();
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("backspace", Backspace, None),
+                KeyBinding::new("delete", Delete, None),
+                KeyBinding::new("left", Left, None),
+                KeyBinding::new("right", Right, None),
+                KeyBinding::new("shift-left", SelectLeft, None),
+                KeyBinding::new("shift-right", SelectRight, None),
+                KeyBinding::new("ctrl-a", SelectAll, None),
+                KeyBinding::new("ctrl-v", Paste, None),
+                KeyBinding::new("ctrl-c", Copy, None),
+                KeyBinding::new("ctrl-x", Cut, None),
+                KeyBinding::new("home", Home, None),
+                KeyBinding::new("end", End, None),
+            ])
+        });
+        let extent = size(px(1200.), px(1000.));
+        let (screen, window) = if kind == Kind::Cached {
+            let window = cx.open_window(extent, |_, cx| {
+                Lines(
+                    (0..LINES)
+                        .map(|line| {
+                            let values = (0..COLUMNS)
+                                .map(|i| Cells::value(0, line * COLUMNS + i))
+                                .collect();
+                            cx.new(|_| Line {
+                                values,
+                                line,
+                                turn: 0,
+                            })
+                        })
+                        .collect(),
+                )
+            });
+            (Screen::Lines(window.entity(&cx).unwrap()), window.into())
+        } else if matches!(case, "cells" | "tints" | "one") {
+            let window = cx.open_window(extent, |_, _| Cells {
+                values: (0..COLUMNS * LINES).map(|i| Cells::value(0, i)).collect(),
+                turn: 0,
+                renders: 0,
+            });
+            (Screen::Cells(window.entity(&cx).unwrap()), window.into())
+        } else {
+            let window = cx.open_window(extent, |window, cx| Browser::new(kind, window, cx));
+            (Screen::Browser(window.entity(&cx).unwrap()), window.into())
+        };
+        let mut rig = Self {
+            case,
+            screen,
+            window,
+            cx,
+        };
+        rig.settle();
+        rig.point_at(500.);
+        rig.settle();
+        let before = if case == "type" { 12 } else { 80 };
+        for i in 0..before {
+            // Places and numbers that the steps that count do not use.
+            rig.step(if matches!(case, "back" | "type") {
+                i
+            } else {
+                i + 1000
+            });
+        }
+        rig
+    }
+
+    /// Runs what the scheduler has left and the frames it asks for.
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            self.cx.run_until_parked_with_frame();
+        }
+    }
+
+    fn send(&mut self, event: PlatformInput) {
+        self.window
+            .update(&mut self.cx, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })
+            .unwrap();
+    }
+
+    fn point_at(&mut self, y: f32) {
+        self.send(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(600.), px(y)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+    }
+
+    fn wheel(&mut self, dy: f32) {
+        self.send(PlatformInput::Scroll(ScrollEvent {
+            position: point(px(600.), px(500.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: Default::default(),
+            source: Default::default(),
+        }));
+    }
+
+    /// What happened: an event, or new data.
+    #[inline(never)]
+    fn phase_input(&mut self, i: usize) {
+        match (self.case, &self.screen) {
+            ("wheel", _) => self.wheel(-60.),
+            ("back", _) => self.wheel(if i % 40 >= 20 { 60. } else { -60. }),
+            ("jump", Screen::Browser(view)) => {
+                let far = (i * 3_819 + 1_100) % (FILES - 40);
+                let view = view.clone();
+                view.update(&mut self.cx, |me, cx| {
+                    match me.kind {
+                        Kind::Uniform => me.uniform.scroll_to_item(far, ScrollStrategy::Top),
+                        _ => me.any.scroll_to(ListOffset {
+                            item_ix: far,
+                            offset_in_item: px(0.),
+                        }),
+                    }
+                    cx.notify();
+                });
+            }
+            ("hover", _) => self.point_at((72 + 32 * (i % 20)) as f32),
+            ("type", _) => {
+                let turn = i % 6;
+                let key = if turn < 3 {
+                    ["e", "t", "a"][turn]
+                } else {
+                    "backspace"
+                };
+                let keystroke = Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: key.into(),
+                    key_char: (turn < 3).then(|| key.into()),
+                };
+                self.window
+                    .update(&mut self.cx, |_, window, cx| {
+                        window.dispatch_keystroke(keystroke, cx);
+                    })
+                    .unwrap();
+            }
+            (case, Screen::Cells(view)) => {
+                let view = view.clone();
+                view.update(&mut self.cx, |me, cx| {
+                    match case {
+                        "cells" => {
+                            me.turn = i;
+                            for (k, value) in me.values.iter_mut().enumerate() {
+                                *value = Cells::value(i, k);
+                            }
+                        }
+                        "tints" => me.turn = i,
+                        _ => me.values[i * 37 % (COLUMNS * LINES)] = Cells::value(i, 0),
+                    }
+                    cx.notify();
+                });
+            }
+            (case, Screen::Lines(view)) => {
+                let lines = view.read_with(&self.cx, |me, _| me.0.clone());
+                let changed = i * 37 % (COLUMNS * LINES);
+                for (k, line) in lines.iter().enumerate() {
+                    if case == "one" && k != changed / COLUMNS {
+                        continue;
+                    }
+                    line.update(&mut self.cx, |me, cx| {
+                        match case {
+                            "cells" => {
+                                me.turn = i;
+                                for (c, value) in me.values.iter_mut().enumerate() {
+                                    *value = Cells::value(i, k * COLUMNS + c);
+                                }
+                            }
+                            "tints" => me.turn = i,
+                            _ => me.values[changed % COLUMNS] = Cells::value(i, 0),
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            (case, _) => panic!("no case {case}"),
+        }
+    }
+
+    /// The frame that the event asked for, up to a sorted scene. Presenting it throws it away.
+    #[inline(never)]
+    fn phase_scene(&mut self) {
+        assert!(self.cx.run_frame(), "nothing asked for a frame");
+    }
+
+    /// Groups the scene into draw calls, which a renderer does as it draws.
+    #[inline(never)]
+    fn phase_batches(&mut self) -> usize {
+        self.window
+            .update(&mut self.cx, |_, window, _| {
+                window.ichor_scene().batches().count()
+            })
+            .unwrap()
+    }
+
+    fn step(&mut self, i: usize) {
+        self.phase_input(i);
+        self.phase_scene();
+        black_box(self.phase_batches());
+        self.rest();
+    }
+
+    /// Tasks that are left when the picture is finished. Not part of the time.
+    fn rest(&mut self) {
+        self.cx.run_until_parked();
+    }
+
+    fn renders(&self) -> usize {
+        self.cx.read(|cx| match &self.screen {
+            Screen::Browser(view) => view.read(cx).renders,
+            Screen::Cells(view) => view.read(cx).renders,
+            Screen::Lines(_) => 0,
+        })
+    }
+
+    /// What is on the screen, to compare with the other program.
+    fn describe(&mut self) -> String {
+        let rows = self.cx.read(|cx| match &self.screen {
+            Screen::Browser(view) => {
+                let me = view.read(cx);
+                let top = match me.kind {
+                    Kind::Uniform => {
+                        let y = -f32::from(me.uniform.0.borrow().base_handle.offset().y);
+                        format!("{} + {}", (y / 32.) as usize, y % 32.)
+                    }
+                    _ => {
+                        let top = me.any.logical_scroll_top();
+                        format!("{} + {}", top.item_ix, f32::from(top.offset_in_item))
+                    }
+                };
+                format!("{} rows, top {top}", me.shown.len())
+            }
+            Screen::Cells(view) => format!("first {}", view.read(cx).values[0]),
+            Screen::Lines(view) => format!("first {}", view.read(cx).0[0].read(cx).values[0]),
+        });
+        self.window
+            .update(&mut self.cx, |_, window, _| {
+                let scene = window.ichor_scene();
+                let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
+                format!(
+                    "{rows}, {} boxes, {glyphs} glyphs, {} draws",
+                    scene.quads.len(),
+                    scene.batches().count()
+                )
+            })
+            .unwrap()
+    }
+}
+
+// Callgrind collects inside these, which the steps before those that count do not call.
+
+#[inline(never)]
+fn counted_input(rig: &mut Rig, i: usize) {
+    rig.phase_input(i)
+}
+
+#[inline(never)]
+fn counted_scene(rig: &mut Rig) {
+    rig.phase_scene()
+}
+
+#[inline(never)]
+fn counted_batches(rig: &mut Rig) -> usize {
+    rig.phase_batches()
+}
+
+#[inline(never)]
+fn counted_rest(rig: &mut Rig) {
+    rig.rest()
+}
+
+#[inline(never)]
+fn counted_filter(files: &[File], text: &str) -> usize {
+    filter(files, text).len()
+}
+
+fn at(sorted: &[u64], percent: usize) -> String {
+    let ns = sorted[(sorted.len() - 1) * percent / 100];
+    format!("{:.1}", ns as f64 / 1000.)
+}
+
+fn main() {
+    assert!(!cfg!(debug_assertions));
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+    let kind = match args.first().map(String::as_str) {
+        Some("any") => Kind::Any,
+        Some("cached") => Kind::Cached,
+        _ => Kind::Uniform,
+    };
+    let counting = args.get(1).is_some_and(|a| a == "count");
+    let only = args.last().filter(|a| CASES.iter().any(|c| c.name == **a));
+    if counting && args.last().is_some_and(|a| a == "filter") {
+        let files = files();
+        for text in ["e", "et", "eta", "et", "e", ""] {
+            black_box(counted_filter(&files, text));
+        }
+        println!("6 steps; what the keys of `type` filter");
+        return;
+    }
+    if !counting {
+        println!(
+            "  case     mean   median      p95    worst    input    scene  batches  allocs renders"
+        );
+    }
+    for case in CASES {
+        let is_cells = matches!(case.name, "cells" | "tints" | "one");
+        if only.is_some_and(|name| name != case.name)
+            || (kind == Kind::Any && is_cells)
+            || (kind == Kind::Cached && !is_cells)
+        {
+            continue;
+        }
+        if counting {
+            let mut rig = Rig::new(case.name, kind);
+            for i in 0..case.steps {
+                counted_input(&mut rig, i);
+                counted_scene(&mut rig);
+                black_box(counted_batches(&mut rig));
+                counted_rest(&mut rig);
+            }
+            println!("{} steps; {}", case.steps, rig.describe());
+            continue;
+        }
+        let mut parts = vec![[u64::MAX; 3]; case.steps];
+        let (mut allocs, mut renders, mut shows) = (0, 0, String::new());
+        for rep in 0..REPS {
+            let mut rig = Rig::new(case.name, kind);
+            let ran = rig.renders();
+            let mut made = 0;
+            for (i, best) in parts.iter_mut().enumerate() {
+                let before = ALLOCS.load(Relaxed);
+                let t0 = Instant::now();
+                rig.phase_input(i);
+                let t1 = Instant::now();
+                rig.phase_scene();
+                let t2 = Instant::now();
+                black_box(rig.phase_batches());
+                let t3 = Instant::now();
+                made += ALLOCS.load(Relaxed) - before;
+                for (best, time) in best.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2]) {
+                    *best = (*best).min(time.as_nanos() as u64);
+                }
+                rig.rest();
+            }
+            if rep == 0 {
+                (allocs, renders, shows) = (made, rig.renders() - ran, rig.describe());
+            }
+        }
+        let sorted = |of: &dyn Fn(&[u64; 3]) -> u64| {
+            let mut all: Vec<u64> = parts.iter().map(of).collect();
+            all.sort();
+            all
+        };
+        let total = sorted(&|p| p.iter().sum());
+        println!(
+            "{:>6}{:>9.1}{:>9}{:>9}{:>9}{:>9}{:>9}{:>9}{:>8}{:>8.2}  {shows}",
+            case.name,
+            total.iter().sum::<u64>() as f64 / 1000. / case.steps as f64,
+            at(&total, 50),
+            at(&total, 95),
+            at(&total, 100),
+            at(&sorted(&|p| p[0]), 50),
+            at(&sorted(&|p| p[1]), 50),
+            at(&sorted(&|p| p[2]), 50),
+            allocs / case.steps as u64,
+            renders as f64 / case.steps as f64,
+        );
+    }
+}
