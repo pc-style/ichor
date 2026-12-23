@@ -37,6 +37,11 @@ priv const SLOT_ZWJ: u32 = 0x80
 priv const SLOT_CURSIVE: u32 = 0x1_0000
 /// Unicode calls it a mark, for faces with no GDEF table.
 priv const SLOT_UNICODE_MARK: u32 = 0x2_0000
+/// This slot has to be shaped together with the one before it. A lookup matched both, looked past one of them to the
+/// other side, or can do so because this one is a mark or has no shape. One that only looked at the neighbor and
+/// failed, or that kerned the first by the second, leaves them apart: that neighbor is the same as long as its own
+/// part of the text is.
+priv const SLOT_TIED: u32 = 0x4_0000
 
 /// The glyphs of the run being shaped. Any shaping engine reads characters into one of these and
 /// leaves glyphs in it, which is all that the rest of the package sees of an engine.
@@ -55,6 +60,12 @@ pub struct ShapeBuffer {
     priv longest: u64
     priv left: i64
     priv rtl: bool
+    /// The run has letters that join.
+    priv joins: bool
+    /// Whether to mark slots with `SLOT_TIED`.
+    priv tracks: bool
+    /// A run came to one of its limits since this was last set to false.
+    priv strained: bool
 }
 
 /// What shaping a run may cost, whatever its length and for each character, so that a damaged font cannot
@@ -72,7 +83,7 @@ priv const RUN_SLOTS: u64 = 256
 priv const SLOT_SLOTS: u64 = 32
 
 pub fn ShapeBuffer.new() -> ShapeBuffer {
-    ShapeBuffer { slots: [], ligatures: 0, next: 0, live: [], active: [], sequences: [], longest: 0, left: 0, rtl: false }
+    ShapeBuffer { slots: [], ligatures: 0, next: 0, live: [], active: [], sequences: [], longest: 0, left: 0, rtl: false, joins: false, tracks: false, strained: false }
 }
 
 /// Takes steps from what the run may still cost.
@@ -80,13 +91,25 @@ pub fn ShapeBuffer.new() -> ShapeBuffer {
 @overflow(wrap)
 priv fn spend_steps(mut b: ShapeBuffer, steps: u64) { b.left -= steps.to_i64() }
 
+/// Remembers that a lookup saw slots `from..=to` together. `to` can be the end of the buffer.
+priv fn tie(mut b: ShapeBuffer, from: u64, to: u64) {
+    for k in from + 1..std.num.min(to + 1, b.slots.len()) { b.slots[k].info |= SLOT_TIED }
+}
+
 /// Drops the slots that ligatures and accented letters swallowed.
 priv fn compact(mut b: ShapeBuffer) {
     let to: u64 = 0
-    for from in 0..b.slots.len() {
+    while to < b.slots.len() && (b.slots[to].info & SLOT_DELETED) == 0 { to += 1 }
+    // The cluster of a slot that was tied and is gone. What is left of the cluster takes its place.
+    let tied: u32 = 0xFFFF_FFFF
+    for from in to..b.slots.len() {
         let s = b.slots[from]
-        if (s.info & SLOT_DELETED) != 0 { continue }
-        if to != from { b.slots[to] = s }
+        if (s.info & SLOT_DELETED) != 0 {
+            if (s.info & SLOT_TIED) != 0 { tied = s.cluster }
+            continue
+        }
+        if s.cluster == tied { s.info |= SLOT_TIED }
+        b.slots[to] = s
         to += 1
     }
     b.slots.truncate(to)
@@ -96,7 +119,10 @@ priv fn compact(mut b: ShapeBuffer) {
 priv fn insert_after(mut b: ShapeBuffer, at: u64, count: u64) -> bool {
     let copy = b.slots[at]
     let old = b.slots.len()
-    if old + count > b.longest { return false }
+    if old + count > b.longest {
+        b.strained = true
+        return false
+    }
     spend_steps(mut b, (count + old - at) * 4)
     for _ in 0..count { b.slots.push(copy) }
     let i = old

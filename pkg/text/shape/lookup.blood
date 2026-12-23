@@ -251,11 +251,12 @@ priv fn run_lookups(f: Face, set: LookupSet, mut b: ShapeBuffer, gpos: bool) {
         let k = next_column(b.live, 0, from, set.subtables.len())
         if k == set.subtables.len() { break }
         let t = set.subtables[k]
-        if t.follow != 0 && ((b.live[t.follow >> 6] >> (t.follow & 63)) & 1) == 0 {
+        let l = set.lookups[t.lookup]
+        // A lookup that skips letters would look past a cut without a trace, so it runs to leave one.
+        if t.follow != 0 && ((b.live[t.follow >> 6] >> (t.follow & 63)) & 1) == 0 && !(b.tracks && (l.flags & 6) != 0) {
             from = k + 1
             continue
         }
-        let l = set.lookups[t.lookup]
         // This lookup and all before it are behind us, whatever they bring in.
         from = l.end
         spend_steps(mut b, (b.active.len() + 1) * TRY_STEPS)
@@ -384,6 +385,7 @@ priv const NO_SLOT: u64 = 0xFFFF_FFFF_FFFF
 /// The next slot after `i` that the lookup sees, if it passes. `joins` keeps a zero width
 /// non-joiner in the way, as a ligature needs.
 priv fn next_match(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64, by: Test, base: u64, want: u32, mask: u32, joins: bool) -> u64 {
+    let found = NO_SLOT
     let k = i + 1
     while k < b.slots.len() {
         let s = b.slots[k]
@@ -392,27 +394,39 @@ priv fn next_match(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64, by: Test, bas
             k += 1
             continue
         }
-        if (s.mask & mask) != 0 && passes(d, by, base, want, s.glyph) { return k }
-        if (s.info & SLOT_IGNORABLE) == 0 || (joins && (s.info & SLOT_ZWNJ) != 0) { return NO_SLOT }
+        if (s.mask & mask) != 0 && passes(d, by, base, want, s.glyph) {
+            found = k
+            break
+        }
+        if (s.info & SLOT_IGNORABLE) == 0 || (joins && (s.info & SLOT_ZWNJ) != 0) { break }
         k += 1
     }
-    NO_SLOT
+    if b.tracks { tie(mut b, i, if found == NO_SLOT { k - 1 } else { k }) }
+    found
 }
 
 /// The same, going back.
 priv fn previous_match(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64, by: Test, base: u64, want: u32) -> u64 {
-    let k = i
-    while k > 0 {
-        k -= 1
-        let s = b.slots[k]
+    let found = NO_SLOT
+    // The slots from here on were looked at and are not where it failed.
+    let seen = i
+    while seen > 0 {
+        let s = b.slots[seen - 1]
         if skips(l, d, s) {
             spend_steps(mut b, skip_cost(l))
+            seen -= 1
             continue
         }
-        if passes(d, by, base, want, s.glyph) { return k }
-        if (s.info & SLOT_IGNORABLE) == 0 { return NO_SLOT }
+        if passes(d, by, base, want, s.glyph) {
+            seen -= 1
+            found = seen
+            break
+        }
+        if (s.info & SLOT_IGNORABLE) == 0 { break }
+        seen -= 1
     }
-    NO_SLOT
+    if b.tracks { tie(mut b, seen, i) }
+    found
 }
 
 /// The longest context the engine follows.

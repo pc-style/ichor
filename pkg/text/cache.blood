@@ -48,17 +48,24 @@ pub struct TextCache {
     priv revision: u64
     priv shaped: u64
     priv wrapped: u64
+    /// The texts that can be shaped again in part, oldest first.
+    priv long: Vec<u32>
+    /// How many texts were.
+    priv mended: u64
 }
 
 pub fn TextCache.new() -> TextCache {
     TextCache {
         engine: TextEngine.new(), texts: [], lines: [], free_texts: [], free_lines: [], buckets: [], live: 0, frame: 0,
-        revision: 0, shaped: 0, wrapped: 0,
+        revision: 0, shaped: 0, wrapped: 0, long: [], mended: 0,
     }
 }
 
 /// How many times a text was shaped, and how many times one was broken into lines.
 pub fn TextCache.work(c: TextCache) -> (u64, u64) { (c.shaped, c.wrapped) }
+
+/// How many of the texts were shaped only near a change since an earlier version.
+pub fn TextCache.mended(c: TextCache) -> u64 { c.mended }
 
 /// The characters that no loaded font could draw. See `TextEngine.missing`.
 pub fn TextCache.missing(c: TextCache) -> [u32] { c.engine.missing }
@@ -108,6 +115,7 @@ priv fn free_text(mut c: TextCache, i: u32) {
         while c.texts[before].next != i { before = c.texts[before].next }
         c.texts[before].next = c.texts[i].next
     }
+    if c.texts[i].shaped.tracked { c.long.retain { x => x != i } }
     c.texts[i].live = false
     c.texts[i].gen += 1
     c.free_texts.push(i)
@@ -123,15 +131,17 @@ priv fn stir(mut hash: u64, value: u64) {
 @inline
 priv fn stir_bytes(mut hash: u64, bytes: [u8]) {
     let i: u64 = 0
-    while i < bytes.len() {
-        let word: u64 = 0
-        let end = std.num.min(i + 8, bytes.len())
-        while i < end {
-            word = (word << 8) | bytes[i].to_u64()
-            i += 1
-        }
-        stir(mut hash, word)
+    while i + 8 <= bytes.len() {
+        stir(mut hash, std.bytes.load_u64_le(bytes, i))
+        i += 8
     }
+    if i == bytes.len() { return }
+    let word: u64 = 0
+    while i < bytes.len() {
+        word = (word << 8) | bytes[i].to_u64()
+        i += 1
+    }
+    stir(mut hash, word)
 }
 
 priv fn hash_text(bytes: [u8], spans: [Span], direction: Direction) -> u64 {
@@ -144,12 +154,6 @@ priv fn hash_text(bytes: [u8], spans: [Span], direction: Direction) -> u64 {
     }
     stir(mut hash, match direction { .Auto => 0, .Ltr => 1, .Rtl => 2 })
     hash
-}
-
-priv fn same_bytes(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i] != b[i] { return false } }
-    true
 }
 
 priv fn same_spans(a: [Span], b: [Span]) -> bool {
@@ -173,7 +177,7 @@ pub fn TextCache.text(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], 
         let at = c.buckets[hash & (c.buckets.len() - 1)]
         while at != NO_ENTRY {
             if c.texts[at].hash == hash && c.texts[at].direction == direction && same_spans(c.texts[at].spans, spans)
-                && same_bytes(c.texts[at].shaped.text, bytes) {
+                && std.bytes.eq(c.texts[at].shaped.text, bytes) {
                 c.texts[at].used = c.frame
                 return TextId { slot: at, gen: c.texts[at].gen }
             }
@@ -188,7 +192,10 @@ pub fn TextCache.text(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], 
         (c.texts.len() - 1).to_u32()
     }
     let bucket = hash & (c.buckets.len() - 1)
-    c.engine.shape(fonts, text, spans, direction, mut c.texts[slot].shaped)
+    let shaped = std.mem.replace(mut c.texts[slot].shaped, Shaped.new())
+    if !shape_from_old(mut c, fonts, text, spans, direction, mut shaped) { c.engine.shape(fonts, text, spans, direction, mut shaped) }
+    if shaped.tracked { c.long.push(slot) }
+    c.texts[slot].shaped = move shaped
     c.shaped += 1
     c.texts[slot].live = true
     c.texts[slot].used = c.frame
@@ -201,6 +208,30 @@ pub fn TextCache.text(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], 
     c.buckets[bucket] = slot
     c.live += 1
     TextId { slot, gen: c.texts[slot].gen }
+}
+
+/// The most long texts that are looked through for an earlier version.
+priv const MOST_LOOKED_AT: u64 = 64
+
+/// Shapes a long text by what changed since an earlier version, if the cache still has one: someone typed into it.
+priv fn shape_from_old(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], direction: Direction, mut out: Shaped) -> bool {
+    if text.len() < MEND_FROM { return false }
+    let best = NO_ENTRY
+    let least = Change { from: 0, old_end: 0, new_end: text.len() / 2 }
+    // The last version is most likely the newest text of all.
+    for back in 1..std.num.min(c.long.len(), MOST_LOOKED_AT) + 1 {
+        let at = c.long[c.long.len() - back]
+        if c.texts[at].direction != direction { continue }
+        let change = find_change(c.texts[at].shaped.text, text)
+        if change.new_end - change.from >= least.new_end - least.from { continue }
+        best = at
+        least = change
+        if (change.new_end - change.from) * 8 < text.len() { break }
+    }
+    if best == NO_ENTRY { return false }
+    let done = mend(mut c.engine, fonts, c.texts[best].shaped, c.texts[best].spans, least, text, spans, direction, mut out)
+    if done { c.mended += 1 }
+    done
 }
 
 priv fn take_last(mut v: Vec<u32>) -> u32 {

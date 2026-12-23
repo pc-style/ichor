@@ -12,6 +12,7 @@
 | Unit of layout | One text per line or paragraph, never a whole buffer |
 | Width | Shaping does not know it. A new width only breaks lines again |
 | Cache | Whole texts, kept for two frames after their last use. No cache of words |
+| A changed line | From 256 bytes on, only what is near the change is shaped again |
 | Pixels | Integer area coverage, four horizontal positions to a pixel, whole-pixel baselines, no hinting |
 | Color emoji | Vector fonts (`COLR`), painted by our rasterizer into premultiplied RGBA |
 | Coding fonts | An emoji takes two cells. `Style.grid` extends that to all wide characters |
@@ -30,7 +31,7 @@ Blood had part of what an engine needs (read):
 | `pkg/pdf/text.blood` | Text taken out of a PDF | Font parsing |
 | `pkg/math/tex/sfnt.blood` | Character maps and the `MATH` table | Outlines and shaping |
 
-Rune took the same road: `rune-font` is an OpenType engine without outside dependencies (read, `rune-font/src/lib.rs:1`). Ours is 8,800 lines with its tests and tables.
+Rune took the same road: `rune-font` is an OpenType engine without outside dependencies (read, `rune-font/src/lib.rs:1`). Ours is 9,700 lines with its tests and tables.
 
 The price is the native look on macOS. Rune found that matching CoreGraphics takes CoreGraphics' own pipeline, and that emboldening only comes near it (read, `rune/research/23-text-quality.md:47`). **CoreText can still be added per face**, behind `Rasterizer.glyph`, without touching layout.
 
@@ -70,7 +71,7 @@ A font stops getting class maps once it holds 65,536 numbers or 256 maps. What i
 | `BidiTest.txt` | 770,241 | 0 |
 | `BidiCharacterTest.txt` | 91,707 | 0 |
 
-**Shaping against HarfBuzz 10.2** (verified, `lab/text-oracle/compare/harfbuzz.sh`). For each of 21 pairs of a font and a range of characters, 400 random texts were shaped with four seeds. The fonts cover Latin, Greek, Cyrillic, Arabic, Nastaliq, Hebrew, Thai, Lao, Adlam, Syriac, Thaana and N'Ko. Glyphs and positions are the same except for the Syriac and Arabic cases below. All 5,235 sequences in `emoji-test.txt` also give the same glyphs.
+**Shaping against HarfBuzz 10.2** (verified, `lab/text-oracle/compare/harfbuzz.sh`). For each of 21 pairs of a font and a range of characters, 400 random texts were shaped with four seeds. The fonts cover Latin, Greek, Cyrillic, Arabic, Nastaliq, Hebrew, Thai, Lao, Adlam, Syriac, Thaana and N'Ko. Glyphs and positions are the same except for the Syriac and Arabic cases below. All 5,235 sequences in `emoji-test.txt` also give the same glyphs. Of 2,201 letters that 52 fonts lack but have the parts of, 80 differ, most of them in Noto Mono, which has no places for marks.
 
 **Coverage against exact area** (verified, `compare/coverage.py`). The exact area is the glyph drawn by FreeType 16 times larger and averaged. Numbers are levels of 255, as a mean over the pixels a glyph touches.
 
@@ -122,7 +123,7 @@ The slowest work we could make a font ask for (verified, `compare/slowest.py`, s
 
 **The last row is the largest cost left.** The limit is for one glyph, and nothing adds them up. The atlas draws each glyph once for a size and position, also one that comes out empty, so this is paid once and not in every frame.
 
-**The search.** `compare/damage.py` changes bytes, counts, offsets, lengths and whole tables, cuts files, swaps and moves tables, and damages directories and the headers of collections. It puts each font to every use: loading, shaping in both directions, wrapping, carets, and drawing at two sizes, with 2 GB of memory and 20 seconds. 402,000 cases ran while the limits were made, the last 62,000 on the code as it is now and 42,000 of those on `.ttc` files. None trapped, hung or was killed. Before there were limits, 1,500 cases gave one trap and two hangs.
+**The search.** `compare/damage.py` changes bytes, counts, offsets, lengths and whole tables, cuts files, and damages directories and the headers of collections. It puts each font to every use: loading, shaping in both directions, typing into a long line, wrapping, carets, and drawing at two sizes, with 2 GB of memory and 20 seconds. Before there were limits, 1,500 cases gave one trap and two hangs. 402,000 cases while the limits were made and 90,000 since then gave none.
 
 ```
 blood build --release lab.text_oracle.main -o /tmp/oracle
@@ -131,7 +132,7 @@ python3 -I lab/text-oracle/compare/damage.py /tmp/oracle 20000 SEED /tmp/kept $T
 python3 -I lab/text-oracle/compare/slowest.py /tmp/oracle
 ```
 
-`A.ttf+B.ttf` makes a collection of both. A run of 20,000 takes one to two minutes on 8 cores. It prints every trap, every case over two seconds or 300 MB, and keeps that font in `/tmp/kept`. A case has the same number in every run with the same seed and fonts.
+`A.ttf+B.ttf` makes a collection of both. A run of 20,000 takes one to two minutes on 8 cores. It prints every trap, every case over two seconds or 300 MB, and keeps that font in `/tmp/kept`. `DIFFERS` means that typing gave something else than shaping the whole line. All 14 such cases in the last 70,000 had used up a limit in one of the two ways only.
 
 Random damage does not find slow fonts. In 180,000 cases it missed one that kept 2,000 letters busy for over 20 seconds. Whoever adds a loop over something from the file should give it a cost and a case in `slowest.py`. `damage_tests.blood` has one small font for each kind of failure.
 
@@ -153,9 +154,36 @@ HarfBuzz 10.2 called from Python took 188 to 257 ms and 102 to 132 ms for shapin
 
 A line costs 8 to 11 µs cold. An editor that lays out only what it shows opens a file in under a millisecond of text work. One that needs the height of every wrapped line pays the full 0.1 s once, and should spread it over frames.
 
-A jump in a `ui.list` to rows that were never shown costs 18.7 million instructions, of which the lookup tables take a third. A letter typed into a field of 5,000 costs 12.9 million, because the field shapes its whole line again (verified, `lab/perf-controls` under callgrind).
+A jump in a `ui.list` to rows that were never shown costs 18.7 million instructions, of which the lookup tables take a third. A letter typed into a field of 5,000 costs 3.1 million (verified, `lab/perf-controls` under callgrind).
 
 Drawing an emoji for the first time takes about 0.1 ms at 32 pixels, shaping included. Shaping and wrapping with warm memory, and asking the cache for a known text, allocate nothing (verified, `shape_tests.blood` and `cache_tests.blood`).
+
+## A letter in a long line
+
+**A letter typed into 10,000 characters of code costs 0.13 to 0.21 ms, where it took 5.0 to 5.5 ms** (verified, `lab/text-line`, a `ui.field` in Inter and JetBrains Mono, the same machine). Shaping was 92% of the work before. Event means everything but the picture:
+
+| Line | Event before | Event now | Picture, before and now |
+|---|---|---|---|
+| Code, 1,000 | 355 to 424 µs | 13 to 22 µs | 25 to 34 µs |
+| Code, 10,000 | 5.0 to 5.5 ms | 0.13 to 0.21 ms | 0.23 to 0.33 ms |
+| Code, 100,000 | 61 to 67 ms | 2.0 to 3.0 ms | 3.1 to 3.4 ms |
+| English, 100,000 | 130 to 161 ms | 1.7 to 2.8 ms | 2.2 to 3.0 ms |
+| Arabic, 1,000 | 349 to 356 µs | 105 to 109 µs | 40 to 43 µs |
+| Arabic, 100,000 | 31 to 39 ms | 13 to 17 ms | 3.2 to 4.6 ms |
+
+Lines of 100 characters cost the same as before (instructions within 1.2%). Shaping 10,000 short lines from nothing costs 0.8% more. The English line has accents that each moved the rest of the text when they joined their letter. They now move it once, and shaping all 100,000 characters from nothing takes 19 ms instead of 124 to 156.
+
+While a long text is shaped, each lookup ties together the glyphs it looks at. A gap that no tie crosses is a cut: both sides come out the same whatever the other holds. After a change, the engine shapes a window that starts and ends at a cut, with one more cut on either side of the change. If those two still hold, the rest of the line did not notice, and the old glyphs stay. If not, it tries 8 and then 64 cuts. `pkg/text/change.blood` has the details.
+
+**The result is the same to the last bit** (verified, `oracle edits`). 1.26 million random changes in long lines were compared with shaping the whole line, in 303 fonts and all scripts they have, with marks, joiners and letters a font has to put together. The last 290,880 ran on the final code. This search found that such letters were put together differently when another mark stood anywhere in the line. That is fixed, also for short texts.
+
+What still grows with the line:
+
+- **The picture is now the larger half** for text that reads rightward. `Typesetter.set_glyphs` in `pkg/ichor/text.blood` hands on every glyph, also those out of sight. Skipping these would leave a cost for what is on screen only.
+- Copying the glyphs and finding the lines takes 20 to 30 ns for each character.
+- With any right-to-left character, the whole line is read again for directions, breaks and fonts, at 130 to 170 ns for each character. Only shaping stays near the change.
+
+The whole line is shaped again when over half of it is new, as after two changes far apart in one step, when a style changed elsewhere, when fonts were added, or when the cache no longer has an earlier version. It looks at the 64 newest long texts.
 
 ## Cache and atlas
 
@@ -184,6 +212,7 @@ Fonts:
 - **Bitmap emoji fonts.** Fonts that store pictures (`CBDT`, `sbix`) fail to load with `NoGlyphs`. Debian's Noto Color Emoji and Noto's 3D fonts do (verified). Apple's font also stores pictures, but was not tried. A reader needs a PNG decoder, and Blood's `image` package has one. Until then a program ships Noto's vector font, version 2.051, which lacks the newest emoji of Unicode 18.
 - **Variable fonts** draw their default weight only, and `CFF2` is not read.
 - **Accents in some old CFF fonts.** Letters built from two others with `endchar` come out empty.
+- **Fonts without places for marks**, such as Noto Mono. A letter that has to be put together gets its accent beside it. HarfBuzz guesses a place above.
 - **System fonts** are not searched for. The platform has to find them and add them.
 
 Scripts:
