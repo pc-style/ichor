@@ -31,6 +31,7 @@ pub extern service CocoaAccess {
     @objc("arrayWithObjects:count:") priv fn array_of(cls: objc.ObjcClass, @ptr items: [Obj], count: u64) -> Obj;
     @objc_class("NSNumber") priv fn ns_number() -> objc.ObjcClass;
     @objc("numberWithInteger:") priv fn number(cls: objc.ObjcClass, n: i64) -> Obj;
+    @objc("doubleValue") priv fn f64_of(number: Obj) -> f64;
     @objc("numberWithDouble:") priv fn number_f64(cls: objc.ObjcClass, x: f64) -> Obj;
     @objc("convertPointFromScreen:") priv fn from_screen(window: Obj, move at: objc.CgPoint) -> objc.CgPoint;
 }
@@ -441,7 +442,8 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
         .RadioGroup => AccessNames.radio_group()
         .TabList => AccessNames.tab_group()
         .Select => AccessNames.pop_up()
-        .Slider | .Splitter => AccessNames.slider()
+        .Slider => AccessNames.slider()
+        .Splitter => AccessNames.splitter()
         .Progress => AccessNames.progress()
         .TextField => AccessNames.field()
         .List => AccessNames.list()
@@ -508,7 +510,10 @@ pub fn mac_access_label(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     }
 }
 
-priv fn access_has_title(e: ichor.access.Entry) -> bool { e.role.is_pressed() && !(e.role is .Select) || e.role is .ColumnHeader && e.can.press }
+priv fn access_has_title(e: ichor.access.Entry) -> bool {
+    // VoiceOver says the name of a divider only if it is a title.
+    e.role.is_pressed() && !(e.role is .Select) || e.role is .Splitter || e.role is .ColumnHeader && e.can.press
+}
 
 /// Something to read and no more. That is also the header of a column that cannot sort the rows.
 priv fn access_is_text(e: ichor.access.Entry) -> bool { e.role is .Text || e.role is .ColumnHeader && !e.can.press }
@@ -546,6 +551,33 @@ pub fn mac_access_most(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
         if access_entry(this) is .Some(e) && e.state.value is .Number { to, .. } { .Some(CocoaAccess.number_f64(CocoaAccess.ns_number(), to.to_f64())) } else { .None }
     }
+}
+
+/// `NSAccessibilityOrientation` of a divider: 1 for one that stands between panes side by side, and 2 for one that lies.
+@c_fn("ichor_mac_access_orientation")
+pub fn mac_access_orientation(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } {
+        let .Some((h, id)) = access_node(this) else { return 0 }
+        let r = access_with(h) { mut a => a.mirror.frame(id) }
+        if r.h > r.w { 1 } else { 2 }
+    }
+}
+
+/// What is in the pane before a divider. Without this, VoiceOver says that the divider is "collapsed on left".
+@c_fn("ichor_mac_access_before")
+pub fn mac_access_before(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> { provide { Cocoa, CocoaAccess } { access_pane(this, false) } }
+
+@c_fn("ichor_mac_access_after")
+pub fn mac_access_after(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> { provide { Cocoa, CocoaAccess } { access_pane(this, true) } }
+
+priv fn access_pane(this: Obj, after: bool) -> Option<Obj> needs { Cocoa, CocoaAccess } {
+    let .Some((h, id)) = access_node(this) else { return .None }
+    let ids: Vec<ichor.core.NodeId> = access_with(h) { mut a =>
+        let out: Vec<ichor.core.NodeId> = []
+        a.mirror.pane(id, after, mut out)
+        out
+    }
+    .Some(access_array(h, ids))
 }
 
 // What AppKit asks about the text of a field. It counts in UTF-16 units, and we in bytes.
@@ -598,8 +630,10 @@ pub fn mac_access_part(this: Obj, cmd: objc.ObjcSel, move range: TextRange) -> O
 
 @c_fn("ichor_mac_access_set_value")
 pub fn mac_access_set_value(this: Obj, cmd: objc.ObjcSel, value: Option<Obj>) {
-    provide { Cocoa } {
-        if value is .Some(v) && Cocoa.is_kind(v, Cocoa.ns_string()) { let _ = access_act(this, .Write(read_text(.Some(v)))) }
+    provide { Cocoa, CocoaAccess } {
+        let .Some(v) = value else { return }
+        if Cocoa.is_kind(v, Cocoa.ns_string()) { let _ = access_act(this, .Write(read_text(.Some(v)))) }
+        if Cocoa.is_kind(v, CocoaAccess.ns_number()) { let _ = access_act(this, .Size(CocoaAccess.f64_of(v).to_f32())) }
     }
 }
 
@@ -867,7 +901,7 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "accessibilityPerformPress" { return e.can.press }
         if name == "accessibilityPerformIncrement" || name == "accessibilityPerformDecrement" { return e.can.step }
         if name == "setAccessibilityFocused:" { return e.can.focus }
-        if name == "setAccessibilityValue:" { return e.can.edit }
+        if name == "setAccessibilityValue:" { return e.can.edit || e.role is .Splitter && e.can.step }
         if name == "setAccessibilitySelectedTextRange:" { return e.can.caret }
         // `NSAccessibilityElement` would take this and keep it to itself.
         if name == "setAccessibilitySelectedText:" { return false }
@@ -877,6 +911,7 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "accessibilityIndex" { return e.role is .Row | .ColumnHeader }
         if name == "accessibilityRowIndexRange" || name == "accessibilityColumnIndexRange" { return e.role is .Cell }
         if name == "accessibilitySortDirection" { return e.role is .ColumnHeader && e.can.press }
+        if name == "accessibilityOrientation" || name == "accessibilityPreviousContents" || name == "accessibilityNextContents" { return e.role is .Splitter }
         if access_is_table_only(name) { return e.role is .Table | .Tree }
         if name == "isAccessibilityExpanded" { return e.state.expanded.is_some() }
         CocoaAccess.super_allows(this, access_with(access_handle(this)) { mut a => a.element }, sel)
@@ -910,6 +945,9 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_set_value") fn set_value() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
     @c_symbol("ichor_mac_access_least") fn least() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_most") fn most() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_orientation") fn orientation() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_before") fn before() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_after") fn after() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_length") fn length() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
     @c_symbol("ichor_mac_access_help") fn help() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_set_range") fn set_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, TextRange) -> ()>;
@@ -978,6 +1016,9 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"setAccessibilityValue:", AccessMethods.set_value(), "v@:@")
     mac_method(mut b, c"accessibilityMinValue", AccessMethods.least(), "@@:")
     mac_method(mut b, c"accessibilityMaxValue", AccessMethods.most(), "@@:")
+    mac_method(mut b, c"accessibilityOrientation", AccessMethods.orientation(), "q@:")
+    mac_method(mut b, c"accessibilityPreviousContents", AccessMethods.before(), "@@:")
+    mac_method(mut b, c"accessibilityNextContents", AccessMethods.after(), "@@:")
     mac_method(mut b, c"accessibilityNumberOfCharacters", AccessMethods.length(), "q@:")
     mac_method(mut b, c"accessibilitySelectedTextRange", AccessMethods.range(), "$RANGE@:")
     mac_method(mut b, c"setAccessibilitySelectedTextRange:", AccessMethods.set_range(), "v@:$RANGE")
