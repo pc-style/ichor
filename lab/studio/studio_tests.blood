@@ -7,7 +7,7 @@ fn job_name(job: Job) -> str {
         .List(path) => "list $path"
         .Look(path) => "look $path"
         .Read(path) => "read $path"
-        .Write { path, text, seen, .. } => "${if seen is .Some(_) { "write" } else { "write over" }} $path: $text"
+        .Write { path, text, seen, unlock, .. } => "${if unlock { "unlock and " } else { "" }}${if seen is .Some(_) { "write" } else { "write over" }} $path: $text"
     }
 }
 
@@ -19,7 +19,7 @@ fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
             .List(_) => .Listed([])
             .Look(_) => .Looked(.Err(why))
             .Read(_) => .Read(.Err(why))
-            .Write { .. } => .Wrote(.Err(if why == "changed" { .Changed } else { .Failed(why) }))
+            .Write { .. } => .Wrote(.Err(match why { "locked" => .Locked, "changed" => .Changed, _ => .Failed(why) }))
         }
         .Done(text) => match move job {
             .List(_) => .Listed(text.lines())
@@ -160,6 +160,45 @@ test "nothing that somebody else wrote into the file is lost, and nothing of the
     s.click(.Button, "Save Anyway")
     s.finish("write over /app/main.blood: aone", .Done(""))
     s.see(.Tab, "main.blood")
+}
+
+test "a read-only file is written only after the user says so, and then the tab does not ask again" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.finish("write /app/disk.blood: aone", .Failed("locked"))
+    s.see(.Alert, "disk.blood is read-only.")
+    s.gone(.Button, "Read Again")
+    // Another save asks once more, because nobody has said yes.
+    s.press("Main+s")
+    s.finish("write /app/disk.blood: aone", .Failed("locked"))
+    s.click(.Button, "Save Anyway")
+    // Somebody else has changed it too. That is another question, and the answer to the first one stays.
+    s.finish("unlock and write /app/disk.blood: aone", .Failed("changed"))
+    s.click(.Button, "Save Anyway")
+    s.finish("unlock and write over /app/disk.blood: aone", .Done(""))
+    s.gone(.Button, "Save Anyway")
+    s.click(.TextField, "disk.blood")
+    s.type_text("b")
+    s.press("Main+s")
+    s.finish("unlock and write /app/disk.blood: aoneb", .Done(""))
+    // The other tab has its own answer.
+    s.click(.Tab, "main.blood")
+    s.type_text("c")
+    s.press("Main+s")
+    s.finish("write /app/main.blood: cone", .Done(""))
+    assert !s.entry("Save All").enabled
+}
+
+test "a tab that closes over a read-only file comes back and asks" {
+    let s = show_files(["main.blood"])
+    s.type_text("a")
+    s.press("Main+w")
+    s.click(.Button, "Save")
+    s.finish("write /app/main.blood: aone", .Failed("locked"))
+    s.click(.Button, "Save Anyway", within: "Save changes to main.blood?")
+    s.finish("unlock and write /app/main.blood: aone", .Done(""))
+    assert s.state().live.app.tabs.is_empty()
 }
 
 test "a tab with unsaved work asks before it closes" {
@@ -406,7 +445,7 @@ fn answers(what: str) -> Vec<ichor.testing.Reply> {
     if what.starts_with("look") { return [.Done("lib/\nmain.blood"), .Failed("Could not open app.")] }
     if what.starts_with("list") { return [.Done("main.blood\nlib/map.blood")] }
     if what.starts_with("read") { return [.Done("one"), .Failed("Could not read it.")] }
-    [.Done(""), .Failed("changed"), .Failed("The disk is full.")]
+    [.Done(""), .Failed("locked"), .Failed("changed"), .Failed("The disk is full.")]
 }
 
 test "whatever the user does, no rule breaks" {
@@ -431,11 +470,29 @@ test "a save keeps the mode of a file, and gives a new file the usual one" {
             let (script, secret, new, usual) = ("$dir/run.sh", "$dir/secret", "$dir/new", "$dir/usual")
             put(script, 0o755)?
             put(secret, 0o600)?
-            assert write(script, "text", .None) is .Ok(_) && mode_of(script)? == 0o755
-            assert write(secret, "text", .None) is .Ok(_) && mode_of(secret)? == 0o600
+            assert write(script, "text", .None, false) is .Ok(_) && mode_of(script)? == 0o755
+            assert write(secret, "text", .None, false) is .Ok(_) && mode_of(secret)? == 0o600
             // Somebody deleted this one while its text was open.
             std.sys.Fs.write_atomic(usual, std.bytes.of_str(""))?
-            assert write(new, "text", .Some(1)) is .Ok(_) && mode_of(new)? == mode_of(usual)?
+            assert write(new, "text", .Some(1), false) is .Ok(_) && mode_of(new)? == mode_of(usual)?
+        }?
+    }
+}
+
+test "a read-only file keeps its text until it is unlocked, and stays read-only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.test.with_temp_dir("studio") { dir =>
+            let (file, link) = ("$dir/file", "$dir/link")
+            put(file, 0o444)?
+            std.os.symlink("file", link)?
+            for path in [file.clone(), link.clone()] {
+                // Also when it has changed, so that the user hears of both, one after the other.
+                assert write(path, "text", .Some(1), false) == .Err(.Locked) && write(path, "text", .None, false) == .Err(.Locked)
+                assert write(path, "text", .Some(1), true) == .Err(.Changed)
+            }
+            assert std.sys.Fs.read_text(file)? == "old"
+            assert write(link, "text", .Some(name_text("old")), true) is .Ok(_)
+            assert std.sys.Fs.read_text(file)? == "text" && mode_of(file)? == 0o444
         }?
     }
 }
@@ -448,7 +505,7 @@ test "a save writes into the file that a link leads to" {
             // One link leads to the other, and that one to the file. Neither says the whole path.
             std.os.symlink("file", near)?
             std.os.symlink("near", far)?
-            assert write(far, "text", .Some(name_text("old"))) is .Ok(_)
+            assert write(far, "text", .Some(name_text("old")), false) is .Ok(_)
             assert std.sys.Fs.read_text(file)? == "text" && mode_of(file)? == 0o755
             assert std.sys.Fs.read_link(near)? == "file" && std.sys.Fs.read_link(far)? == "near"
         }?
