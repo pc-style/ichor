@@ -58,7 +58,7 @@ priv fn mac_make_class(name: std.ffi.CStr, text: str, parent: objc.ObjcClass, fi
     }
 }
 
-priv fn mac_view_methods(mut b: objc.ClassBuilder) needs { Methods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+priv fn mac_view_methods(mut b: objc.ClassBuilder) needs { Methods, AccessMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
     mac_method(mut b, c"isFlipped", Methods.yes(), "B@:")
     mac_method(mut b, c"isOpaque", Methods.yes(), "B@:")
     mac_method(mut b, c"acceptsFirstResponder", Methods.yes(), "B@:")
@@ -88,6 +88,7 @@ priv fn mac_view_methods(mut b: objc.ClassBuilder) needs { Methods, objc.Runtime
     mac_method(mut b, c"validAttributesForMarkedText", Methods.attributes(), "@@:")
     mac_method(mut b, c"characterIndexForPoint:", Methods.character_at(), "Q@:{CGPoint=dd}")
     mac_method(mut b, c"firstRectForCharacterRange:actualRange:", Methods.first_rect(), "{CGRect={CGPoint=dd}{CGSize=dd}}@:$RANGE^$RANGE")
+    mac_access_view_methods(mut b)
     // AppKit gives an input context only to a view that names this protocol.
     let .Some(client) = objc.protocol("NSTextInputClient") else { return platform_check(false) }
     platform_check(objc.add_protocol(mut b, client).is_ok())
@@ -106,8 +107,9 @@ priv fn mac_delegate_methods(mut b: objc.ClassBuilder) needs { Methods, objc.Run
 /// one of those may take `std.Unsafe` without asking it from every program.
 @c_fn("ichor_mac_register")
 pub fn mac_register() -> Obj {
-    provide { std.Unsafe } { provide { Cocoa, Methods, objc.Runtime, objc.ClassRuntime } {
+    provide { std.Unsafe } { provide { Cocoa, CocoaAccess, Methods, AccessMethods, objc.Runtime, objc.ClassRuntime } {
         let _ = mac_make_class(c"IchorView", "IchorView", Cocoa.ns_view(), { mut b => mac_view_methods(mut b) })
+        let _ = mac_make_class(c"IchorElement", "IchorElement", CocoaAccess.ns_element(), { mut b => mac_access_element_methods(mut b) })
         let cls = mac_make_class(c"IchorDelegate", "IchorDelegate", Cocoa.ns_object(), { mut b => mac_delegate_methods(mut b) })
         Cocoa.new(cls)
     } }
@@ -117,7 +119,7 @@ pub fn mac_register() -> Obj {
 pub fn mac_common_modes() -> Obj { provide { std.Unsafe } { provide { Constants } { Constants.common_modes().read() } } }
 
 /// Everything a program needs to run on macOS: `provide { ichor.platform.Mac } { .. }`.
-pub bundle Mac = { Cocoa, MainQueue, objc.Runtime, Waker.MainQueue, Platform.AppKit }
+pub bundle Mac = { Cocoa, CocoaAccess, MainQueue, Waker.MainQueue, Platform.AppKit }
 
 /// How the platform tells its waker that a wake arrived.
 pub shareable service WakeSeen { priv fn seen() }
@@ -133,7 +135,7 @@ pub layer Waker.MainQueue: Waker, WakeSeen needs { MainQueue } {
     fn seen() { Shared.with(sent, { a => a.store(false, .SeqCst) }) }
 }
 
-pub layer Platform.AppKit: Platform needs { Cocoa, WakeSeen, objc.Runtime } {
+pub layer Platform.AppKit: Platform needs { Cocoa, CocoaAccess, WakeSeen } {
     let slot: u64 = mac_start()
     defer mac_stop(slot)
 
@@ -156,6 +158,7 @@ pub layer Platform.AppKit: Platform needs { Cocoa, WakeSeen, objc.Runtime } {
     fn set_cursor(window: Window, cursor: Cursor) { mac_set_cursor(slot, window.id, cursor) }
     fn set_text_input(window: Window, input: Option<TextInput>) { mac_set_text_input(slot, window.id, input) }
     fn request_frame(window: Window) { mac_request_frame(slot, window.id) }
+    fn publish(window: Window, changes: ichor.access.Changes) { mac_access_publish(slot, mac_get(slot, window.id).view, changes) }
     fn clipboard() -> Option<str> { mac_clipboard(slot) }
     fn set_clipboard(text: str) { mac_set_clipboard(slot, text) }
     fn appearance() -> ichor.event.Appearance { mac_with(slot) { mut s => s.appearance } }
@@ -185,6 +188,7 @@ priv fn mac_close(slot: u64, id: ichor.event.WindowId) needs { Cocoa } {
     // The pointer may be over the window with its cursor hidden.
     mac_show_cursor(slot, h.view)
     let _ = Cocoa.set_word(h.view, c"ichor", 0)
+    mac_access_close(slot, h.view)
     Cocoa.link_end(h.link)
     Cocoa.set_delegate(h.window, .None)
     Cocoa.close(h.window)

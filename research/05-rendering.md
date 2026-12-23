@@ -16,7 +16,7 @@
 | Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
 | Frame buffers | Three sets, reused when a shared event says the GPU is done |
 | Shaders | Structs generated from Blood, functions by hand |
-| Paths | Coverage tiles from the glyph rasterizer first. Not built yet |
+| Paths | Icons as tiles from `svg`. Other outlines as coverage along their edge. Not built yet |
 
 ## One struct per kind keeps glyphs small
 
@@ -141,18 +141,31 @@ GPUI returns buffers to a shared pool from a completion handler (read, `metal_re
 
 Fading a group as one picture needs an offscreen texture only where its items overlap. The planner knows whether they do, and fades the items one by one otherwise. Passes for groups come first, so no pass is interrupted and resumed, which on a tile-based GPU would write the whole target to memory and read it back.
 
-## Paths: provisional, not built
+## Paths: proposed, not built
 
 - **Triangles** need multisampling for smooth edges and have to be cut again when the scale changes.
 - **Curves evaluated per pixel**, as GPUI does with tiles (read, `shaders.metal:778-900`) and Slug does, stay sharp at any scale. They cost the most per pixel and are the most code.
-- **Coverage tiles** rasterized on the CPU into the glyph atlas cost nothing new on the GPU, and `ichor.text` needs a rasterizer anyway. They must be redrawn when the scale changes.
+- **Whole tiles of coverage** rasterized on the CPU need nothing new on the GPU. Their cost grows with the area.
+- **Coverage along the edge only** keeps bytes for the pixels that the outline crosses and fills the inside as plain boxes. Its cost should grow with the length of the outline (unverified).
 
-Blood's `svg` package draws an icon on the CPU, parsing included, in these times with one allocation each (verified, `lab/render_paths`, best of 200):
+Blood's `svg` package draws whole tiles. It takes these times with one allocation each, parsing included (verified, `lab/render_paths`, best of 200):
 
-| Icon | 16 px | 32 px | 256 px |
-|---|---|---|---|
-| Filled heart | 4 us | 5 us | 33 us |
-| Stroked magnifier | 15 us | 15 us | 150 us |
-| Stroked gear | 40 us | 55 us | 380 us |
+| Icon | 16 px | 32 px | 256 px | 1024 px |
+|---|---|---|---|---|
+| Filled heart | 3 us | 5 us | 32 us | 0.34 ms |
+| Stroked magnifier | 12 us | 15 us | 140 us | 1.1 ms |
+| Stroked gear | 40 us | 55 us | 380 us | 2.4 ms |
 
-A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing after that. So **icons can go through `svg` into atlas tiles**, and no new rasterizer is needed for them. Paths that change shape or scale in every frame are the open part: at 256 px and above they would cost a visible share of a frame, and curves in the shader are the candidate.
+A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing after that. So **icons go through `svg` into tiles**.
+
+A chart line of 1,000 points at 2400 by 800 pixels takes 1.5 ms: 0.3 to clear, 0.1 to widen and 1.2 to fill (verified, same program). It would also send 1.9 MB of coverage to the GPU. That is too much for a shape that changes in every frame, so **other outlines keep coverage along their edge only**. The stroker of `svg` allocates nothing once warm and can be used as it is.
+
+## Shapes that a view paints
+
+A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`. Outlines will be recorded the same way.
+
+- A placed scene looks as if it had been drawn there, also when it is turned, squeezed or cut off (verified, `pkg/render/cpu_tests.blood`).
+- The view runs before layout, so a canvas paints for the size of the last one. When layout then gives it another size, the view runs once more at the end of the event, and never more than once. A canvas whose size never settles shows what it painted, cut off at its box (verified, `pkg/ichor/canvas_tests.blood`).
+- A warm canvas allocates nothing, also when it paints something else (verified, same tests).
+- Recording an outline of 10,000 steps and comparing it with the last recording takes 21 us and allocates nothing (verified with stand-in types, `lab/render_canvas`).
+- `fill` and `stroke` will lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).

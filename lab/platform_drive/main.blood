@@ -1,0 +1,148 @@
+namespace lab.platform_drive
+
+/// The C functions that put input events where the drivers of mouse and keyboard put theirs.
+@target(os: "macos")
+priv extern service Quartz {
+    fn source(state: i32) -> u64 = "CGEventSourceCreate";
+    fn mouse(source: u64, kind: u32, move at: objc.CgPoint, button: u32) -> u64 = "CGEventCreateMouseEvent";
+    fn key(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent";
+    fn scroll(source: u64, unit: u32, wheels: u32, y: i32, x: i32, z: i32) -> u64 = "CGEventCreateScrollWheelEvent2";
+    fn set_flags(event: u64, flags: u64) = "CGEventSetFlags";
+    fn set_field(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField";
+    fn post(tap: u32, event: u64) = "CGEventPost";
+    fn release(event: u64) = "CFRelease";
+}
+
+priv const LEFT_DOWN: u32 = 1
+priv const LEFT_UP: u32 = 2
+priv const RIGHT_DOWN: u32 = 3
+priv const RIGHT_UP: u32 = 4
+priv const MOVED: u32 = 5
+priv const DRAGGED: u32 = 6
+
+priv const CLICKS: u32 = 1
+priv const CONTINUOUS: u32 = 88
+priv const PHASE: u32 = 99
+
+priv struct Hand { source: u64, flags: u64, x: f64, y: f64 }
+
+/// Each event names the modifiers itself, or it would take those that an earlier run left down.
+priv fn send(h: Hand, event: u64) needs { Quartz, std.sys.Clock } {
+    Quartz.set_flags(event, h.flags)
+    Quartz.post(0, event)
+    Quartz.release(event)
+    wait(8.0)
+}
+
+priv fn wait(ms: f64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos((ms * 1000000.0).to_u64())) }
+
+priv fn mouse(h: Hand, kind: u32, clicks: i64) needs { Quartz, std.sys.Clock } {
+    let button: u32 = if kind == RIGHT_DOWN || kind == RIGHT_UP { 1 } else { 0 }
+    let event = Quartz.mouse(h.source, kind, objc.CgPoint.new(h.x, h.y), button)
+    Quartz.set_field(event, CLICKS, clicks)
+    send(h, event)
+}
+
+priv fn key(h: Hand, code: f64, down: bool) needs { Quartz, std.sys.Clock } {
+    send(h, Quartz.key(h.source, code.to_u16(), down))
+}
+
+priv fn drag(mut h: Hand, x: f64, y: f64, steps: f64, ms: f64) needs { Quartz, std.sys.Clock } {
+    let (from_x, from_y) = (h.x, h.y)
+    let n = steps.to_u64()
+    for i in 1..=n {
+        let part = i.to_f64() / steps
+        h.x = from_x + (x - from_x) * part
+        h.y = from_y + (y - from_y) * part
+        mouse(h, DRAGGED, 1)
+        wait(ms / steps)
+    }
+}
+
+/// The numbers that follow a step.
+priv fn numbers(words: Vec<str>, at: u64, n: u64) -> Vec<f64> fails { std.Malformed } {
+    let out: Vec<f64> = []
+    for i in at..at + n {
+        if i >= words.len() { fail std.Malformed { at: i } }
+        out.push(std.num.parse_f64(words[i])?)
+    }
+    out
+}
+
+/// Does the step at `at` and returns where the next one starts.
+priv fn step(mut h: Hand, words: Vec<str>, at: u64) -> u64 needs { Quartz, std.sys.Clock } fails { std.Malformed } {
+    let word = words[at]
+    let count: u64 = match word {
+        "down" | "up" | "click" | "double" | "right" => 0
+        "key" | "hold" | "release" | "mods" | "wait" => 1
+        "move" | "wheel" => 2
+        "pan" => 3
+        "drag" => 4
+        _ => fail std.Malformed { at }
+    }
+    let n = numbers(words, at + 1, count)?
+    match word {
+        "move" => {
+            h.x = n[0]
+            h.y = n[1]
+            mouse(h, MOVED, 0)
+        }
+        "down" => mouse(h, LEFT_DOWN, 1)
+        "up" => mouse(h, LEFT_UP, 1)
+        "click" | "double" => {
+            mouse(h, LEFT_DOWN, 1)
+            mouse(h, LEFT_UP, 1)
+            if word == "double" {
+                mouse(h, LEFT_DOWN, 2)
+                mouse(h, LEFT_UP, 2)
+            }
+        }
+        "right" => {
+            mouse(h, RIGHT_DOWN, 1)
+            mouse(h, RIGHT_UP, 1)
+        }
+        "drag" => drag(mut h, n[0], n[1], n[2], n[3])
+        "key" => {
+            key(h, n[0], true)
+            wait(20.0)
+            key(h, n[0], false)
+            wait(60.0)
+        }
+        "hold" => key(h, n[0], true)
+        "release" => key(h, n[0], false)
+        "mods" => h.flags = n[0].to_u64()
+        "wheel" => send(h, Quartz.scroll(h.source, 1, 2, n[1].to_i32(), n[0].to_i32(), 0))
+        "pan" => {
+            let event = Quartz.scroll(h.source, 0, 2, n[1].to_i32(), n[0].to_i32(), 0)
+            Quartz.set_field(event, PHASE, n[2].to_i64())
+            Quartz.set_field(event, CONTINUOUS, 1)
+            send(h, event)
+        }
+        _ => wait(n[0])
+    }
+    at + 1 + count
+}
+
+/// Plays the steps it is given, in points from the top left of the screen and in milliseconds:
+///
+/// - `move X Y`, `down`, `up`, `click`, `double`, `right`, `drag X Y STEPS MS`
+/// - `key CODE`, `hold CODE`, `release CODE`, with the key codes of macOS
+/// - `mods FLAGS` for all later events: 131072 Shift, 262144 Control, 524288 Option, 1048576 Command
+/// - `wheel X Y` in lines, `pan X Y PHASE` in points with phase 1 began, 2 changed, 4 ended
+/// - `wait MS`
+///
+/// The files `*.steps` beside this one hold whole runs: `drive $(cat lab/platform_drive/window.steps)`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { Quartz } {
+        let words = std.os.args()
+        let hand = Hand { source: Quartz.source(1), flags: 0, x: 0.0, y: 0.0 }
+        let at: u64 = 0
+        while at < words.len() {
+            at = step(mut hand, words, at) catch { std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("cannot do step ${words[at]}")
+                return 2
+            } }
+        }
+        0
+    } }
+}
