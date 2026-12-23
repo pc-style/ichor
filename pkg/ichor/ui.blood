@@ -29,6 +29,8 @@ pub struct Node {
     /// How a control gets the focus. See `ButtonOptions`.
     pub focus_on_click: bool = true
     pub focus_on_tab: bool = true
+    /// A click on it closes the menu around it.
+    pub closes: bool = false
     pub layer: Layer = .None
     pub style: Style = Style {}
 }
@@ -51,7 +53,7 @@ pub struct Ui {
     pub dirty: bool
     /// Glyphs drawn since the renderer last took them. Apply these before drawing the scene, then clear.
     pub textures: ichor.scene.TextureUpdates
-    priv size: ichor.core.Size
+    priv size: ichor.Size
     /// Boxes, clips or hit regions may differ from what `place` left, for a reason that layout does
     /// not know about.
     priv unplaced: bool
@@ -62,9 +64,9 @@ pub struct Ui {
     priv watch: ichor.access.Watch
     /// By slot: the box in the window, how far the content is scrolled, and the part of the window
     /// and the scope that children show in.
-    priv boxes: Vec<ichor.core.Rect>
-    priv scrolls: Vec<ichor.core.Point>
-    priv clips: Vec<ichor.core.Rect>
+    priv boxes: Vec<ichor.Rect>
+    priv scrolls: Vec<ichor.Point>
+    priv clips: Vec<ichor.Rect>
     priv scopes: Vec<ichor.scene.ScopeId>
     /// By slot: the text color in the last picture.
     priv inks: Vec<Ink>
@@ -115,12 +117,12 @@ pub struct Ui {
     /// pass has come by.
     priv skip: u32
     priv passed: u32
-    /// Such a handler ran after the last build, and may have changed the state.
+    /// A handler ran after the last build, and may have changed the state.
     priv stale: bool
     /// `run` at the end of the last event.
     priv fitted: u32
-    /// Handlers do not end the pass. Only `probe` sets this.
-    priv through: bool
+    /// Only `probe` sets this.
+    priv trial: Trial
     /// By slot: the last build in which a click on the node had a handler, or 0.
     priv clicks: Vec<u32>
     /// By slot: the last build that said what the node is, or 0. Only then does `about` say anything.
@@ -163,7 +165,7 @@ pub struct Ui {
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
 /// `mac_keys` is what `Platform.mac_keys` answers.
-pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos()) -> Ui {
+pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos()) -> Ui {
     require_sites()
     let ui = Ui {
         tree: ichor.tree.Tree.new()
@@ -178,9 +180,9 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0, mac_keys: bool = std.os.m
         targets: ichor.input.Targets.new()
         input: ichor.input.Input.new()
         watch: ichor.access.Watch.new()
-        boxes: [ichor.core.Rect {}]
-        scrolls: [ichor.core.Point {}]
-        clips: [ichor.core.Rect {}]
+        boxes: [ichor.Rect {}]
+        scrolls: [ichor.Point {}]
+        clips: [ichor.Rect {}]
         scopes: [ichor.scene.ScopeId.window()]
         inks: [Ink {}]
         letters: new_typesetter(scale)
@@ -197,7 +199,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0, mac_keys: bool = std.os.m
         action: .None
         key: ichor.event.Key { down: false, name: .Unknown }
         typed: .Insert("")
-        press: Press { kind: .Cancel, button: .Left, at: ichor.core.Point {}, clicks: 0, mods: ichor.event.Mods {} }
+        press: Press { kind: .Cancel, button: .Left, at: ichor.Point {}, clicks: 0, mods: ichor.event.Mods {} }
         wants: [Wants {}]
         listeners: []
         listened: []
@@ -215,7 +217,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0, mac_keys: bool = std.os.m
         passed: 0
         stale: false
         fitted: 0
-        through: false
+        trial: .None
         clicks: [0]
         told: [0]
         about: [About {}]
@@ -429,8 +431,11 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
     ui.finish_run()
     let took = ui.handled && !ui.declined
     ui.handled = false
-    ui.stale = ui.declined
-    if !ui.declined { ui.describe(mut state, view) }
+    ui.stale = true
+    if took && what is .Click && ui.trial is .None && ui.nodes[target.slot.to_u64()].closes {
+        ui.leave_menus(mut state, ui.tree.id_at(ui.layer_of(target.slot)), view)
+    }
+    if ui.stale && !ui.declined { ui.describe(mut state, view) }
     took
 }
 
@@ -718,7 +723,7 @@ fn Ui.hears(ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
 /// Ends the pass after a handler.
 fn Ui.done(mut ui: Ui) fails { Done } {
     ui.handled = true
-    if !ui.through { fail Done {} }
+    if !(ui.trial is .Through) { fail Done {} }
 }
 
 pub struct ButtonOptions {
@@ -734,12 +739,12 @@ pub struct ButtonOptions {
 }
 
 pub const BUTTON: Style = Style {
-    pad: ichor.layout.Edges { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 }
+    pad: ichor.Edges { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 }
     radius: 6.0
-    fill: ichor.scene.Color { rgba: 0xff3a3a3a }
-    hover: Tint { fill: ichor.scene.Color { rgba: 0xff4a4a4a } }
-    pressed: Tint { fill: ichor.scene.Color { rgba: 0xff2e2e2e } }
-    disabled: Tint { fill: ichor.scene.Color { rgba: 0x33808080 }, color: ichor.scene.Color { rgba: 0xff808080 } }
+    fill: ichor.Color { rgba: 0xff3a3a3a }
+    hover: Tint { fill: ichor.Color { rgba: 0xff4a4a4a } }
+    pressed: Tint { fill: ichor.Color { rgba: 0xff2e2e2e } }
+    disabled: Tint { fill: ichor.Color { rgba: 0x33808080 }, color: ichor.Color { rgba: 0xff808080 } }
 }
 
 /// The container that a view is inside of, for `scroll_to` and other calls that take a node.
@@ -774,9 +779,9 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
-        ui.boxes.push(ichor.core.Rect {})
-        ui.scrolls.push(ichor.core.Point {})
-        ui.clips.push(ichor.core.Rect {})
+        ui.boxes.push(ichor.Rect {})
+        ui.scrolls.push(ichor.Point {})
+        ui.clips.push(ichor.Rect {})
         ui.scopes.push(ichor.scene.ScopeId.window())
         ui.inks.push(Ink {})
         ui.clicks.push(0)
@@ -812,7 +817,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
         ui.labels[i].push(label)
         if node.flow is .Measured { ui.layout.content_changed(found.id) }
     }
-    if found.fresh { ui.scrolls[i] = ichor.core.Point {} } else if restyled || relabeled || retyped { ui.changed.push(found.id.slot) }
+    if found.fresh { ui.scrolls[i] = ichor.Point {} } else if restyled || relabeled || retyped { ui.changed.push(found.id.slot) }
     found.id
 }
 
