@@ -16,6 +16,8 @@ pub struct Document {
     /// The caret belongs to the text before it. This matters where a long line goes on below, and where the
     /// writing direction changes: one place in the text is then two places on the screen.
     priv before: bool
+    /// How often the caret was put somewhere. An editor then shows it, but not when it only moved along with its text.
+    priv went: u64
     /// Names the text that was saved last.
     priv saved: u64
     /// The line that is being looked at.
@@ -54,7 +56,7 @@ pub struct CaretOptions {
 pub fn Document.new(text: str, options: DocumentOptions = DocumentOptions {}) -> Document requires text.len() <= std.u32.MAX.to_u64() {
     let buffer = ichor.buffer.Buffer.new(text)
     let saved = buffer.stamp()
-    Document { buffer, carets: [at_place(0)], before: false, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
+    Document { buffer, carets: [at_place(0)], before: false, went: 0, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
 }
 
 pub impl std.Eq for Document {
@@ -128,7 +130,13 @@ pub fn Document.edit(mut d: Document, edits: [ichor.buffer.Edit]) {
     d.shown = .None
     d.move_notes()
     let s = d.carets[0]
-    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(s.anchor), caret: d.settle(s.caret) }
+    d.carry(s.anchor, s.caret)
+}
+
+/// Says where the selection is after a change that the user did not make.
+fn Document.carry(mut d: Document, anchor: u32, caret: u32) {
+    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(anchor), caret: d.settle(caret) }
+    d.buffer.put_carets(d.carets)
 }
 
 /// Puts the caret at a place in the text.
@@ -167,6 +175,7 @@ pub fn Document.press(mut d: Document, at: u32, unit: Unit, options: CaretOption
         s = if from < first { ichor.buffer.Selection { anchor: last, caret: from } } else { ichor.buffer.Selection { anchor: first, caret: to } }
     }
     d.carets[0] = s
+    d.went += 1
     d.shown = .None
     d.before = s.caret > s.anchor
 }
@@ -177,9 +186,9 @@ pub fn Document.press(mut d: Document, at: u32, unit: Unit, options: CaretOption
 pub fn Document.insert(mut d: Document, new: str, written: bool = false) {
     let (from, to) = d.selected()
     let how: ichor.buffer.Kind = if written || is_cluster(new) { .Typing } else { .Other }
-    if is_plain(new) { d.replace(from, to, new, how) } else {
+    if is_plain(new) { d.change(from, to, new, how) } else {
         let kept = with_breaks(new, d.buffer.text().line_break())
-        d.replace(from, to, kept, how)
+        d.change(from, to, kept, how)
     }
 }
 
@@ -187,7 +196,7 @@ pub fn Document.insert(mut d: Document, new: str, written: bool = false) {
 pub fn Document.insert_break(mut d: Document) {
     let (from, to) = d.selected()
     let new = d.buffer.text().line_break()
-    d.replace(from, to, new, .Typing)
+    d.change(from, to, new, .Typing)
 }
 
 /// Deletes the selection, or else everything up to where the step leads. Where that is nothing, as at the
@@ -207,7 +216,7 @@ pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
         to = std.num.max(to, end)
     }
     if from == to { return false }
-    d.replace(from, to, "", if back { .DeleteBack } else { .DeleteForward })
+    d.change(from, to, "", if back { .DeleteBack } else { .DeleteForward })
     true
 }
 
@@ -215,7 +224,7 @@ pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
 /// together with it.
 pub fn Document.drop_selection(mut d: Document) {
     let (from, to) = d.selected()
-    d.replace(from, to, "", .Typing)
+    d.change(from, to, "", .Typing)
 }
 
 /// Takes back the last step and selects what was selected before it. Returns whether there was one.
@@ -235,6 +244,7 @@ priv fn Document.take_carets(mut d: Document, move found: Option<Vec<ichor.buffe
     d.shown = .None
     d.move_notes()
     d.carets = move carets
+    d.went += 1
     d.before = true
     true
 }
@@ -247,6 +257,7 @@ priv fn is_cluster(text: str) -> bool { !text.is_empty() && text.next_grapheme(0
 
 priv fn Document.put(mut d: Document, at: u32, before: bool, extend: bool) {
     d.carets[0] = ichor.buffer.Selection { anchor: if extend { d.carets[0].anchor } else { at }, caret: at }
+    d.went += 1
     d.shown = .None
     d.before = before
 }
@@ -306,7 +317,7 @@ priv fn Document.around(mut d: Document, at: u32, before: bool, unit: Unit) -> (
     (t.line_start(line), if line + 1 < t.lines() { t.line_start(line + 1) } else { t.len() })
 }
 
-priv fn Document.replace(mut d: Document, from: u32, to: u32, new: str, how: ichor.buffer.Kind) {
+priv fn Document.change(mut d: Document, from: u32, to: u32, new: str, how: ichor.buffer.Kind) {
     if from == to && new.is_empty() { return }
     d.buffer.apply([ichor.buffer.Edit { at: from, cut: to - from, add: new.clone() }], how, mut d.carets)
     d.shown = .None

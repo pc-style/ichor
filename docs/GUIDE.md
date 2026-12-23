@@ -253,7 +253,11 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
+
+When another program has changed the file, read it again and call `me.text.replace(new)`. Only what differs changes, so the caret, the notes and what the user is reading stay in place, and one undo brings back what they had. Then call `me.text.mark_saved(me.text.stamp())`, because the text is what the file says.
+
+For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
