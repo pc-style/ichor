@@ -1,0 +1,231 @@
+namespace ichor.list_motion_tests
+
+@derive(Copy, Eq, Hash)
+struct Slab { id: u64, tall: f32 }
+
+struct Rack { slabs: Vec<Slab>, moves: bool = true, follow: bool = false, target: ichor.ListTarget = ichor.ListTarget.new() }
+
+priv const VIEW: ichor.core.Size = ichor.core.Size { w: 200.0, h: 100.0 }
+/// What comes slides in from here, and what goes slides out to there.
+priv const ASIDE: ichor.motion.Look = ichor.motion.Look { offset: ichor.core.Point { x: 150.0, y: 0.0 } }
+priv const TICK: u64 = 10_000_000
+
+fn named(id: u64) -> ichor.scene.Color { ichor.scene.Color { rgba: 0xff000000 | id.to_u32() } }
+
+fn rack(mut ui: ichor.Ui, mut me: Rack) {
+    try {
+        ui.list(mut me, me.slabs.len(), { me, i => me.slabs[i].id }, show: me.target, follow: me.follow) { ui, me, i =>
+            ui.animate(enter: .Some(ASIDE), exit: .Some(ASIDE), moves: me.moves)
+            let s = me.slabs[i]
+            ui.column(width: .Fixed(50.0), height: .Fixed(s.tall), fill: named(s.id)) { ui =>
+                ui.column(width: .Fixed(5.0), height: .Fixed(1.0)) { ui => ui.animate(enter: .Some(ASIDE)) }
+                ui.on_click() { me.slabs[i].tall += 1.0 }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Show { ui: ichor.Ui, me: Rack, scene: ichor.scene.Scene, now: u64 }
+
+fn show(n: u64) -> Show needs { std.test.Asserts } {
+    let s = Show {
+        ui: ichor.Ui.new(VIEW)
+        me: Rack { slabs: [Slab { id: i + 1, tall: 5.0 + (i * 7919 % 40).to_f32() } for i in 0..n] }
+        scene: ichor.scene.Scene.new(VIEW)
+        now: 1_000_000_000
+    }
+    s.ui.build(mut s.me, rack)
+    rest(mut s)
+    s
+}
+
+fn picture(mut s: Show) {
+    s.ui.paint(mut s.scene, .Some(s.now))
+    s.now += TICK
+}
+
+/// Paints until nothing moves.
+fn rest(mut s: Show) needs { std.test.Asserts } {
+    s.ui.dirty = true
+    let n: u64 = 0
+    while s.ui.dirty && n < 500 {
+        picture(mut s)
+        n += 1
+    }
+    assert !s.ui.dirty
+}
+
+/// A slab in the last picture: how far it is from where it rests, and its top.
+@derive(Copy, Eq)
+struct Shown { id: u64, aside: f32, y: f32 }
+
+/// The slabs in the last picture that are not out of view, from top to bottom of the tree.
+fn shown(s: Show) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    for q in s.scene.quads {
+        if q.w != 50.0 { continue }
+        let t = s.scene.scopes[q.scope.raw].transform
+        let y = q.y + t.ty
+        if q.fill is .Solid(c) && y < VIEW.h && y + q.h > 0.0 { out.push(Shown { id: (c.rgba & 0xffffff).to_u64(), aside: q.x + t.tx, y }) }
+    }
+    out
+}
+
+fn find(all: Vec<Shown>, id: u64) -> Option<Shown> {
+    for a in all { if a.id == id { return .Some(a) } }
+    .None
+}
+
+fn holds(all: Vec<Slab>, id: u64) -> bool {
+    for a in all { if a.id == id { return true } }
+    false
+}
+
+fn wheel(dy: f32) -> ichor.event.WindowEvent {
+    .Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 100.0, y: 30.0 }, dx: 0.0, dy: dy, unit: .Points, phase: .Notch })
+}
+
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+test "a row that scrolls in or out of view plays nothing" {
+    let s = show(200)
+    for d in [-20.0f32, -95.0, -300.0, -2000.0, 40.0, 1.0e6, -1.0e6] {
+        s.ui.handle(mut s.me, 0, wheel(d), rack)
+        assert !s.ui.tree.has_leaving() && s.ui.tree.len() < 80
+        picture(mut s)
+        for a in shown(s) { assert a.aside == 0.0 }
+        assert !s.ui.dirty
+    }
+    s.me.target.row(100)
+    s.ui.build(mut s.me, rack)
+    picture(mut s)
+    for a in shown(s) { assert a.aside == 0.0 }
+    assert !s.ui.dirty && !s.ui.tree.has_leaving()
+}
+
+test "a row that is added slides in, one that is removed slides out where it was, and the others travel" {
+    for start in 1..=20u64 {
+        let seed = start
+        let s = show(next(mut seed) % 60 + 1)
+        let fresh: u64 = 1000
+        for _ in 0..60 {
+            s.ui.handle(mut s.me, 0, wheel(if next(mut seed) % 2 == 0 { 70.0 } else { -70.0 }), rack)
+            rest(mut s)
+            let before = shown(s)
+            let old = s.me.slabs.clone()
+            let n = old.len()
+            let at = next(mut seed) % (n + 1)
+            // Half of the changes are in view.
+            if next(mut seed) % 2 == 0 && !before.is_empty() { for i in 0..n { if old[i].id == before[before.len() / 2].id { at = i } } }
+            match next(mut seed) % 4 {
+                0 => for _ in 0..next(mut seed) % 30 + 1 {
+                    fresh += 1
+                    s.me.slabs.insert(at, Slab { id: fresh, tall: (next(mut seed) % 40 + 5).to_f32() })?
+                }
+                1 => { if at < n { s.me.slabs[at].tall = (next(mut seed) % 60 + 1).to_f32() } }
+                _ => for _ in 0..next(mut seed) % 4 + 1 { if at < s.me.slabs.len() { let _ = s.me.slabs.try_remove(at) } }
+            }
+            s.ui.build(mut s.me, rack)
+            picture(mut s)
+            let now = shown(s)
+            // A list that came to one of its ends could not hold its place. Then all are off by as much.
+            let off: Option<f32> = .None
+            for a in now { if find(before, a.id) is .Some(b) && holds(s.me.slabs, a.id) { off = .Some(a.y - b.y); break } }
+            for a in now {
+                assert a.aside == (if holds(old, a.id) { 0.0 } else { 150.0 })
+                if find(before, a.id) is .Some(b) { assert a.y - b.y == (off ?? (a.y - b.y)) }
+            }
+            // A row that the others pushed out of view goes at once.
+            if off == .Some(0.0) { for b in before { assert find(now, b.id) == .Some(b) || (holds(s.me.slabs, b.id) && !rests_in_view(s, b.id)) } }
+            for slot in 0..s.ui.tree.slots() {
+                if s.ui.tree.is_leaving(slot.to_u32()) { for l in s.me.slabs { assert !s.ui.tree.is_leaving(row_of(s, l.id)) } }
+            }
+            rest(mut s)
+            assert !s.ui.tree.has_leaving()
+            for a in shown(s) { assert a.aside == 0.0 && holds(s.me.slabs, a.id) }
+        }
+    }
+}
+
+/// The slot of the row with slab `id`, or the root.
+fn row_of(s: Show, id: u64) -> u32 {
+    for r in s.ui.lists[0].rows { if r.key == id { return r.id.slot } }
+    0
+}
+fn drawn(s: Show, id: u64) -> bool { row_of(s, id) != 0 }
+fn rests_in_view(s: Show, id: u64) -> bool {
+    if !drawn(s, id) { return false }
+    let r = s.ui.rect(s.ui.tree.id_at(row_of(s, id)))
+    r.y < VIEW.h && r.y + r.h > 0.0
+}
+
+test "a row on its way out goes along when the list scrolls, and takes no Tab, no hold and no click" {
+    let s = show(100)
+    s.ui.handle(mut s.me, 0, wheel(-600.0), rack)
+    rest(mut s)
+    let was = shown(s)[2]
+    let slot = row_of(s, was.id)
+    let after: u64 = 0
+    while s.me.slabs[after].id != was.id { after += 1 }
+    let _ = s.me.slabs.try_remove(after)
+    s.ui.build(mut s.me, rack)
+    picture(mut s)
+    assert s.ui.tree.is_leaving(slot) && !drawn(s, was.id)
+    let y = was.y
+    for d in [-7.0f32, -9.0, 20.0, 3.0, -12.0] {
+        s.ui.handle(mut s.me, 0, wheel(d), rack)
+        y += d
+        picture(mut s)
+        assert find(shown(s), was.id) == .Some(Shown { id: was.id, aside: (find(shown(s), was.id) ?? was).aside, y })
+    }
+    // A press where it is drawn goes to the row that has closed up, and Tab goes on to the one after.
+    let at = ichor.core.Point { x: 20.0, y: y + 1.0 }
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Cancel] {
+        s.ui.handle(mut s.me, 0, .Pointer(ichor.event.Pointer { kind, at }), rack)
+    }
+    for skip in 0..2u64 {
+        let id = s.ui.focused() ?? s.ui.tree.root()
+        assert s.ui.tree.parent_of(id.slot) == row_of(s, s.me.slabs[after + skip].id)
+        s.ui.handle(mut s.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), rack)
+    }
+    assert s.ui.tree.is_leaving(slot)
+    rest(mut s)
+    assert !s.ui.tree.has_leaving() && find(shown(s), was.id) is .None
+}
+
+fn drawer(mut ui: ichor.Ui, mut me: Rack) {
+    if !me.follow { ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+        ui.animate(exit: .Some(ASIDE))
+        rack(mut ui, mut me)
+    } }
+}
+
+test "a list that leaves with the box around it is let go, and goes on when the box comes back" {
+    let s = show(0)
+    s.me.slabs = [Slab { id: i + 1, tall: 20.0 } for i in 0..100u64]
+    s.ui.build(mut s.me, drawer)
+    rest(mut s)
+    s.ui.handle(mut s.me, 0, wheel(-610.0), drawer)
+    rest(mut s)
+    let was = shown(s)
+    s.me.follow = true
+    let run = s.ui.run
+    s.ui.build(mut s.me, drawer)
+    assert s.ui.run == run + 1
+    picture(mut s)
+    assert shown(s) == was
+    s.ui.handle(mut s.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), drawer)
+    assert s.ui.focused() is .None
+    s.me.follow = false
+    s.ui.build(mut s.me, drawer)
+    rest(mut s)
+    assert shown(s) == was
+    s.me.follow = true
+    s.ui.build(mut s.me, drawer)
+    rest(mut s)
+    assert s.ui.lists.is_empty() && shown(s).is_empty()
+}

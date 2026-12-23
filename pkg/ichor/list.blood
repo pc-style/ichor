@@ -106,6 +106,10 @@ priv enum Seek {
     Moved { row: Drawn, to: u64 }
     Focused
     Target
+    /// The outermost rows of the last run that are still in the list. What lies between them is drawn
+    /// again, or a row that stays in view would lose what it keeps in the interface.
+    First
+    Last
     Shown
     /// Nothing more. The rows are drawn.
     Draw
@@ -119,7 +123,7 @@ priv struct Gap {
     inside: bool
 }
 
-priv struct List {
+struct List {
     id: ichor.core.NodeId
     count: u64 = 0
     rows: Vec<Drawn> = []
@@ -137,9 +141,17 @@ priv struct List {
     had: Option<u64> = .None
     /// Where Tab goes on after the focus vanished together with its control.
     lost: Option<Gap> = .None
+    /// The scroll offset at which `rows` were noted.
+    scroll: f32 = 0.0
+    /// The last run of the view that drew the list.
+    run: u32 = 0
 
     // The run under way. An input pass leaves no trace in the fields above.
     drawing: bool = false
+    /// It follows another one of the same state, to draw other rows.
+    repeats: bool = false
+    /// It goes to a row that was not drawn, so what is held does not stay in place.
+    jumps: bool = false
     now: Plan = Plan {}
     size: u64 = 0
     show: ListTarget = ListTarget {}
@@ -161,6 +173,7 @@ priv struct List {
     order: Vec<u64> = []
     turn: u64 = 0
     next: Vec<Drawn> = []
+    past: Past = Past {}
 }
 
 /// Draws the rows of a list that are in view, `count` in all. `state` goes in once and comes back to
@@ -201,6 +214,8 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
     let focused = ui.drawn_around(k, ui.input.focused())
     let input = ui.pass is .Input
     let target = if input { ui.drawn_around(k, .Some(ui.target)) } else { Option<Drawn>.None }
+    ui.lists[k].repeats = ui.repeats
+    if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
     ui.lists[k].begin(count, options, !input, focused, target, ui.size.h)
     box
 }
@@ -210,6 +225,7 @@ fn Ui.close_list(mut ui: Ui, move box: Open) {
     ui.open_lists.truncate(ui.open_lists.len() - 1)
     if ui.lists[k].drawing {
         ui.lists[k].commit()
+        ui.lists[k].run = ui.run
     } else if ui.handled && ui.lists[k].target is .Some(r) && ui.is_in_view(k, r) {
         ui.lists[k].clicked = .Some(r)
     }
@@ -217,13 +233,21 @@ fn Ui.close_list(mut ui: Ui, move box: Open) {
 }
 
 /// The row whose key the list needs next, to draw it or to find out where it is.
-fn Ui.next_row(mut ui: Ui) -> Option<u64> { ui.lists[ui.open_lists[ui.open_lists.len() - 1]].ask() }
+fn Ui.next_row(mut ui: Ui) -> Option<u64> {
+    let k = ui.open_lists[ui.open_lists.len() - 1]
+    if ui.lists[k].ask() is .Some(i) { return .Some(i) }
+    if ui.pass is .Build && !ui.lists[k].repeats && !ui.mover.items.is_empty() { ui.lists[k].ask_past() } else { .None }
+}
 
 /// Tells the list the key it asked for. Returns whether to draw the row now.
 fn Ui.take_row(mut ui: Ui, site: std.Site, key: u64) -> bool {
     let k = ui.open_lists[ui.open_lists.len() - 1]
     if !(ui.lists[k].seek is .Draw) {
         ui.lists[k].hear(key)
+        return false
+    }
+    if ui.lists[k].turn == ui.lists[k].order.len() {
+        ui.lists[k].hear_past(key)
         return false
     }
     let index = ui.lists[k].order[ui.lists[k].turn]
@@ -307,6 +331,7 @@ priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool,
     l.was = 0
     l.is_now = 0
     l.above = .None
+    l.jumps = false
     l.next.clear()
     if l.rows.is_empty() {
         let n = std.num.min(rows_in(window, l.stride) + 1, count)
@@ -344,7 +369,9 @@ priv fn List.look_for(mut l: List, what: Seek) {
         }
         .Moved { .. } => {}
         .Focused => match l.focused { .Some(r) => l.look_near(r), .None => l.look_for(.Target) }
-        .Target => match l.target { .Some(r) => l.look_near(r), .None => l.look_for(.Shown) }
+        .Target => match l.target { .Some(r) => l.look_near(r), .None => l.look_for(.First) }
+        .First => if l.past.all { l.look_for_past(0) } else { l.look_for(.Shown) }
+        .Last => l.look_for_past(l.past.rows.len() - 1)
         .Shown => {
             if !l.drawing || l.show.calls == l.shown || l.size == 0 { return l.look_for(.Draw) }
             if !l.show.keyed {
@@ -384,6 +411,7 @@ priv fn List.ask(mut l: List) -> Option<u64> {
 /// sides.
 priv fn List.try_next(mut l: List) -> Option<u64> {
     if l.seek is .Moved { to, .. } { return if l.step < to && l.step < LOOK { .Some(to - 1 - l.step) } else { .None } }
+    if l.seek is .First | .Last { return l.past_place() }
     if l.step == 0 {
         if l.from < l.size { return .Some(l.from) }
         l.step = 1
@@ -417,7 +445,7 @@ priv fn List.hear(mut l: List, key: u64) {
         }
         // Rows were removed, and the next one has closed up. Do not go through the whole list.
         .Clicked | .Focused | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
-        .Shown | .Draw => {}
+        .First | .Last | .Shown | .Draw => {}
     }
 }
 
@@ -466,6 +494,17 @@ priv fn List.found(mut l: List, at: Option<u64>) {
         }
         .Target => {
             l.target_at = at
+            l.look_for(.First)
+        }
+        .First => {
+            l.past.rows[l.past.at].now = at
+            if at is .Some(i) { l.reach(i) } else if l.past.at + 1 < l.past.rows.len() { return l.look_for_past(l.past.at + 1) }
+            l.look_for(if at is .Some(_) { .Last } else { .Shown })
+        }
+        .Last => {
+            // The first one is still there, so this ends at it at the latest.
+            if at is .Some(_) { l.past.rows[l.past.at].now = at }
+            if l.past.rows[l.past.at].now is .Some(to) { l.reach(to) } else { return l.look_for_past(l.past.at - 1) }
             l.look_for(.Shown)
         }
         .Shown => {
@@ -497,12 +536,85 @@ priv fn List.hold_at(mut l: List, was: u64, to: u64, key: Option<u64>, y: f32) {
     }
 }
 
+/// Adds row `i` to those that are drawn, unless it is far from them.
+priv fn List.reach(mut l: List, i: u64) {
+    if i < l.now.first && l.now.first - i <= BRIDGE { l.now.first = i }
+    if i >= l.now.last && i - l.now.last < BRIDGE { l.now.last = i + 1 }
+}
+
 /// Moves the rows to draw so that `last` ends them, inside the list.
 priv fn List.shift_to(mut l: List, last: u64) {
     let n = std.num.min(l.now.last - l.now.first, l.size)
     let end = if last == std.u64.MAX { n } else { std.num.clamp(last, n, l.size) }
     l.now.first = end - n
     l.now.last = end
+}
+
+/// A row that was drawn before the application's state could last change.
+@derive(Copy)
+priv struct Known {
+    key: u64
+    index: u64
+    /// Where it is now, or `.None` when it is not where it should be, or nobody has looked.
+    now: Option<u64> = .None
+}
+
+/// What a list drew before the state could last change.
+priv struct Past {
+    rows: Vec<Known> = []
+    first: u64 = 0
+    last: u64 = 0
+    count: u64 = 0
+    /// The next run is to draw the same rows, as far as they are still there.
+    all: bool = false
+    /// The row that is being looked for. `List.step` counts the places tried for it.
+    at: u64 = 0
+}
+
+/// Remembers the rows of the last run.
+priv fn List.note_past(mut l: List) {
+    l.past.rows.clear()
+    for r in l.rows { if !r.apart { l.past.rows.push(Known { key: r.key, index: r.index }) } }
+    let n = l.past.rows.len()
+    l.past.first = if n > 0 { l.past.rows[0].index } else { 0 }
+    l.past.last = if n > 0 { l.past.rows[n - 1].index + 1 } else { 0 }
+    l.past.count = l.count
+    l.past.all = n > 0 && l.plan.first == l.past.first && l.plan.last == l.past.last
+}
+
+priv fn List.look_for_past(mut l: List, at: u64) {
+    l.past.at = at
+    l.step = 0
+    l.want = l.past.rows[at].key
+}
+
+/// The next place to look for a row that was drawn before.
+priv fn List.past_place(mut l: List) -> Option<u64> {
+    let r = l.past.rows[l.past.at]
+    while r.now is .None && l.step < 3 {
+        // Rows changed above it and above what is held, only between the two, or only further down.
+        let i = match l.step { 0 => moved_by(r.index, l.was, l.is_now), 1 => l.grown(r.index), _ => r.index }
+        if i < l.size { return .Some(i) }
+        l.step += 1
+    }
+    .None
+}
+
+/// Where to look for rows that were drawn before and are not now, once this run has drawn its own.
+priv fn List.ask_past(mut l: List) -> Option<u64> {
+    while l.past.at < l.past.rows.len() {
+        if l.step == 0 { for d in l.next { if d.key == l.past.rows[l.past.at].key { l.past.rows[l.past.at].now = .Some(d.index) } } }
+        if l.past_place() is .Some(i) { return .Some(i) }
+        l.past.at += 1
+        l.step = 0
+    }
+    .None
+}
+
+/// Takes the key of the row that `ask_past` named.
+priv fn List.hear_past(mut l: List, key: u64) {
+    let .Some(i) = l.past_place() else { return }
+    if l.past.rows[l.past.at].key == key { l.past.rows[l.past.at].now = .Some(i) } else { l.step += 1 }
 }
 
 /// Has row `i` brought into view, just far enough.
@@ -515,6 +627,7 @@ priv fn List.aim(mut l: List, i: u64) {
         l.now.reveal = .Some(i)
         return
     }
+    l.jumps = true
     let some = (l.now.last - l.now.first) / 4
     if i < l.now.first {
         l.now.hold = .Top { index: i, key: .None, y: 0.0 }
@@ -529,6 +642,8 @@ priv fn List.aim(mut l: List, i: u64) {
 priv fn List.line_up(mut l: List) {
     l.order.clear()
     l.turn = 0
+    l.past.at = 0
+    l.step = 0
     let (a, b) = match (l.focus_at, l.target_at) {
         (.Some(f), .Some(t)) => if f == t { (l.focus_at, Option<u64>.None) } else if f < t { (l.focus_at, l.target_at) } else { (l.target_at, l.focus_at) }
         (_, .None) => (l.focus_at, Option<u64>.None)
@@ -570,6 +685,7 @@ priv fn List.follow_gap(l: List, g: Gap) -> Gap {
 /// Scrolls each list so that what it holds is where it was.
 fn Ui.seat_lists(mut ui: Ui) {
     for k in 0..ui.lists.len() {
+        if ui.is_list_leaving(k) { continue }
         let id = ui.lists[k].id
         let box = ui.layout.rect(id)
         let y = match ui.lists[k].plan.hold {
@@ -579,6 +695,11 @@ fn Ui.seat_lists(mut ui: Ui) {
             .End => std.f32.INFINITY
             .Above => ui.layout.content_size(id).h
             .Below => 0.0 - box.h
+        }
+        if !ui.mover.items.is_empty() {
+            // What is held stays where it is in the viewport. Otherwise the rows stay in the content.
+            let stays = ui.lists[k].plan.hold is .Top { .. } && !ui.lists[k].jumps
+            ui.carry_motion(k, if stays { y - ui.lists[k].scroll } else { ui.shift_of_rows(k) ?? 0.0 })
         }
         if ui.lists[k].plan.reveal is .Some(i) {
             ui.lists[k].plan.reveal = .None
@@ -621,9 +742,11 @@ fn whole_units(x: f32) -> f32 { std.f32.floor(x * 64.0 + 0.5) / 64.0 }
 /// Notes where the rows of each list are and which one to hold from here on.
 fn Ui.note_lists(mut ui: Ui) {
     for k in 0..ui.lists.len() {
+        if ui.is_list_leaving(k) { continue }
         let id = ui.lists[k].id
         let view = ui.layout.rect(id).h
         let scroll = ui.scrolls[id.slot.to_u64()].y
+        ui.lists[k].scroll = scroll
         let l = ui.lists[k].plan
         let held: Option<Drawn> = .None
         let top: f32 = 0.0
@@ -654,7 +777,7 @@ fn Ui.fit_lists(mut ui: Ui) -> bool {
     let again = false
     for k in 0..ui.lists.len() {
         let view = ui.layout.rect(ui.lists[k].id).h
-        if ui.fit(k, view) { again = true }
+        if !ui.is_list_leaving(k) && ui.fit(k, view) { again = true }
     }
     again
 }
@@ -758,7 +881,7 @@ priv enum Way {
 /// out of view, it goes on from the rows in view.
 priv fn Ui.tab_from_gap<S: std.Storable>(mut ui: Ui, mut state: S, back: bool, view: fn(mut Ui, mut S) -> ()) -> Way {
     let at: u64 = 0
-    while at < ui.lists.len() && ui.lists[at].lost is .None { at += 1 }
+    while at < ui.lists.len() && (ui.lists[at].lost is .None || ui.is_list_leaving(at)) { at += 1 }
     if at == ui.lists.len() { return .Open }
     let list = ui.lists[at].id
     for _ in 0..PAGES {
