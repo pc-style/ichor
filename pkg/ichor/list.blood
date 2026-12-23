@@ -50,7 +50,7 @@ priv const EXACT: f32 = 4.0
 priv const GUESS: f32 = 32.0
 /// Runs of the view after one change, in case rows keep turning out shorter than those before them.
 priv const RUNS: u64 = 12
-/// How far above such a row to look for the held one.
+/// How far from where it was to look for the held row or one next to it.
 priv const LOOK: u64 = 1024
 /// Rows that are drawn to connect the focused row with those in view.
 priv const BRIDGE: u64 = 256
@@ -161,6 +161,12 @@ struct List {
     from: u64 = 0
     other: u64 = 0
     step: u64 = 0
+    /// The row whose key was asked for last.
+    asked: u64 = 0
+    /// This search came across another row that has to be found.
+    met: bool = false
+    /// A search went through all keys and met none of those rows, so the next ones stay near.
+    swept: bool = false
     /// Where the held row was, and where it is now.
     was: u64 = 0
     is_now: u64 = 0
@@ -332,6 +338,7 @@ priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool,
     l.is_now = 0
     l.above = .None
     l.jumps = false
+    l.swept = false
     l.next.clear()
     if l.rows.is_empty() {
         let n = std.num.min(rows_in(window, l.stride) + 1, count)
@@ -347,6 +354,7 @@ priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool,
 priv fn List.look_for(mut l: List, what: Seek) {
     l.seek = what
     l.step = 0
+    l.met = false
     match what {
         .Clicked => match l.clicked {
             .Some(r) => if l.now.hold is .End { l.look_for(.Focused) } else { l.look_near(r) }
@@ -402,7 +410,11 @@ priv fn moved_by(index: u64, a: u64, b: u64) -> u64 { if index + b >= a { index 
 priv fn List.ask(mut l: List) -> Option<u64> {
     loop {
         if l.seek is .Draw { return if l.turn < l.order.len() { .Some(l.order[l.turn]) } else { .None } }
-        if l.try_next() is .Some(i) { return .Some(i) }
+        if l.try_next() is .Some(i) {
+            l.asked = i
+            return .Some(i)
+        }
+        if l.step > LOOK * 2 && !l.met { l.swept = true }
         l.found(.None)
     }
 }
@@ -420,6 +432,7 @@ priv fn List.try_next(mut l: List) -> Option<u64> {
         if l.other < l.size && l.other != l.from { return .Some(l.other) }
         l.step = 2
     }
+    if l.swept && l.step > LOOK * 2 && !(l.seek is .Shown) { return .None }
     let center = std.num.min(l.from, l.size)
     loop {
         let far = l.step / 2
@@ -431,11 +444,13 @@ priv fn List.try_next(mut l: List) -> Option<u64> {
 
 /// Takes the key of the row that `try_next` named.
 priv fn List.hear(mut l: List, key: u64) {
-    let .Some(at) = l.try_next() else { return }
+    let at = l.asked
     l.step += 1
     if key == l.want { return l.found(.Some(at)) }
+    if l.is_sought(key) { l.met = true }
     match l.seek {
-        .Held => if l.drawn_with(key) is .Some(r) && l.now.hold is .Top { index, .. } {
+        // Further away only the row itself counts. To compare each key with all that were drawn takes long.
+        .Held => if l.step < LOOK * 2 && l.drawn_with(key) is .Some(r) && l.now.hold is .Top { index, .. } {
             if r.index > index { l.look_for(.Moved { row: r, to: at }) } else if l.above is .None || r.index > (l.above ?? (0, 0)).0 { l.above = .Some((r.index, at)) }
         }
         .Moved { row, to } => {
@@ -447,6 +462,11 @@ priv fn List.hear(mut l: List, key: u64) {
         .Clicked | .Focused | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
         .First | .Last | .Shown | .Draw => {}
     }
+}
+
+/// Whether a search of this run is about the row with `key`.
+priv fn List.is_sought(l: List, key: u64) -> bool {
+    (l.now.hold is .Top { key: .Some(k), .. } && k == key) || (l.focused is .Some(f) && f.key == key) || (l.target is .Some(t) && t.key == key)
 }
 
 /// The row of the last run with `key`, if it was among those in view.

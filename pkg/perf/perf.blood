@@ -21,8 +21,10 @@ pub enum Phase {
     Input
     /// Running views and matching them against the retained tree.
     View
-    /// Measuring and placing, with the text shaping it asks for.
+    /// Working out sizes, with the text shaping it asks for.
     Layout
+    /// Turning sizes into boxes in the window, and listing where nodes can be hit.
+    Place
     /// Filling the scene.
     Paint
     /// Turning the scene into batches, buffers and GPU commands.
@@ -30,14 +32,14 @@ pub enum Phase {
 }
 
 /// Every phase, so that `PHASES[i].index() == i`.
-pub const PHASES: [Phase; 5] = [Phase.Input, Phase.View, Phase.Layout, Phase.Paint, Phase.Encode]
+pub const PHASES: [Phase; 6] = [Phase.Input, Phase.View, Phase.Layout, Phase.Place, Phase.Paint, Phase.Encode]
 
 pub fn Phase.index(p: Phase) -> u64 {
-    match p { .Input => 0, .View => 1, .Layout => 2, .Paint => 3, .Encode => 4 }
+    match p { .Input => 0, .View => 1, .Layout => 2, .Place => 3, .Paint => 4, .Encode => 5 }
 }
 
 pub fn Phase.name(p: Phase) -> str {
-    match p { .Input => "input", .View => "view", .Layout => "layout", .Paint => "paint", .Encode => "encode" }
+    match p { .Input => "input", .View => "view", .Layout => "layout", .Place => "place", .Paint => "paint", .Encode => "encode" }
 }
 
 /// Work worth counting beside the time it took.
@@ -68,17 +70,17 @@ pub fn Count.name(c: Count) -> str {
 @derive(Eq, Show)
 pub struct Frame {
     /// Nanoseconds in each phase, by `Phase.index`.
-    pub ns: [u64; 5] = [0; 5]
+    pub ns: [u64; 6] = [0; 6]
     /// Heap allocations in each phase, on the thread that ran the frame.
-    pub allocs: [u64; 5] = [0; 5]
+    pub allocs: [u64; 6] = [0; 6]
     /// By `Count.index`.
     pub counts: [u64; 4] = [0; 4]
 }
 
-pub fn Frame.total_ns(f: Frame) -> u64 { f.ns[0] + f.ns[1] + f.ns[2] + f.ns[3] + f.ns[4] }
-pub fn Frame.total_allocs(f: Frame) -> u64 {
-    f.allocs[0] + f.allocs[1] + f.allocs[2] + f.allocs[3] + f.allocs[4]
-}
+pub fn Frame.total_ns(f: Frame) -> u64 { sum(f.ns) }
+pub fn Frame.total_allocs(f: Frame) -> u64 { sum(f.allocs) }
+
+priv fn sum(xs: [u64; 6]) -> u64 { xs[0] + xs[1] + xs[2] + xs[3] + xs[4] + xs[5] }
 
 /// Where a frame reports what it is doing.
 pub service Perf default Perf.Off {
@@ -103,20 +105,20 @@ pub layer Perf.Off: Perf {
 /// The frame so far. `phase` is the running phase's index, or `IDLE`; `since` and `allocs_since` are
 /// the clock and the allocation counter when it started.
 priv struct Open {
-    ns: std.cell.Cell<[u64; 5]>
-    allocs: std.cell.Cell<[u64; 5]>
+    ns: std.cell.Cell<[u64; 6]>
+    allocs: std.cell.Cell<[u64; 6]>
     counts: std.cell.Cell<[u64; 4]>
     phase: std.cell.Cell<u64>
     since: std.cell.Cell<u64>
     allocs_since: std.cell.Cell<u64>
 }
 
-priv const IDLE: u64 = 5
+priv const IDLE: u64 = 6
 
 priv fn Open.new() -> Open {
     Open {
-        ns: std.cell.Cell.new([0; 5])
-        allocs: std.cell.Cell.new([0; 5])
+        ns: std.cell.Cell.new([0; 6])
+        allocs: std.cell.Cell.new([0; 6])
         counts: std.cell.Cell.new([0; 4])
         phase: std.cell.Cell.new(IDLE)
         since: std.cell.Cell.new(0)
@@ -141,18 +143,29 @@ priv fn Open.switch(o: Open, now: u64, next: u64) {
     o.allocs_since.set(made)
 }
 
-/// Records with the clock the program provides, on the thread that calls it.
-pub layer Perf.Live: Perf needs { std.sys.Clock } {
+/// Where `Perf.Live` reads the time, so that a test can say what time it is.
+pub service Time default Time.Real {
+    /// Nanoseconds since some moment that stays the same.
+    fn now() -> u64
+}
+
+/// Unlike `std.sys.Clock` it takes no capability, and so neither does a package that reports phases.
+pub layer Time.Real: Time {
+    fn now() -> u64 { std.perf.now_ns() }
+}
+
+/// Records on the thread that calls it.
+pub layer Perf.Live: Perf needs { Time } {
     let open: Open = Open.new()
     fn on() -> bool { true }
-    fn enter(p: Phase) -> () { open.switch(std.sys.Clock.now(), p.index()) }
+    fn enter(p: Phase) -> () { open.switch(Time.now(), p.index()) }
     fn add(c: Count, n: u64) -> () {
         let counts = open.counts.get()
         counts[c.index()] += n
         open.counts.set(counts)
     }
     fn end() -> Frame {
-        open.switch(std.sys.Clock.now(), IDLE)
-        Frame { ns: open.ns.replace([0; 5]), allocs: open.allocs.replace([0; 5]), counts: open.counts.replace([0; 4]) }
+        open.switch(Time.now(), IDLE)
+        Frame { ns: open.ns.replace([0; 6]), allocs: open.allocs.replace([0; 6]), counts: open.counts.replace([0; 4]) }
     }
 }

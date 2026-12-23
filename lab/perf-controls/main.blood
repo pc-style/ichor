@@ -1,0 +1,326 @@
+namespace lab.perf_controls
+
+priv const FONT: str = "pkg/text/fonts/Inter-Regular.ttf"
+priv const VIEW: ichor.core.Size = ichor.core.Size { w: 1200.0, h: 1000.0 }
+priv const PANEL: ichor.scene.Color = ichor.scene.Color { rgba: 0xff202020 }
+priv const EDGE: ichor.scene.Color = ichor.scene.Color { rgba: 0xff3c3c3c }
+priv const ACCENT: ichor.scene.Color = ichor.scene.Color { rgba: 0xffd08040 }
+priv const FAINT: ichor.scene.Color = ichor.scene.Color { rgba: 0xff808080 }
+/// How often a case runs from the start. Each step counts with its fastest run.
+priv const REPS: u64 = 9
+
+/// A mail: from whom, about what, how it begins, and when it came.
+struct Mail { id: u64, from: str, title: str, begins: str, time: str, read: bool = false }
+
+/// What is on the screen.
+@derive(Copy, Eq)
+enum Screen {
+    /// All mails in a `ui.list`, below a search field.
+    List
+    /// Mails `from..to` in a column that scrolls, below a search field.
+    Page { from: u64, to: u64 }
+    /// Ten fields and nothing else.
+    Form
+}
+
+struct App {
+    mails: Vec<Mail>
+    screen: Screen
+    target: ichor.ListTarget = ichor.ListTarget.new()
+    find: str = ""
+    fields: Vec<str> = []
+    /// How often the view ran, for input or to build.
+    views: u64 = 0
+}
+
+fn view(mut ui: ichor.Ui, mut me: App) {
+    me.views += 1
+    try { screen(mut ui, mut me)? } catch { ichor.Done {} => {} }
+}
+
+fn screen(mut ui: ichor.Ui, mut me: App) fails { ichor.Done } {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), fill: PANEL) { ui =>
+        if me.screen is .Form {
+            for i in 0..me.fields.len() { ui.keyed(i) { ui => ui.field("Field", mut me.fields[i])? } }
+            return
+        }
+        ui.field("Search", mut me.find)?
+        match me.screen {
+            .List => ui.list(mut me, me.mails.len(), { me, i => me.mails[i].id }, show: me.target) { ui, me, i => mail(mut ui, mut me.mails[i])? }
+            .Page { from, to } => ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true) { ui =>
+                for i in from..to { ui.keyed(me.mails[i].id) { ui => ui.column(width: .Fill(1.0)) { ui => mail(mut ui, mut me.mails[i])? } } }
+            }
+            .Form => {}
+        }
+    }
+}
+
+/// Nine nodes. How it begins takes one line or two, so rows differ in height.
+fn mail(mut ui: ichor.Ui, mut m: Mail) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), pad: ichor.layout.Edges.xy(12.0, 6.0), gap: 12.0, align_y: .Center, border: 1.0, border_color: EDGE) { ui =>
+        ui.stack(width: .Fixed(8.0), height: .Fixed(8.0), radius: 4.0, fill: if m.read { PANEL } else { ACCENT }) { _ => }
+        ui.text(m.from, width: .Fixed(160.0))
+        ui.column(width: .Fill(1.0), gap: 2.0) { ui =>
+            ui.text(m.title, width: .Fill(1.0))
+            ui.text(m.begins, width: .Fill(1.0), text_size: 12.0, color: FAINT)
+        }
+        ui.text(m.time, text_size: 12.0, color: FAINT)
+        ui.button("Archive") { m.read = !m.read }?
+    }
+}
+
+/// `n` letters in words of three to nine.
+priv fn words(mut rng: std.rand.Rng, n: u64) -> str {
+    let s = std.bytes.Bytes.with_capacity(n)
+    let left = 3 + rng.below(7)
+    for _ in 0..n {
+        if left == 0 {
+            s.push_byte(' ')
+            left = 3 + rng.below(7)
+        } else {
+            s.push_byte("etaoinshrdlucmfwypvbgkjqxz".byte(rng.below(26)))
+            left -= 1
+        }
+    }
+    s.to_str() ?? ""
+}
+
+priv fn mails(n: u64) -> Vec<Mail> {
+    let rng = std.rand.seeded(7)
+    let all: Vec<Mail> = []
+    for i in 0..n {
+        let from = 8 + rng.below(12)
+        let title = 20 + rng.below(50)
+        let begins = 60 + rng.below(180)
+        all.push(Mail {
+            id: i * 3 + 1, from: words(mut rng, from), title: words(mut rng, title), begins: words(mut rng, begins)
+            time: "${rng.below(24)}:${10 + rng.below(50)}", read: rng.below(3) > 0
+        })
+    }
+    all
+}
+
+struct Stage { ui: ichor.Ui, app: App, scene: ichor.scene.Scene, plan: ichor.scene.DrawList }
+
+priv const ALL: u64 = 100_000
+
+struct Case { name: str, steps: u64, about: str }
+
+const CASES: [Case; 20] = [
+    Case { name: "wheel", steps: 200, about: "list: a notch of 60 points, always into new rows" }
+    Case { name: "wheel-back", steps: 200, about: "list: a notch, back and forth over 20 notches" }
+    Case { name: "pad", steps: 200, about: "list: 8 points on a trackpad, into new rows" }
+    Case { name: "fling", steps: 60, about: "list: 900 points at once, into new rows" }
+    Case { name: "jump", steps: 60, about: "list: ListTarget.row of a far row, never shown before" }
+    Case { name: "jump-back", steps: 60, about: "list: ListTarget.row, between two far rows" }
+    Case { name: "jump-key", steps: 20, about: "list: ListTarget.key of a far row" }
+    Case { name: "rest", steps: 60, about: "list: a build that changes nothing, no picture" }
+    Case { name: "paint", steps: 60, about: "list: a picture, no build" }
+    Case { name: "page-rest", steps: 60, about: "the rows the list draws, in a column: build" }
+    Case { name: "page-paint", steps: 60, about: "the rows the list draws, in a column: picture" }
+    Case { name: "1000-wheel", steps: 60, about: "1,000 rows in a column: a notch" }
+    Case { name: "1000-rest", steps: 60, about: "1,000 rows in a column: build" }
+    Case { name: "1000-paint", steps: 60, about: "1,000 rows in a column: picture" }
+    Case { name: "type", steps: 40, about: "a letter into a field with 20, among ten fields" }
+    Case { name: "type-500", steps: 40, about: "a letter into a field with 500" }
+    Case { name: "type-5000", steps: 40, about: "a letter into a field with 5,000" }
+    Case { name: "type-list", steps: 40, about: "a letter into the search field above the list" }
+    Case { name: "caret", steps: 60, about: "a picture of ten fields, one with a caret" }
+    Case { name: "no-caret", steps: 60, about: "a picture of ten fields, none with a caret" }
+]
+
+/// The screen of a case after its first picture and what comes before the steps that count.
+fn stage(c: Case, all: Vec<Mail>, font: Vec<u8>) -> Stage fails { ichor.text.FontError } {
+    let form = c.name == "type" || c.name == "type-500" || c.name == "type-5000" || c.name.ends_with("caret")
+    let app = App { mails: all.clone(), screen: if form { .Form } else { .List } }
+    let rng = std.rand.seeded(3)
+    let long: u64 = if c.name == "type-500" { 500 } else if c.name == "type-5000" { 5000 } else { 20 }
+    if form { for i in 0..10u64 { app.fields.push(words(mut rng, if i == 0 { long } else { 20 })) } }
+    app.find = words(mut rng, 20)
+    let ui = ichor.Ui.new(VIEW, 2.0)
+    ui.add_font(.Sans, 400, font.clone())?
+    let s = Stage { ui: move ui, app: move app, scene: ichor.scene.Scene.new(VIEW), plan: ichor.scene.DrawList.new() }
+    s.ui.build(mut s.app, view)
+    if c.name.starts_with("page") {
+        // The list draws no row beyond the window after its first build, and spare rows after a scroll.
+        for _ in 0..5u64 { s.wheel(-60.0) }
+        let first = s.first_row()
+        s.app.screen = .Page { from: first, to: first + s.rows() }
+    }
+    if c.name.starts_with("1000") { s.app.screen = .Page { from: 0, to: 1000 } }
+    s.ui.build(mut s.app, view)
+    if c.name.starts_with("type") || c.name == "caret" {
+        s.ui.handle(mut s.app, 0, .Key(ichor.event.Key { down: true, name: .Tab }), view)
+        s.ui.handle(mut s.app, 0, .Key(ichor.event.Key { down: true, name: .End }), view)
+    }
+    s.picture()
+    // Two rounds, so that every array has its room.
+    let before: u64 = if c.name.starts_with("type") { 4 } else if c.name == "jump-key" { 4 } else { 80 }
+    for i in 0..before { s.step(c, i + 1_000_000) }
+    s
+}
+
+priv fn Stage.pane(s: Stage) -> u32 { s.ui.tree.next_sibling(s.ui.tree.first_child(s.ui.tree.first_child(0))) }
+priv fn Stage.rows(s: Stage) -> u64 {
+    let n: u64 = 0
+    let at = s.ui.tree.first_child(s.pane())
+    while at != ichor.tree.NONE {
+        n += 1
+        at = s.ui.tree.next_sibling(at)
+    }
+    n
+}
+/// The index of the first mail that is drawn, by its sender.
+priv fn Stage.first_row(s: Stage) -> u64 {
+    let row = s.ui.tree.first_child(s.ui.tree.first_child(s.pane()))
+    let from = s.ui.label(s.ui.tree.next_sibling(s.ui.tree.first_child(row)))
+    for i in 0..s.app.mails.len() { if s.app.mails[i].from == from { return i } }
+    0
+}
+
+priv fn Stage.wheel(mut s: Stage, dy: f32) {
+    let at = ichor.core.Point { x: 600.0, y: 500.0 }
+    s.ui.handle(mut s.app, 0, .Wheel(ichor.event.Wheel { at, dx: 0.0, dy, unit: .Points, phase: .Notch }), view)
+}
+
+priv fn Stage.type_in(mut s: Stage, i: u64) {
+    let letter = i % 24
+    s.ui.handle(mut s.app, 0, .Commit("etaoinshrdlucmfwypvbgkjq"[letter..letter + 1]), view)
+}
+
+priv fn Stage.picture(mut s: Stage) {
+    s.ui.paint(mut s.scene, .Some(0))
+    s.plan.build(s.scene, 2.0)
+    s.ui.textures.clear()
+}
+
+/// The part of a step before its picture.
+priv fn Stage.act(mut s: Stage, c: Case, i: u64) {
+    let back = i % 40 >= 20
+    // Spreads the places over the whole list, and never uses one twice.
+    let far = (i * 38_197 + 11_003) % ALL
+    match c.name {
+        "wheel" => s.wheel(-60.0)
+        "wheel-back" | "1000-wheel" => s.wheel(if back { 60.0 } else { -60.0 })
+        "pad" => s.wheel(-8.0)
+        "fling" => s.wheel(-900.0)
+        "jump" => {
+            s.app.target.row(far)
+            s.ui.build(mut s.app, view)
+        }
+        "jump-back" => {
+            s.app.target.row(if i % 2 == 0 { 20_000 } else { 70_000 })
+            s.ui.build(mut s.app, view)
+        }
+        "jump-key" => {
+            s.app.target.key(far * 3 + 1)
+            s.ui.build(mut s.app, view)
+        }
+        "type" | "type-500" | "type-5000" | "type-list" => s.type_in(i)
+        "rest" | "page-rest" | "1000-rest" => s.ui.build(mut s.app, view)
+        _ => {}
+    }
+}
+
+priv fn Stage.shows(c: Case) -> bool { !c.name.ends_with("rest") }
+
+priv fn Stage.step(mut s: Stage, c: Case, i: u64) {
+    s.act(c, i)
+    if Stage.shows(c) { s.picture() }
+}
+
+/// Callgrind collects only inside this function.
+@inline(never)
+fn measured(mut s: Stage, c: Case) { for i in 0..c.steps { s.step(c, i) } }
+
+priv fn at(sorted: Vec<u64>, percent: u64) -> str {
+    let ns = sorted[(sorted.len() - 1) * percent / 100]
+    let tenths = (ns + 50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn pad(s: str, w: u64) -> str { "${" ".repeat(w - std.num.min(w, s.len()))}$s" }
+
+/// Times each step of a case: the event and the runs of the view apart from the picture.
+fn timed(c: Case, all: Vec<Mail>, font: Vec<u8>) -> str fails { ichor.text.FontError } {
+    let acts = [std.u64.MAX for _ in 0..c.steps]
+    let pictures = [std.u64.MAX for _ in 0..c.steps]
+    let allocs: u64 = 0
+    let views: u64 = 0
+    let nodes: u64 = 0
+    let glyphs: u64 = 0
+    for r in 0..REPS {
+        let s = stage(c, all, font)?
+        let made = std.perf.heap_allocs()
+        let ran = s.app.views
+        for i in 0..c.steps {
+            let t0 = std.perf.now_ns()
+            s.act(c, i)
+            let t1 = std.perf.now_ns()
+            if Stage.shows(c) { s.picture() }
+            let t2 = std.perf.now_ns()
+            acts[i] = std.num.min(acts[i], t1 - t0)
+            pictures[i] = std.num.min(pictures[i], t2 - t1)
+        }
+        if r == 0 {
+            allocs = std.perf.heap_allocs() - made
+            views = s.app.views - ran
+            nodes = s.ui.tree.len().to_u64()
+            glyphs = s.scene.glyphs.len()
+        }
+    }
+    let totals = [acts[i] + pictures[i] for i in 0..c.steps]
+    acts.sort()
+    pictures.sort()
+    totals.sort()
+    "${pad(c.name, 11)}${pad(at(totals, 50), 9)}${pad(at(totals, 95), 9)}${pad(at(totals, 100), 9)}${pad(at(acts, 50), 9)}${pad(at(pictures, 50), 9)}${pad("${views * 10 / c.steps / 10}.${views * 10 / c.steps % 10}", 7)}${pad("${allocs / c.steps}", 8)}${pad("$nodes", 7)}${pad("$glyphs", 7)}  ${c.about}"
+}
+
+/// Every mail in a column, once: the first build, and then the fastest of ten of the rest.
+fn everything(all: Vec<Mail>, font: Vec<u8>) -> str fails { ichor.text.FontError } {
+    let ui = ichor.Ui.new(VIEW, 2.0)
+    ui.add_font(.Sans, 400, font.clone())?
+    let s = Stage { ui: move ui, app: App { mails: all.clone(), screen: .Page { from: 0, to: ALL } }, scene: ichor.scene.Scene.new(VIEW), plan: ichor.scene.DrawList.new() }
+    let t = std.perf.now_ns()
+    s.ui.build(mut s.app, view)
+    let first = std.perf.now_ns() - t
+    s.picture()
+    let build = std.u64.MAX
+    let notch = std.u64.MAX
+    let picture = std.u64.MAX
+    for _ in 0..10u64 {
+        let t0 = std.perf.now_ns()
+        s.ui.build(mut s.app, view)
+        let t1 = std.perf.now_ns()
+        s.wheel(-60.0)
+        let t2 = std.perf.now_ns()
+        s.picture()
+        let t3 = std.perf.now_ns()
+        build = std.num.min(build, t1 - t0)
+        notch = std.num.min(notch, t2 - t1)
+        picture = std.num.min(picture, t3 - t2)
+    }
+    "$ALL rows in a column, ${s.ui.tree.len()} nodes, microseconds: first build ${first / 1000}, build ${build / 1000}, notch ${notch / 1000}, picture ${picture / 1000}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ichor.text.FontError } {
+    let args = std.os.args()
+    let counting = args.len() == 2 && args[0] == "count"
+    let only = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    let font = std.sys.Fs.read(FONT)?
+    let all = mails(ALL)
+    if only == "everything" {
+        std.sys.Stdio.write_out("${everything(all, font)?}\n")?
+        return 0
+    }
+    if !counting { std.sys.Stdio.write_out("       case   median      p95    worst    event  picture  views  allocs  nodes glyphs   microseconds a step\n")? }
+    for c in CASES {
+        if only != "" && c.name != only { continue }
+        if counting {
+            let s = stage(c, all, font)?
+            measured(mut s, c)
+            std.sys.Stdio.write_out("${c.steps} steps, ${s.ui.tree.len()} nodes\n")?
+        } else { std.sys.Stdio.write_out("${timed(c, all, font)?}\n")? }
+    }
+    0
+}
