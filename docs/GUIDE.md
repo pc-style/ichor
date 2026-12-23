@@ -16,7 +16,8 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
-- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- The user can select and copy text only in a text field or an editor.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
@@ -861,7 +862,63 @@ s.drag(.Splitter, "Titles", 40, 0)
 assert s.state().app.side == 200.0
 ```
 
-## 16. Let a test look for trouble
+## 16. Write text with links
+
+`ui.text` draws all of its text alike. `ui.paragraph` puts pieces together that look different and wrap as one text:
+
+```blood lab/guide/reading.blood
+fn help(mut ui: ichor.Ui, mut me: Library) fails { ichor.Done } {
+    ui.paragraph(width: .Fill(1.0)) { ui =>
+        ui.span("Press ")
+        ui.span("Enter", KEY)
+        ui.span(" to add a book. You have read ")
+        ui.span("${me.read} of ${me.all}", weight: 700)
+        ui.span(". What to read next is in ")
+        ui.link("our tips") { me.page = .Tips }?
+        ui.span(".")
+    }
+}
+```
+
+The spaces are part of the text, so write them into the pieces. Of a style, a span uses the font, `text_size`, `weight`, `color`, `fill` and `radius`. The rest belongs to the paragraph:
+
+```blood lab/guide/reading.blood
+const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.Color.hex(0x3a3a3a), radius: 4.0 }
+```
+
+`weight: 700` needs a bold font. Without one, the text looks the same as before.
+
+**What a link does is up to you.** Its handler changes the state, like that of a button. Ichor has no call yet that opens a web address in a browser. The user reaches a link with Tab and follows it with Enter or Space, and the pointer becomes a hand over it. Outside a paragraph, `ui.link` is a text of its own:
+
+```blood lab/guide/reading.blood
+ui.link("Back") { me.page = .Shelf }?
+```
+
+Links look like `ichor.LINK`. As with buttons, a style of your own replaces all of that, so write `style: ichor.Style { weight: 700, ..ichor.LINK }` to change one thing.
+
+A test finds a paragraph by the whole of its text, and a link by its own:
+
+```blood lab/guide/reading.blood
+s.see(.Text, "Press Enter to add a book. You have read 1 of 2. What to read next is in our tips.")
+s.click(.Link, "our tips")
+```
+
+**A paragraph takes only spans and links.** This compiles, and stops the program as soon as the view runs:
+
+```blood lab/guide/reading.blood
+ui.paragraph() { ui =>
+    ui.span("You are done? ")
+    ui.button("Mark as read") { me.read += 1 }?
+}
+```
+
+```text lab/guide/reading.blood
+requires_violation in ichor:ichor.paragraph_has_only_spans_and_links
+```
+
+The lines below that message name the view. Put the button next to the paragraph, or make it a link.
+
+## 17. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -874,7 +931,7 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 17. Ask the window why it looks as it does
+## 18. Ask the window why it looks as it does
 
 The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, point at something and click:
 
@@ -923,7 +980,7 @@ Package {
 
 `blood run guide.inspect.main` opens the finished app of this guide with the inspector. The app's own package has to name its `entry`, as in section 1, or Blood does not build this one.
 
-## 18. Build it for others
+## 19. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 
