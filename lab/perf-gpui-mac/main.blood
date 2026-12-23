@@ -1,0 +1,108 @@
+/// Runs the steps of `lab.perf_gpui` on a Mac and writes down when each began and ended. `probe.m`, loaded
+/// into the same process, writes down what Metal and the display did. `lab.perf_gpui.main table` reads both.
+///
+/// ```text
+/// main offscreen CASE LOG    every step as fast as it goes, into a texture
+/// main window CASE LOG       one step for each refresh of the display, in a window
+/// ```
+namespace lab.perf_gpui_mac
+
+/// Steps in a window. Every case repeats itself within them.
+priv const FRAMES: u64 = 480
+
+/// When a step began, when its event was handled, and when its picture was handed to Metal.
+struct Marks { log: std.bytes.Bytes }
+
+priv fn Marks.add(mut m: Marks, rep: u64, i: u64, times: [u64; 3]) {
+    m.log.push_str("step $rep $i ${times[0]} ${times[1]} ${times[2]}\n")
+}
+
+priv fn Marks.save(m: Marks, path: str, shows: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str("$shows\n${m.log.to_str() ?? ""}"))?
+}
+
+fn offscreen(c: lab.perf_gpui.Case, font: Vec<u8>, path: str)
+    needs { std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, ichor.text.FontError }
+{
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    let out = ichor.render.Picture {}
+    let marks = Marks { log: std.bytes.Bytes.with_capacity(1 << 20) }
+    let shows = ""
+    for rep in 0..lab.perf_gpui.REPS {
+        let r = lab.perf_gpui.Rig.new(c.name, font)?
+        for i in lab.perf_gpui.warm_steps(c.name) { let _ = step(mut gpu, mut r, mut out, i)? }
+        for i in 0..c.steps { marks.add(rep, i, step(mut gpu, mut r, mut out, i)?) }
+        shows = r.describe()
+    }
+    marks.save(path, shows)?
+}
+
+fn step(mut gpu: ichor.render.MetalRenderer, mut r: lab.perf_gpui.Rig, mut out: ichor.render.Picture, i: u64) -> [u64; 3]
+    needs { ichor.render.MetalCalls } fails { ichor.render.MetalError }
+{
+    let start = std.perf.now_ns()
+    lab.perf_gpui.phase_input(mut r, i)
+    let handled = std.perf.now_ns()
+    lab.perf_gpui.phase_scene(mut r)
+    r.plan.build(r.scene, 2.0)
+    let _ = gpu.render(r.scene, r.plan, r.ui.textures, mut out)?
+    r.ui.textures.clear()
+    [start, handled, std.perf.now_ns()]
+}
+
+fn window(c: lab.perf_gpui.Case, font: Vec<u8>, path: str)
+    needs { std.sys.Fs, ichor.platform.Platform, ichor.render.MetalCalls }
+    fails { std.sys.IoError, ichor.platform.Refused, ichor.render.MetalError, ichor.text.FontError }
+{
+    let r = lab.perf_gpui.Rig.new(c.name, font)?
+    let steps: Vec<u64> = [i for i in lab.perf_gpui.warm_steps(c.name)]
+    let warm = steps.len()
+    for i in 0..FRAMES { steps.push(i) }
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    let marks = Marks { log: std.bytes.Bytes.with_capacity(1 << 20) }
+    let (window, surface) = ichor.platform.Platform.open(ichor.platform.WindowOptions { title: "Ichor", size: lab.perf_gpui.VIEW })?
+    let metrics = ichor.platform.Platform.metrics(window)
+    r.send(.Resized(metrics))
+    let layer: u64 = match surface.native() { .Metal { layer } => layer, .None => 0 }
+    gpu.attach(layer)
+    let at: u64 = 0
+    let missed: u64 = 0
+    ichor.platform.Platform.request_frame(window)
+    while at < steps.len() {
+        ichor.platform.Platform.pump(ichor.platform.NEVER) { e =>
+            // What the machine's own pointer and keyboard do must not change the steps.
+            if e is .Window { what: .Frame(frame), .. } && at < steps.len() {
+                let start = std.perf.now_ns()
+                lab.perf_gpui.phase_input(mut r, steps[at])
+                let handled = std.perf.now_ns()
+                lab.perf_gpui.phase_scene(mut r)
+                r.plan.build(r.scene, metrics.scale)
+                if gpu.present(layer, r.scene, r.plan, r.ui.textures, frame.live) { r.ui.textures.clear() } else { missed += 1 }
+                if at >= warm { marks.add(0, at - warm, [start, handled, std.perf.now_ns()]) }
+                at += 1
+                ichor.platform.Platform.request_frame(window)
+            }
+        }
+    }
+    ichor.platform.Platform.close(move window, move surface)
+    marks.save(path, "${r.describe()}, window ${metrics.size.w} x ${metrics.size.h} at ${metrics.scale}, no drawable for $missed steps")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, ichor.platform.Refused, ichor.render.MetalError, ichor.text.FontError }
+{
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: offscreen|window CASE LOG")
+        return 2
+    }
+    let font = std.sys.Fs.read(lab.perf_gpui.FONT)?
+    for c in lab.perf_gpui.CASES {
+        if c.name != args[1] { continue }
+        provide { ichor.desktop.Mac } { if args[0] == "window" { window(c, font, args[2])? } else { offscreen(c, font, args[2])? } }
+        return 0
+    }
+    2
+}
