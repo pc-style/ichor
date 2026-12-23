@@ -32,6 +32,8 @@ pub struct Beside {
     pub distance: f32
     /// A point in the container to go next to, instead of the whole container.
     pub at: Option<ichor.Point> = .None
+    /// A layer that is as wide as its content is at least as wide as the container.
+    pub cover: bool = false
 }
 
 pub struct PopoverOptions {
@@ -127,7 +129,14 @@ priv struct Above {
     /// Those that opened later come after, so a layer inside another one always does.
     layers: Vec<Raised> = []
     /// Layers that hold the focus and are still open in the walk of `list_controls`.
-    holders: Vec<u32> = []
+    holders: Vec<Holder> = []
+}
+
+@derive(Copy)
+priv struct Holder {
+    slot: u32
+    /// Tab stops at something in it.
+    has_stop: bool = false
 }
 
 /// Children from top to bottom in a box of their own, next to the container around this call. With
@@ -302,10 +311,10 @@ fn Ui.fitted(ui: Ui, node: Node) -> ichor.layout.Style {
     let s = node.style.layout(node.flow)
     match node.layer {
         .None | .Panel => s
-        .Popover { .. } | .Tooltip(_) => ichor.layout.Style {
+        .Popover { beside, .. } | .Tooltip(beside) => ichor.layout.Style {
             max_width: s.max_width.min(ui.size.w - EDGE * 2.0)
             max_height: s.max_height.min(ui.size.h - EDGE * 2.0)
-            pin: .Some(ichor.layout.Pin {})
+            pin: .Some(ichor.layout.Pin { cover_x: beside.cover })
             ..s
         }
         .Modal => ichor.layout.Style {
@@ -338,8 +347,9 @@ fn Ui.float(ui: Ui, slot: u32, size: ichor.Rect) -> (ichor.Rect, ichor.Rect) {
         .Popover { beside: b, .. } | .Tooltip(b) => {
             let anchor = ui.boxes[up]
             if b.at is .Some(p) { anchor = ichor.Rect { x: anchor.x + p.x, y: anchor.y + p.y } }
+            let beside = if ui.goes_left(slot) { Beside { side: .Left, ..b } } else { b }
             let shows = touch(anchor, ui.clips[up])
-            (b.place(size, anchor, window), if shows { window } else { ichor.Rect {} })
+            (beside.place(size, anchor, window), if shows { window } else { ichor.Rect {} })
         }
         _ => (window, window)
     }
@@ -460,8 +470,15 @@ fn paint_shadow(mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, layer:
 
 /// Opens and closes the scopes of layers that hold the focus, as the walk of `list_controls` comes to
 /// `slot`. Give it `NONE` at the end.
+///
+/// A menu in which nothing can be picked takes the focus itself. Otherwise nothing would have it while the
+/// menu is open, and neither the user nor a screen reader could tell where the next key goes.
 fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
-    while !ui.above.holders.is_empty() && (slot == ichor.tree.NONE || !ui.holds(ui.above.holders[ui.above.holders.len() - 1], slot)) {
+    while !ui.above.holders.is_empty() && (slot == ichor.tree.NONE || !ui.holds(ui.above.holders[ui.above.holders.len() - 1].slot, slot)) {
+        let last = ui.above.holders[ui.above.holders.len() - 1]
+        if !last.has_stop && ui.nodes[last.slot.to_u64()].layer is .Popover { .. } {
+            ui.targets.control(ichor.input.Control { node: ui.tree.id_at(last.slot), press: false })
+        }
         ui.targets.close_scope()
         ui.above.holders.truncate(ui.above.holders.len() - 1)
     }
@@ -470,8 +487,14 @@ fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
     let holds = match ui.nodes[slot.to_u64()].layer { .Panel => true, .Popover { focus, .. } => focus && ui.keeps_focus(slot), _ => false }
     if holds {
         ui.targets.open_scope(ichor.input.Scope { node: ui.tree.id_at(slot), trap: true })
-        ui.above.holders.push(slot)
+        ui.above.holders.push(Holder { slot })
     }
+}
+
+/// Notes a tab stop, for the layer that holds the focus there.
+fn Ui.note_stop(mut ui: Ui) {
+    let n = ui.above.holders.len()
+    if n > 0 { ui.above.holders[n - 1].has_stop = true }
 }
 
 priv fn Ui.keeps_focus(ui: Ui, slot: u32) -> bool {
@@ -495,6 +518,8 @@ fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.Point, 
     while k > 0 && ui.above.layers[k - 1].id != under {
         k -= 1
         let id = ui.above.layers[k].id
+        // The entry of a submenu does not close it.
+        if ui.opener(id.slot) != ichor.tree.NONE && ui.opener(id.slot) == hit.slot { break }
         let dark = ui.is_dark(id.slot)
         if ui.dismiss(mut state, id, view) && !dark { closed = true }
         // The view may have closed more than it was asked to.
@@ -526,7 +551,7 @@ fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view
 }
 
 /// The popover that holds the focus, if it is not a modal that does.
-priv fn Ui.menu_in_use(ui: Ui) -> Option<ichor.core.NodeId> {
+fn Ui.menu_in_use(ui: Ui) -> Option<ichor.core.NodeId> {
     let n = ui.input.state.traps.len()
     if n == 0 { return .None }
     let id = ui.input.state.traps[n - 1].node
@@ -539,8 +564,18 @@ fn Ui.walks(ui: Ui, k: ichor.event.Key) -> bool {
     moves_focus(k) || k.down && k.mods == ichor.event.Mods {} && (k.name is .Up | .Down | .Home | .End | .PageUp | .PageDown) && ui.menu_in_use().is_some()
 }
 
-/// Whether a binding is for such a key alone.
-fn is_walk(b: ichor.input.Binding<ActionCode>) -> bool {
+/// Whether a binding is for a key alone that the menu with the focus keeps for itself.
+fn Ui.is_for_menu(ui: Ui, b: ichor.input.Binding<ActionCode>) -> bool {
+    if is_walk(b) { return true }
+    if b.chord.len() != 1 || b.chord[0].mods != (ichor.event.Mods {}) { return false }
+    // The codes are the keys themselves, as below.
+    let right = match b.chord[0].key { .Name(n) => n is .Right, .Code(c) => c == 0x4F, .Char(_) => false }
+    let left = match b.chord[0].key { .Name(n) => n is .Left, .Code(c) => c == 0x50, .Char(_) => false }
+    (right || left) && ui.turns(ichor.event.Key { down: true, name: if right { .Right } else { .Left } }).is_some()
+}
+
+/// Whether a binding is for a key alone that `walks`.
+priv fn is_walk(b: ichor.input.Binding<ActionCode>) -> bool {
     if b.chord.len() != 1 { return false }
     let mods = b.chord[0].mods
     let plain = mods == ichor.event.Mods {}

@@ -258,6 +258,19 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 
 `Ui.probe` answers `.Lost` for work that stands below the control instead of in the `catch`.
 
+## Choices are pairs of a value and its name
+
+**`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq`, `Hash` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
+
+## A submenu is an entry that opens a menu
+
+**`ui.submenu("Move to") { ui => .. }` stands among the entries of a menu,** and picking an entry in it closes both menus by the rule above.
+
+- **It waits 150 ms for the pointer to rest,** both to open and to close when the pointer is on another entry. The way into a submenu often leads across other entries, and a hand on its way does not rest that long.
+- **A click on its entry never closes it.** A pointer that comes to click has often rested there already, so the click would close what had just opened.
+- **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
+- **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
+
 ## Page Up and Page Down ask the list for a row
 
 **`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
