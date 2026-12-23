@@ -171,15 +171,29 @@ fn Shells.mark<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
     for i in 0..all.shown.len() { if !w.lists(i) { all.shown[i].gone = true } }
 }
 
+/// How often the windows are built again for what `Ui.before_close` writes. A view that writes `leaving` in every
+/// build would never come to rest.
+priv const REFRESHES: u32 = 4
+
 /// Shows a changed state in every window but `built`, which shows it already.
 fn Shells.refresh<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, built: u64) needs { ichor.platform.Platform } {
     all.mark(mut w)
-    for i in 0..all.shown.len() {
-        if i == built || all.shown[i].gone { continue }
-        w.at = i
-        all.shown[i].shell.ui.build(mut w, show<S, W>)
-        all.shown[i].shell.serve(mut w, ichor.platform.Platform.now(), show<S, W>)
-        all.shown[i].shell.publish()
+    let shows = built
+    for _ in 0..REFRESHES {
+        let wrote = false
+        for i in 0..all.shown.len() {
+            if all.shown[i].gone { continue }
+            if i != shows {
+                w.at = i
+                all.shown[i].shell.ui.build(mut w, show<S, W>)
+                all.shown[i].shell.serve(mut w, ichor.platform.Platform.now(), show<S, W>)
+                all.shown[i].shell.publish()
+            }
+            // The windows before this one were built with what was there before.
+            if std.mem.replace(mut all.shown[i].shell.ui.wrote_leaving, false) && i != shows { wrote = true }
+        }
+        if !wrote { return }
+        shows = std.u64.MAX
     }
 }
 
@@ -231,20 +245,6 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
 /// Carries out what came of the wishes to close windows.
 priv fn Shells.settle_leave<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>) needs { ichor.platform.Platform } {
     if all.quit { return }
-    // A handler can change what any window shows, so none may close with work that was given up before it ran.
-    // The window that it ran in is no exception while somebody quits. Otherwise what is given up there is new.
-    let acted: Vec<u64> = []
-    for i in 0..all.shown.len() { if !all.shown[i].gone && all.shown[i].shell.ui.acted { acted.push(i) } }
-    if !acted.is_empty() && !all.quits {
-        let again = false
-        for i in 0..all.shown.len() {
-            if all.shown[i].gone || !(all.shown[i].shell.ui.leave is .Waits) || acted.len() == 1 && acted[0] == i { continue }
-            w.at = i
-            all.shown[i].shell.ui.ask_again(mut w, show<S, W>)
-            again = true
-        }
-        if again { all.refresh(mut w, ichor.platform.NEVER) }
-    }
     for i in 0..all.shown.len() {
         if all.shown[i].gone { continue }
         match all.take_leave(i) {
@@ -255,14 +255,6 @@ priv fn Shells.settle_leave<S: Windows<W> + std.Storable, W: std.Eq + std.Clone 
         }
     }
     if !all.quits { return }
-    if !acted.is_empty() {
-        for i in 0..all.shown.len() {
-            if all.shown[i].gone { continue }
-            w.at = i
-            all.shown[i].shell.ui.ask_again(mut w, show<S, W>)
-        }
-        all.refresh(mut w, ichor.platform.NEVER)
-    }
     // The user has answered in one of several windows that ask, and may not see the others.
     let answered = false
     for id in all.asking { if !all.asks(id) { answered = true } }

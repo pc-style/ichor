@@ -1,0 +1,226 @@
+/// Entries of the menu bar chosen, dialogs about files answered and jobs done in any order, while windows
+/// close and somebody quits.
+namespace ichor.app
+
+@derive(Copy, ichor.Action)
+enum Deed { Name, Open, Add, Shut, Forget }
+
+priv fn deed_name(d: Deed) -> str { match d { .Name => "Name", .Open => "Open Files", .Add => "Add", .Shut => "Shut Window", .Forget => "Forget" } }
+
+/// The first sheet in the window.
+priv fn Desk.first(me: Desk, at: u64) -> Option<u64> {
+    for i in 0..me.sheets.len() { if me.sheets[i].at == at { return .Some(i) } }
+    .None
+}
+
+fn Desk.named(mut me: Desk, i: u64, path: Option<str>) {
+    me.sheets[i].naming = false
+    if path.is_some() { me.sheets[i].saved = me.sheets[i].text }
+}
+
+fn desk_menus(mut ui: ichor.Ui, mut me: Desk, at: u64) fails { ichor.Done } {
+    ui.menu_bar() { bar =>
+        bar.menu("File $at") { bar => for d in [Deed.Name, .Open, .Add, .Shut, .Forget] { bar.entry(deed_name(d), d) } }
+        bar.edit()
+    }
+    if me.first(at) is .Some(i) {
+        ui.on_action(Deed.Name) { me.sheets[i].naming = true }?
+        ui.on_action(Deed.Shut) { me.sheets[i].leaving = .Asks }?
+    }
+    ui.on_action(Deed.Open) { me.opening.push(at) }?
+    ui.on_action(Deed.Add) { me.adding.push(at) }?
+    ui.on_action(Deed.Forget) { me.forget() }?
+    if me.opening.contains(at) {
+        ui.open_files(many: true) { paths =>
+            me.opening.retain { w => w != at }
+            if !paths.is_empty() && me.made < 4 {
+                me.made += 1
+                me.sheets.push(Sheet { id: 10 + me.made, at, text: 0 })
+            }
+        }?
+    }
+    if me.adding.contains(at) {
+        ui.open_files(folders: true) { paths =>
+            me.adding.retain { w => w != at }
+            if !paths.is_empty() && !me.sheets.is_empty() { me.sheets[0].text += 1 }
+        }?
+    }
+}
+
+/// Ends every dialog of the program.
+priv fn Desk.forget(mut me: Desk) {
+    me.opening.clear()
+    me.adding.clear()
+    for s in mut me.sheets { s.naming = false }
+}
+
+/// The dialogs that the view of a window calls for.
+priv fn Desk.calls(me: Desk, at: u64) -> Vec<ichor.event.FileDialog> {
+    let out: Vec<ichor.event.FileDialog> = []
+    if me.opening.contains(at) { out.push(.Open { many: true, folders: false }) }
+    if me.adding.contains(at) { out.push(.Open { many: false, folders: true }) }
+    for s in me.sheets { if s.at == at && s.naming { out.push(.Save { suggest: "sheet ${s.id}" }) } }
+    out
+}
+
+/// What the platform shows on the window at `i`.
+priv fn system(all: Shells, i: u64) -> ichor.platform.WindowState needs { ichor.platform.HeadlessControl } fails { ichor.platform.Refused } {
+    ichor.platform.HeadlessControl.window(all.shown[i].shell.window.id()) ?? fail ichor.platform.Refused { reason: "closed" }
+}
+
+/// What the user can do in the menus and dialogs, and what jobs can do. A sheet of the system keeps the user
+/// from the rest of its window.
+priv fn more_chances(all: Shells, w: Windowed<Desk, u64>, x: Wishes) -> Vec<(u64, str)> needs { ichor.platform.HeadlessControl } fails { ichor.platform.Refused } {
+    let out: Vec<(u64, str)> = []
+    for (i, name) in chances(all, w, x) {
+        if name == "quit" || name == "close" || system(all, i)?.file_dialog is .None { out.push((i, name.clone())) }
+    }
+    for i in 0..all.shown.len() {
+        if system(all, i)?.file_dialog is .Some(_) { for n in ["path", "none"] { out.push((i, n.clone())) } }
+        // Also entries that are disabled, because the bar on the screen can be older.
+        for d in [Deed.Name, .Open, .Add, .Shut, .Forget] { out.push((i, "choose ${deed_name(d)}")) }
+    }
+    for s in w.app.sheets { for n in ["job writes", "job saves", "job names", "job bins"] { out.push((0, "$n ${s.id}")) } }
+    out
+}
+
+/// Whether the window takes this entry: nothing is in front, and it has a sheet if that needs one.
+priv fn takes(all: Shells, w: Windowed<Desk, u64>, i: u64, d: Deed) -> bool {
+    let at = w.names[i]
+    if !w.app.calls(at).is_empty() || asks(all, w, i) is .Some(_) { return false }
+    !(d is .Name || d is .Shut) || w.app.first(at) is .Some(_)
+}
+
+/// What is wrong with the menus and dialogs. `was` has the number and the dialog of each window before.
+priv fn system_wrong(all: Shells, w: Windowed<Desk, u64>, was: Vec<(u64, u64, ichor.event.FileDialog)>, answered: Option<u64>) -> str needs { ichor.platform.HeadlessControl } fails { ichor.platform.Refused } {
+    if all.quit { return "" }
+    for i in 0..all.shown.len() {
+        let at = w.names[i]
+        let s = system(all, i)?
+        let calls = w.app.calls(at)
+        match s.file_dialog {
+            .None => if !calls.is_empty() { return "window $at calls for a dialog and shows none" }
+            .Some(d) => {
+                if !calls.contains(d) { return "window $at shows a dialog that nobody calls for" }
+                for (window, number, old) in was {
+                    // One in a question goes with that, and its sheet can then call for another.
+                    if window != at || answered == .Some(at) || !calls.contains(old) || w.app.deep && old is .Save { .. } { continue }
+                    if d != old || all.shown[i].shell.dialog != number { return "the dialog of window $at went away" }
+                }
+            }
+        }
+        for p in s.menu_bar {
+            let .Entry(e) = p else { continue }
+            for d in [Deed.Name, .Open, .Add, .Shut, .Forget] {
+                if e.title == deed_name(d) && e.enabled != takes(all, w, i, d) { return "window $at has ${e.title} ${if e.enabled { "enabled" } else { "disabled" }}" }
+            }
+        }
+    }
+    ""
+}
+
+/// What a job does when it is done.
+priv fn job(mut me: Desk, name: str) {
+    for i in 0..me.sheets.len() {
+        if !name.ends_with(" ${me.sheets[i].id}") { continue }
+        if name.starts_with("job writes") { me.sheets[i].text += 1 }
+        if name.starts_with("job saves") { me.sheets[i].saved = me.sheets[i].text }
+        if name.starts_with("job names") { me.sheets[i].naming = true }
+        if name.starts_with("job bins") { let _ = try me.sheets.remove(i) }
+        return
+    }
+}
+
+/// Does it in the window at `i`, and says what is wrong then.
+priv fn act_more(mut all: Shells, mut w: Windowed<Desk, u64>, mut x: Wishes, i: u64, name: str) -> str needs { ichor.platform.Platform, ichor.platform.HeadlessControl, Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let was: Vec<(u64, u64, ichor.event.FileDialog)> = []
+    for j in 0..all.shown.len() { if system(all, j)?.file_dialog is .Some(d) { was.push((w.names[j], all.shown[j].shell.dialog, d.clone())) } }
+    let window = w.names[i]
+    let asked = asks(all, w, i)
+    let answered: Option<u64> = .None
+    let before = [(s.id, s.text, s.saved) for s in w.app.sheets]
+    let to: Option<u64> = .None
+    if name == "path" || name == "none" {
+        answered = .Some(window)
+        for (at, _, d) in was { if at == window && d is .Save { suggest } { for s in w.app.sheets { if suggest == "sheet ${s.id}" { to = .Some(s.id) } } } }
+        send_to(all, i, .Files(if name == "path" { ["/x"] } else { [] }))
+    } else if name.starts_with("choose") {
+        for d in [Deed.Name, .Open, .Add, .Shut, .Forget] {
+            if name != "choose ${deed_name(d)}" { continue }
+            if takes(all, w, i, d) { x.take(mut w.app, window, deed_name(d), .None) }
+            send_to(all, i, .Action(ichor.Action.code(d)))
+        }
+    } else if name.starts_with("job") {
+        ichor.platform.HeadlessControl.send(.App { at: ichor.platform.Platform.now(), what: .Wake })
+    } else {
+        if !does(all, i, name) { return "there is no $name in window $window" }
+        x.take(mut w.app, window, name, asked)
+    }
+    let late = name.starts_with("job")
+    all.turn(mut w, ichor.platform.NEVER, { all, w =>
+        if late {
+            job(mut w.app, name)
+            all.refresh(mut w, ichor.platform.NEVER)
+        }
+    }, { _, _, _, _, _ => .Shown })
+    let _ = all.sync(mut w, Setup {})?
+    if name == "path" && to is .Some(id) { for s in w.app.sheets { if s.id == id && (s.naming || s.saved != s.text) { return "sheet $id did not get its path" } } }
+    if name == "none" { for s in w.app.sheets { for b in before { if b.0 == s.id && b != (s.id, s.text, s.saved) { return "cancelling changed sheet ${s.id}" } } } }
+    let why = wrong(all, w, mut x)
+    if why.is_empty() { system_wrong(all, w, was, answered)? } else { why }
+}
+
+priv fn choose_and_answer(mut t: std.Tape, steps: u64) -> bool needs { ichor.platform.Platform, ichor.platform.HeadlessControl, Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let app = Desk { windows: [1, 2], sheets: [], early: t.pick(2) == 1, menus: true, deep: t.pick(2) == 1 }
+    for id in 1u64..=3 { if t.pick(3) < 2 { app.sheets.push(Sheet { id, at: if id < 3 { id } else { 1 }, text: t.pick(2) }) } }
+    t.show("sheets", [(s.id, s.at, s.text) for s in app.sheets])
+    t.show("early", (app.early, app.deep))
+    let off = if t.pick(4) == 0 { 0 } else { t.pick(1 << 40) }
+    let w: Windowed<Desk, u64> = Windowed { app: move app, names: [], at: 0, want: [], runs: 0 }
+    let all = Shells { shown: [], orphans: [], quit: false }
+    defer Shells.close(move all)
+    let x = Wishes {}
+    let ok = true
+    let _ = all.sync(mut w, Setup {})?
+    for _ in 0..steps {
+        if all.shown.is_empty() || all.quit { break }
+        let can = few(more_chances(all, w, x)?, off)
+        let (i, name) = can[t.pick(can.len())]
+        t.show("step", "${w.names[i]}: $name")
+        let why = act_more(mut all, mut w, mut x, i, name)?
+        if !why.is_empty() {
+            t.show("wrong", why)
+            ok = false
+            break
+        }
+    }
+    ok
+}
+
+test "whatever is chosen, answered and done meanwhile, each dialog has its call and nothing unsaved is lost" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        provide { ichor.platform.Platform.Headless(10), Tool.Off } { choose_and_answer(mut t, 12) ?? false }
+    }
+}
+
+test "what a dialog or a job puts into a sheet that was given up is asked about" {
+    provide { ichor.platform.Platform.Headless(10), Tool.Off } {
+        let all: Vec<(u64, str)> = [(2, "choose Add"), (1, "quit"), (1, "Drop"), (1, "Drop"), (2, "path"), (2, "Drop")]
+        // The first window asks about the first sheet again, and about no other.
+        assert walk(all, true)? == "[1, 2]"
+        all.push((1, "Drop"))
+        assert walk(all, true)? == "quit"
+    }
+    provide { ichor.platform.Platform.Headless(10), Tool.Off } {
+        let all: Vec<(u64, str)> = [(1, "Go 1"), (1, "job writes 1"), (1, "Drop")]
+        assert walk(all, true)? == "[1, 2]"
+        all.push((1, "Drop"))
+        assert walk(all, true)? == "[2]"
+    }
+}
+
+test "a window shows what another one learned in the same turn" {
+    provide { ichor.platform.Platform.Headless(10), Tool.Off } {
+        assert walk([(2, "choose Open Files"), (2, "path"), (1, "Write 11 from here"), (2, "Shut 2"), (1, "job saves 2")], true)? == "[1, 2]"
+    }
+}
