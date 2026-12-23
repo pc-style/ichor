@@ -15,10 +15,11 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
+- Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
+- The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
@@ -247,7 +248,7 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
-`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
+`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -464,7 +465,7 @@ fn book(mut ui: ichor.Ui, me: Books, i: u64, cells: ichor.Cells) {
 
 `ui.write_cell` is for a text that is put together, such as a number. `ui.cell_box(cells, 0) { ui => .. }` takes anything else, such as a checkbox. The style `ROW` has `width: .Fill(1.0)`, so the cells line up with the header.
 
-**Ichor does not sort your books.** A click on a name only changes `me.columns`, and the `catch` sorts, as with the select in section 8. A second click on the same name turns the order around:
+**Ichor does not sort your books.** A click on a name only changes `me.columns`, and the `catch` sorts, as with the select in section 8. A second click on the same name turns the order around. A table that shows its first rows shows the first rows of the new order, too:
 
 ```blood lab/guide/sorting.blood
 fn Books.sort(mut me: Books) {
@@ -555,6 +556,25 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
 A window has no background color of its own, so give the outermost container a `fill`.
+
+An app can be light or dark as the system is, and let the user choose. `look` is an `Option<ichor.event.Appearance>` in the state, and `.None` means "like the system":
+
+```blood lab/guide/looks.blood
+ui.title_bar(me.look)
+let look = me.look ?? ui.appearance()
+let colors = if look is .Dark { NIGHT } else { DAY }
+```
+
+**`ui.appearance()` says how the system looks**, and the view runs again when the user changes that. `ui.title_bar` is for the part of the window that the system draws. Give it the choice itself, so that `.None` leaves the title bar to the system. An app without such a choice does not need the call, unless its own colors are always light or always dark. Then `appearance: .Some(.Dark)` in its `WindowOptions` is enough.
+
+`colors` has a `fill` and a `color`, and text takes over the `color` of the container around it. Buttons, fields and menus have colors of their own, which are made for a dark window. Pass them a `style` in a light one.
+
+A test switches the system:
+
+```blood lab/guide/looks.blood
+s.system_look(.Dark)
+s.see(.Text, "Good night")
+```
 
 ## 11. Work in the background
 
@@ -681,7 +701,7 @@ fn load(job: Load) -> Loaded needs { std.sys.Fs } {
 }
 ```
 
-`longest` is the longer side in pixels. Pass about what you show: a picture that is drawn at less than half its size looks rough, and a larger one only takes memory. Whatever is in the file, `decode` gives a picture or an error.
+`longest` is the longer side in pixels. Pass about what you show, because a larger picture only takes memory. **The default of 4,096 is meant for one photo and not for a grid.** With it, 30 photos of 12 megapixels take 1,950 MB of your state. Decoded at 400 pixels, they take 19 MB. Whatever is in the file, `decode` gives a picture or an error.
 
 The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
 
@@ -704,10 +724,10 @@ The whole photo shows, as large as it fits. `fit: .Cover` fills the frame instea
 Know three things about photos:
 
 - **Colors outside sRGB look dull.** Ichor ignores color profiles. Many phones save photos with more colors, in Display P3.
-- **A photo on the screen takes its memory twice**, once in your state and once on the GPU, with 4 bytes for each pixel. At 1,600 by 1,200 that is 15 MB. A photo that leaves the screen may stay on the GPU for a while. All of those together take at most 64 MB.
+- **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
 
-A clone of a picture copies its pixels, which takes about 2.6 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
 
