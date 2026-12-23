@@ -1,6 +1,9 @@
 //! The screens of `main.blood` built with GPUI, for research/12-performance.md. `run.sh` puts this file into a
 //! copy of GPUI at 3a887c8 and builds it. Data, sizes, colors, font and events are the same in both files, so
 //! change both. The text field is the one from GPUI's `examples/input.rs`, which `run.sh` copies to `field.rs`.
+//!
+//! On a Mac it runs with GPUI's Metal renderer: `offscreen WAY CASE LOG` as fast as it goes, and
+//! `window WAY CASE LOG` with one step for each refresh of the display. `mac.rs` holds that part.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     borrow::Cow,
@@ -48,6 +51,7 @@ static ALLOCATOR: Counting = Counting;
 const FILES: usize = 10_000;
 const COLUMNS: usize = 20;
 const LINES: usize = 25;
+const LINE: f32 = 21.;
 const REPS: usize = 9;
 const PANEL: u32 = 0x202020;
 const RAISED: u32 = 0x2c2c2c;
@@ -253,6 +257,14 @@ struct Cells {
 }
 
 impl Cells {
+    fn new() -> Self {
+        Self {
+            values: (0..COLUMNS * LINES).map(|i| Self::value(0, i)).collect(),
+            turn: 0,
+            renders: 0,
+        }
+    }
+
     /// Always six digits, and no number twice in 1,800 turns.
     fn value(turn: usize, i: usize) -> u64 {
         ((turn * COLUMNS * LINES + i) as u64 * 7919) % 900_000 + 100_000
@@ -284,7 +296,7 @@ fn cells(values: &[u64], line: usize, turn: usize) -> Div {
                 .items_center()
                 .justify_center()
                 .w(px(56.))
-                .h(px(36.))
+                .h(px(LINE))
                 .bg(rgb(TINTS[(line * COLUMNS + column + turn) % 8]))
                 .child(values[column].to_string())
         }))
@@ -305,6 +317,25 @@ impl Render for Cells {
 /// The cells once more, with a view for each line that GPUI keeps until the line changes.
 struct Lines(Vec<Entity<Line>>);
 
+impl Lines {
+    fn new(cx: &mut App) -> Self {
+        Self(
+            (0..LINES)
+                .map(|line| {
+                    let values = (0..COLUMNS)
+                        .map(|i| Cells::value(0, line * COLUMNS + i))
+                        .collect();
+                    cx.new(|_| Line {
+                        values,
+                        line,
+                        turn: 0,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 struct Line {
     values: Vec<u64>,
     line: usize,
@@ -319,17 +350,41 @@ impl Render for Line {
 
 impl Render for Lines {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let style = || StyleRefinement::default().flex_none().w_full().h(px(36.));
+        let style = || StyleRefinement::default().flex_none().w_full().h(px(LINE));
         root()
             .gap(px(4.))
             .children(self.0.iter().map(|line| line.clone().cached(style())))
     }
 }
 
+#[derive(Clone)]
 enum Screen {
     Browser(Entity<Browser>),
     Cells(Entity<Cells>),
     Lines(Entity<Lines>),
+}
+
+/// The font of the screens and the keys of the field.
+fn prepare(cx: &mut App) {
+    cx.text_system()
+        .add_fonts(vec![Cow::Borrowed(
+            include_bytes!("Inter-Regular.ttf").as_slice(),
+        )])
+        .unwrap();
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("shift-left", SelectLeft, None),
+        KeyBinding::new("shift-right", SelectRight, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-c", Copy, None),
+        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+    ]);
 }
 
 struct Rig {
@@ -380,57 +435,150 @@ const CASES: [Case; 8] = [
     },
 ];
 
+/// The steps to run before those that count, at places and with numbers that those do not use.
+fn warm_steps(case: &str) -> Range<usize> {
+    match case {
+        "type" => 0..12,
+        "back" => 0..80,
+        _ => 1000..1080,
+    }
+}
+
+fn point_at(y: f32, window: &mut Window, cx: &mut App) {
+    let event = MouseMoveEvent {
+        position: point(px(600.), px(y)),
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    };
+    window.dispatch_event(PlatformInput::MouseMove(event), cx);
+}
+
+fn wheel(dy: f32, window: &mut Window, cx: &mut App) {
+    let event = ScrollEvent {
+        position: point(px(600.), px(500.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+        source: Default::default(),
+    };
+    window.dispatch_event(PlatformInput::Scroll(event), cx);
+}
+
+/// Step `i` of a case, up to the frame that it asks for.
+fn act(case: &str, screen: &Screen, i: usize, window: &mut Window, cx: &mut App) {
+    match (case, screen) {
+        ("wheel", _) => wheel(-60., window, cx),
+        ("back", _) => wheel(if i % 40 >= 20 { 60. } else { -60. }, window, cx),
+        ("jump", Screen::Browser(view)) => {
+            let far = (i * 3_819 + 1_100) % (FILES - 40);
+            view.update(cx, |me, cx| {
+                match me.kind {
+                    Kind::Uniform => me.uniform.scroll_to_item(far, ScrollStrategy::Top),
+                    _ => me.any.scroll_to(ListOffset {
+                        item_ix: far,
+                        offset_in_item: px(0.),
+                    }),
+                }
+                cx.notify();
+            });
+        }
+        ("hover", _) => point_at((72 + 32 * (i % 16)) as f32, window, cx),
+        ("type", _) => {
+            let turn = i % 6;
+            let key = if turn < 3 {
+                ["e", "t", "a"][turn]
+            } else {
+                "backspace"
+            };
+            let keystroke = Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.into(),
+                key_char: (turn < 3).then(|| key.into()),
+            };
+            window.dispatch_keystroke(keystroke, cx);
+        }
+        (case, Screen::Cells(view)) => view.update(cx, |me, cx| {
+            match case {
+                "cells" => {
+                    me.turn = i;
+                    for (k, value) in me.values.iter_mut().enumerate() {
+                        *value = Cells::value(i, k);
+                    }
+                }
+                "tints" => me.turn = i,
+                _ => me.values[i * 37 % (COLUMNS * LINES)] = Cells::value(i, 0),
+            }
+            cx.notify();
+        }),
+        (case, Screen::Lines(view)) => {
+            let lines = view.read(cx).0.clone();
+            let changed = i * 37 % (COLUMNS * LINES);
+            for (k, line) in lines.iter().enumerate() {
+                if case == "one" && k != changed / COLUMNS {
+                    continue;
+                }
+                line.update(cx, |me, cx| {
+                    match case {
+                        "cells" => {
+                            me.turn = i;
+                            for (c, value) in me.values.iter_mut().enumerate() {
+                                *value = Cells::value(i, k * COLUMNS + c);
+                            }
+                        }
+                        "tints" => me.turn = i,
+                        _ => me.values[changed % COLUMNS] = Cells::value(i, 0),
+                    }
+                    cx.notify();
+                });
+            }
+        }
+        (case, _) => panic!("no case {case}"),
+    }
+}
+
+/// What is on the screen, to compare with the other program.
+fn describe(screen: &Screen, window: &Window, cx: &App) -> String {
+    let rows = match screen {
+        Screen::Browser(view) => {
+            let me = view.read(cx);
+            let top = match me.kind {
+                Kind::Uniform => {
+                    let y = -f32::from(me.uniform.0.borrow().base_handle.offset().y);
+                    format!("{} + {}", (y / 32.) as usize, y % 32.)
+                }
+                _ => {
+                    let top = me.any.logical_scroll_top();
+                    format!("{} + {}", top.item_ix, f32::from(top.offset_in_item))
+                }
+            };
+            format!("{} rows, top {top}", me.shown.len())
+        }
+        Screen::Cells(view) => format!("first {}", view.read(cx).values[0]),
+        Screen::Lines(view) => format!("first {}", view.read(cx).0[0].read(cx).values[0]),
+    };
+    let scene = window.ichor_scene();
+    let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
+    format!(
+        "{rows}, {} boxes, {glyphs} glyphs, {} draws",
+        scene.quads.len(),
+        scene.batches().count()
+    )
+}
+
 impl Rig {
     fn new(case: &'static str, kind: Kind) -> Self {
-        let mut cx = TestAppContext::builder()
-            .with_text_system(gpui_platform::current_text_system())
-            .build();
-        cx.text_system()
-            .add_fonts(vec![Cow::Borrowed(
-                include_bytes!("Inter-Regular.ttf").as_slice(),
-            )])
-            .unwrap();
-        cx.update(|cx| {
-            cx.bind_keys([
-                KeyBinding::new("backspace", Backspace, None),
-                KeyBinding::new("delete", Delete, None),
-                KeyBinding::new("left", Left, None),
-                KeyBinding::new("right", Right, None),
-                KeyBinding::new("shift-left", SelectLeft, None),
-                KeyBinding::new("shift-right", SelectRight, None),
-                KeyBinding::new("ctrl-a", SelectAll, None),
-                KeyBinding::new("ctrl-v", Paste, None),
-                KeyBinding::new("ctrl-c", Copy, None),
-                KeyBinding::new("ctrl-x", Cut, None),
-                KeyBinding::new("home", Home, None),
-                KeyBinding::new("end", End, None),
-            ])
-        });
+        let builder =
+            TestAppContext::builder().with_text_system(gpui_platform::current_text_system());
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_renderer_factory(gpui_platform::current_headless_renderer);
+        let mut cx = builder.build();
+        cx.update(prepare);
         let extent = size(px(1200.), px(1000.));
         let (screen, window) = if kind == Kind::Cached {
-            let window = cx.open_window(extent, |_, cx| {
-                Lines(
-                    (0..LINES)
-                        .map(|line| {
-                            let values = (0..COLUMNS)
-                                .map(|i| Cells::value(0, line * COLUMNS + i))
-                                .collect();
-                            cx.new(|_| Line {
-                                values,
-                                line,
-                                turn: 0,
-                            })
-                        })
-                        .collect(),
-                )
-            });
+            let window = cx.open_window(extent, |_, cx| Lines::new(cx));
             (Screen::Lines(window.entity(&cx).unwrap()), window.into())
         } else if matches!(case, "cells" | "tints" | "one") {
-            let window = cx.open_window(extent, |_, _| Cells {
-                values: (0..COLUMNS * LINES).map(|i| Cells::value(0, i)).collect(),
-                turn: 0,
-                renders: 0,
-            });
+            let window = cx.open_window(extent, |_, _| Cells::new());
             (Screen::Cells(window.entity(&cx).unwrap()), window.into())
         } else {
             let window = cx.open_window(extent, |window, cx| Browser::new(kind, window, cx));
@@ -443,16 +591,12 @@ impl Rig {
             cx,
         };
         rig.settle();
-        rig.point_at(500.);
+        rig.window
+            .update(&mut rig.cx, |_, window, cx| point_at(500., window, cx))
+            .unwrap();
         rig.settle();
-        let before = if case == "type" { 12 } else { 80 };
-        for i in 0..before {
-            // Places and numbers that the steps that count do not use.
-            rig.step(if matches!(case, "back" | "type") {
-                i
-            } else {
-                i + 1000
-            });
+        for i in warm_steps(case) {
+            rig.step(i);
         }
         rig
     }
@@ -464,111 +608,15 @@ impl Rig {
         }
     }
 
-    fn send(&mut self, event: PlatformInput) {
-        self.window
-            .update(&mut self.cx, |_, window, cx| {
-                window.dispatch_event(event, cx);
-            })
-            .unwrap();
-    }
-
-    fn point_at(&mut self, y: f32) {
-        self.send(PlatformInput::MouseMove(MouseMoveEvent {
-            position: point(px(600.), px(y)),
-            pressed_button: None,
-            modifiers: Modifiers::default(),
-        }));
-    }
-
-    fn wheel(&mut self, dy: f32) {
-        self.send(PlatformInput::Scroll(ScrollEvent {
-            position: point(px(600.), px(500.)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
-            modifiers: Modifiers::default(),
-            touch_phase: Default::default(),
-            source: Default::default(),
-        }));
-    }
-
     /// What happened: an event, or new data.
     #[inline(never)]
     fn phase_input(&mut self, i: usize) {
-        match (self.case, &self.screen) {
-            ("wheel", _) => self.wheel(-60.),
-            ("back", _) => self.wheel(if i % 40 >= 20 { 60. } else { -60. }),
-            ("jump", Screen::Browser(view)) => {
-                let far = (i * 3_819 + 1_100) % (FILES - 40);
-                let view = view.clone();
-                view.update(&mut self.cx, |me, cx| {
-                    match me.kind {
-                        Kind::Uniform => me.uniform.scroll_to_item(far, ScrollStrategy::Top),
-                        _ => me.any.scroll_to(ListOffset {
-                            item_ix: far,
-                            offset_in_item: px(0.),
-                        }),
-                    }
-                    cx.notify();
-                });
-            }
-            ("hover", _) => self.point_at((72 + 32 * (i % 20)) as f32),
-            ("type", _) => {
-                let turn = i % 6;
-                let key = if turn < 3 {
-                    ["e", "t", "a"][turn]
-                } else {
-                    "backspace"
-                };
-                let keystroke = Keystroke {
-                    modifiers: Modifiers::default(),
-                    key: key.into(),
-                    key_char: (turn < 3).then(|| key.into()),
-                };
-                self.window
-                    .update(&mut self.cx, |_, window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    })
-                    .unwrap();
-            }
-            (case, Screen::Cells(view)) => {
-                let view = view.clone();
-                view.update(&mut self.cx, |me, cx| {
-                    match case {
-                        "cells" => {
-                            me.turn = i;
-                            for (k, value) in me.values.iter_mut().enumerate() {
-                                *value = Cells::value(i, k);
-                            }
-                        }
-                        "tints" => me.turn = i,
-                        _ => me.values[i * 37 % (COLUMNS * LINES)] = Cells::value(i, 0),
-                    }
-                    cx.notify();
-                });
-            }
-            (case, Screen::Lines(view)) => {
-                let lines = view.read_with(&self.cx, |me, _| me.0.clone());
-                let changed = i * 37 % (COLUMNS * LINES);
-                for (k, line) in lines.iter().enumerate() {
-                    if case == "one" && k != changed / COLUMNS {
-                        continue;
-                    }
-                    line.update(&mut self.cx, |me, cx| {
-                        match case {
-                            "cells" => {
-                                me.turn = i;
-                                for (c, value) in me.values.iter_mut().enumerate() {
-                                    *value = Cells::value(i, k * COLUMNS + c);
-                                }
-                            }
-                            "tints" => me.turn = i,
-                            _ => me.values[changed % COLUMNS] = Cells::value(i, 0),
-                        }
-                        cx.notify();
-                    });
-                }
-            }
-            (case, _) => panic!("no case {case}"),
-        }
+        let (case, screen) = (self.case, &self.screen);
+        self.window
+            .update(&mut self.cx, |_, window, cx| {
+                act(case, screen, i, window, cx)
+            })
+            .unwrap();
     }
 
     /// The frame that the event asked for, up to a sorted scene. Presenting it throws it away.
@@ -607,36 +655,10 @@ impl Rig {
         })
     }
 
-    /// What is on the screen, to compare with the other program.
     fn describe(&mut self) -> String {
-        let rows = self.cx.read(|cx| match &self.screen {
-            Screen::Browser(view) => {
-                let me = view.read(cx);
-                let top = match me.kind {
-                    Kind::Uniform => {
-                        let y = -f32::from(me.uniform.0.borrow().base_handle.offset().y);
-                        format!("{} + {}", (y / 32.) as usize, y % 32.)
-                    }
-                    _ => {
-                        let top = me.any.logical_scroll_top();
-                        format!("{} + {}", top.item_ix, f32::from(top.offset_in_item))
-                    }
-                };
-                format!("{} rows, top {top}", me.shown.len())
-            }
-            Screen::Cells(view) => format!("first {}", view.read(cx).values[0]),
-            Screen::Lines(view) => format!("first {}", view.read(cx).0[0].read(cx).values[0]),
-        });
+        let screen = &self.screen;
         self.window
-            .update(&mut self.cx, |_, window, _| {
-                let scene = window.ichor_scene();
-                let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
-                format!(
-                    "{rows}, {} boxes, {glyphs} glyphs, {} draws",
-                    scene.quads.len(),
-                    scene.batches().count()
-                )
-            })
+            .update(&mut self.cx, |_, window, cx| describe(screen, window, cx))
             .unwrap()
     }
 }
@@ -673,8 +695,18 @@ fn at(sorted: &[u64], percent: usize) -> String {
     format!("{:.1}", ns as f64 / 1000.)
 }
 
+#[cfg(target_os = "macos")]
+include!("mac.rs");
+
 fn main() {
     assert!(!cfg!(debug_assertions));
+    #[cfg(target_os = "macos")]
+    return on_a_mac();
+    #[cfg(not(target_os = "macos"))]
+    on_linux();
+}
+
+fn on_linux() {
     let args: Vec<String> = std::env::args()
         .skip(1)
         .filter(|a| a != "--bench")
