@@ -181,6 +181,8 @@ struct List {
     seated: u32 = 0
     /// The lines of an editor. They hold no control, so Tab has nothing to look for.
     plain: bool = false
+    /// The `max_height` that the view gave it. The window can be lower.
+    most: f32 = std.f32.INFINITY
     /// The first slot behind it, while `Ui.list_controls` is at work and has come across it.
     past_it: Option<u32> = .None
 
@@ -351,13 +353,21 @@ priv fn PageOf.height(l: PageOf, rows: Vec<Drawn>, start: u64, index: u64) -> f3
 
 // ---- A run of the view
 
+/// Sets the node of a list apart from others of the same call site.
+const LIST_NODE: u64 = 0x6c69_7374
+
 fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) -> Open {
     let style = Style { scroll_y: true, ..options.style }
     if style.height is .Hug && !(style.max_height < ui.size.h) { style.max_height = ui.size.h }
-    let box = ui.open(.Column, style, site)
+    // Anything else that a build draws from the same place in the program gets a node of its own, and not the one that
+    // `lists` knows.
+    let salt = ui.salt
+    ui.salt = salt ^ LIST_NODE
+    let Open { .. } = ui.open(.Column, style, site)
     let id = ui.tree.current()
     let k = ui.list_at(id) ?? ui.lists.len()
     if k == ui.lists.len() { ui.lists.push(List { id }) }
+    ui.lists[k].most = options.style.max_height
     ui.open_lists.push(k)
     let focused = ui.drawn_around(k, ui.input.focused())
     let pressed = ui.drawn_around(k, ui.pressed_node())
@@ -375,7 +385,19 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
     ui.lists[k].repeats = ui.repeats
     if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
     ui.lists[k].begin(count, options, !input, focused, pressed, target, ui.size.h)
-    box
+    Open { salt }
+}
+
+/// Fits the lists that hug their rows to a window of a new size. The view does not run for that.
+fn Ui.fit_hugging(mut ui: Ui) {
+    for k in 0..ui.lists.len() {
+        let id = ui.lists[k].id
+        let i = id.slot.to_u64()
+        let most = if ui.lists[k].most < ui.size.h { ui.lists[k].most } else { ui.size.h }
+        if ui.is_list_leaving(k) || !(ui.nodes[i].style.height is .Hug) || ui.nodes[i].style.max_height == most { continue }
+        ui.nodes[i].style.max_height = most
+        ui.layout.set_style(id, ui.fitted(ui.nodes[i]))
+    }
 }
 
 fn Ui.close_list(mut ui: Ui, move box: Open) {
@@ -1336,7 +1358,7 @@ fn Ui.press_tab<S: std.Storable>(mut ui: Ui, mut state: S, back: bool, view: fn(
             }
             if !near && ui.enter_bare(mut state, .Some(ui.way_from(id, back)), .None, back, view) { return .None }
             // Around to the only control that is drawn, which input does not take for a move.
-            if !near && ui.way_from(ui.tree.root(), false) == 1 && ui.after_tab(mut state, .None, id, .Some(back), view) { return .None }
+            if !near && ui.is_tab_stop(id) && ui.way_from(ui.tree.root(), false) == 1 && ui.after_tab(mut state, .None, id, .Some(back), view) { return .None }
         } else {
             match ui.tab_from_gap(mut state, back, view) {
                 .Asked(_) => return .None
@@ -1560,6 +1582,8 @@ priv fn Ui.enter_bare<S: std.Storable>(mut ui: Ui, mut state: S, from: Option<u6
         }
         if slot == ichor.tree.NONE { break }
         let id = ui.tree.id_at(slot)
+        // The count alone does not tell what lies ahead of a control that Tab passes over.
+        if ui.focused() == .Some(id) { if back { end = bare.len() } else { first = bare.len() } }
         if back && left == .Some(id) { end = bare.len() }
         if ui.list_at(id) is .Some(k) && !ui.lists[k].plain && ui.holds(layer.slot, slot) && (ui.lists[k].plan.first > 0 || ui.lists[k].plan.last < ui.lists[k].count) && ui.first_control(id, .None) is .None {
             bare.push((id, all))
@@ -1576,7 +1600,9 @@ priv fn Ui.enter_bare<S: std.Storable>(mut ui: Ui, mut state: S, from: Option<u6
         let n = k % bare.len()
         let at = if back { bare.len() - 1 - n } else { n }
         let (list, before) = bare[at]
-        let passed = if k < bare.len() { before == here && at >= first && at < end } else { before == around && here == edge }
+        // Going back, the list around the focus has been looked through.
+        let around_focus = back && ui.focused() is .Some(f) && ui.holds(list.slot, f.slot)
+        let passed = if k < bare.len() { before == here && at >= first && at < end && !around_focus } else { before == around && here == edge }
         if passed && ui.go_to_edge(mut state, list, ui.focused() ?? ui.tree.root(), back, view) { return true }
     }
     false
@@ -1617,7 +1643,7 @@ priv fn Ui.look_ahead<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
             // Between a row drawn out of view and the others there are rows that are not drawn.
             while near is .Some(c) && ui.drawn_around(k, near) is .Some(n) && n.apart {
                 near = ui.control_after(c.slot, list)
-                if near == .Some(id) { near = .None }
+                if back && near is .Some(n) && ui.comes_after(n, id) { near = .None }
             }
             if near.is_some() { return true }
             if if back { l.first == 0 } else { l.last == ui.lists[k].count } { return false }
@@ -1657,7 +1683,7 @@ fn Ui.after_tab<S: std.Storable>(mut ui: Ui, mut state: S, from: Option<ichor.co
     false
 }
 
-/// Whether `a` comes after `b` in reading order.
+/// Whether `a` is `b` or comes after it in reading order.
 priv fn Ui.comes_after(ui: Ui, a: ichor.core.NodeId, b: ichor.core.NodeId) -> bool {
     let slot = b.slot
     while slot != ichor.tree.NONE && slot != a.slot { slot = ui.after(slot) }
@@ -1699,10 +1725,10 @@ priv fn Ui.go_to_edge<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
     false
 }
 
-/// The first control inside `root`, if it comes before `end`.
+/// The first control inside `root`, if it comes before `end`, which can also be something that Tab passes over.
 fn Ui.first_control(ui: Ui, root: ichor.core.NodeId, end: Option<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {
     let found = ui.control_after(root.slot, root)
-    if found == end { .None } else { found }
+    if found is .Some(f) && end is .Some(e) && ui.comes_after(f, e) { .None } else { found }
 }
 
 fn Ui.last_control(ui: Ui, root: ichor.core.NodeId) -> Option<ichor.core.NodeId> {

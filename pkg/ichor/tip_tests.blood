@@ -1,0 +1,310 @@
+/// When the pointer opens tooltips, next to a model that knows where everything is.
+namespace ichor.tip_tests
+
+priv const MS: u64 = 1_000_000
+priv const NAMES: [str; 4] = ["a", "b", "c", "d"]
+priv const GREY: ichor.Color = ichor.Color { rgba: 0xff303030 }
+
+/// Four strips of 200 by 40 points with 20 between them, in a list that is 100 high. Each has a tooltip, and so has
+/// the box at its left, which is 50 points wide, or 150.
+@derive(Copy)
+priv struct Page { turned: bool = false, wide: bool = false, clicks: u64 = 0 }
+
+fn page(mut ui: ichor.Ui, mut me: Page) {
+    try {
+        ui.column(width: .Fixed(200.0), height: .Fixed(100.0), scroll_y: true, gap: 20.0) { ui =>
+            for k in 0..4 {
+                let name = NAMES[if me.turned { 3 - k } else { k }]
+                ui.keyed(name) { ui => strip(mut ui, mut me, name)? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn strip(mut ui: ichor.Ui, mut me: Page, name: str) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), height: .Fixed(40.0), fill: GREY) { ui =>
+        ui.tooltip(name)
+        ui.row() { ui =>
+            ui.tooltip("in $name")
+            ui.button(name, focus_on_click: false, style: ichor.Style { width: .Fixed(if me.wide { 150.0 } else { 50.0 }), height: .Fixed(40.0), fill: GREY }) { me.clicks += 1 }?
+        }
+    }
+}
+
+priv struct Desk { ui: ichor.Ui, me: Page, scene: ichor.scene.Scene, now: u64 = 0 }
+
+priv fn desk() -> Desk {
+    let size = ichor.Size { w: 300.0, h: 200.0 }
+    let d = Desk { ui: ichor.Ui.new(size, 1.0, false), me: Page {}, scene: ichor.scene.Scene.new(size) }
+    d.ui.build(mut d.me, page)
+    d.ui.paint(mut d.scene)
+    d
+}
+
+fn Desk.send(mut d: Desk, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, d.now, e, page) }
+fn Desk.point(mut d: Desk, kind: ichor.event.PointerKind, x: f32, y: f32) { d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } })) }
+fn Desk.wheel(mut d: Desk, x: f32, y: f32, dy: f32) { d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x, y }, dx: 0.0, dy, unit: .Points, phase: .Notch })) }
+
+/// Moves the clock back to zero, as `ichor.testing.explore` does.
+fn Desk.set_back(mut d: Desk) {
+    d.ui.rebase(d.now)
+    d.now = 0
+}
+
+/// Lets time pass as `ichor.app` does.
+fn Desk.wait(mut d: Desk, ms: u64) {
+    let end = d.now + ms * MS
+    while d.ui.next_wake() is .Some(at) && at <= end {
+        d.now = std.num.max(at, d.now)
+        d.ui.wake(mut d.me, d.now, page)
+    }
+    d.now = end
+}
+
+/// The tooltips that show, by name.
+priv fn Desk.shown(d: Desk) -> Vec<str> {
+    let out = [d.ui.label(l.id.slot).to_owned() for l in d.ui.above.layers if !d.ui.is_hidden(l.id.slot)]
+    out.sort()
+    out
+}
+
+test "a tooltip opens once the pointer has rested, and the next one at once" {
+    let d = desk()
+    d.point(.Move, 100.0, 10.0)
+    d.wait(499)
+    assert d.shown().is_empty()
+    // Within the same strip it goes on waiting.
+    d.point(.Move, 110.0, 20.0)
+    d.wait(1)
+    assert d.shown() == ["a"]
+    // To the next one, over a gap.
+    d.point(.Move, 100.0, 50.0)
+    assert d.shown().is_empty()
+    d.wait(299)
+    d.point(.Move, 100.0, 70.0)
+    assert d.shown() == ["b"]
+    d.point(.Move, 100.0, 50.0)
+    d.wait(300)
+    d.point(.Move, 100.0, 70.0)
+    assert d.shown().is_empty()
+    d.wait(500)
+    assert d.shown() == ["b"]
+}
+
+test "moving to something else, a key and a press start the wait again" {
+    for what in 0..3 {
+        let d = desk()
+        d.point(.Move, 20.0, 10.0)
+        d.wait(400)
+        match what {
+            0 => d.point(.Move, 100.0, 10.0)
+            1 => d.send(.Key(ichor.event.Key { down: true, name: .Shift }))
+            _ => {
+                d.point(.Down { button: .Left, clicks: 1 }, 20.0, 10.0)
+                d.point(.Up { button: .Left }, 20.0, 10.0)
+                assert d.me.clicks == 1
+            }
+        }
+        d.wait(499)
+        assert d.shown().is_empty()
+        d.wait(1000)
+        // After a key or a press the pointer has to move first.
+        assert d.shown().is_empty() == (what != 0)
+        d.point(.Move, 100.0, 11.0)
+        d.wait(500)
+        assert d.shown() == ["a"]
+    }
+}
+
+test "the tooltip of what has the keyboard focus shows at once" {
+    let d = desk()
+    d.send(.Key(ichor.event.Key { down: true, name: .Tab }))
+    assert d.shown() == ["a", "in a"]
+}
+
+test "the wheel opens no tooltip, and closes the one of a strip that it takes away" {
+    let d = desk()
+    d.point(.Move, 100.0, 10.0)
+    // One that waits, and then under a pointer that has not moved.
+    for _ in 0..2 {
+        d.wheel(100.0, 10.0, -60.0)
+        d.wait(2000)
+        assert d.shown().is_empty() && d.ui.next_wake() is .None
+    }
+    d.point(.Move, 101.0, 10.0)
+    d.wait(500)
+    assert d.shown() == ["c"]
+    // The strip is still under the pointer after the first turn, and another one after the second.
+    d.wheel(101.0, 10.0, 5.0)
+    assert d.shown() == ["c"]
+    d.wheel(101.0, 10.0, 60.0)
+    d.point(.Move, 102.0, 10.0)
+    assert d.shown().is_empty()
+}
+
+test "what is kept says what the pointer rests on, and since when" {
+    let (a, b, c) = (desk(), desk(), desk())
+    b.now = 5000 * MS
+    a.point(.Move, 100.0, 10.0)
+    b.point(.Move, 100.0, 10.0)
+    c.point(.Move, 100.0, 10.0)
+    // Nobody can see that a key has ended the wait.
+    for down in [true, false] { c.send(.Key(ichor.event.Key { down, name: .Shift })) }
+    assert a.ui.outline() == c.ui.outline() && a.ui.kept(a.now) != c.ui.kept(c.now)
+    // The same, reached later.
+    assert a.ui.kept() != b.ui.kept() && a.ui.kept() == b.ui.kept(b.now)
+    b.set_back()
+    assert a.ui.kept() == b.ui.kept()
+    b.wait(499)
+    assert b.shown().is_empty()
+    b.wait(1)
+    assert b.shown() == ["a"]
+    b.point(.Move, 100.0, 50.0)
+    let closed = b.ui.kept(b.now)
+    b.set_back()
+    assert b.ui.kept() == closed
+    b.wait(300)
+    assert b.ui.kept(b.now) != closed
+    b.point(.Move, 100.0, 70.0)
+    assert b.shown().is_empty()
+}
+
+/// Where the pointer is, and what the model knows about it.
+priv struct Hand {
+    x: f32 = 250.0
+    y: f32 = 0.0
+    scroll: f32 = 0.0
+    turned: bool = false
+    wide: bool = false
+    /// What was under the pointer when a button went down.
+    held: Option<Vec<str>> = .None
+    on: Option<str> = .None
+    due: Option<u64> = .None
+    warm: u64 = 0
+}
+
+/// What has a tooltip under the pointer, from the outside in.
+priv fn Hand.under(h: Hand) -> Vec<str> {
+    if h.x >= 200.0 || h.y >= 100.0 { return [] }
+    let at = h.y + h.scroll
+    let k = (at / 60.0).floor().to_u64()
+    if at - k.to_f32() * 60.0 >= 40.0 { return [] }
+    let name = NAMES[if h.turned { 3 - k } else { k }]
+    let all: Vec<str> = if h.x < (if h.wide { 150.0 } else { 50.0 }) { [name.clone(), "in $name"] } else { [name.clone()] }
+    if h.held is .Some(was) { all.retain({ n => was.contains(n) }) }
+    all
+}
+
+/// Something else than the pointer has moved, or the pointer with a button down.
+priv fn Hand.settle(mut h: Hand, now: u64) {
+    if h.on is .Some(n) && h.under().contains(n) { return }
+    if h.on is .Some(_) { h.warm = if h.due is .None && h.held is .None { now + 300 * MS } else { 0 } }
+    h.on = .None
+    h.due = .None
+}
+
+priv fn Hand.moved(mut h: Hand, now: u64) {
+    if h.held is .Some(_) { return h.settle(now) }
+    let all = h.under()
+    let on: Option<str> = if all.is_empty() { .None } else { .Some(all[all.len() - 1].clone()) }
+    if on == h.on { return }
+    let open = h.on is .Some(_) && h.due is .None
+    if open && on is .None { h.warm = now + 300 * MS }
+    h.due = if on is .None || open || now < h.warm { .None } else { .Some(now + 500 * MS) }
+    h.on = on
+}
+
+priv fn Hand.stop(mut h: Hand) { if h.due.is_some() { h.due = .None; h.on = .None } }
+
+/// The names of the tooltips that show, from the outside in.
+priv fn Hand.shows(h: Hand) -> Vec<str> {
+    let on = h.on ?? return []
+    if h.due.is_some() || h.held.is_some() { return [] }
+    let all = h.under()
+    // What came further in under the pointer has to wait until it moves.
+    while !all.is_empty() && all[all.len() - 1] != on { all.truncate(all.len() - 1) }
+    all
+}
+
+test "whatever moves, the tooltips that show are those of the model" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 200) { mut t =>
+        let d = desk()
+        let h = Hand {}
+        for _ in 0..t.pick(60) {
+            let was = d.shown()
+            match t.pick(12) {
+                0 | 1 | 2 | 3 => {
+                    // Mostly near where it was.
+                    if t.pick(3) == 0 { h.x = [20.0f32, 100.0, 250.0][t.pick(3)] }
+                    h.y = std.f32.clamp(h.y + (t.pick(5).to_f32() - 2.0) * 13.0, 0.0, 120.0)
+                    t.show("move", (h.x, h.y))
+                    d.point(.Move, h.x, h.y)
+                    h.moved(d.now)
+                }
+                4 | 5 | 6 => {
+                    let ms = [1u64, 100, 299, 300, 499, 500][t.pick(6)]
+                    t.show("wait", ms)
+                    d.wait(ms)
+                    if h.due is .Some(at) && at <= d.now {
+                        let all = h.under()
+                        // Not if the program has brought something further in under the pointer in the meantime.
+                        if h.on == .Some(all[all.len() - 1].clone()) { h.due = .None } else { h.stop() }
+                    }
+                }
+                7 => {
+                    let dy = (t.pick(9).to_f32() - 4.0) * 15.0
+                    t.show("wheel", dy)
+                    d.wheel(h.x, h.y, dy)
+                    let stays = h.on.clone()
+                    if h.x < 200.0 && h.y < 100.0 { h.scroll = std.f32.clamp(h.scroll - dy, 0.0, 120.0) }
+                    let open = h.due is .None
+                    let now = h.under()
+                    if !open || now.is_empty() || stays != .Some(now[now.len() - 1].clone()) { h.on = .None; h.due = .None }
+                    h.warm = 0
+                }
+                8 => {
+                    // Often only what is further in changes, under a pointer that stays on the same strip.
+                    if t.pick(3) == 0 {
+                        h.scroll = t.pick(9).to_f32() * 15.0
+                        h.turned = t.pick(2) == 0
+                    }
+                    h.wide = !h.wide
+                    t.show("program", (h.scroll, h.turned, h.wide))
+                    d.me.turned = h.turned
+                    d.me.wide = h.wide
+                    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, h.scroll)
+                    d.ui.build(mut d.me, page)
+                    // A build does not say what time it is, so what it closes has closed at the last event.
+                    h.settle(d.ui.now)
+                }
+                9 => {
+                    t.show("key", true)
+                    d.send(.Key(ichor.event.Key { down: true, name: .Shift }))
+                    h.stop()
+                }
+                10 => {
+                    t.show("button", h.held.is_none())
+                    if h.held is .None {
+                        d.point(.Down { button: .Left, clicks: 1 }, h.x, h.y)
+                        h.stop()
+                        h.held = .Some(h.under())
+                    } else {
+                        d.point(.Up { button: .Left }, h.x, h.y)
+                        h.held = .None
+                    }
+                }
+                _ => {
+                    if h.held is .Some(_) { continue }
+                    t.show("leave", true)
+                    d.point(.Leave, h.x, h.y)
+                    h = Hand { x: 250.0, y: h.y, scroll: h.scroll, turned: h.turned, wide: h.wide }
+                }
+            }
+            let shown = d.shown()
+            if shown != h.shows() { t.show("shows", shown); t.show("model", h.shows()); return false }
+            if shown != was && !d.ui.dirty { t.show("asks for no picture", shown); return false }
+            d.ui.paint(mut d.scene)
+        }
+        true
+    }
+}

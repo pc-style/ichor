@@ -95,8 +95,10 @@ fn Till.send(mut t: Till, what: ichor.event.WindowEvent) { t.ui.handle(mut t.me,
 
 fn Till.press(mut t: Till, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { t.send(.Key(ichor.event.Key { down: true, name, mods })) }
 
-fn Till.click(mut t: Till, name: str, x: f32, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) needs { std.test.Asserts } {
-    let at = ichor.Point { x, y: t.top(name) + 5.0 }
+fn Till.click(mut t: Till, name: str, x: f32, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) needs { std.test.Asserts } { t.click_at(x, t.top(name) + 5.0, clicks, mods) }
+
+fn Till.click_at(mut t: Till, x: f32, y: f32, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    let at = ichor.Point { x, y }
     for kind in [ichor.event.PointerKind.Down { button: .Left, clicks }, .Up { button: .Left }] { t.send(.Pointer(ichor.event.Pointer { kind, at, mods })) }
 }
 
@@ -229,6 +231,95 @@ test "the rows are those in open branches, and closing one lets go of what is in
         }
         ok
     }
+}
+
+/// What `fill` should list, with each branch closed that has itself around it.
+fn Simple.looped(s: Simple, all: Vec<Thing>, mut path: Vec<u64>, mut out: Vec<ichor.OutlineRow>) {
+    let of = if path.is_empty() { 0 } else { path[path.len() - 1] }
+    let n = all[of].kids.len()
+    for i in 0..n {
+        let k = all[of].kids[i]
+        let on = all[k].folder && s.open.contains(k) && !path.contains(k)
+        out.push(ichor.OutlineRow { key: k, at: i.to_u32(), of: n.to_u32(), level: path.len().to_u32(), open: if all[k].folder { .Some(on) } else { .None } })
+        if !on { continue }
+        path.push(k)
+        s.looped(all, mut path, mut out)
+        path.truncate(path.len() - 1)
+    }
+}
+
+/// Whether an open branch has another one with its key around it.
+fn is_open_in_itself(tree: ichor.Outline) -> bool {
+    let path: Vec<u64> = []
+    for i in 0..tree.len() {
+        let row = tree.row(i)
+        path.truncate(row.level.to_u64())
+        if row.open == .Some(true) && path.contains(row.key) { return true }
+        path.push(row.key)
+    }
+    false
+}
+
+test "folders may be in one another in any way, and none opens inside itself" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 200) { mut t =>
+        // Thing 0 holds those at the top and is in none.
+        let n = 2 + t.pick(4)
+        let me = Shed { all: [Thing { name: "", folder: i == 0 || t.pick(5) > 0 } for i in 0..n + 1] }
+        for i in 0..n + 1 { if me.all[i].folder { me.all[i].kids = [1 + t.pick(n) for _ in 0..1 + t.pick(2)] } }
+        me.fill()
+        let s = Simple {}
+        let ok = true
+        for _ in 0..25 {
+            let i = t.pick(me.tree.len())
+            let row = me.tree.row(i)
+            let open = t.pick(4) > 0
+            let around: Vec<u64> = []
+            let k = i
+            let level = row.level
+            while level > 0 {
+                k -= 1
+                if me.tree.row(k).level < level { around.push(me.tree.row(k).key); level -= 1 }
+            }
+            let turns = row.open == .Some(!open) && !(open && around.contains(row.key))
+            me.pick(.Fold { row: .Some(i), open })
+            if me.tree.row(i).open != (if turns { .Some(open) } else { row.open }) || is_open_in_itself(me.tree) { ok = false }
+            if turns { if open { if !s.open.contains(row.key) { s.open.push(row.key) } } else { s.open = [o for o in s.open if o != row.key] } }
+            me.fill()
+            let (path, want): (Vec<u64>, Vec<ichor.OutlineRow>) = ([], [])
+            s.looped(me.all, mut path, mut want)
+            if [me.tree.row(i) for i in 0..me.tree.len()] != want { ok = false }
+        }
+        ok
+    }
+}
+
+test "a folder that is in itself shows there closed, and neither the triangle, a key nor a tool opens it" {
+    let me = stock(2, 1, 0)
+    // The box in the first folder holds that folder.
+    me.all[2].kids.push(1)
+    let t = till(me)
+    t.twist("folder 0")
+    t.twist("box 0.0")
+    assert t.shows() == "folder 0; box 0.0; folder 0; folder 1; " && t.me.tree.row(2).open == .Some(false)
+    let y = t.top("box 0.0") + 24.0
+    t.click_at(42.0, y)
+    assert t.me.tree.len() == 4 && t.says() == ""
+    t.click_at(300.0, y)
+    t.press(.Right)
+    assert t.me.tree.len() == 4 && t.says() == "folder 0; at folder 0"
+    t.press(.Left)
+    assert t.says() == "box 0.0; at box 0.0"
+    t.press(.Down)
+    t.press(.Down)
+    assert t.says() == "folder 1; at folder 1"
+    let row = t.ui.lists[0].rows[2].id
+    t.send(.Access(.Act { node: t.ui.tree.id_at(t.ui.tree.first_child(row.slot)), action: .Expand(true) }))
+    assert t.me.tree.len() == 4
+    // The outer one is chosen, and closes. It still shows, so it stays chosen.
+    t.click("folder 0", 300.0)
+    t.click("folder 1", 300.0, 1, COMMAND)
+    t.twist("folder 0")
+    assert t.shows() == "folder 0; folder 1; " && t.says() == "folder 0; folder 1; at folder 1"
 }
 
 test "a branch asks for what is in it when it opens, and `fill` asks for all that show" {
