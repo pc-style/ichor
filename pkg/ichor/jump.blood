@@ -1,11 +1,13 @@
 /// Typing the beginning of a name moves the focus to that entry of an open menu. This also holds for a submenu,
-/// for the menu of a select, and for a popover with entries.
+/// for the menu of a select, and for a popover with entries. `on_letters` is the same for rows, which the
+/// application looks up.
 namespace ichor
 
 /// The letters typed so far.
 struct Word {
     text: str = ""
-    menu: Option<ichor.core.NodeId> = .None
+    /// The menu, or the container with `on_letters`.
+    node: Option<ichor.core.NodeId> = .None
     /// The next letter begins a new word from then on.
     until: u64 = 0
 }
@@ -24,12 +26,14 @@ fn Ui.menu_with_entries(ui: Ui) -> Option<ichor.core.NodeId> {
 ///
 /// Space picks the entry with the focus. It is a letter only when it goes on with a name, as in "New file".
 fn Ui.spells(ui: Ui, k: ichor.event.Key) -> bool {
-    if !k.down || !(k.name is .Char) || k.text.is_empty() { return false }
+    if !types_letter(k) { return false }
     let menu = ui.menu_with_entries() ?? return false
     if k.text != " " { return true }
     let word = ui.word_in(menu)
     !word.is_empty() && ui.entry_named(menu, "$word ", false).is_some()
 }
+
+priv fn types_letter(k: ichor.event.Key) -> bool { k.down && k.name is .Char && !k.text.is_empty() }
 
 /// Goes on with the word by a key that no handler in the menu took. A letter that leads to no name is left
 /// out, so the word is always the beginning of one.
@@ -39,17 +43,61 @@ fn Ui.jump(mut ui: Ui, k: ichor.event.Key) {
     ui.list_controls()
     let word = "${ui.word_in(menu)}${k.text}"
     let goes_on = ui.entry_named(menu, word, false)
-    // The same letter again and again goes through all the names that begin with it.
-    let first = std.text.fold_char(word.decode_char(0).c)
-    let same = for c in word.chars() { if std.text.fold_char(c) != first { break false } } else { true }
-    let to = if same { ui.entry_named(menu, k.text, true) } else { goes_on }
-    ui.word = Word { text: if goes_on.is_some() { move word } else { ui.word_in(menu).to_owned() }, menu: .Some(menu), until: ui.now + PAUSE }
+    let to = if is_one_letter(word) { ui.entry_named(menu, k.text, true) } else { goes_on }
+    ui.keep_word(menu, move word, goes_on.is_some())
     if to is .Some(id) { let _ = ui.input.focus(ui.targets, to) }
 }
 
-/// The word that is being typed in the menu, or nothing after a pause.
-fn Ui.word_in(ui: Ui, menu: ichor.core.NodeId) -> view str {
-    if ui.word.menu == .Some(menu) && ui.now < ui.word.until { ui.word.text[0..] } else { "" }
+/// Whether the word is the same letter again and again, which goes through all the names that begin with it.
+fn is_one_letter(word: str) -> bool {
+    let first = std.text.fold_char(word.decode_char(0).c)
+    for c in word.chars() { if std.text.fold_char(c) != first { return false } }
+    true
+}
+
+/// The word that is being typed in the node, or nothing after a pause.
+fn Ui.word_in(ui: Ui, node: ichor.core.NodeId) -> view str {
+    if ui.word.node == .Some(node) && ui.now < ui.word.until { ui.word.text[0..] } else { "" }
+}
+
+/// Goes on with `word` if a name begins with it, and otherwise with the one before.
+priv fn Ui.keep_word(mut ui: Ui, node: ichor.core.NodeId, move word: str, fits: bool) {
+    ui.word = Word { text: if fits { move word } else { ui.word_in(node).to_owned() }, node: .Some(node), until: ui.now + PAUSE }
+}
+
+/// Runs `act` for each letter typed while the focus is in the container around this call, and ends the pass. It
+/// gets the word so far, which a pause of a second ends. `act` goes to what begins with that word, and returns
+/// whether anything does. If not, the next word comes without this letter. `Chosen.find` does that for a
+/// `ui.table`.
+///
+/// Space belongs to the word only where a name goes on with it, and is a key like any other elsewhere. A shortcut
+/// that is a letter alone comes first.
+@inline
+pub fn Ui.on_letters(mut ui: Ui, act: (str) -> bool) fails { Done } {
+    let id = ui.here()
+    if ui.takes(id, .Key) {
+        let word = ui.word_typed(id)
+        let fits = !word.is_empty() && act(word)
+        ui.end_letter(id, move word, fits)?
+    }
+}
+
+/// The word with the letter of this key, or nothing if the key is none for the node.
+fn Ui.word_typed(ui: Ui, id: ichor.core.NodeId) -> str {
+    if !types_letter(ui.key) || ui.is_outside_menu(id) { return "" }
+    let word = ui.word_in(id)
+    if ui.key.text == " " && word.is_empty() { return "" }
+    "$word${ui.key.text}"
+}
+
+fn Ui.end_letter(mut ui: Ui, id: ichor.core.NodeId, move word: str, fits: bool) fails { Done } {
+    let used = fits || !word.is_empty() && ui.key.text != " "
+    if used {
+        ui.keep_word(id, move word, fits)
+        // The rows that came into view may be new to a tool, so that no node differs.
+        if ui.listens(id, .Pick) { ui.watch.picked(id) }
+    }
+    ui.answer_key(used)?
 }
 
 /// The first entry from the one with the focus on, or behind it with `past`, whose name begins with `start`.
@@ -71,7 +119,7 @@ priv fn Ui.entry_named(ui: Ui, menu: ichor.core.NodeId, start: view str, past: b
 }
 
 /// Whether the name begins with these letters, large or small.
-priv fn begins_with(name: view str, start: view str) -> bool {
+fn begins_with(name: view str, start: view str) -> bool {
     let at: u64 = 0
     for c in start.chars() {
         if at >= name.len() { return false }

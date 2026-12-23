@@ -148,6 +148,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
 - Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
+- Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 6,000 to 8,000 walks for each of several seeds. It found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
 
 ## What the runtime has to guarantee
 
@@ -242,7 +243,6 @@ GPUI runs a test under many seeds (`gpui/crates/gpui_macros/src/test.rs:48`), wh
 - Two equal jobs that wait at the same time can be confused. Exploring notices this and says "passed".
 - A copy of a target that `targets` does not name can hide a screen. So can a list that goes to another target and back within one event.
 - **A handler that does half of the work, with the rest after it, is not noticed.** To run the view on past the handler and compare finds it, but also ends the test of correct apps: the handler removes a row, and the view goes on with the old count (`files.blood`, `books.blood`, `menu.blood`). If steps that remove something are left out, a view that picks its rows before the button that hides some still stops. A trap cannot be caught in a test, so there is no check.
-- **One correct app fails its test.** Scrolling by less than a pixel, such as from 81 to an end at 81.25, moves the thumb of the scroll bar and leaves the content. `Ui` does not ask for a picture then, on purpose, and the test says "the picture changed, but the app did not ask for a new one".
 - A trap in the app ends the test before anything is printed. Set `trace: true`, and the last line shows the way.
 - "Escape closes the top dialog" does not fit a dialog that has to be answered. Leave that rule out there.
 

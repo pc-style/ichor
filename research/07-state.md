@@ -171,10 +171,20 @@ A table is a header above a `ui.list`, both in a container that scrolls sideways
 
 **A container with `on_pick` can have the focus.** That is a delivery of its own (`Delivery.Pick`), so `slides` stays with sliders. The rows are one Tab stop and the header is another, with Left and Right inside it. Home, End, Page Up and Page Down only scroll on macOS, also with Shift, and choose a row elsewhere. Thread 10 measured the same in the list view of Finder on macOS 27, and the same rows for Shift with Up and Down.
 
+**`on_pick` answers `Edit.SelectAll`**, so Cmd+A, Ctrl+A and the entry of the menu bar are one path. A table in which only one row can be chosen says `ui.on_pick(one: true)`. It holds the action back, so the entry is disabled and no container around the table hears it. The table has to know this in the view, where the menu bar is built, and so it is no property of `Chosen`.
+
+**`ui.on_letters() { word => me.find(word) }?` goes to a row by its name.** It is a call of its own, because only the application knows the names. It shares the word, the pause of a second and the rules with the menus: one letter again and again goes through all the names with it, and a letter that fits nothing is left out. `Chosen.find` looks at the names one by one from the current row, and compares first letters before anything else. A test compares it with a simple model over random words while rows move.
+
+**The right button chooses the row before anything in the row hears of the press.** The table does that in the capture phase, so a menu that a row opens is about the chosen rows. A chosen row keeps the others, another one is chosen alone, and a press below the rows lets go of all. A press in a popover that was opened from a row does not count. `ui.menu` opens beside the button that it draws, so a menu at the pointer is `ui.popover(at: ..)` with `ui.entry`, as in `lab/state_table/search.blood`.
+
+**In another order the list keeps its place, not its rows.** A list holds the first row in view by its key, so a table at the top that was turned around used to follow file 1 to the other end. Thread 10 saw that on a Mac. Now `ui.heads` tells the list when the order it shows is another one, whoever changed it. That is what Apple's example for a sorted `NSTableView` does: it sorts, reloads and scrolls nowhere. The rows have to be in the new order in the same run, so a table that a job sorts still follows the row. So does a plain `ui.list` that the application sorts, for example by a select.
+
 What Blood refuses, and so shaped this:
 
 - A call that takes `mut me.columns` and a block that uses `me` is refused with `call_aliases`, also when it is `@inline`. So the header is a call of its own and not an argument of the table.
 - `me.chosen.pick(p, count) { i => me.all[me.found[i]].id }` is refused with `call_aliases` unless `pick` is `@inline`.
+- An `@inline` function that calls one of its blocks in two places is refused. So `Chosen.pick` and `Chosen.find` ask for names and keys through one loop.
+- A block that lends a name can return `me.all[i].name`. A text that it puts together is refused with `view_escapes`, and a call such as `me.name_of(i)` with `call_aliases`.
 - A field default cannot call a function that has default parameters. So there are `Columns.new()` and `Columns.by(.Name)`.
 
 ### A cell in view costs 3,000 instructions per frame, and a new one 34,000
@@ -206,6 +216,8 @@ The costs of a cell come from four of these runs: 2 and 8 columns, each with ste
 
 What goes through every row, once for each such action in 100,000 rows: choose all 3.1 ms, half of them with Shift 1.6 ms, sort by size 20 ms, choose all in that order 10 ms. The first arrow key after the order turned around takes 4.2 ms, because it has to find the row again.
 
+**A letter that no name begins with takes 1.4 ms in 100,000 rows**, of which 1.3 ms look at the names, and 15.3 M instructions. One that finds the next row takes 0.29 ms, most of it for the picture. Both are medians with eight columns. Comparing first letters in advance brought the first one down from 2.1 ms.
+
 ## Known gap: a modal whose list has no control in view
 
 **A modal opens with nothing focused when the rows that its list draws have no control.** In a column the first control gets the focus, because the column draws every row. The list does not look further when the modal opens. The first Tab does look, and goes to the first control of the list. It needs a modal with a list of more rows than fit, whose first ones are plain text. Give such a modal a control outside the list.
@@ -215,6 +227,8 @@ What goes through every row, once for each such action in 100,000 rows: choose a
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
 - What VoiceOver says about a table of which only some rows exist. The roles and notices are tested through `Mirror`, not on a Mac.
-- Whether a range in Finder begins the same way after a click. Thread 10 chose the first row by typing its name. Letters typed to find a row are not built here.
+- Where Finder scrolls to after a click on the name of a column.
+- Whether a range in Finder begins the same way after a click. Thread 10 chose the first row by typing its name.
+- A click with Ctrl on macOS, which other applications take for the right button. By its code, `pkg/platform/mac_view.blood` reports it as the left button with `ctrl`, so it chooses the row and opens no menu.
 - Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
 - Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.

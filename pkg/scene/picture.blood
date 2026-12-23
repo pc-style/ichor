@@ -4,13 +4,19 @@ namespace ichor
 /// A picture that is decoded and ready to show. `ichor.image.decode` makes one of a file. Keep it in the
 /// application's state, and give it to `ui.image`.
 ///
+/// It also holds copies of itself at half its size, a quarter and so on, which take a third more memory.
+/// `ui.image` shows the one that fits the size on the screen, because a picture that the renderer shrinks to less
+/// than half looks rough.
+///
 /// Comparing two pictures and hashing one only looks at their stamps, whatever their size. Cloning one copies
-/// all of its pixels, which takes about 2.6 ms for each megapixel, so move it where you can.
+/// all of its pixels, which takes about 3 ms for each megapixel, so move it where you can.
 pub struct Picture {
     priv w: u32
     priv h: u32
     /// Rows of premultiplied RGBA8 from the top, without room between them.
     priv texels: Vec<u8>
+    /// The same at half the size, then at a quarter, and so on until a single pixel is left.
+    priv copies: Vec<u8>
     priv stamp: [u64; 2]
 }
 
@@ -21,7 +27,7 @@ pub struct PictureError { pub w: u32, pub h: u32 }
 /// A picture of pixels that the application made: rows from the top, each pixel as red, green, blue and alpha
 /// with 8 bits, in sRGB. The colors are straight, so half clear red is `[255, 0, 0, 128]`.
 ///
-/// Call it in a job or once at the start, never in a view: it takes 3 to 5 ms for each megapixel.
+/// Call it in a job or once at the start, never in a view: it takes 5 to 7 ms for each megapixel.
 pub fn Picture.from_rgba(w: u32, h: u32, move rgba: Vec<u8>) -> Picture fails { PictureError }
     requires rgba.len() == w.to_u64() * h.to_u64() * 4
 {
@@ -32,7 +38,8 @@ pub fn Picture.from_rgba(w: u32, h: u32, move rgba: Vec<u8>) -> Picture fails { 
     all.push_bytes(std.hash.blake3(rgba))
     for side in [w, h] { for i in 0..4u32 { all.push((side >> (i * 8)).to_u8()) } }
     let digest = std.hash.blake3(all)
-    Picture { w, h, texels: move rgba, stamp: [std.bytes.load_u64_le(digest, 0), std.bytes.load_u64_le(digest, 8)] }
+    let copies = shrink(rgba, w, h)
+    Picture { w, h, texels: move rgba, copies: move copies, stamp: [std.bytes.load_u64_le(digest, 0), std.bytes.load_u64_le(digest, 8)] }
 }
 
 /// In pixels.
@@ -41,6 +48,24 @@ pub fn Picture.height(p: Picture) -> u32 { p.h }
 
 /// Rows of premultiplied RGBA8 from the top, as `ichor.scene.TextureUpdates.write` takes them.
 pub fn Picture.texels(p: Picture) -> [u8] { p.texels }
+
+/// A side of level `n` of a picture whose side has `long` pixels. Level 0 is the picture itself, and each other
+/// one is a copy half as large as the one before, rounded up.
+pub fn halved(long: u32, n: u32) -> u32
+    requires n < 32
+{
+    ((long.to_u64() + (1u64 << n) - 1) >> n).to_u32()
+}
+
+/// Rows of level `n`, as `texels` gives those of level 0. The last level is a single pixel.
+pub fn Picture.level(p: Picture, n: u32) -> [u8] {
+    if n == 0 { return p.texels }
+    let from: u64 = 0
+    for k in 1..n { from += level_bytes(p.w, p.h, k) }
+    p.copies[from..from + level_bytes(p.w, p.h, n)]
+}
+
+priv fn level_bytes(w: u32, h: u32, n: u32) -> u64 { halved(w, n).to_u64() * halved(h, n).to_u64() * 4 }
 
 /// Names the size and the pixels. Nobody can make two pictures that differ and have the same stamp.
 pub fn Picture.stamp(p: Picture) -> [u64; 2] { p.stamp }
@@ -57,5 +82,52 @@ priv fn premultiply(mut rgba: Vec<u8>) {
         let a = rgba[i * 4 + 3].to_u32()
         if a == 255 { continue }
         for k in 0..3u64 { rgba[i * 4 + k] = ((rgba[i * 4 + k].to_u32() * a + 127) / 255).to_u8() }
+    }
+}
+
+/// All levels of a picture after the first, one after the other. Each pixel is the average of four in the level
+/// before. When that has an odd last row or column, it counts twice.
+@overflow(wrap)
+priv fn shrink(texels: [u8], w: u32, h: u32) -> Vec<u8> {
+    let room: u64 = 0
+    let count: u32 = 0
+    while halved(w, count) > 1 || halved(h, count) > 1 { count += 1; room += level_bytes(w, h, count) }
+    let out: Vec<u8> = Vec.zeroed_u8(room)
+    // Two rows of the level before. `out` cannot be read while a part of it is written.
+    let two: Vec<u8> = []
+    let from: u64 = 0
+    let to: u64 = 0
+    for n in 1..=count {
+        let row = halved(w, n - 1).to_u64() * 4
+        let rows = halved(h, n - 1).to_u64()
+        let half = halved(w, n).to_u64() * 4
+        for y in 0..halved(h, n).to_u64() {
+            let (first, second) = (from + y * 2 * row, from + std.num.min(y * 2 + 1, rows - 1) * row)
+            if n > 1 {
+                two.clear()
+                two.push_bytes(out[first..first + row])
+                two.push_bytes(out[second..second + row])
+            }
+            let a = if n > 1 { two[0..row] } else { texels[first..first + row] }
+            let b = if n > 1 { two[row..row * 2] } else { texels[second..second + row] }
+            halve_row(a, b, mut out.slice_mut(to, to + half), row / 8)
+            if half > row / 2 { for k in 0..4u64 { out[to + half - 4 + k] = ((a[row - 4 + k].to_u32() + b[row - 4 + k].to_u32() + 1) / 2).to_u8() } }
+            to += half
+        }
+        from = if n == 1 { 0 } else { from + row * rows }
+    }
+    out
+}
+
+/// The first `n` pixels of a row, from the two rows `a` and `b`. It takes most of the time.
+@overflow(wrap)
+priv fn halve_row(a: [u8], b: [u8], mut out: [u8], n: u64) {
+    // Says to the compiler that no index below is out of range.
+    if a.len() < n * 8 || b.len() < n * 8 || out.len() < n * 4 { return }
+    for i in 0..n {
+        for k in 0..4u64 {
+            let sum = a[i * 8 + k].to_u32() + a[i * 8 + 4 + k].to_u32() + b[i * 8 + k].to_u32() + b[i * 8 + 4 + k].to_u32()
+            out[i * 4 + k] = ((sum + 2) >> 2).to_u8()
+        }
     }
 }
