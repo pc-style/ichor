@@ -23,7 +23,8 @@ pub struct SubmenuOptions {
 ///
 /// It opens with a click, with Enter or the Right arrow, and when the pointer rests on it for a moment. The
 /// Left arrow and Escape close it, and so does the pointer when it rests on another entry of the menu that it
-/// belongs to. Picking an entry closes both.
+/// belongs to. Picking an entry closes both. A menu has one submenu open at a time, and one whose entry goes
+/// out of sight closes.
 @inline
 pub fn Ui.submenu(mut ui: Ui, label: str, options: SubmenuOptions = SubmenuOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
     // The submenu goes by this box, so it is as large as the entry.
@@ -96,7 +97,35 @@ fn Ui.turns(ui: Ui, k: ichor.event.Key) -> Option<ichor.core.NodeId> {
 /// Opens or closes a submenu by a key that no handler in the menu took.
 fn Ui.turn<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) {
     let .Some(id) = ui.turns(k) else { return }
+    if k.name is .Right { ui.show_opener(mut state, id, view) }
     let _ = if k.name is .Right { ui.activate(mut state, id, view) } else { ui.dismiss(mut state, id, view) }
+}
+
+/// Scrolls to a control that is about to open a menu next to it, for a key or a tool. The menu would not show
+/// while the control is out of sight.
+fn Ui.show_opener<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) {
+    if !ui.tree.contains(id) || ui.told[id.slot.to_u64()] == 0 || ui.about[id.slot.to_u64()].state.expanded != .Some(false) { return }
+    ui.fetch_row(mut state, id, view)
+    if ui.tree.contains(id) { ui.reveal(id) }
+}
+
+/// Closes the submenu of another entry before that of `target` opens. A menu has one open at a time.
+fn Ui.close_beside<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) {
+    if ui.nodes[target.slot.to_u64()].opens && ui.submenu_of(target, true) is .Some(menu) { let _ = ui.dismiss(mut state, menu, view) }
+}
+
+/// Closes each submenu that went out of sight with its entry, whoever scrolled there or moved the entry. Escape
+/// would close it before what the user sees.
+fn Ui.close_hidden<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let k = ui.above.layers.len()
+    while k > 0 {
+        k -= 1
+        let layer = ui.above.layers[k]
+        if layer.leaving || ui.opener(layer.id.slot) == ichor.tree.NONE || !ui.is_dark(layer.id.slot) { continue }
+        let _ = ui.dismiss(mut state, layer.id, view)
+        // The view may have closed more than it was asked to.
+        k = std.num.min(k, ui.above.layers.len())
+    }
 }
 
 /// The pointer is on an entry of a menu, and submenus open and close for it when it is still there at `due`.
@@ -108,20 +137,26 @@ struct Rest { node: ichor.core.NodeId, due: u64 }
 priv const REST: u64 = 150_000_000
 
 /// Notes where the pointer is after an event of the pointer. While a button is held it is on nothing else than
-/// what was pressed.
+/// what was pressed. After the focus moved for another reason, a rest begins only when the pointer moves again.
 fn Ui.note_rest(mut ui: Ui, kind: ichor.event.PointerKind) {
     let on: Option<ichor.core.NodeId> = if kind is .Move { ui.entry_under() } else { .None }
     if on is .Some(id) && ui.rest is .Some(r) && r.node == id { return }
     ui.rest = if on is .Some(id) && ui.has_turn(id) { .Some(Rest { node: id, due: ui.now + REST }) } else { .None }
 }
 
-/// The entry of a menu that the pointer is on. Between two entries it is on none.
+/// The entry of a menu, or another control in it, that the pointer is on. Between two of them it is on none.
 priv fn Ui.entry_under(ui: Ui) -> Option<ichor.core.NodeId> {
+    if ui.above.layers.is_empty() { return .None }
     let n = ui.input.state.hover.len()
-    if n == 0 { return .None }
-    let id = ui.input.state.hover[n - 1]
-    let layer = ui.nodes[ui.layer_of(id.slot).to_u64()].layer
-    if layer is .Popover { .. } && !ui.nodes[id.slot.to_u64()].layer.starts() { .Some(id) } else { .None }
+    while n > 0 {
+        n -= 1
+        let id = ui.input.state.hover[n]
+        if ui.nodes[id.slot.to_u64()].layer.starts() { return .None }
+        if ui.is_control(id.slot.to_u64()) || ui.is_off(id.slot) {
+            return if ui.nodes[ui.layer_of(id.slot).to_u64()].layer is .Popover { .. } { .Some(id) } else { .None }
+        }
+    }
+    .None
 }
 
 /// Whether a submenu opens or closes when the pointer rests on the entry.
@@ -134,7 +169,8 @@ fn Ui.end_rest<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     let .Some(r) = ui.rest else { return }
     if ui.now < r.due { return }
     ui.rest = .None
-    if !ui.tree.contains(r.node) { return }
+    // The program may have scrolled or moved entries since, and something else is under the pointer.
+    if ui.entry_under() != .Some(r.node) { return }
     if ui.submenu_of(r.node, true) is .Some(menu) { let _ = ui.dismiss(mut state, menu, view) }
     ui.settle_view(mut state, view)
     if ui.tree.contains(r.node) && ui.nodes[r.node.slot.to_u64()].opens {

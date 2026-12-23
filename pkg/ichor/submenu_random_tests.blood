@@ -65,7 +65,7 @@ priv struct Table {
     at: Option<ichor.Point> = .None
     rest: Option<(u64, u64)> = .None
     down: bool = false
-    /// An entry is pressed, and the pointer is on no other until it is let go.
+    /// The press was not used up by closing menus. Until it is let go the pointer is on nothing but what is pressed.
     held: bool = false
     pressed: Option<u64> = .None
     on_bar: bool = false
@@ -134,6 +134,15 @@ priv fn Table.prune(mut s: Table) {
     if s.rest is .Some((id, _)) && !(s.me.find(id) is .Some(it) && s.depth(it.within) < s.open.len()) { s.rest = .None }
 }
 
+/// Closes a submenu whose entry is out of sight, and what is open in it.
+priv fn Table.hide(mut s: Table) {
+    for k in 1..s.open.len() {
+        let menu = s.ui.rect(s.ui.tree.id_at(s.ui.layer_of(s.node(s.open[k]).slot)))
+        let r = s.ui.rect(s.node(s.open[k]))
+        if r.y > menu.bottom() || r.bottom() < menu.y { s.open.truncate(k); break }
+    }
+}
+
 /// The pointer has come to an entry, or to none.
 priv fn Table.note(mut s: Table, on: Option<u64>) {
     let .Some(id) = on else { s.rest = .None; return }
@@ -150,13 +159,6 @@ priv fn Table.stops(s: Table) -> (u64, Vec<u64>) {
     let menu: u64 = 0
     for (id, slot) in s.menus() { if !s.ui.is_dark(slot) { menu = id } }
     (menu, [it.id for it in s.me.items if it.within == menu && !it.locked])
-}
-
-/// Whether all of an entry is in its menu.
-priv fn Table.shows(s: Table, id: u64) -> bool {
-    let menu = s.ui.rect(s.ui.tree.id_at(s.ui.layer_of(s.node(id).slot)))
-    let r = s.ui.rect(s.node(id))
-    r.y >= menu.y && r.bottom() <= menu.bottom()
 }
 
 priv fn Table.focus(s: Table) -> u64 { if s.ui.focused() is .Some(id) { number(s.ui.label(id.slot)) } else { 0 } }
@@ -183,13 +185,13 @@ priv fn tangled(mut t: std.Tape) -> bool {
         } else { match t.pick(15) {
             0 | 1 | 2 => {
                 let p = if s.at is .Some(p) && t.pick(3) == 2 { ichor.Point { x: p.x + 1.0, ..p } } else { some_point(s, mut t) }
-                // Not fixed yet: a drag between an open submenu and its entry closes it.
-                if s.down && s.entry_at(.Some(p)) != s.pressed && (s.open.len() > 1 || s.pressed is .None) { continue }
                 s.at = .Some(p)
                 t.show("move", (p.x.to_i64(), p.y.to_i64(), s.entry_at(s.at) ?? 0))
-                let on: Option<u64> = if s.on_bar || !s.down && s.ui.bar_at(p).is_some() { .None } else { s.entry_at(s.at) }
+                let on: Option<u64> = if s.on_bar || !s.held && s.ui.bar_at(p).is_some() { .None } else { s.entry_at(s.at) }
                 if s.held && on != s.pressed { on = .None }
                 s.send(.Pointer(ichor.event.Pointer { kind: .Move, at: p }))
+                // The pointer may drag the bar.
+                s.hide()
                 s.note(on)
             }
             3 | 4 => {
@@ -208,17 +210,10 @@ priv fn tangled(mut t: std.Tape) -> bool {
                     let p = if s.at is .Some(p) && t.pick(3) != 0 { p } else { some_point(s, mut t) }
                     let edit = s.ui.rect(s.ui.find(.Button, "Edit") ?? s.ui.tree.root()).contains(p)
                     if s.open.is_empty() && edit { continue }
-                    if s.under(p) is .Some((menu, on)) && s.depth(menu) + 1 < s.open.len() {
-                        let k = s.depth(menu) + 1
-                        // Not fixed yet: closing a submenu can scroll what gets the focus back into view, and then the press meets another entry.
-                        if !s.shows(s.back[k]) { continue }
-                        // Not fixed yet: a drag of the bar scrolls the entry out of sight, and its submenu stays open.
-                        if s.ui.bar_at(p).is_some() && on == .Some(s.open[k]) { continue }
-                    }
                     s.at = .Some(p)
                     t.show("down", (p.x.to_i64(), p.y.to_i64(), s.entry_at(s.at) ?? 0))
                     s.on_bar = s.ui.bar_at(p).is_some()
-                    s.held = s.entry_at(s.at).is_some()
+                    s.held = !s.on_bar && (s.open.is_empty() || s.under(p).is_some())
                     if s.under(p) is .Some((menu, on)) {
                         let k = s.depth(menu)
                         let keeps = k + 1 < s.open.len() && on == .Some(s.open[k + 1])
@@ -228,6 +223,9 @@ priv fn tangled(mut t: std.Tape) -> bool {
                     s.send(.Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: p }))
                     s.down = true
                     s.rest = .None
+                    // Beside the thumb it moves by a page and holds nothing.
+                    s.on_bar = s.ui.bars.grab.is_some()
+                    s.hide()
                 }
             }
             5 | 6 | 12 => {
@@ -252,10 +250,6 @@ priv fn tangled(mut t: std.Tape) -> bool {
             }
             7 | 8 => {
                 let name = [ichor.event.KeyName.Right, .Left, .Down, .Up, .Enter, .Escape, .End, .Home][t.pick(8)]
-                // Not fixed yet: the release would open a second submenu beside this one.
-                if s.held && name is .Right | .Enter { continue }
-                // Not fixed yet: a submenu opens although its entry is out of sight, and does not show.
-                if name is .Right | .Enter && s.me.find(first) is .Some(_) && !s.shows(first) { continue }
                 t.show("key", ("$name", first))
                 let it = s.me.find(first)
                 match name {
@@ -267,6 +261,7 @@ priv fn tangled(mut t: std.Tape) -> bool {
                 }
                 s.send(.Key(ichor.event.Key { down: true, name }))
                 settled = !(name is .Enter)
+                if s.focus() != first || s.open != was { s.rest = .None }
                 if name is .Down | .Up | .Home | .End && !s.open.is_empty() {
                     let to = goal(s, first, name)
                     if s.focus() != to { t.show("wrong", "the focus went to ${s.focus()} and not to $to"); return false }
@@ -278,12 +273,7 @@ priv fn tangled(mut t: std.Tape) -> bool {
                 let by = t.pick(80).to_f32() - 40.0
                 t.show("wheel", by.to_i64())
                 s.send(.Wheel(ichor.event.Wheel { at: p, dx: 0.0, dy: by, unit: .Points, phase: .Notch }))
-                // One whose entry went out of sight closes.
-                for k in 1..s.open.len() {
-                    let menu = s.ui.rect(s.ui.tree.id_at(s.ui.layer_of(s.node(s.open[k]).slot)))
-                    let r = s.ui.rect(s.node(s.open[k]))
-                    if r.y > menu.y + menu.h || r.y + r.h < menu.y { s.open.truncate(k); break }
-                }
+                s.hide()
                 s.note(if s.ui.bar_at(p).is_some() { .None } else { s.entry_at(s.at) })
             }
             10 => {
@@ -295,37 +285,32 @@ priv fn tangled(mut t: std.Tape) -> bool {
                 }
                 t.show("the program", [(it.id, it.within, it.kind, it.locked) for it in s.me.items])
                 s.ui.build(mut s.me, card)
-                // Not fixed yet: a submenu whose entry this pushed out of sight stays open, and others open beside it.
-                for (_, slot) in s.menus() { if s.ui.is_dark(slot) { return true } }
+                s.prune()
+                s.hide()
             }
             _ => {
                 if s.me.items.is_empty() || s.down { continue }
                 let it = s.me.items[t.pick(s.me.items.len())]
                 let k = s.depth(it.within)
                 if k == s.open.len() { continue }
-                // Not fixed yet: then both are open.
-                if it.kind is .Menu && k + 1 < s.open.len() && s.open[k + 1] != it.id { continue }
-                if k + 1 < s.open.len() && !s.ui.is_in_sight(s.node(it.id)) { continue }
                 t.show("a tool presses", it.id)
-                // Not fixed yet: out of sight it opens a menu that does not show, and scrolling there hides one that is open.
-                if k + 1 == s.open.len() { s.send(.Access(.Act { node: s.node(it.id), action: .Reveal })) }
                 if !it.locked { s.pick(it) }
                 s.send(.Access(.Act { node: s.node(it.id), action: .Press }))
+                if s.open != was { s.rest = .None }
             }
         } }
         s.prune()
-        // Not fixed yet: something else is under a pointer that stays where it is, and the submenu opens all the same.
-        if s.rest is .Some((id, _)) && s.entry_at(s.at) != .Some(id) {
-            s.send(.Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }))
-            s.at = .None
-            s.rest = .None
-        }
         let wrong = amiss(mut s)
         let n = s.open.len()
         if wrong.is_empty() && settled && n > 0 && n < was.len() && s.me.find(s.back[n]) is .Some(it) && !it.locked && s.focus() != it.id { wrong = "the focus is at ${s.focus()} and does not go back to ${it.id}" }
-        for k in 0..n { if k >= was.len() || was[k] != s.open[k] { s.back.truncate(k); break } }
-        // A pointer that rests moves the focus to the entry first. What else opens one leaves it where it is.
-        while s.back.len() < n { s.back.push(if rested { s.open[s.back.len()] } else { first }) }
+        let closed: Option<(u64, u64)> = .None
+        for k in 0..n { if k >= was.len() || was[k] != s.open[k] { if k < was.len() { closed = .Some((k, s.back[k])) }; s.back.truncate(k); break } }
+        // A pointer that rests moves the focus to the entry first. What else opens one leaves it where it is, or where
+        // it goes when another submenu closes for this one.
+        while s.back.len() < n {
+            let k = s.back.len()
+            s.back.push(if rested { s.open[k] } else if closed is .Some((at, to)) && at == k { to } else { first })
+        }
         if !wrong.is_empty() {
             t.show("wrong", wrong)
             return false

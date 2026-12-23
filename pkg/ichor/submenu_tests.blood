@@ -546,3 +546,196 @@ test "in a menu that scrolls, the pointer rests on what is under it after the wh
         assert "$case ${ui.find(.Button, "Up").is_some()}" == "$case $opens"
     }
 }
+
+struct LongEdit {
+    log: str = ""
+    /// Entries that the program puts above the others.
+    above: u64 = 0
+}
+
+/// A menu too long for its box, with two submenus near the top.
+fn long_edit(mut ui: ichor.Ui, mut me: LongEdit) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.menu("Edit", popover: ichor.Style { width: .Fixed(160.0), max_height: 120.0, scroll_y: true, ..ichor.POPOVER }) { ui =>
+                for i in 0..me.above { ui.keyed(i) { ui => ui.entry("New $i") { me.log.push("new ") }? } }
+                ui.entry("Cut") { me.log.push("cut ") }?
+                ui.submenu("Move") { ui => ui.entry("Up") { me.log.push("up ") }? }
+                ui.submenu("Turn") { ui => ui.entry("Over") { me.log.push("over ") }? }
+                for i in 0..20u64 { ui.keyed(i) { ui => ui.entry("Entry $i") { me.log.push("entry $i ") }? } }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Browser { ui: ichor.Ui, me: LongEdit, now: u64 = 1_000_000_000, at: ichor.Point = ichor.Point {} }
+
+/// With the menu open.
+fn browser() -> Browser {
+    let b = Browser { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 300.0 }), me: LongEdit {} }
+    b.ui.build(mut b.me, long_edit)
+    b.go("Edit")
+    b.click()
+    b
+}
+
+fn Browser.send(mut b: Browser, what: ichor.event.WindowEvent) { b.ui.handle(mut b.me, b.now, what, long_edit) }
+fn Browser.keys(mut b: Browser, names: [ichor.event.KeyName]) { for name in names { b.send(.Key(named_key(name))) } }
+fn Browser.point(mut b: Browser, kind: ichor.event.PointerKind) { b.send(.Pointer(ichor.event.Pointer { kind, at: b.at })) }
+fn Browser.down(mut b: Browser) { b.point(.Down { button: LEFT, clicks: 1 }) }
+fn Browser.up(mut b: Browser) { b.point(.Up { button: LEFT }) }
+fn Browser.click(mut b: Browser) { b.down(); b.up() }
+fn Browser.node(b: Browser, name: str) -> ichor.core.NodeId { b.ui.find(.Button, name) ?? b.ui.tree.root() }
+fn Browser.wheel(mut b: Browser, dy: f32) { b.send(.Wheel(ichor.event.Wheel { at: b.at, dx: 0.0, dy, unit: .Points, phase: .Notch })) }
+fn Browser.ask(mut b: Browser, name: str) { b.send(.Access(.Act { node: b.node(name), action: .Press })) }
+
+/// Moves the pointer to the middle of the entry.
+fn Browser.go(mut b: Browser, name: str) {
+    let r = b.ui.rect(b.node(name))
+    b.at = ichor.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
+    b.point(.Move)
+}
+
+/// Lets a fifth of a second pass, in which a pointer that rests opens and closes submenus.
+fn Browser.wait(mut b: Browser) {
+    let end = b.now + 200_000_000
+    while b.ui.next_wake() is .Some(at) && at <= end {
+        b.now = at
+        b.ui.wake(mut b.me, at, long_edit)
+    }
+    b.now = end
+}
+
+/// Which submenus are open, whether each shows, and what has the focus.
+fn Browser.state(b: Browser) -> str {
+    let out = ""
+    for name in ["Up", "Over"] {
+        if b.ui.find(.Button, name) is .Some(id) { out.push(if b.ui.is_in_sight(id) { "$name " } else { "($name) " }) }
+    }
+    if b.ui.focused() is .Some(id) { out.push(b.ui.label(id.slot)) }
+    out
+}
+
+test "a press that closes a submenu does what it hits, also when the entry of that is partly out of sight" {
+    let b = browser()
+    b.keys([.Down, .Right])
+    assert b.state() == "Up Up"
+    // Three points of the entry still show.
+    let (cut, to) = (b.ui.rect(b.node("Cut")), b.ui.rect(b.node("Move")))
+    b.go("Turn")
+    b.wheel(cut.y - to.bottom() + 3.0)
+    assert b.state() == "Up Up"
+    b.go("Entry 1")
+    b.click()
+    assert b.me.log == "entry 1 "
+}
+
+test "the pointer opens and closes nothing once another entry is under it" {
+    // The user goes to another entry by key, by letter, and the program moves the entries or scrolls.
+    for case in ["End", "letter", "program", "scrolls"] {
+        let b = browser()
+        b.go("Move")
+        match case {
+            "End" => b.keys([.End])
+            "letter" => b.send(.Key(ichor.event.Key { down: true, name: .Char, base: "e", text: "e" }))
+            // Only so far that the pointer is on the next entry.
+            "scrolls" => b.ui.scroll_to(b.ui.tree.id_at(b.ui.layer_of(b.node("Move").slot)), 0.0, b.ui.rect(b.node("Turn")).y - b.ui.rect(b.node("Move")).y)
+            _ => { b.me.above = 1; b.ui.build(mut b.me, long_edit) }
+        }
+        let was = b.state()
+        b.wait()
+        assert "$case ${b.state()}" == "$case $was" && !was.starts_with("Up")
+    }
+}
+
+test "a submenu that was opened by key or by a tool stays open under a pointer that does not move" {
+    let b = browser()
+    b.go("Turn")
+    b.ask("Move")
+    b.wait()
+    assert b.state() == "Up Up"
+    let b = browser()
+    b.go("Turn")
+    b.keys([.Down, .Right])
+    b.wait()
+    assert b.state() == "Up Up"
+    // The key that closes it does not let the pointer open the other one either.
+    b.keys([.Left])
+    b.wait()
+    assert b.state() == "Move"
+    b.keys([.Right])
+    b.at.x += 1.0
+    b.point(.Move)
+    b.wait()
+    assert b.state() == "Over Over"
+}
+
+test "a submenu never opens where nobody sees it" {
+    for case in ["Right", "Enter", "tool"] {
+        let b = browser()
+        b.keys([.Down])
+        b.go("Cut")
+        b.wheel(-200.0)
+        assert !b.ui.is_in_sight(b.node("Move"))
+        match case { "Right" => b.keys([.Right]), "Enter" => b.keys([.Enter]), _ => b.ask("Move") }
+        assert "$case ${b.state()}" == "$case Up Up" && b.ui.is_in_sight(b.node("Move"))
+    }
+}
+
+test "a submenu closes when its entry goes out of sight, whoever moves it" {
+    for case in ["program", "bar", "wheel"] {
+        let b = browser()
+        b.keys([.Down, .Right])
+        b.go("Move")
+        match case {
+            "program" => {
+                b.me.above = 10
+                b.ui.build(mut b.me, long_edit)
+            }
+            "bar" => {
+                b.wheel(-1.0)
+                let menu = b.ui.rect(b.node("Move"))
+                b.at.x = menu.right() + 3.0
+                b.at.y = menu.y + 1.0
+                b.point(.Move)
+                b.down()
+                b.at.y += 60.0
+                b.point(.Move)
+                assert !b.ui.is_in_sight(b.node("Move"))
+            }
+            _ => b.wheel(-200.0)
+        }
+        assert "$case ${b.state()}" == "$case Move"
+        b.keys([.Escape])
+        assert b.ui.find(.Button, "Cut").is_none()
+    }
+}
+
+test "a menu has one submenu open at a time" {
+    let b = browser()
+    b.ask("Move")
+    b.ask("Turn")
+    assert b.state() == "Over Over"
+    // A tool leaves the focus where it is, so it comes back to the first entry.
+    b.keys([.Left])
+    assert b.state() == "Cut"
+    // The mouse holds one entry while a key opens the submenu of the other.
+    let b = browser()
+    b.go("Move")
+    b.down()
+    b.keys([.Down, .Right])
+    assert b.state() == "Over Over"
+    b.up()
+    assert b.state() == "Up Up"
+}
+
+test "a drag from the entry of an open submenu into that leaves it open" {
+    let b = browser()
+    b.go("Move")
+    b.click()
+    assert b.state() == "Up Up"
+    b.down()
+    b.go("Up")
+    b.wait()
+    assert b.state() == "Up Up"
+}
