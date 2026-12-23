@@ -148,12 +148,38 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
 - Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
-- Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 6,000 to 8,000 walks for each of several seeds. It found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
+- Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 24,000 and 18,000 different walks on current `main`, no fault. Before, it found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
 - Entries of the menu bar and dialogs about files, while jobs change the papers they are for and the user closes the window, in 8 setups, 4 of them explored completely with 6,696 or 10,640 states. A dialog went away when the list scrolled away from its row (`CASE 99 20000 300 [f]`, cases 140 to 147).
 - A table against `Simple`, which chooses rows one key at a time: clicks, keys, letters and the menu of a row, while rows are sorted, filtered and removed, and the edges of columns that come and go. It found keys that chose rows behind an open menu (`table_random_tests.blood`, where each `FAULT` marks a step that is left out until that is fixed).
 - Pictures in rows, in a menu and in boxes that fade out, at changing sizes and scales, with every third frame lost: no fault (`image_random_tests.blood`).
 - The lines under what a check has found against the letters one by one: old answers, undoing, unfinished text, changes by the program, a lock, other documents and the wheel. A row that is empty but for unfinished text gets no line from a note around it (`note_tests.blood`, marked `FAULT`). `put_notes` also takes the answer about another document, if this one had at least as many changes.
 - The two panes of `lab/guide_panes`, whose divider `prove` drags by 20 points: 672 states in 0.9 seconds, and 38 with `drag: 1000`. A divider between two panes that take shares lands up to 1/64 point beside the pointer, so there a drag and the way back often make a new screen, and exploring did not end within 5,000.
+
+## An app that runs for days
+
+`lab.testing_soak.main KIND STEPS` changes one kind of thing in every step: row keys, texts, text sizes, menus, lists, pictures, drawings, fades, typing, windows with jobs, or all in turn. Each kind ran for 1 to 3 million steps. That is 2 to 7 hours at 120 pictures a second. **Three things would have stopped such an app, and are fixed:**
+
+| What the app does | Before | Now |
+|---|---|---|
+| Text changes its size in every picture, as in a zoom | The glyph atlas had 563 pages of 1 MB after 6,000 pictures, and grew on | 16 pages, or what the last two pictures need |
+| A line of 4,000 letters shows now and then | 306 MB, room for the longest line in each of 1,500 places | 11 MB |
+| It builds its view for every picture | The count of view runs ended after 4.3 billion, and the program with it. At 1 to 3 runs a picture that is after 138 to 414 days | The count starts again |
+
+For the last one, the count began 3 runs before its end in all tests of `pkg/ichor`. That showed a second fault: a menu opened after the end lay behind a dialog opened before it.
+
+What stays in memory has these limits. The time for a step was the same at the end as at the beginning.
+
+| What | Limit |
+|---|---|
+| Undo of one editor | 64 MB. The whole program then takes 131 MB, because arrays grow by doubling |
+| Undo of one field | 64 KB (read) |
+| Nodes | **1.5 KB for each node of the most there ever were.** 100,000 rows shown once leave 157 MB. Steps are as quick as before |
+| Shaped texts | About 6 MB, and what the last pictures use |
+| Pictures out of sight | 64 MB of textures (read) |
+
+One count still ends: a document stops the program at its change number 4.3 billion. A log that gets 120 changes a second is there after 414 days, and typing never.
+
+**Not verified:** what a real GPU keeps, and whether macOS queues events faster than a slow program takes them.
 
 ## What the runtime has to guarantee
 
@@ -194,10 +220,10 @@ A picture that differs while its text does not would be a renderer bug. Comparin
 | Tool | Result | Use it for |
 |---|---|---|
 | Property test with `std.Tape` | Runs only on the VM, 8 cases by default. A rounding bug in a row layout **passed the default run** | Pure functions, with `--seeds` or `--fuzz` |
-| `--seeds 5000` | Found it at case 15, shrunk to six small numbers in 63 tries, 1.4 s in all | Before a push |
+| `--seeds 5000` | Found it at case 15, shrunk to six small numbers in 63 tries, 1.4 s in all. Each case of a `std.Tape` differs | Before a push |
 | `--fuzz 10s` | 176,384 cases. Guided by coverage. Finds a lost update between two saves at case 2 | Parsers, layout, text |
 | `--replay TOKEN` | Repeats one printed case in 1.4 s | Debugging |
-| `verify.property` | Runs natively inside a plain test, 20,000 trials | The usual test run |
+| `verify.property` | Runs natively inside a plain test, 20,000 trials with one seed | The usual test run |
 | `verify` exploring | See the first table. Also 500,003 states of a small model in 0.9 s, unoptimized | Protocols |
 | `verify` liveness | 500,003 states in 1.0 s. Finds a save that never ends when errors are forgotten | "It ends at some point" |
 | `verify` statecharts | Draws the model as a Mermaid diagram | Documents |
@@ -210,6 +236,7 @@ A picture that differs while its text does not would be a renderer bug. Comparin
 
 All in `lab/testing` and `lab/testing_toy/rename_model_tests.blood`. Things to know:
 
+- **More seeds are not more trials unless they are far apart.** `blood test` calls a test that takes a `seed` with 0 to 7, and trial `k` of `verify.property` uses the seed plus `k`. With `seed: seed`, 8 seeds of 250 trials made 2,000 trials, of which 506 differed. With `seed: seed.wrapping_mul(1_000_003)` all 2,000 do. Correcting this made a test of `pkg/motion` fail that had passed all along. Its model was wrong there, not the code: it took a value for arrived 6 microseconds early (`turns_tests.blood`).
 - **A failure that `--seeds` or `--fuzz` finds is remembered on that machine.** The next plain `blood test` tries it first and fails, until the test changes or its entry in `.blood/store-main/test-witnesses` is removed. That folder is not in Git, so another machine stays green. Write the case down as a test.
 - A broken `@budget` ends the test process, so that it breaks cannot itself be a test. `std.test.expect_trap_kind` needs the `.Ffi` capability.
 - `refine` needs a value that can be saved, restored and compared. `NotesSut` in `rename_model_tests.blood` shows how to build one from `ichor.testing.Run`. A whole `Screen` does not work, because the compiler refuses to store the view in it.
