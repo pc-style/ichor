@@ -119,6 +119,15 @@ pub struct Ui {
     pub locals: ichor.state.Locals
     /// The caret and the selection, if a field has the focus.
     priv marks: Option<Marks>
+    /// The time of the last event, and when the caret appears or disappears next.
+    priv now: u64
+    priv flip: u64
+    /// The caret is in the dark half of a blink.
+    priv dark: bool
+    /// The user asked for less motion.
+    priv still: bool
+    /// The window is without the keyboard.
+    priv away: bool
     /// Where `write` puts its text together.
     priv scratch: str
     /// Separates the children of one parent that come from different turns of a loop.
@@ -189,6 +198,11 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         run: 0
         locals: ichor.state.Locals.new()
         marks: .None
+        now: 0
+        flip: 0
+        dark: false
+        still: false
+        away: false
         scratch: ""
         salt: 0
         twin: .None
@@ -214,6 +228,13 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 /// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
 /// it.
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+    ui.now = at
+    if holds_caret(what) { ui.light_caret() }
+    // The caret goes with the keyboard, and nothing else may have to be drawn for that.
+    if what is .Focused(on) {
+        ui.away = !on
+        if ui.marks is .Some(_) { ui.dirty = true }
+    }
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -247,10 +268,12 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
     let runs = 0u32
     // Set while Tab moves the focus and may have to go on: whether it goes back.
     let tab: Option<bool> = .None
-    while ui.input.next(ui.targets, ui.keymap) is .Some(step) {
+    while ui.next_step() is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
-            .Focus { to, .. } => {
+            .Focus { from, to } => {
+                // To show the control that has the focus now would undo the scrolling that hid the menu.
+                let hid = from is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
                 let came = tab
                 tab = .None
                 if to is .Some(id) && ui.after_tab(mut state, id, came, view) { continue }
@@ -260,7 +283,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                     runs += 1
                     ui.describe(mut state, view)
                 }
-                if to is .Some(id) && ui.input.state.keyboard && ui.tree.contains(id) { ui.reveal(id) }
+                if to is .Some(id) && ui.input.state.keyboard && !hid && ui.tree.contains(id) { ui.reveal(id) }
             }
             .Event => match news {
                 .Pointer(p) => ui.point(mut state, p, view)
@@ -334,7 +357,7 @@ priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
 }
 
 /// Whether the node can have the focus.
-pub fn Ui.is_focusable(ui: Ui, id: ichor.core.NodeId) -> bool { ui.is_clickable(id) || ui.listens(id, .Text) }
+pub fn Ui.is_focusable(ui: Ui, id: ichor.core.NodeId) -> bool { (ui.is_clickable(id) || ui.listens(id, .Text)) && !ui.is_dark(id.slot) }
 
 /// Whether a click on the node does something.
 pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
@@ -431,6 +454,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     // Only a caret that moved, so that the user can scroll it out of sight.
     if ui.marks != marks {
         ui.dirty = true
+        ui.light_caret()
         ui.follow_caret()
     }
     ui.place_caret()
