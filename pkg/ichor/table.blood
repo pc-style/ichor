@@ -1,0 +1,522 @@
+/// A table: rows that share columns, under a header that stays while they scroll. The rows are a `ui.list`,
+/// so there can be any number of them.
+///
+/// ```text
+/// let cells = ui.cells(me.columns, COLUMNS)
+/// ui.table("Files") { ui =>
+///     ui.heads(mut me.columns, COLUMNS, cells)?
+///     ui.on_pick() { p => me.pick(p) }?
+///     ui.list(mut me, me.found.len(), { me, i => me.all[me.found[i]].id }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
+///         let k = me.found[i]
+///         let on = me.chosen.has(me.all[k].id)
+///         ui.row(if on { CHOSEN } else { LINE }) { ui =>
+///             ui.role(.Row, me.all[k].name, selected: .Some(on))
+///             ui.cell(cells, 0, me.all[k].name)
+///             ui.write_cell(cells, 1) { out => out.push("${me.all[k].size} KB") }
+///         }
+///     }
+/// }
+/// ```
+///
+/// The application owns what the user did: `Columns` has the widths and the order, and `Chosen` the rows. It
+/// sorts its own data when `Columns.sort` or `Columns.down` is another one than before.
+namespace ichor
+
+// ---- Columns
+
+/// A column as the program describes it.
+pub struct Column<T> {
+    /// What `Columns` knows it by, such as a case of an enum.
+    pub id: T
+    pub name: str
+    /// In points. A column with 0 takes the room that the others leave.
+    pub width: f32 = 0.0
+    /// The user cannot make it narrower. A column that takes what is left has at least 40.
+    pub least: f32 = 40.0
+    /// Where its texts are, and its name: `End` for numbers.
+    pub align: ichor.layout.Align = .Start
+    /// A click on its name sorts the rows by it. Without this the keyboard passes over the name.
+    pub sorts: bool = true
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+priv struct ColumnWidth<T> { of: T, points: f32 }
+
+/// What the user did to the columns of a table. An application can save it as JSON.
+@derive(Eq, Hash, std.Json)
+pub struct Columns<T> {
+    /// The column that the rows are sorted by, and whether the largest comes first.
+    pub sort: Option<T>
+    pub down: bool
+    /// Only of columns that the user made wider or narrower, and of those before them.
+    priv widths: Vec<ColumnWidth<T>>
+}
+
+// Blood refuses a function with a default parameter as the default of a field, so these have none.
+
+/// Every column is as wide as the program says, and the rows are in no order.
+pub fn Columns.new<T>() -> Columns<T> { Columns { sort: .None, down: false, widths: [] } }
+
+/// The same with the rows sorted by a column, the smallest first.
+pub fn Columns.by<T>(move sort: T) -> Columns<T> { Columns { sort: .Some(sort), down: false, widths: [] } }
+
+priv fn Columns.put<T: Eq + Clone>(mut set: Columns<T>, id: T, points: f32) {
+    for w in mut set.widths {
+        if w.of == id {
+            w.points = points
+            return
+        }
+    }
+    set.widths.push(ColumnWidth { of: id.clone(), points })
+}
+
+/// What a column takes in this run of the view.
+@derive(Copy)
+priv struct Lane { width: ichor.layout.Length, least: f32, align: ichor.layout.Align }
+
+/// How wide the cells of a table are. It is good for the run of the view that asked for it.
+@derive(Copy)
+pub struct Cells { priv from: u64, priv count: u64, priv total: f32 }
+
+/// What the interface keeps for all tables. It holds nothing while there is none.
+struct Tables {
+    /// The lanes of every table in run `run` of the view.
+    priv lanes: Vec<Lane> = []
+    priv run: u32 = 0
+    /// The pick that a tool asked for, for the `on_pick` that gets it.
+    priv wish: Option<Pick> = .None
+    /// A list that a key scrolls once the handler has returned.
+    priv leap: Option<Leap> = .None
+}
+
+/// Works out how wide each column is, for the header and for every row.
+pub fn Ui.cells<T: Eq>(mut ui: Ui, set: Columns<T>, columns: [Column<T>]) -> Cells {
+    if ui.tables.run != ui.run {
+        ui.tables.run = ui.run
+        ui.tables.lanes.clear()
+    }
+    let out = Cells { from: ui.tables.lanes.len(), count: columns.len(), total: 0.0 }
+    for i in 0..columns.len() {
+        let w = columns[i].width
+        for s in set.widths { if s.of == columns[i].id { w = s.points } }
+        let least = columns[i].least
+        let lane = if w > 0.0 { Lane { width: .Fixed(w), least: 0.0, align: columns[i].align } } else {
+            Lane { width: .Fill(1.0), least: std.f32.max(least, ROOM), align: columns[i].align }
+        }
+        ui.tables.lanes.push(lane)
+        out.total += if w > 0.0 { w } else { lane.least }
+    }
+    out
+}
+
+/// A header needs this much for its edge and the mark that says how the rows are sorted.
+priv const ROOM: f32 = 40.0
+
+/// The style of the list with the rows. It scrolls up and down, and the table sideways.
+pub fn Cells.rows(c: Cells) -> Style { Style { width: .Fill(1.0), min_width: c.total, height: .Fill(1.0) } }
+
+/// The room beside the text of a cell.
+priv const SIDE: f32 = 8.0
+
+/// `style` with the width of column `i`.
+priv fn Ui.in_lane(ui: Ui, cells: Cells, i: u64, style: Style) -> Style requires i < cells.count {
+    let l = ui.tables.lanes[cells.from + i]
+    let pad = if style.pad == (ichor.Edges {}) { ichor.Edges { left: SIDE, right: SIDE } } else { style.pad }
+    Style { width: l.width, min_width: l.least, align_x: l.align, pad, ..style }
+}
+
+/// The cell of column `i`, with a text of one line that is cut where the column ends. A row has one cell for
+/// each column, in their order, and `style` says how it looks.
+pub fn Ui.cell(mut ui: Ui, cells: Cells, i: u64, text: str, style: Style = Style {}, @caller site: std.Site) {
+    let salt = ui.salt
+    ui.salt = ichor.tree.key_of(salt, i)
+    let _ = ui.leaf(site, Node { role: .Cell, flow: .Measured, style: Style { max_lines: 1, ..ui.in_lane(cells, i, style) } }, text)
+    ui.salt = salt
+}
+
+/// `cell` for a text that is put together, as in `write`.
+@inline
+pub fn Ui.write_cell(mut ui: Ui, cells: Cells, i: u64, style: Style = Style {}, body: (mut str) -> (), @caller site: std.Site) {
+    let text = std.mem.take(mut ui.scratch)
+    text.clear()
+    body(mut text)
+    ui.cell(cells, i, text, style, site)
+    ui.scratch = move text
+}
+
+/// `cell` for anything else. It costs one more node than a text.
+@inline
+pub fn Ui.cell_box(mut ui: Ui, cells: Cells, i: u64, style: Style = Style { align_y: .Center }, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_cell(site, cells, i, style)
+    defer ui.close(move box)
+    body(mut ui)?
+}
+
+fn Ui.open_cell(mut ui: Ui, site: std.Site, cells: Cells, i: u64, style: Style) -> Open {
+    let salt = ui.salt
+    ui.salt = ichor.tree.key_of(salt, i)
+    let _ = ui.enter(site, Node { role: .Cell, flow: .Row, style: ui.in_lane(cells, i, style) }, "")
+    ui.salt = 0
+    Open { salt }
+}
+
+// ---- The header
+
+pub struct HeadsOptions {
+    /// How the whole header looks, and each name in it.
+    pub style: Style = Style { width: .Fill(1.0) }
+    pub head: Style = HEAD
+}
+
+pub const HEAD: Style = Style {
+    pad: ichor.Edges { left: SIDE, top: 4.0, bottom: 4.0 }
+    align_y: .Center
+    hover: Tint { fill: ichor.Color { rgba: 0x18808080 } }
+    pressed: Tint { fill: ichor.Color { rgba: 0x30808080 } }
+}
+
+/// The names of the columns, in front of the list. A click on one sorts by it, and another click turns the order
+/// around. The right edge of each can be dragged.
+///
+/// Tab stops here once, and the Left and Right arrows go from one name to the next. A click leaves the focus
+/// where it is, so the arrow keys go on in the rows.
+pub fn Ui.heads<T: Eq + Hash + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column<T>], cells: Cells, options: HeadsOptions = HeadsOptions {}, @caller site: std.Site) fails { Done } {
+    let box = ui.open_node(site, Node { flow: .Row, style: Style { min_width: cells.total, ..options.style } })
+    defer ui.close(move box)
+    let row = ui.here()
+    let stop = ui.head_stop(row, sorted_by(set, columns))
+    for i in 0..columns.len() {
+        ui.keyed(Hash.hash(columns[i].id)) { ui => ui.head(mut set, columns, cells, i, stop, options.head)? }
+    }
+}
+
+/// The column that the rows are sorted by, or the first one that could sort them.
+priv fn sorted_by<T: Eq>(set: Columns<T>, columns: [Column<T>]) -> u64 {
+    let first = columns.len()
+    for i in 0..columns.len() {
+        if !columns[i].sorts { continue }
+        if set.sort is .Some(by) && columns[i].id == by { return i }
+        first = std.num.min(first, i)
+    }
+    first
+}
+
+/// The name that Tab stops at: the one with the focus, so that Tab leaves the header in one step.
+priv fn Ui.head_stop(mut ui: Ui, row: ichor.core.NodeId, sorted: u64) -> u64 {
+    if !ui.has_focus(row) { return sorted }
+    let .Some(id) = ui.focused() else { return sorted }
+    let n: u64 = 0
+    let at = ui.tree.first_child(row.slot)
+    while at != ichor.tree.NONE {
+        if at == id.slot { return n }
+        n += 1
+        at = ui.tree.next_sibling(at)
+    }
+    sorted
+}
+
+priv fn Ui.head<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column<T>], cells: Cells, i: u64, stop: u64, look: Style, @caller site: std.Site) fails { Done } {
+    let order: Option<ichor.access.Order> = if set.sort is .Some(by) && by == columns[i].id { .Some(if set.down { .Descending } else { .Ascending }) } else { .None }
+    let l = ui.tables.lanes[cells.from + i]
+    let box = ui.open_node(site, Node { flow: .Row, focus_on_click: false, focus_on_tab: i == stop, style: Style { width: l.width, min_width: l.least, ..look } })
+    defer ui.close(move box)
+    let id = ui.here()
+    ui.say(.ColumnHeader, columns[i].name)
+    ui.say_order(id, order)
+    if columns[i].sorts {
+        ui.on_click() {
+            set.down = order == .Some(.Ascending)
+            set.sort = .Some(columns[i].id.clone())
+        }?
+    }
+    if ui.takes(id, .Key) { ui.answer_key(ui.go_beside(id))? }
+    if l.align is .End { ui.order_mark(order) }
+    // It claims no more than the cells do, or the columns would not line up.
+    ui.text(columns[i].name, width: .Fill(1.0), min_width: 1.0, align_x: l.align, max_lines: 1)
+    if !(l.align is .End) { ui.order_mark(order) }
+    ui.edge(mut set, columns, i, id)?
+}
+
+/// Moves the focus to the next name before or after the one in `id` that can have it, if the key says so.
+priv fn Ui.go_beside(mut ui: Ui, id: ichor.core.NodeId) -> bool {
+    if !ui.key.down || ui.key.mods != (ichor.event.Mods {}) || !(ui.key.name is .Left | .Right) { return false }
+    let to = id.slot
+    loop {
+        to = if ui.key.name is .Right { ui.tree.next_sibling(to) } else { ui.sibling_before(to) }
+        if to == ichor.tree.NONE { return true }
+        if ui.is_focusable(ui.tree.id_at(to)) { break }
+    }
+    ui.input.focus_asked(ui.tree.id_at(to))
+    true
+}
+
+priv fn Ui.sibling_before(ui: Ui, slot: u32) -> u32 {
+    let before = ichor.tree.NONE
+    let at = ui.tree.first_child(ui.tree.parent_of(slot))
+    while at != slot {
+        before = at
+        at = ui.tree.next_sibling(at)
+    }
+    before
+}
+
+priv fn Ui.order_mark(mut ui: Ui, order: Option<ichor.access.Order>) {
+    match order {
+        .None => {}
+        .Some(.Ascending) => ui.sign(MARK_SIZE, 1.5, [(2.0, 6.5), (5.0, 3.5), (8.0, 6.5)], true)
+        .Some(.Descending) => ui.sign(MARK_SIZE, 1.5, [(2.0, 3.5), (5.0, 6.5), (8.0, 3.5)], true)
+    }
+}
+
+priv const MARK_SIZE: f32 = 10.0
+
+/// What the edge of a column keeps while the pointer holds it: where that took it, and how wide the column was.
+@derive(Copy, Default, ichor.state.Local)
+priv struct Pulled { from: f32, was: f32 }
+
+/// The right edge of the column whose name is `head`. It is as wide as the room beside the text of a cell.
+priv fn Ui.edge<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column<T>], i: u64, head: ichor.core.NodeId, @caller site: std.Site) fails { Done } {
+    let box = ui.open_node(site, Node { flow: .Row, style: Style { width: .Fixed(SIDE), height: .Fill(1.0), cursor: .Some(.ResizeX) } })
+    defer ui.close(move box)
+    let (place, held) = ui.locals.take<Pulled>(ui.here(), 0)
+    defer ui.locals.put<Pulled>(place, mut held)
+    if !ui.takes(ui.here(), .Pointer) || ui.press.button != .Left { return }
+    // The edge moves with the column, so the pointer counts from the window.
+    let x = ui.boxes[ui.here().slot.to_u64()].x + ui.press.at.x
+    match ui.press.kind {
+        .Down => held = Pulled { from: x, was: ui.boxes[head.slot.to_u64()].w }
+        .Drag => {
+            // Every column up to this one stays as wide as it is. If one of them took what is left, the edge
+            // would not follow the pointer.
+            let at = ui.tree.first_child(ui.tree.parent_of(head.slot))
+            for k in 0..i {
+                set.put(columns[k].id, ui.boxes[at.to_u64()].w)
+                at = ui.tree.next_sibling(at)
+            }
+            set.put(columns[i].id, std.f32.max(held.was + x - held.from, std.f32.max(columns[i].least, 1.0)))
+        }
+        .Up => {}
+        .Cancel => set.put(columns[i].id, held.was)
+    }
+    ui.done()?
+}
+
+// ---- Rows that the user chooses
+
+pub struct TableOptions {
+    pub style: Style = Style { width: .Fill(1.0), height: .Fill(1.0) }
+    /// A press on a row gives the table the focus. Turn it off when a search field keeps it.
+    pub focus_on_click: bool = true
+}
+
+/// The container around a header and a list. It scrolls sideways when the columns need more room than there is.
+/// `name` says what the table is for. Only a screen reader says it.
+@inline
+pub fn Ui.table(mut ui: Ui, name: str, options: TableOptions = TableOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_node(site, Node { flow: .Column, focus_on_click: options.focus_on_click, style: Style { scroll_x: true, ..options.style } })
+    defer ui.close_table(move box)
+    ui.say(.Table, name)
+    body(mut ui)?
+}
+
+fn Ui.close_table(mut ui: Ui, move box: Open) {
+    if ui.pass is .Build && ui.watch.on { ui.recount_table(ui.here()) }
+    ui.close(move box)
+}
+
+/// Runs `act` for each press and key that chooses rows, and ends the pass. Call it in a `ui.table`, in front of
+/// the list. The table can have the focus then.
+///
+/// A press on a control in a row goes to that control. On macOS the keys Home, End, Page Up and Page Down only
+/// scroll, and elsewhere they choose a row.
+@inline
+pub fn Ui.on_pick(mut ui: Ui, act: (Pick) -> ()) fails { Done } {
+    let (heard, pick) = ui.pick_heard()
+    if pick is .Some(p) { act(p) }
+    if heard { ui.end_pick(pick)? }
+}
+
+/// What this pass picks, and whether it is for the container around this call.
+fn Ui.pick_heard(mut ui: Ui) -> (bool, Option<Pick>) {
+    let id = ui.here()
+    if ui.takes(id, .Pick) { return (true, ui.tables.wish) }
+    if ui.takes(id, .Pointer) && ui.press.button == .Left { return (true, ui.pick_of_press(id)) }
+    if ui.takes(id, .Key) { return (true, ui.pick_of_key(id)) }
+    (false, .None)
+}
+
+fn Ui.end_pick(mut ui: Ui, pick: Option<Pick>) fails { Done } {
+    if pick is .Some(p) && !(p is .Open) { ui.watch.picked(ui.here()) }
+    if ui.delivers is .Key { ui.answer_key(pick.is_some() || ui.tables.leap.is_some())? }
+    ui.done()?
+}
+
+/// Whether `m` has the key that stands for a command, and no other.
+priv fn Ui.is_command(ui: Ui, m: ichor.event.Mods) -> bool { m == ichor.event.Mods { meta: ui.mac_keys, ctrl: !ui.mac_keys } }
+
+priv fn Ui.pick_of_press(ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
+    if !(ui.press.kind is .Down) { return .None }
+    let k = ui.list_inside(id)?
+    let y = ui.boxes[id.slot.to_u64()].y + ui.press.at.y
+    let view = ui.boxes[ui.lists[k].id.slot.to_u64()]
+    // Rows are also drawn beyond its edges, and one can lie under the header.
+    if y < view.y || y >= view.y + view.h { return .None }
+    for r in ui.lists[k].rows {
+        let box = ui.boxes[r.id.slot.to_u64()]
+        if r.apart || y < box.y || y >= box.y + box.h { continue }
+        let m = ui.press.mods
+        return .Some(if m.shift { .Extend(r.index) } else if ui.is_command(m) { .Toggle(r.index) } else if ui.press.clicks == 2 { .Open } else { .Only(r.index) })
+    }
+    .Some(.Nothing)
+}
+
+priv fn Ui.pick_of_key(mut ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
+    if !ui.key.down { return .None }
+    let name = ui.key.name
+    let m = ui.key.mods
+    if ui.is_command(m) {
+        if ui.key.base == "a" { return .Some(.All) }
+        return if name is .Down && ui.mac_keys && !ui.key.repeat { .Some(.Open) } else { .None }
+    }
+    if m != (ichor.event.Mods { shift: m.shift }) { return .None }
+    if name is .Enter { return if ui.key.repeat || m.shift { .None } else { .Some(.Open) } }
+    let k = ui.list_inside(id)?
+    if ui.mac_keys && name is .Home | .End | .PageUp | .PageDown {
+        ui.tables.leap = .Some(Leap { list: ui.lists[k].id, key: name })
+        return .None
+    }
+    let (first, last) = ui.rows_in_view(k)
+    let to: Goal = match name {
+        .Up => .Up
+        .Down => .Down
+        .Home => .First
+        .End => .Last
+        .PageUp => .PageUp { first, last }
+        .PageDown => .PageDown { first, last }
+        _ => return .None
+    }
+    .Some(.Go { to, extend: m.shift })
+}
+
+/// The outermost rows of list `k` that are wholly in view, or the one that covers it.
+priv fn Ui.rows_in_view(ui: Ui, k: u64) -> (u64, u64) {
+    let view = ui.boxes[ui.lists[k].id.slot.to_u64()]
+    let whole: Option<(u64, u64)> = .None
+    let part: u64 = 0
+    for r in ui.lists[k].rows {
+        let box = ui.boxes[r.id.slot.to_u64()]
+        if r.apart || box.y + box.h <= view.y || box.y >= view.y + view.h { continue }
+        part = r.index
+        // Half a point is rounding.
+        if box.y >= view.y - 0.5 && box.y + box.h <= view.y + view.h + 0.5 { whole = .Some((if whole is .Some(w) { w.0 } else { r.index }, r.index)) }
+    }
+    whole ?? (part, part)
+}
+
+/// A way to scroll that the keyboard asks for.
+@derive(Copy)
+priv struct Leap { list: ichor.core.NodeId, key: ichor.event.KeyName }
+
+/// Scrolls a list for a key that chooses nothing.
+fn Ui.leap<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(l) = ui.tables.leap else { return }
+    ui.tables.leap = .None
+    let .Some(k) = ui.list_at(l.list) else { return }
+    if l.key is .Home | .End { return ui.go_to_share(mut state, l.list, if l.key is .Home { 0.0 } else { 1.0 }, view) }
+    // One row stays in view, to go on reading from.
+    let far = std.f32.max(ui.boxes[l.list.slot.to_u64()].h - ui.lists[k].stride, ui.lists[k].stride)
+    ui.put_scroll(l.list, ui.moved(l.list, ichor.Point { y: if l.key is .PageUp { far } else { 0.0 - far } }))
+}
+
+// ---- What a tool hears
+
+/// Says how the rows go by the column of a header, after `say`.
+priv fn Ui.say_order(mut ui: Ui, id: ichor.core.NodeId, order: Option<ichor.access.Order>) {
+    let i = id.slot.to_u64()
+    if !(ui.pass is .Build) || ui.about[i].sorted == order { return }
+    ui.about[i].sorted = order
+    ui.watch.changed([id.slot])
+}
+
+/// Notes that the table may have another number of rows, and which of them have another index.
+priv fn Ui.recount_table(mut ui: Ui, table: ichor.core.NodeId) {
+    ui.watch.changed([table.slot])
+    let .Some(k) = ui.list_inside(table) else { return }
+    for n in 0..ui.lists[k].rows.len() {
+        let r = ui.lists[k].rows[n]
+        // `next` holds the rows of the run before.
+        if ui.lists[k].next.any({ was => was.id == r.id && was.index == r.index }) { continue }
+        let slot = r.id.slot
+        while slot != ichor.tree.NONE && !(ui.role_of(slot) is .Row) { slot = ui.tree.first_child(slot) }
+        if slot != ichor.tree.NONE { ui.watch.changed([slot]) }
+    }
+}
+
+/// The table around the node in `slot`, if it has an `on_pick`.
+priv fn Ui.table_around(ui: Ui, slot: u32) -> Option<ichor.core.NodeId> {
+    let up = ui.tree.parent_of(slot)
+    while up != ichor.tree.NONE {
+        if ui.listens(ui.tree.id_at(up), .Pick) { return .Some(ui.tree.id_at(up)) }
+        up = ui.tree.parent_of(up)
+    }
+    .None
+}
+
+/// The index of the row that the node in `slot` is in.
+priv fn Ui.row_around(ui: Ui, slot: u32) -> Option<u64> {
+    let up = slot
+    while up != ichor.tree.NONE {
+        for l in ui.lists { for r in l.rows { if r.id == ui.tree.id_at(up) { return .Some(r.index) } } }
+        up = ui.tree.parent_of(up)
+    }
+    .None
+}
+
+/// Whether a tool can select the row in `slot`.
+fn Ui.can_pick(ui: Ui, slot: u32) -> bool { ui.table_around(slot) is .Some(_) && ui.row_around(slot) is .Some(_) }
+
+/// How large the table in `slot` is, or where the node is in one.
+fn Ui.grid_of(ui: Ui, slot: u32, role: ichor.access.Role) -> ichor.access.Grid {
+    match role {
+        .Table => {
+            let .Some(k) = ui.list_inside(ui.tree.id_at(slot)) else { return .None }
+            .Size { rows: ui.lists[k].count, columns: ui.columns_in(slot) }
+        }
+        .Row => if ui.row_around(slot) is .Some(i) { .Row(i) } else { .None }
+        .Cell | .ColumnHeader => {
+            let n: u64 = 0
+            let at = ui.tree.first_child(ui.tree.parent_of(slot))
+            while at != slot {
+                if ui.role_of(at) == role { n += 1 }
+                at = ui.tree.next_sibling(at)
+            }
+            .Column(n)
+        }
+        _ => .None
+    }
+}
+
+/// How many headers the table in `slot` has.
+priv fn Ui.columns_in(ui: Ui, slot: u32) -> u64 {
+    let n: u64 = 0
+    let part = ui.tree.first_child(slot)
+    while part != ichor.tree.NONE {
+        let at = ui.tree.first_child(part)
+        while at != ichor.tree.NONE && ui.role_of(at) is .ColumnHeader {
+            n += 1
+            at = ui.tree.next_sibling(at)
+        }
+        part = ui.tree.next_sibling(part)
+    }
+    n
+}
+
+/// Selects a row for a tool, or lets go of it.
+fn Ui.pick_for<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, how: ichor.access.Selecting, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(table) = ui.table_around(node.slot) else { return }
+    let .Some(i) = ui.row_around(node.slot) else { return }
+    let on = ui.about[node.slot.to_u64()].state.selected == .Some(true)
+    if on == (how is .Add) && !(how is .Only) { return }
+    ui.tables.wish = .Some(if how is .Only { .Only(i) } else { .Toggle(i) })
+    let _ = ui.deliver(mut state, table, .Pick, view)
+}
