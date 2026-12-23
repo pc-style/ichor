@@ -67,7 +67,8 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 | Sort, in a frame | `sort`, `sort_by` and `sort_u64` allocate | `std.slice.sort_unstable`, which did not at the sizes tried (`lab/perf-budget`) | | |
 | A small function that a walk calls for every node | `Ui.shows` for paint, `Layout.rect` for place, `settle` and `offset` for layout | `@inline(always)` on it | 10% to 14% of paint, 7% of place, and 7% and 5% of layout, in the settings screens | |
 | A call repeated in each branch | `if a.right() < b.right() { a.right() } else { b.right() }` | bind both to locals first (`Rect.intersect`) | 17.0 → 12.3 per call of `Ui.shows` | |
-| A rare path that is inlined into a hot loop | `Ui.over_layers`, for open menus | `@inline(never)` on it | 3% to 4% of paint and place | |
+| A rare path that is inlined into a hot loop | `Ui.over_layers`, for open menus, and `Ui.only_holds`, for the node with the focus ring | `@inline(never)` on it | 3% to 4% of paint and place, and 1% of paint | |
+| Search a short list for every node | `hover.contains(node)` for each control | first ask a `u64` with a bit for each slot in the list (`Input.hovers`) | 28 → 6.8 per control, on a page of controls that scrolls under the pointer | |
 | Format a label | `"row $i ..."` | push into a reused `std.bytes.Bytes` | 660 → 141 | 36 → 7.9 |
 
 ### What costs nothing, so do not work around it
@@ -209,6 +210,7 @@ Input and place are fixed in `pkg/ichor`. Against fe3ed2f, input of `scroll-code
 - **The old and new walks agree.** Both ran side by side in all tests of the workspace and stopped at the first difference.
 - **`@inline(always)` keeps such costs in place, `@inline` does not.** With `@inline` on the helpers of both walks, a change to the style comparison moved input by 29% and place by 14%. With `@inline(always)` it moved them by at most 1.3%. Use it for a small function that a walk over all nodes calls. A phase can still move by 5% when nothing in it changed. Compare the two callgrind files by function then: as many calls as before, with more instructions in each, in a function whose code is the same, is the compiler and not work. Callgrind also counts the calls of the warm-up, here five times too many, but not its instructions.
 - **Thirteen more small functions got the attribute, and frames got up to 5.6% cheaper.** Layers also got a comparison of their own. `main` a30d2eb and the same with them were built four times each, as they are and with three sets of small packages that nothing uses. Such packages alone moved a phase by up to 6%, mostly because other functions became calls. Why the compiler changes its mind is not known. With the attributes, place takes 7% to 8% less, the view of `settings-same` 7%, layout of `settings-narrow` 7%, and paint of `scroll-code` 7%. Paint of `deep-change` takes 0.5% more, and layout of `drag-divider` up to 1.8%. Not every small function gains: `Ui.close` made the code 9% larger for 2% of the view, and `Ui.is_off` made paint 1.5% dearer.
+- **The merges of the controls, the editor and VoiceOver (0ac1e24 to 31e7351) made frames up to 1.3% dearer, and four small changes took back more.** Only paint of the settings screens and of `deep-change` clearly rose, by about 2%. `Ui.tint` got a check of what a drag holds (c11de57), and the check for a focused node that gets no ring got longer, inside the loop over all nodes. The gain comes from elsewhere. Paint searched the hovered path for 480 nodes a frame, already at 0ac1e24, and now asks one word first: 11 to 27 thousand less, and 35 to 51 while something is hovered. The branch that opens a clip for nodes that scroll now contains all of that work, and the other nodes only store their scope: 22 to 33 less. The check for the ring is a call now (`Ui.only_holds`): 1 to 10 less. Paint of the settings screens takes 3% to 6% less than on 31e7351, and 1.4% to 4% less than on 0ac1e24. On a page of 60 rows of controls (a scratch program) it went from 477 to 487 and then to 448 thousand, and the view from 1,133 to 1,170 and then, with `mark` inlined, to 1,138. The other rises were flips of the compiler: encode of `springs` takes 346, 355 or 359 thousand on both commits, depending on packages that nothing uses. Layout of `type-file` went from 20.6 to 21.7 the same way.
 
 **The view compares nodes with a function that the compiler writes** (`pkg/ichor/differs.blood`). A trait names a `@deriver`, which makes the comparison from the list of fields, so none can be missing. That was the risk of a handwritten one: `Node` and `Style` got four new fields while this was being measured, and Blood 0.0.19 accepts a pattern that leaves fields out. The view of `settings-same` went from 3,355 to 3,106 and that of `scroll-code` from 1,410 to 1,307. The order matters: numbers and colors joined first, enums and flags after. With all of them in one chain it saved 1%.
 
@@ -222,17 +224,17 @@ A frame has 8.3 ms, and a picture that should appear at the next refresh needs t
 
 The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.24 to 0.36 ms in the cases with more than two million, and 0.17 in one of 14 runs. So the 11.7 million of all budgets together take 2.8 to 4.2 ms, at worst 0.1 more than the framework's share. Offscreen the same steps took 7 to 12 times less. If a real Mac does not slow down in a window, there is far more room.
 
-| Phase | Budget, thousands | Highest at a624099 | Where |
+| Phase | Budget, thousands | Highest at 769ab12 | Where |
 |---|---:|---:|---|
-| Input | 500 | 177 | `scroll-code` |
-| View | 3,500 | 3,039 | `settings-flip`, 5,283 nodes |
-| Layout | 1,000 | **1,368**, then 932 | `drag-divider`, then `settings-narrow` |
-| Place | 1,200 | 956 | `settings-scroll` |
-| Paint | 2,500 | 1,526 | `settings-narrow` |
-| Encode | 3,000 | 1,297 | `scroll-code`, 100 lines of 20 spans |
+| Input | 500 | 179 | `scroll-code` |
+| View | 3,500 | 3,038 | `settings-flip`, 5,283 nodes |
+| Layout | 1,000 | **1,341**, then 933 | `drag-divider`, then `settings-narrow` |
+| Place | 1,200 | 945 | `settings-scroll` |
+| Paint | 2,500 | 1,487 | `scroll-code` |
+| Encode | 3,000 | 436 | `scroll-code`, 100 lines of 20 spans |
 
-- The shares follow what the 5,283-node screen and the code editor needed. Encode has more than twice what it uses since boxes got batches of their own, and layout too little.
-- **`drag-divider` is 37% over the budget for layout,** and that is the work the case asks for: each step gives 200 wrapped paragraphs a new width, and breaking their lines takes about 1.0 of the 1.37 million.
+- The shares follow what the 5,283-node screen and the code editor needed. Encode has seven times what it uses since boxes got batches of their own and most glyphs take no slots, and layout too little.
+- **`drag-divider` is 34% over the budget for layout,** and that is the work the case asks for: each step gives 200 wrapped paragraphs a new width, and breaking their lines takes about 1.0 of the 1.34 million.
 - **Inlining alone moved `settings-narrow` across that budget.** Its layout calls `offset`, a small function, 2,550 times a frame, and took 992 or 1,019 depending on changes elsewhere. With `@inline(always)` on `offset` it took 972 (aef733d), and 1,012 when `gather` became a call (a30d2eb). With `settle` and `place_alone` inlined too, it takes 932 to 934.
 - `resize`, 200 wrapped paragraphs in a window that changes its width, takes 0.93 million for layout. It took 17.2 million before 38e2755, and 92% of that was shaping, of 37 paragraphs a frame that had all been shaped before. Layout asks for a paragraph only when its lines break elsewhere, and `TextCache` dropped a text two frames after its last use. Now texts stay until all of them weigh too much, at about 5 MB. A page with more wrapped text than that, about 110,000 letters, is as dear as before: 800 such cards take 66 million. GPUI keeps the shapes, because it asks for every text in every frame (read in `text_system/line_layout.rs`, not measured).
 - **Breaking lines went from 1.20 to 0.93 million** with a short loop that steps over the letters inside a word (e5594ef). 864,000 wraps came out as with the old code. Keeping the lines above the first one that changes would gain little: all 51 wraps a frame move a break, and only 20 of their 143 lines come before the first moved one.
