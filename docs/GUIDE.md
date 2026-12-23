@@ -19,7 +19,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
-- VoiceOver has read one small program aloud, and no more than that. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
