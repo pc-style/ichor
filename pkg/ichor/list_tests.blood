@@ -17,7 +17,8 @@ fn doc(n: u64) -> Doc {
 fn line(mut ui: ichor.Ui, mut l: Line) fails { ichor.Done } {
     ui.row(height: .Fixed(l.tall)) { ui =>
         ui.column(width: .Fixed(20.0), height: .Fixed(2.0)) { ui => ui.text("${l.id}", height: .Fixed(2.0)) }
-        if l.button { ui.button("hit ${l.id} ${l.hits}", style: ichor.Style { height: .Fixed(4.0) }) { l.hits += 1 }? }
+        // Tab passes over some of them.
+        if l.button { ui.button("hit ${l.id} ${l.hits}", style: ichor.Style { height: .Fixed(4.0) }, focus_on_tab: l.id % 5 != 0) { l.hits += 1 }? }
     }
 }
 
@@ -751,4 +752,150 @@ test "a list whose rows are all replaced shows the rows at the same place" {
     let near = false
     for id in 12_980..=13_020u64 { if top_of(ui, id) == .Some(0.0) { near = true } }
     assert near
+}
+
+test "the focus does not count as lost when a row next to it is removed" {
+    for gone in 1..=12u64 {
+        if gone == 8 { continue }
+        let me = doc(40)
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, turning)
+        for _ in 0..8 { ui.handle(mut me, 0, tab(false), turning) }
+        // Row 7 is at the top now, and the list holds it.
+        ui.handle(mut me, 0, wheel(-60.0), turning)
+        assert top_of(ui, 7) == .Some(0.0) && focus_of(ui) == "8"
+        let _ = me.lines.try_remove(gone - 1)
+        ui.build(mut me, turning)
+        assert focus_of(ui) == "8" && ui.kept().lists[0].lost is .None
+    }
+}
+
+/// Rows of 30 points that note what a press on them does. One with an even id has a button instead.
+@derive(Eq, Hash)
+struct Held { ids: Vec<u64>, log: str = "" }
+
+fn held(mut ui: ichor.Ui, mut me: Held, i: u64) fails { ichor.Done } {
+    let id = me.ids[i]
+    ui.column(width: .Fill(1.0), height: .Fixed(30.0)) { ui =>
+        if id % 2 == 0 { ui.button("tap $id", style: ichor.Style { height: .Fixed(20.0) }) { me.log.push("tap $id, ") }? } else {
+            ui.on_pointer() { p => me.log.push("$id ${p.kind} at ${p.at.y}, ") }?
+            ui.text("row $id", height: .Fixed(2.0))
+        }
+    }
+}
+
+fn held_column(mut ui: ichor.Ui, mut me: Held) {
+    try {
+        ui.column(ichor.Style { scroll_y: true, ..FULL }) { ui =>
+            for i in 0..me.ids.len() { ui.keyed(me.ids[i]) { ui => ui.column(width: .Fill(1.0)) { ui => held(mut ui, mut me, i)? } } }
+        }
+        ui.button("after") { me.log.push("after, ") }?
+    } catch { ichor.Done {} => {} }
+}
+
+fn held_list(mut ui: ichor.Ui, mut me: Held) {
+    try {
+        ui.list(mut me, me.ids.len(), { me, i => me.ids[i] }) { ui, me, i => held(mut ui, mut me, i)? }
+        ui.button("after") { me.log.push("after, ") }?
+    } catch { ichor.Done {} => {} }
+}
+
+fn pointer(kind: ichor.event.PointerKind, y: f32) -> ichor.event.WindowEvent {
+    .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x: 5.0, y } })
+}
+
+test "a row that scrolls out of view while it is pressed hears how the press ends, unless it is removed" {
+    for end in [ichor.event.PointerKind.Up { button: .Left }, ichor.event.PointerKind.Cancel] {
+        for stays in [true, false] {
+            let me = Held { ids: [i * 2 + 1 for i in 0..20u64] }
+            let ui = ichor.Ui.new(VIEW)
+            ui.build(mut me, held_list)
+            ui.handle(mut me, 0, pointer(.Down { button: .Left, clicks: 1 }, 5.0), held_list)
+            ui.handle(mut me, 0, wheel(-300.0), held_list)
+            if !stays { let _ = me.ids.try_remove(0) }
+            ui.build(mut me, held_list)
+            me.log.clear()
+            for e in [pointer(.Move, 40.0), pointer(end, 35.0)] { ui.handle(mut me, 0, e, held_list) }
+            // The list has scrolled by 300 points, so the pointer is that much further down in the row.
+            let last = if end is .Cancel { "Cancel" } else { "Up" }
+            assert me.log == (if stays { "1 PressKind.Drag at 340.0, 1 PressKind.$last at 335.0, " } else { "" })
+            // Nothing holds the row any more.
+            ui.build(mut me, held_list)
+            assert !names(ui).contains("row 1,")
+        }
+    }
+}
+
+test "Tab goes to the pressed control of a row that is out of view, and the list goes there too" {
+    let x = Held { ids: [i + 1 for i in 0..31u64] }
+    let y = x.clone()
+    let a = ichor.Ui.new(VIEW)
+    let b = ichor.Ui.new(VIEW)
+    a.build(mut x, held_column)
+    b.build(mut y, held_list)
+    for e in [pointer(.Down { button: .Left, clicks: 1 }, 35.0), wheel(-900.0), tab(true), tab(false)] {
+        a.handle(mut x, 0, e, held_column)
+        b.handle(mut y, 0, e, held_list)
+        assert seen(a) == seen(b)
+    }
+    assert focus_of(b) == "tap 2" && seen(b).contains("tap 2 at 0.0")
+}
+
+test "a press goes on in a list as in a column, through wheel, Tab and rows that come and go" {
+    let away: u64 = 0
+    for start in 1..=40u64 {
+        let seed = start
+        let x = Held { ids: [i + 1 for i in 0..next(mut seed) % 60 + 2] }
+        let y = x.clone()
+        let a = ichor.Ui.new(VIEW)
+        let b = ichor.Ui.new(VIEW)
+        a.build(mut x, held_column)
+        b.build(mut y, held_list)
+        let fresh: u64 = 100
+        for _ in 0..60 {
+            let at = (next(mut seed) % 78).to_f32()
+            let by = (next(mut seed) % (if next(mut seed) % 4 == 0 { 900 } else { 120 })).to_f32()
+            let e: ichor.event.WindowEvent = match next(mut seed) % 12 {
+                0 | 1 => if b.kept().press is .None { pointer(.Down { button: .Left, clicks: 1 }, at) } else { pointer(.Up { button: .Left }, at) }
+                2 | 3 | 4 => pointer(.Move, at)
+                5 => if next(mut seed) % 4 == 0 { pointer(.Cancel, at) } else { pointer(.Move, at) }
+                6 | 7 => wheel(by)
+                8 | 9 => wheel(0.0 - by)
+                _ => tab(next(mut seed) % 2 == 0)
+            }
+            a.handle(mut x, 0, e, held_column)
+            b.handle(mut y, 0, e, held_list)
+            let pressed: Option<u64> = .None
+            for r in b.lists[0].rows { if r.apart && b.kept().press.is_some() && b.lists[0].pressed is .Some(p) && p.key == r.key { pressed = .Some(r.index) } }
+            if pressed.is_some() { away += 1 }
+            if next(mut seed) % 5 == 0 {
+                // Half of them are about the pressed row, if it is out of view.
+                let i = next(mut seed) % (x.ids.len() + 1)
+                if next(mut seed) % 2 == 0 { i = pressed ?? i }
+                if next(mut seed) % 2 == 0 {
+                    fresh += 1
+                    x.ids.insert(i, fresh)?
+                    y.ids.insert(i, fresh)?
+                } else if i < x.ids.len() && x.ids.len() > 1 && focus_of(b) != "tap ${x.ids[i]}" {
+                    let _ = x.ids.try_remove(i)
+                    let _ = y.ids.try_remove(i)
+                }
+                a.build(mut x, held_column)
+                b.build(mut y, held_list)
+                // A column does not hold its rows in place, so bring it to where the list is.
+                for r in b.lists[0].rows {
+                    if r.apart { continue }
+                    a.scroll_to(a.tree.id_at(a.tree.first_child(0)), 0.0, r.index.to_f32() * 30.0 - b.rect(r.id).y)
+                    break
+                }
+            }
+            assert seen(a) == seen(b)
+            assert x == y
+            let c = b.clone()
+            let z = y.clone()
+            c.build(mut z, held_list)
+            assert c.run == b.run + 1 && c.changed.is_empty() && c.outline() == b.outline() && c.kept() == b.kept() && z == y
+        }
+    }
+    assert away > 200
 }

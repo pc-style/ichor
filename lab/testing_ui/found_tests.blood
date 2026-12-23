@@ -1,0 +1,202 @@
+/// Bugs that exploring found in fields, lists and menus. Each test is the shortest way to one.
+namespace lab.testing_ui.tests
+
+enum News { Lock, Remove }
+
+/// Rows with a menu each, and below them a field and a popover with another one, which fades out. The
+/// news come from outside, at any time.
+@derive(Eq, Hash)
+struct Board {
+    asks: ichor.work.Asks<News>
+    lock: ichor.work.Fetch<bool> = .Idle
+    remove: ichor.work.Fetch<bool> = .Idle
+    ids: Vec<u64> = [1, 2, 3, 4]
+    menu: u64 = 0
+    renamed: u64 = 0
+    tagging: bool = false
+    tag: str = ""
+    note: str = ""
+    locked: bool = false
+}
+
+impl Hash for News { fn hash(n: News) -> u64 { if n is .Lock { 1 } else { 2 } } }
+impl Eq for News { fn eq(a: News, b: News) -> bool { a.hash() == b.hash() } }
+
+impl ichor.work.Program<News, News> for Board {
+    fn take_asks(mut me: Board) -> ichor.work.Asks<News> { me.asks.take() }
+    fn land(mut me: Board, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: News) {
+        match move answer {
+            .Lock => {
+                me.locked = me.lock.land(ticket, true)
+                me.tagging = false
+            }
+            .Remove => if me.remove.land(ticket, true) && !me.ids.is_empty() { let _ = try me.ids.remove(0) }
+        }
+    }
+}
+
+fn board(mut ui: ichor.Ui, mut me: Board) {
+    try {
+        ui.list(mut me, me.ids.len(), { me, i => me.ids[i] }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(70.0) }) { ui, me, i =>
+            let id = me.ids[i]
+            ui.row(width: .Fill(1.0), height: .Fixed(30.0)) { ui =>
+                ui.role(.Item, "Row $id")
+                ui.button("More $id") { me.menu = id }?
+                if me.menu == id {
+                    ui.popover(focus: true) { ui =>
+                        ui.on_dismiss() { me.menu = 0 }?
+                        ui.button("Rename") { me.renamed = id; me.menu = 0 }?
+                        ui.button("Delete") { me.ids.retain({ x => x != id }); me.menu = 0 }?
+                    }
+                }
+            }
+        }
+        ui.field("Note", mut me.note, disabled: me.locked)?
+        ui.row() { ui =>
+            ui.button("Tag") { me.tagging = true }?
+            if me.tagging {
+                ui.popover(focus: true) { ui =>
+                    ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                    ui.on_dismiss() { me.tagging = false }?
+                    ui.field("Name of the tag", mut me.tag, style: ichor.Style { width: .Fixed(80.0) })?
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn board_app() -> ichor.testing.JobApp<Board, News, News> {
+    ichor.testing.job_app(board, { n => if n is .Lock { "lock" } else { "remove" } }, { move n, move _r => move n }, WINDOW, "Board")
+}
+
+fn new_board() -> ichor.testing.Busy<Board, News> {
+    let me = Board { asks: ichor.work.Asks.new() }
+    me.lock.ask(mut me.asks, .Lock)
+    me.remove.ask(mut me.asks, .Remove)
+    board_app().start(move me)
+}
+
+fn open_board() -> ichor.testing.Screen<ichor.testing.JobApp<Board, News, News>, ichor.testing.Busy<Board, News>> needs { std.test.Asserts } {
+    let s = ichor.testing.open(board_app(), new_board())
+    s.always(ichor.testing.basics())
+    s
+}
+
+test "a field that is disabled during a composition does not keep the unfinished text" {
+    let s = open_board()
+    s.click(.TextField, "Note")
+    s.compose("n")
+    s.see(.Text, "n")
+    s.finish("lock", .Done(""))
+    s.gone(.Text, "n")
+}
+
+test "unfinished text is gone when its popover opens again before it has faded out" {
+    let s = open_board()
+    s.click(.Button, "Tag")
+    s.compose("n")
+    s.finish("lock", .Done(""))
+    s.gone(.TextField, "Name of the tag")
+    s.click(.Button, "Tag")
+    s.see(.TextField, "Name of the tag")
+    s.gone(.Text, "n")
+}
+
+test "a menu that scrolled out of sight with its row does not take the keyboard" {
+    for key in ["Escape", "Enter", "Tab"] {
+        let s = open_board()
+        s.click(.Button, "More 1")
+        s.wheel(.Item, "Row 2", -40)
+        s.press(key)
+        if key == "Tab" { s.press("Enter") }
+        assert s.state().live.app.renamed == 0 && s.state().live.app.ids.len() == 4
+    }
+}
+
+test "the focus goes on when its control is removed by its own menu, or from outside" {
+    let s = open_board()
+    s.click(.Button, "More 2")
+    s.click(.Button, "Delete")
+    assert s.find(.Button, "More 3").focused
+    s.press("Shift+Tab")
+    assert s.find(.Button, "More 1").focused
+    s.finish("remove", .Done(""))
+    assert s.find(.Button, "More 3").focused
+}
+
+test "no way through the board breaks a rule" {
+    let _ = ichor.testing.explore(board_app(), new_board(), ichor.testing.basics(), states: 1500, walks: 20, wheel: [-40, 40], compose: ["n"], longest: 1, answers: { _ => [ichor.testing.Reply.Done("")] })
+}
+
+/// Rows that a click makes taller, with a field in each tall one.
+@derive(Eq, Hash)
+struct Folds { ids: Vec<u64> = [10, 20, 30, 40], open: u64 = 0, text: str = "" }
+
+fn folds(mut ui: ichor.Ui, mut me: Folds) {
+    try {
+        ui.list(mut me, me.ids.len(), { me, i => me.ids[i] }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(70.0) }) { ui, me, i =>
+            let id = me.ids[i]
+            ui.column(width: .Fill(1.0), height: .Fixed(if me.open == id { 65.0 } else { 30.0 })) { ui =>
+                ui.button("Open $id") { me.open = id }?
+                if me.open == id { ui.field("Text", mut me.text)? }
+            }
+        }
+        ui.button("Add") { let _ = try me.ids.insert(0, 5) }?
+    } catch { ichor.Done {} => {} }
+}
+
+test "typing brings a field back that was scrolled out of sight" {
+    let s = ichor.testing.show(folds, Folds {}, WINDOW)
+    s.click(.Button, "Open 10")
+    s.click(.TextField, "Text")
+    s.wheel(.Button, "Open 10", -70)
+    assert s.find(.TextField, "Text").unseen
+    s.type_text("a")
+    assert !s.find(.TextField, "Text").unseen && s.state().app.text == "a"
+}
+
+test "Tab brings a new row into view although another one is taller" {
+    let s = ichor.testing.show(folds, Folds {}, WINDOW)
+    s.click(.Button, "Open 10")
+    s.click(.Button, "Add")
+    s.press("Tab")
+    let row = s.find(.Button, "Open 5")
+    assert row.focused && !row.unseen && row.rect.y == 0.0
+}
+
+/// Rows that are dragged, and one whose second button removes row 1 first and then itself.
+@derive(Eq, Hash)
+struct Shelf { ids: Vec<u64> = [1, 2, 3, 4, 5, 6], open: bool = true, heard: str = "" }
+
+fn shelf(mut ui: ichor.Ui, mut me: Shelf) {
+    try {
+        ui.list(mut me, me.ids.len(), { me, i => me.ids[i] }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(80.0) }) { ui, me, i =>
+            let id = me.ids[i]
+            ui.row(width: .Fill(1.0), height: .Fixed(40.0)) { ui =>
+                ui.role(.Item, "Row $id")
+                ui.on_pointer() { p => me.heard = "${p.kind} $id" }?
+                ui.button("Open $id") {}?
+                if id == 2 && me.open { ui.button("Next") { if me.ids[0] == 1 { let _ = try me.ids.remove(0) } else { me.open = false } }? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a row hears the end of a drag after it was scrolled out of sight" {
+    let s = ichor.testing.show(shelf, Shelf {}, WINDOW)
+    s.hold(.Item, "Row 1")
+    s.wheel(.Item, "Row 2", -120)
+    s.gone(.Item, "Row 2")
+    s.drop_on(.Item, "Row 5")
+    assert s.state().app.heard == "PressKind.Up 1"
+}
+
+test "the focus goes on from a control that vanishes after the row above it" {
+    let s = ichor.testing.show(shelf, Shelf {}, WINDOW)
+    for _ in 0..3 { s.press("Tab") }
+    assert s.find(.Button, "Next").focused
+    s.press("Enter")
+    assert s.find(.Button, "Next").focused
+    s.press("Enter")
+    assert s.find(.Button, "Open 3").focused
+}

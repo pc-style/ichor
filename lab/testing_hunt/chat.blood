@@ -1,0 +1,108 @@
+/// A list that follows its end, whose rows grow when they are opened and hold a field.
+namespace lab.testing_hunt
+
+@derive(Eq, Hash)
+pub struct Chat {
+    pub asks: ichor.work.Asks<News>
+    pub news: Vec<ichor.work.Fetch<u64>> = []
+    pub rows: Vec<Row> = []
+    /// The rows that are open, which are taller and have a field.
+    pub open: Vec<u64> = []
+    pub follow: bool = true
+    pub target: ichor.ListTarget = ichor.ListTarget.new()
+    pub fades: bool = false
+    /// Draws every row in an ordinary column that scrolls.
+    pub plain: bool = false
+}
+
+pub fn chat_with(n: u64, move news: Vec<News>, follow: bool, fades: bool) -> Chat {
+    let me = Chat { asks: ichor.work.Asks.new(), follow, fades }
+    for i in 1..=n { me.rows.push(Row { id: i * 10 }) }
+    for one in news {
+        let f: ichor.work.Fetch<u64> = .Idle
+        f.ask(mut me.asks, one.clone())
+        me.news.push(f)
+    }
+    me
+}
+
+impl ichor.work.Program<News, News> for Chat {
+    fn take_asks(mut me: Chat) -> ichor.work.Asks<News> { me.asks.take() }
+    fn land(mut me: Chat, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: News) {
+        for f in mut me.news { let _ = f.land(ticket, 0) }
+        match answer {
+            .Remove(id) => me.rows.retain({ r => r.id != id })
+            .Insert(id) => {
+                let at: u64 = 0
+                while at < me.rows.len() && me.rows[at].id < id { at += 1 }
+                let _ = try me.rows.insert(at, Row { id })
+            }
+            // Opens or closes a row from outside.
+            .Set(id, _) => toggle(mut me, id)
+            // Shows the first row, or the last one.
+            .Lock => me.target.row(0)
+            .Unlock => me.target.row(99)
+        }
+    }
+}
+
+priv fn toggle(mut me: Chat, id: u64) {
+    if me.open.contains(id) { me.open.retain({ x => x != id }) } else {
+        me.open.push(id)
+        me.open.sort()
+    }
+}
+
+priv fn message(mut ui: ichor.Ui, mut me: Chat, i: u64) fails { ichor.Done } {
+    let id = me.rows[i].id
+    let open = me.open.contains(id)
+    ui.column(width: .Fill(1.0), height: .Fixed(if open { 65.0 } else { 30.0 })) { ui =>
+        ui.role(.Item, "Row $id", expanded: .Some(open))
+        if me.fades { ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }), moves: true) }
+        ui.button(if open { "Less $id" } else { "More $id" }) { toggle(mut me, id) }?
+        if open { ui.field("Text $id", mut me.rows[i].text, style: ichor.Style { width: .Fixed(60.0) })? }
+    }
+}
+
+pub fn chat(mut ui: ichor.Ui, mut me: Chat) {
+    try {
+        let look = ichor.Style { width: .Fill(1.0), height: .Fixed(70.0) }
+        if me.plain {
+            ui.column(ichor.Style { scroll_y: true, ..look }) { ui =>
+                for i in 0..me.rows.len() { ui.keyed(me.rows[i].id) { ui => message(mut ui, mut me, i)? } }
+            }
+        } else {
+            ui.list(mut me, me.rows.len(), { me, i => me.rows[i].id }, style: look, follow: me.follow, show: me.target) { ui, me, i => message(mut ui, mut me, i)? }
+        }
+        ui.button("Below") {}?
+    } catch { ichor.Done {} => {} }
+}
+
+/// The row that was clicked stays under the pointer.
+fn clicked_row_stays(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    let .Click(t) = step else { return .None }
+    if !(t.name.starts_with("More ") || t.name.starts_with("Less ")) { return .None }
+    let id = t.name[5..].clone()
+    let row = ichor.testing.Target { role: .Item, name: "Row $id" }
+    let .Some(i) = b.find(row) else { return .None }
+    let .Some(j) = s.find(row) else { return .Some("Row $id is gone") }
+    let (was, now) = (b.nodes[i].rect.y, s.nodes[j].rect.y)
+    // Less text can bring the end of the list down.
+    if (was - now).abs() < 0.01 || t.name.starts_with("Less ") { return .None }
+    .Some("Row $id moved from $was to $now")
+}
+
+/// A list that follows shows its end after a change from outside if it did before.
+fn end_stays(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    if !(step is .Finish { what, .. } && what != "lock") { return .None }
+    // A list that does not follow has "Row 10" on top at first, and nothing here says so. Cases with odd
+    // numbers do not follow, so this rule is for the others.
+    let (list, was) = visible_rows(b)
+    let (_, now) = visible_rows(s)
+    if was.is_empty() || now.is_empty() { return .None }
+    let last = b.nodes[was[was.len() - 1]]
+    if last.name != "Row 40" || (last.rect.bottom() - list.bottom()).abs() > 0.01 { return .None }
+    let end = s.nodes[now[now.len() - 1]]
+    if end.name == "Row 40" && (end.rect.bottom() - list.bottom()).abs() < 0.01 { return .None }
+    .Some("the list showed its end, and now it ends with ${end.name} at ${end.rect.bottom()}")
+}

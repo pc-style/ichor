@@ -44,6 +44,12 @@ priv fn mac_mods(flags: u64) -> ichor.event.Mods {
     ichor.event.Mods { shift: flags & FLAG_SHIFT != 0, ctrl: flags & FLAG_CTRL != 0, alt: flags & FLAG_ALT != 0, meta: flags & FLAG_META != 0 }
 }
 
+/// The same as `UCKeyTranslate` wants it: Command 1, Shift 2, Caps Lock 4, Option 8, Control 16.
+priv fn layout_mods(flags: u64) -> u32 {
+    let m = mac_mods(flags)
+    (if m.meta { 1 } else { 0 }) | (if m.shift { 2 } else { 0 }) | (if flags & FLAG_CAPS != 0 { 4 } else { 0 }) | (if m.alt { 8 } else { 0 }) | (if m.ctrl { 16 } else { 0 })
+}
+
 priv fn mac_point(view: Obj, e: Obj) -> ichor.core.Point needs { Cocoa } {
     let p = Cocoa.point_from_window(view, move Cocoa.location(e), .None)
     ichor.core.Point { x: p.x.to_f32(), y: p.y.to_f32() }
@@ -183,7 +189,10 @@ priv fn mac_track_press(mut s: MacState, view: Obj, at: ichor.core.Point, bit: u
     }
     let lost = held != 0 && (plain_move || (down && held & bit != 0))
     if lost { s.windows[i].pressed = 0 }
-    if down { s.windows[i].pressed |= bit }
+    if down {
+        s.windows[i].pressed |= bit
+        s.dead_key = 0
+    }
     (lost, true)
 }
 
@@ -309,6 +318,17 @@ priv fn mac_key(e: Obj, down: bool) -> ichor.event.Key needs { Cocoa } {
     }
 }
 
+/// What a key types without an input method. AppKit leaves dead keys to that, so Option-E and then E
+/// would give "e".
+priv fn mac_typed(slot: u64, e: Obj, again: bool) -> str needs { Cocoa } {
+    let alone = read_text(.Some(Cocoa.characters(e)))
+    if again { return alone }
+    let waited: u32 = mac_with(slot) { mut s => s.dead_key }
+    let typed = Cocoa.type_key(Cocoa.key_code(e), layout_mods(Cocoa.flags(e)), waited)
+    mac_with(slot) { mut s => s.dead_key = typed.waiting.to_u32() }
+    if waited == 0 && typed.waiting == 0 { alone } else { text_of_units(typed.units) }
+}
+
 @c_fn("ichor_mac_key_down")
 pub fn mac_key_down(this: Obj, cmd: objc.ObjcSel, e: Obj) {
     provide { Cocoa } {
@@ -332,7 +352,7 @@ pub fn mac_key_down(this: Obj, cmd: objc.ObjcSel, e: Obj) {
             if !t.command && (t.taken || composing && handled) { return }
             key.text = t.text.clone()
         } else if !key.mods.meta {
-            key.text = typed_text(read_text(.Some(Cocoa.characters(e))))
+            key.text = typed_text(mac_typed(slot, e, key.repeat))
         }
         mac_with(slot) { mut s => held_set(mut s.held, code, true) }
         mac_tell(slot, this, time, .Key(move key))
@@ -557,7 +577,10 @@ pub fn mac_not_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
         let slot = mac_slot(this)
         if slot == 0 { return }
         // The releases go to another window from here on.
-        mac_with(slot) { mut s => s.held = [0, 0] }
+        mac_with(slot) { mut s =>
+            s.held = [0, 0]
+            s.dead_key = 0
+        }
         mac_tell_window(this, Cocoa.notice_object(notice), .Focused(false))
     }
 }

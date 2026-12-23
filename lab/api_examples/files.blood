@@ -1,0 +1,166 @@
+/// A search through many files. The field filters a long list, the arrow keys move through the results
+/// while the field keeps the focus, and each result has a menu.
+namespace example
+
+@derive(Eq)
+pub struct File { pub id: u64, pub name: str, pub size: u64, pub starred: bool = false }
+
+@derive(Eq)
+pub struct Files {
+    pub all: Vec<File>
+    pub query: str = ""
+    /// The files that match, by their place in `all`, and the query they were looked up for.
+    pub found: Vec<u64> = []
+    searched: Option<str> = .None
+    /// The chosen one of `found`.
+    pub at: u64 = 0
+    show: ichor.ListTarget = ichor.ListTarget.new()
+    /// The file whose menu is open.
+    pub menu: Option<u64> = .None
+    pub opened: str = ""
+}
+
+/// Looks the files up again if the query is not the one they were looked up for.
+fn Files.search(mut me: Files) {
+    if me.searched is .Some(q) && q == me.query { return }
+    let query = std.text.ascii_lower_str(me.query)
+    me.found.clear()
+    for i in 0..me.all.len() { if std.text.ascii_lower_str(me.all[i].name).contains(query) { me.found.push(i) } }
+    me.searched = .Some(me.query.clone())
+    me.choose(0)
+}
+
+/// Chooses a result, or the last one if there are fewer, and brings it into view. A menu that is open
+/// belongs to another one, so it closes. While its row is out of view, Escape and a press outside close
+/// it too.
+fn Files.choose(mut me: Files, at: u64) {
+    me.menu = .None
+    me.at = std.num.min(at, me.found.len().saturating_sub(1))
+    me.show.row(me.at)
+}
+
+/// Opens the menu of a result. It is part of the row, so the list has to show that.
+fn Files.ask(mut me: Files, at: u64) {
+    me.choose(at)
+    me.menu = .Some(me.all[me.found[me.at]].id)
+}
+
+fn Files.open(mut me: Files, at: u64) { me.opened = me.all[me.found[at]].name.clone() }
+
+/// Removes a file, and chooses the one that comes after it.
+fn Files.remove(mut me: Files, file: u64) {
+    let at = me.at
+    let _ = try me.all.remove(file)
+    me.searched = .None
+    me.search()
+    me.choose(at)
+}
+
+/// Moves through the results. Returns whether the key means anything here.
+fn Files.key(mut me: Files, k: ichor.event.Key) -> bool {
+    if !k.down || me.found.is_empty() { return false }
+    if k.name is .Enter && k.mods == (ichor.event.Mods { shift: true }) {
+        me.ask(me.at)
+        return true
+    }
+    if k.mods != (ichor.event.Mods {}) { return false }
+    match k.name {
+        .Up => me.choose(me.at.saturating_sub(1))
+        .Down => me.choose(me.at + 1)
+        .PageUp => me.choose(me.at.saturating_sub(10))
+        .PageDown => me.choose(me.at + 10)
+        .Enter => me.open(me.at)
+        _ => return false
+    }
+    true
+}
+
+pub fn files(mut ui: ichor.Ui, mut me: Files) {
+    me.search()
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.layout.Edges.all(16.0), gap: 10.0, fill: PAPER) { ui =>
+            // Around the field alone. Further out it would take Enter from the buttons and the menu too.
+            ui.row(width: .Fill(1.0)) { ui =>
+                ui.on_key() { k => me.key(k) }?
+                ui.field("Search files", mut me.query)?
+            }
+            ui.list(mut me, me.found.len(), { me, i => me.all[me.found[i]].id }, show: me.show) { ui, me, i => result(mut ui, mut me, i)? }
+            ui.row(width: .Fill(1.0), align_x: .Between, color: QUIET, text_size: 12.0) { ui =>
+                ui.text("${me.found.len()} of ${me.all.len()} files")
+                if !me.opened.is_empty() { ui.text("Opened ${me.opened}") }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+const RESULT: ichor.Style = ichor.Style {
+    width: .Fill(1.0)
+    pad: ichor.layout.Edges { left: 10.0, top: 5.0, right: 6.0, bottom: 5.0 }
+    gap: 10.0
+    align_y: .Center
+    radius: 6.0
+    hover: ichor.Tint { fill: PANEL }
+}
+const CHOSEN: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..RESULT }
+
+/// The result at `i`.
+fn result(mut ui: ichor.Ui, mut me: Files, i: u64) fails { ichor.Done } {
+    let file = me.found[i]
+    let id = me.all[file].id
+    ui.row(if i == me.at { CHOSEN } else { RESULT }) { ui =>
+        ui.role(.Item, me.all[file].name, selected: .Some(i == me.at))
+        // `on_click` would make each row a stop for Tab, and take the focus from the field.
+        ui.on_pointer() { p => if p.kind is .Down { me.choose(i); if p.clicks == 2 { me.open(i) } } }?
+        ui.on_pointer(.Right) { p => if p.kind is .Down { me.ask(i) } }?
+        ui.text(me.all[file].name, width: .Fill(1.0))
+        if me.all[file].starred { star(mut ui) }
+        ui.text("${me.all[file].size} KB", color: if i == me.at { ichor.scene.Color.hex(0xc8d4f8) } else { QUIET })
+        ui.row() { ui =>
+            ui.button("More", style: ENTRY) { me.ask(i) }?
+            if me.menu == .Some(id) { menu(mut ui, mut me, file)? }
+        }
+    }
+}
+
+const GOLD: ichor.scene.Color = ichor.scene.Color.hex(0xe0b040)
+
+/// A star with five points.
+fn star(mut ui: ichor.Ui) {
+    ui.canvas(width: .Fixed(14.0), height: .Fixed(14.0)) { s =>
+        s.fill(.window(), ichor.scene.Fill { paint: .Solid(GOLD) }) { p =>
+            for k in 0..10u64 {
+                let (sin, cos) = (std.f32.sin(k.to_f32() * 0.62831853), std.f32.cos(k.to_f32() * 0.62831853))
+                let r: f32 = if k % 2 == 0 { 7.0 } else { 3.0 }
+                if k == 0 { p.move_to(7.0 + r * sin, 7.0 - r * cos) } else { p.line_to(7.0 + r * sin, 7.0 - r * cos) }
+            }
+            p.close()
+        }
+    }
+}
+
+const ENTRY: ichor.Style = ichor.Style {
+    width: .Fill(1.0)
+    pad: ichor.layout.Edges { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 }
+    radius: 5.0
+    hover: ichor.Tint { fill: ACCENT_LIT }
+}
+
+fn menu(mut ui: ichor.Ui, mut me: Files, file: u64) fails { ichor.Done } {
+    ui.popover(align: .End, focus: true) { ui =>
+        ui.on_dismiss() { me.menu = .None }?
+        ui.button(if me.all[file].starred { "Remove the star" } else { "Add a star" }, style: ENTRY) {
+            me.menu = .None
+            me.all[file].starred = !me.all[file].starred
+        }?
+        ui.button("Move to trash", style: ENTRY) { me.menu = .None; me.remove(file) }?
+    }
+}
+
+/// Enough files for a list that nobody wants to scroll through.
+pub fn files_sample(n: u64) -> Files {
+    let all: Vec<File> = []
+    let kinds = ["Invoice", "Letter to the bank", "Holiday", "Meeting notes", "Recipe", "Draft"]
+    let ends = ["pdf", "txt", "jpg"]
+    for i in 0..n { all.push(File { id: i, name: "${kinds[i % 6]} ${i / 6 + 1}.${ends[i % 3]}", size: i * 7919 % 900 + 12 }) }
+    Files { all }
+}
