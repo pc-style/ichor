@@ -1,0 +1,155 @@
+# 08. Text
+
+`ichor.text` goes from a string, fonts and a width to positioned glyphs, and from glyphs to atlas bitmaps. It is one font engine written in Blood, with no foreign code. Shaping matches HarfBuzz and color emoji match Chrome, apart from the cases listed under [What does not work](#what-does-not-work).
+
+**Verified** means an experiment or a test in this repository shows it, and names it. **Read** means it comes from source code or a specification. **Unverified** means neither. Everything here ran on x64 Linux only.
+
+## Decisions
+
+| Question | Choice |
+|---|---|
+| Engine | Blood on every platform. HarfBuzz, FreeType and Chrome only check it |
+| Unit of layout | One text per line or paragraph, never a whole buffer |
+| Width | Shaping does not know it. A new width only breaks lines again |
+| Cache | Whole texts, kept for two frames after their last use. No cache of words |
+| Pixels | Integer area coverage, four horizontal positions to a pixel, whole-pixel baselines, no hinting |
+| Color emoji | Vector fonts (`COLR`), painted by our rasterizer into premultiplied RGBA |
+| Coding fonts | An emoji takes two cells. `Style.grid` extends that to all wide characters |
+| Missing characters | Reported as a list. Shaping never opens a file |
+
+## Why our own engine
+
+The alternative was CoreText on macOS and HarfBuzz with FreeType on Linux, behind one interface. That means two foreign bridges, and layouts that differ between machines, so a headless test could not say what a user sees.
+
+Blood had part of what an engine needs (read):
+
+| Where in Blood | Has | Lacks |
+|---|---|---|
+| `std/unicode.blood` | Grapheme clusters (UAX 29), cell widths | Bidi, line breaking, scripts, joining |
+| `pkg/ui/host/text.blood` | Widths measured by the host's window | Glyphs. Without a host it counts 7.8 points a character |
+| `pkg/pdf/text.blood` | Text taken out of a PDF | Font parsing |
+| `pkg/math/tex/sfnt.blood` | Character maps and the `MATH` table | Outlines and shaping |
+
+Rune took the same road: `rune-font` is an OpenType engine without outside dependencies (read, `rune-font/src/lib.rs:1`). Ours is 7,800 lines with its tests and tables.
+
+The price is the native look on macOS. Rune found that matching CoreGraphics takes CoreGraphics' own pipeline, and that emboldening only comes near it (read, `rune/research/23-text-quality.md:47`). **CoreText can still be added per face**, behind `Rasterizer.glyph`, without touching layout.
+
+## From text to pixels
+
+1. `resolve_levels` finds the direction of each character (UAX 9).
+2. `LineBreaker` finds where lines may break (UAX 14), and `std` finds the clusters (UAX 29).
+3. Each cluster gets a script and a font: the style's own, else the first fallback that has all of it. Emoji try color fonts first.
+4. A run is a stretch with one font, script, style and direction. The shaper maps it to glyphs, then applies the font's `GSUB` and `GPOS` tables.
+5. `TextEngine.wrap` cuts the shaped text into lines, puts them in visual order, and aligns or shortens them.
+6. `Atlas.glyph` draws a glyph the first time it is asked for, and leaves its bytes for the renderer.
+
+`pkg/text/types.blood` holds the types that pass between these steps.
+
+A font plan is built once for each font, script and set of features. It knows which lookups can start on each glyph. JetBrains Mono has 421 substitution lookups, and testing them all on every line took over half the time. The index made shaping four times faster (verified, `lab/text-bench`: 412 to 445 ms before, about 101 ms after).
+
+## How it was checked
+
+**Unicode 18.0.0's own test files** pass completely (verified, `lab/text-conformance`):
+
+| File | Cases | Failed |
+|---|---|---|
+| `LineBreakTest.txt` | 19,346 | 0 |
+| `GraphemeBreakTest.txt` | 853 | 0 |
+| `BidiTest.txt` | 770,241 | 0 |
+| `BidiCharacterTest.txt` | 91,707 | 0 |
+
+**Shaping against HarfBuzz 10.2** (verified, `lab/text-oracle/compare/harfbuzz.sh`). For each of 21 pairs of a font and a range of characters, 400 random texts were shaped with four seeds. The fonts cover Latin, Greek, Cyrillic, Arabic, Nastaliq, Hebrew, Thai, Lao, Adlam, Syriac, Thaana and N'Ko. Glyphs and positions are the same except for the Syriac and Arabic cases below. All 5,235 sequences in `emoji-test.txt` also give the same glyphs.
+
+**Coverage against exact area** (verified, `compare/coverage.py`). The exact area is the glyph drawn by FreeType 16 times larger and averaged. Numbers are levels of 255, as a mean over the pixels a glyph touches.
+
+| Font | Pixels | Ours | FreeType |
+|---|---|---|---|
+| Inter | 28 | 1.23 | 1.74 |
+| JetBrains Mono | 28 | 1.13 | 1.63 |
+| Noto Sans Arabic | 28 | 1.92 | 2.52 |
+| Noto Sans Hebrew, CFF | 40 | 1.05 | 2.58 |
+| Noto Sans JP, CFF in parts | 32 | 1.16 | 2.77 |
+
+Single pixels in Inter and Noto Sans Arabic are off by up to 117, by the same amount in both engines. The likely cause is contours that overlap at an edge (unverified).
+
+**Color against Chrome 159** (verified, `compare/chrome.py`). 5,216 emoji at 48 pixels differ by 1.5 of 255 per channel on average, and by 5.3 for the worst one. The specification asks for gradients in linear light. We mix them as sRGB bytes and still match Chrome this closely, so designers get what browsers show.
+
+**Damaged fonts.** Of 3,000 CFF fonts with random bytes changed, 2,855 loaded, and drawing every glyph in them never stopped the program (verified by a scratch test that was not kept). TrueType outlines and layout tables have not had this test.
+
+## Time
+
+Release build, 2.6 GHz Xeon orb, first 10,000 lines of each file. Ranges are over three runs, each the fastest of 7 repeats. Runs differ by up to 30%, because the machine is shared (verified, `lab/text-bench`).
+
+| Case | `sync.blood`, JetBrains Mono | GPUI's `window.rs`, Inter |
+|---|---|---|
+| Shape every line, new engine | 103 to 131 ms | 112 to 141 ms |
+| Shape and wrap every line | 106 to 135 ms | 114 to 140 ms |
+| Through the cache, cold | 107 to 136 ms | 106 to 134 ms |
+| Every line again, cached | 2.1 to 2.6 ms | 1.6 to 2.0 ms |
+| Every line at a new width | 4.4 to 5.1 ms | 1.9 to 2.5 ms |
+| 60 lines on screen, unchanged | 4.2 to 5.3 µs | 3.7 to 4.5 µs |
+| **60 lines on screen, one edited** | **33 to 41 µs** | **30 to 38 µs** |
+
+HarfBuzz 10.2 called from Python took 188 to 257 ms and 102 to 132 ms for shaping the same lines (verified, `compare/timing.py`).
+
+A line costs about 11 µs cold. An editor that lays out only what it shows opens a file in under a millisecond of text work. One that needs the height of every wrapped line pays the full 0.1 s once, and should spread it over frames.
+
+Drawing an emoji for the first time takes about 0.1 ms at 32 pixels, shaping included. Shaping and wrapping with warm memory, and asking the cache for a known text, allocate nothing (verified, `shape_tests.blood` and `cache_tests.blood`).
+
+## Cache and atlas
+
+GPUI keeps lines for one frame after their last use, by swapping two maps (read, `line_layout.rs:1176`). Rune keeps them within a budget, and breaks a cached layout again when only the width changed (read, `rune/research/28-resize-rewrap.md:57`: 2 µs instead of 30 for a paragraph).
+
+`TextCache` combines the two. It finds a text by its content, spans and direction, and holds the line breaks for each width beside it. Two widths of one text do not evict each other. Each answer also gives the range of widths for which it stays the same, so layout can skip the question.
+
+One layout for a whole buffer is ruled out: it cost Rune 15.2 ms for each key pressed in a 50 KB text, against 0.10 ms with one per paragraph ([04-rune.md](04-rune.md)).
+
+The atlas packs glyphs on shelves in pages of 1024 by 1024 texels with an empty texel between them. It gives up pages only when a frame begins, least recently used first, and only then does `epoch` change. A frame that runs out of room adds a page. A scene piece whose epoch is current can therefore keep its tiles.
+
+## Cells
+
+When all of printable ASCII has one width, the font counts as a coding font. An emoji next to it takes exactly two cells, shrunk if it is wider and centered if it is narrower. Spaces always come from the coding font.
+
+`Style.grid` keeps every column in line, for terminals and strict editors. It is off by default, because it sets Chinese and Japanese about 20% wider than usual in JetBrains Mono. With it on:
+
+- Characters of East Asian Width W and F take two cells. The table agrees with `EastAsianWidth.txt` for every code point (verified by a scratch test).
+- Everything else from a fallback font takes one cell, the ambiguous characters included.
+- Scripts that join their letters keep their widths.
+
+## What does not work
+
+Fonts:
+
+- **Bitmap emoji fonts.** Fonts that store pictures (`CBDT`, `sbix`) fail to load with `NoGlyphs`. Debian's Noto Color Emoji and Noto's 3D fonts do (verified). Apple's font also stores pictures, but was not tried. A reader needs a PNG decoder, and Blood's `image` package has one. Until then a program ships Noto's vector font, version 2.051, which lacks the newest emoji of Unicode 18.
+- **Variable fonts** draw their default weight only, and `CFF2` is not read.
+- **Accents in some old CFF fonts.** Letters built from two others with `endchar` come out empty.
+- **System fonts** are not searched for. The platform has to find them and add them.
+
+Scripts:
+
+- **Syriac alaph.** Its special forms need the features `fin2`, `fin3` and `med2`, which are missing. Of 400 random texts, 22 to 42 come out different from HarfBuzz. Without the letter alaph, 1,200 of 1,200 match (verified).
+- **Arabic marks after a symbol, with no letters near.** After ۞ (U+06DE) alone, marks such as U+0612 sit at the symbol's right edge, and at its left edge in HarfBuzz. We follow the line's direction, and HarfBuzz always sets Arabic from the right. This is 1 run of about 1,000 in two of the four seeds.
+- **Tatweel with marks in DejaVu Sans** also differed, in 2 runs. That was the comparison's fault: told that the script is Arabic, HarfBuzz gives our glyphs (verified).
+- **Devanagari and other scripts that reorder letters** come out in typing order (verified with क्षि).
+- **Thai, Lao and Khmer** break lines only at spaces, because finding their words takes a dictionary.
+- **Han characters** cannot follow a language yet. A style has none, so the order of the fallbacks decides between Chinese and Japanese shapes.
+
+Layout and drawing:
+
+- There is no justified text, no hyphenation and no vertical text.
+- A glyph over 1024 pixels on a side comes out empty.
+- In a grid, columns after Arabic can still shift, and an ambiguous character such as ① is shrunk to one cell.
+- Fractions need the `frac` feature turned on. A fraction slash alone does not start one as it does in HarfBuzz (verified with 1⁄2 in Inter), and a font's `numr` and `dnom` forms are not used.
+- Right-to-left text mirrors brackets and other characters that have a mirrored partner in Unicode. A font's own mirrored glyphs for the rest (`rtlm`) are not used.
+- A `Ui` label has one style, and cannot turn on `grid`.
+
+HarfBuzz 15 places some stacked marks differently from 10.2. We match 10.2, and did not find out whether the change is deliberate.
+
+Unverified: arm64, and color pages on Metal. The engine uses no fused multiply-add, and `positions and pixels are the same bytes on every machine` hashes the result for Latin, Arabic, Hebrew, Japanese and emoji. Running `blood test pkg/text` on a Mac settles the first.
+
+## Next
+
+1. Bitmap emoji, when someone needs Apple's.
+2. Syriac alaph, a small addition to `pkg/text/shape/plan.blood`.
+3. A language in `Style`, before Ichor is used for Chinese and Japanese interfaces.
+4. Reordering for Indic scripts, the largest gap.

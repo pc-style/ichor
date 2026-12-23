@@ -204,7 +204,7 @@ Write short text plainly. Keep long text in the state. Use `ui.write` in pieces 
 **A style is a struct, a design system is a set of constants, and a variant is a struct update.**
 
 ```blood
-const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: .Some(ACCENT), ..ichor.BUTTON }
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT_LIT, color: WHITE }, ..ichor.BUTTON }
 fn wide(s: ichor.Style) -> ichor.Style { ichor.Style { width: .Fill(1.0), ..s } }
 
 ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
@@ -217,7 +217,9 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
 - **States:** `hover`, `pressed` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view.
 
-Today `hover` and `pressed` change only the fill. `lab/api_kit/style.blood` has a `Look` for each state, with fill, text and border color, and that will come. The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
+
+The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
 ## Not verified
 

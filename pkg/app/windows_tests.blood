@@ -1,0 +1,290 @@
+namespace ichor.app.tests
+
+@derive(Copy, Eq)
+enum Win { Main, Settings, Doc(u64) }
+
+struct Doc { id: u64, title: str }
+
+struct Office {
+    main: bool = true
+    settings: bool = false
+    docs: Vec<Doc> = []
+    /// How often the user was heard asking to close a document's window.
+    closings: u64 = 0
+    n: u64 = 9
+    unsaved: bool = false
+    /// The user wanted to close the main window and has to say whether to drop unsaved work.
+    asking: bool = false
+    asks: ichor.work.Asks<Job>
+    placed: u64 = 0
+}
+fn Office.new() -> Office { Office { asks: ichor.work.Asks.new() } }
+
+const ROOM: ichor.core.Size = ichor.core.Size { w: 300.0, h: 200.0 }
+
+impl ichor.app.Windows<Win> for Office {
+    fn list_windows(me: Office, mut out: Vec<ichor.app.OpenWindow<Win>>) {
+        if me.main { out.push(ichor.app.OpenWindow { at: .Main, options: ichor.platform.WindowOptions { title: "Count ${me.n}", size: ROOM } }) }
+        if me.settings { out.push(ichor.app.OpenWindow { at: .Settings, options: ichor.platform.WindowOptions { title: "Settings", size: ROOM } }) }
+        for d in me.docs { out.push(ichor.app.OpenWindow { at: .Doc(d.id), options: ichor.platform.WindowOptions { title: d.title.clone(), size: ROOM } }) }
+    }
+    fn view_window(mut me: Office, mut ui: ichor.Ui, at: Win) {
+        match at {
+            .Main => main_view(mut ui, mut me)
+            .Settings => settings_view(mut ui, mut me)
+            .Doc(id) => doc_view(mut ui, mut me, id)
+        }
+    }
+    fn close_window(mut me: Office, at: Win) {
+        match at {
+            .Main => { if me.unsaved { me.asking = true } else { me.main = false } }
+            .Settings => { me.settings = false }
+            .Doc(id) => { me.closings += 1; me.docs.retain { d => d.id != id } }
+        }
+    }
+}
+
+impl ichor.work.Program<Job, Reply> for Office {
+    fn take_asks(mut me: Office) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: Office, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Reply) {
+        if move answer is .Body(s) && kept.answer(ticket, move s) { me.placed += 1 }
+    }
+}
+
+fn main_view(mut ui: ichor.Ui, mut me: Office) {
+    try {
+        ui.column() { ui =>
+            ui.button("Settings") { me.settings = true }?
+            if me.asking { ui.button("Drop my work") { me.main = false }? }
+            ui.text("${me.n}")
+            ui.text(if me.settings { "open" } else { "closed" })
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn settings_view(mut ui: ichor.Ui, mut me: Office) {
+    try {
+        ui.column() { ui =>
+            ui.button("Add") { me.n += 1 }?
+            ui.local<ichor.work.Fetch<str>>() { ui, page =>
+                ui.button("Load") { page.ask(mut me.asks, .Load(1)) }?
+                ui.text(match page { .Ready(s) => s.clone(), .Waiting(_) => "loading", .Idle => "nothing" })
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// It stops the program when its document is gone.
+fn doc_view(mut ui: ichor.Ui, mut me: Office, id: u64) {
+    let i: u64 = 0
+    while me.docs[i].id != id { i += 1 }
+    try {
+        ui.column() { ui =>
+            ui.button("Close") { let _ = try me.docs.remove(i) }?
+            ui.text(me.docs[i].title)
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+const SECOND: ichor.event.WindowId = ichor.event.WindowId { slot: 1, gen: 1 }
+
+priv fn to_window(id: ichor.event.WindowId, move what: ichor.event.WindowEvent) needs { ichor.platform.HeadlessControl } {
+    ichor.platform.HeadlessControl.send(.Window { id, at: 0, what })
+}
+
+/// Clicks the button `name` of `view` in window `id`.
+priv fn tap_in(id: ichor.event.WindowId, name: str, view: fn(mut ichor.Ui, mut Office) -> (), asking: bool = false) needs { ichor.platform.HeadlessControl } {
+    let ui = ichor.Ui.new(ROOM)
+    let me = Office.new()
+    me.asking = asking
+    ui.build(mut me, view)
+    let at = match ui.find(.Button, name) { .Some(b) => ui.rect(b), .None => ichor.core.Rect {} }
+    let spot = ichor.core.Point { x: at.x + 4.0, y: at.y + 4.0 }
+    to_window(id, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: spot }))
+    to_window(id, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: spot }))
+}
+
+@derive(Copy, Eq)
+enum Play { Share, Twice, Unsaved, Quit }
+@derive(Copy, Eq)
+enum Busy { Answer, Held, Close }
+
+/// What the pictures showed. Without fonts a text has one box for each letter, so the number of boxes
+/// tells how long the texts are.
+struct Seen { step: u64 = 0, first: u64 = 0, last: u64 = 0, others: u64 = 0, title: str = "" }
+
+fn Seen.note(mut s: Seen, id: ichor.event.WindowId, boxes: u64) {
+    if id == FIRST {
+        if s.first == 0 { s.first = boxes }
+        s.last = boxes
+    } else {
+        s.others += 1
+    }
+}
+
+/// What happens after a picture with `boxes` boxes in window `id`.
+fn direct(play: Play, mut s: Seen, id: ichor.event.WindowId, boxes: u64) needs { ichor.platform.HeadlessControl } {
+    s.note(id, boxes)
+    match play {
+        .Share => {
+            if s.step == 0 { tap_in(FIRST, "Settings", main_view); s.step = 1 }
+            if s.step == 1 && id == SECOND { tap_in(SECOND, "Add", settings_view); s.step = 2; s.first = s.last }
+            else if s.step == 2 && id == FIRST && boxes > s.first {
+                s.title = match ichor.platform.HeadlessControl.window(FIRST) { .Some(w) => w.title.clone(), .None => "" }
+                to_window(SECOND, .CloseRequested)
+                to_window(FIRST, .CloseRequested)
+                s.step = 3
+            }
+        }
+        .Twice => {
+            if s.step == 0 && id == SECOND {
+                // `Close` is where `Add` is in the other view.
+                tap_in(SECOND, "Add", settings_view)
+                tap_in(SECOND, "Add", settings_view)
+                to_window(SECOND, .CloseRequested)
+                s.step = 1
+            }
+        }
+        .Unsaved => {
+            if s.step == 0 { to_window(FIRST, .CloseRequested); s.step = 1 }
+            else if s.step == 1 { tap_in(FIRST, "Drop my work", main_view, true); s.step = 2 }
+        }
+        .Quit => {
+            if s.step == 0 && id == SECOND { ichor.platform.HeadlessControl.send(.App { at: 0, what: .QuitRequested }); s.step = 1 }
+        }
+    }
+}
+
+/// The same with jobs. It is apart from `direct` because of the test runner. It keeps a test that can
+/// reach a wait but starts no thread in its VM, and there it refuses to close the first of two windows:
+/// "raw memory answers only a program run".
+fn direct_busy(play: Busy, mut s: Seen, id: ichor.event.WindowId, boxes: u64, sig: Signals) needs { ichor.platform.HeadlessControl } {
+    s.note(id, boxes)
+    match play {
+        .Answer => {
+            if s.step == 0 && id == SECOND {
+                sig.gate.store(1, .Release)
+                tap_in(SECOND, "Load", settings_view)
+                s.step = 1
+            }
+        }
+        .Held => {
+            if s.step == 0 && id == SECOND { tap_in(SECOND, "Load", settings_view); s.step = 1 }
+            else if s.step == 1 && id == SECOND { answer_before_a_late_event(sig); s.step = 2 }
+        }
+        .Close => {
+            if s.step == 0 && id == SECOND { tap_in(SECOND, "Load", settings_view); s.step = 1 }
+            else if s.step == 1 && id == SECOND {
+                assert until_set(sig.begun)
+                to_window(SECOND, .CloseRequested)
+                s.first = s.last
+                s.step = 2
+            }
+            // The main window is still open, so only the one that closed can have cancelled the job.
+            else if s.step == 2 && id == FIRST && boxes > s.first { assert until_set(sig.cut); s.step = 3 }
+        }
+    }
+}
+
+/// A headless platform asks to quit once, when the script is over, and traps after that.
+fn nobody_asked_to_quit() needs { ichor.platform.Platform } {
+    let asked = false
+    ichor.platform.Platform.pump(ichor.platform.NEVER, { e => if e is .App { what, .. } && what is .QuitRequested { asked = true } })
+    assert asked
+}
+
+fn play_windows(play: Play, move office: Office) -> (Office, Seen)
+    needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError }
+{
+    let seen = Seen {}
+    let end = ichor.app.run_windows<Office, Win>(move office, ichor.app.Setup {}) { surface, scene, _, _, _ =>
+        direct(play, mut seen, surface.id(), scene.quads.len())
+        true
+    }?
+    assert ichor.platform.HeadlessControl.open_count() == 0
+    (end, seen)
+}
+
+fn play_windows_jobs(play: Busy, move office: Office, sig: Signals) -> (Office, Seen)
+    needs { std.tasks.Tasks, ichor.platform.Platform, ichor.platform.Waker, ichor.platform.HeadlessControl }
+    fails { ichor.platform.Refused, ichor.text.FontError }
+{
+    let seen = Seen {}
+    let end = ichor.work.staff<Job, Reply, Office>({ orders, done =>
+        ichor.work.serve(2, orders, done) { move job, stop => work(move job, stop, sig) }
+    }) { desk =>
+        ichor.app.run_windows_jobs<Office, Win, Job, Reply>(move office, ichor.app.Setup {}, mut desk) { surface, scene, _, _, _ =>
+            sig.drawn.store(ichor.platform.Platform.now(), .Release)
+            direct_busy(play, mut seen, surface.id(), scene.quads.len(), sig)
+            true
+        }?
+    }
+    (end, seen)
+}
+
+test "a handler opens a second window, both show one state, and the program ends with the last window" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let (end, seen) = play_windows(.Share, Office.new())?
+        assert seen.step == 3 && seen.title == "Count 10"
+        assert end.n == 10 && !end.main && !end.settings
+        nobody_asked_to_quit()
+    }
+}
+
+test "a window that the state no longer lists gets no more events, although it closes later" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.docs = [Doc { id: 5, title: "a" }]
+        let (end, seen) = play_windows(.Twice, move office)?
+        assert seen.step == 1 && end.docs.is_empty() && end.closings == 0 && end.main
+    }
+}
+
+test "a program can keep a window open that the user wants to close" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.unsaved = true
+        let (end, seen) = play_windows(.Unsaved, move office)?
+        assert seen.step == 2 && seen.others == 0 && !end.main
+    }
+}
+
+test "quitting ends the program with every window open, and gives the state back" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.settings = true
+        let (end, seen) = play_windows(.Quit, move office)?
+        assert seen.step == 1 && end.main && end.settings
+    }
+}
+
+test "an answer lands in the window whose component asked" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.settings = true
+        let (end, _) = play_windows_jobs(.Answer, move office, sig)?
+        assert end.placed == 1
+    }
+}
+
+test "an answer is drawn at once in a second window too" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.settings = true
+        let (end, seen) = play_windows_jobs(.Held, move office, sig)?
+        assert seen.step == 2 && end.placed == 1
+        assert sig.drawn.load(.Acquire) < LATE
+    }
+}
+
+test "closing a window cancels the jobs of its components" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let office = Office.new()
+        office.settings = true
+        let (end, seen) = play_windows_jobs(.Close, move office, sig)?
+        assert seen.step == 3 && end.placed == 0 && end.main
+    }
+}
