@@ -98,7 +98,7 @@ pub const ENTRY: Style = Style {
     radius: 5.0
     hover: Tint { fill: ichor.Color { rgba: 0x40808080 } }
     pressed: Tint { fill: ichor.Color { rgba: 0x60808080 } }
-    disabled: Tint { color: ichor.Color { rgba: 0xff808080 } }
+    disabled: Tint { color: TEXT_DISABLED }
 }
 
 /// A button in a menu. When it is picked it runs `act`, and then the menu closes. The menus that this one was
@@ -115,6 +115,95 @@ pub fn Ui.entry(mut ui: Ui, label: str, options: EntryOptions = EntryOptions {},
         act()
         ui.done()?
     }
+}
+
+/// An entry that does an action, such as `Edit.Copy`, for what had the focus before the menu opened: a field, an
+/// editor, text that can be selected, or anything else around it with `on_action`. If nothing there answers, the
+/// containers around the menu are asked. Without an answer the entry is disabled.
+///
+/// ```text
+/// ui.popover(focus: true) { ui =>
+///     ui.on_dismiss() { me.menu = false }?
+///     ui.action_entry("Copy", ichor.Edit.Copy)
+///     ui.action_entry("Select All", ichor.Edit.SelectAll)
+/// }
+/// ```
+///
+/// The menu closes as with `entry`. No code runs at the call, so it takes no `?`.
+pub fn Ui.action_entry<A: Action>(mut ui: Ui, label: str, action: A, options: EntryOptions = EntryOptions {}, @caller site: std.Site) {
+    // A press must not take the focus from what the action is for.
+    let node = ui.leaf(site, Node { role: .Button, flow: .Measured, disabled: options.disabled, closes: true, focus_on_click: false, style: options.style }, label)
+    if ui.pass is .Build { ui.entries.push(ActionEntry { node, action: code_of(action), disabled: options.disabled }) }
+}
+
+@derive(Copy)
+struct ActionEntry { node: ichor.core.NodeId, action: ActionCode, disabled: bool }
+
+/// Finds out which of these entries can be picked. The handler for an action may come later in the view than its entry,
+/// so this follows the build.
+fn Ui.settle_entries(mut ui: Ui) {
+    for k in 0..ui.entries.len() {
+        let e = ui.entries[k]
+        if ui.tree.contains(e.node) { ui.set_clickable(e.node, !e.disabled && ui.taker_for(e.node, e.action).is_some()) }
+    }
+}
+
+/// The action that an entry does.
+fn Ui.action_of(ui: Ui, node: ichor.core.NodeId) -> Option<ActionCode> {
+    for e in ui.entries { if e.node == node { return .Some(e.action) } }
+    .None
+}
+
+/// The node that the action of an entry is for.
+priv fn Ui.taker_for(ui: Ui, entry: ichor.core.NodeId, action: ActionCode) -> Option<ichor.core.NodeId> {
+    // A dialog of the system has the keyboard.
+    if ui.files.open is .Some(_) { return .None }
+    let menu = ui.layer_of(entry.slot)
+    let s = ui.input.state
+    let k = s.traps.len()
+    while k > 0 && !(ui.is_menu(s.traps[k - 1].node) && ui.holds(s.traps[k - 1].node.slot, entry.slot)) { k -= 1 }
+    if k > 0 {
+        // From a submenu to the menu that it was opened from.
+        while k > 1 && ui.is_menu(s.traps[k - 2].node) && ui.holds(s.traps[k - 2].node.slot, entry.slot) { k -= 1 }
+        menu = s.traps[k - 1].node.slot
+        let from = s.traps[k - 1].from.to_u64()
+        let at = if k < s.traps.len() { s.traps[k].from.to_u64() } else { s.behind.len() }
+        while at > from {
+            at -= 1
+            if ui.answer_for_entry(s.behind[at], action) is .Some(runs) { return if runs { .Some(s.behind[at]) } else { .None } }
+        }
+    } else if !s.focus.contains(ui.tree.id_at(menu)) || menu == 0 {
+        // The menu has not taken the focus yet, or never will.
+        let at = s.focus.len()
+        while at > 0 {
+            at -= 1
+            if ui.answer_for_entry(s.focus[at], action) is .Some(runs) { return if runs { .Some(s.focus[at]) } else { .None } }
+        }
+    }
+    let at = ui.tree.parent_of(menu)
+    while at != ichor.tree.NONE {
+        if ui.answer_for_entry(ui.tree.id_at(at), action) is .Some(runs) { return if runs { .Some(ui.tree.id_at(at)) } else { .None } }
+        at = ui.tree.parent_of(at)
+    }
+    .None
+}
+
+/// Like `answer_of`, but the menu with the entry does not count as being in front.
+priv fn Ui.answer_for_entry(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> Option<bool> {
+    if !ui.tree.contains(node) || ui.is_blocked(node) { return .None }
+    if ui.answer_at(node, action) is .Some(a) { .Some(a.runs) } else { .None }
+}
+
+priv fn Ui.is_menu(ui: Ui, layer: ichor.core.NodeId) -> bool { ui.tree.contains(layer) && ui.nodes[layer.slot.to_u64()].layer is .Popover { .. } }
+
+/// Does the action of an entry, and closes the menu.
+fn Ui.pick_action<S: std.Storable>(mut ui: Ui, mut state: S, entry: ichor.core.NodeId, action: ActionCode, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if !ui.is_clickable(entry) || ui.is_blocked(entry) { return false }
+    let node = ui.taker_for(entry, action) ?? return false
+    let menu = ui.tree.id_at(ui.layer_of(entry.slot))
+    let _ = ui.run_action(mut state, node, action, view)
+    if ui.trial is .None { ui.leave_menus(mut state, menu, view) }
+    true
 }
 
 /// Dismisses `menu` if it is one, and the menus that it was opened from, innermost first.

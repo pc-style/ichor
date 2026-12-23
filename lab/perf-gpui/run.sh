@@ -7,11 +7,12 @@
 #   lab/perf-gpui/run.sh count    counts instructions with callgrind and prints a table
 #   lab/perf-gpui/run.sh pack     puts GPUI with our screens into /tmp/ichor-gpui/gpui.tgz, for mac.sh
 #
+# CASES="one one-2k" in front of `count` counts only those cases.
 # Needs ~/ref/gpui at 3a887c8, cargo, blood and valgrind. Leave the machine alone while it times.
 set -eu
 out=/tmp/ichor-gpui
 here=lab/perf-gpui
-cases="wheel back jump type hover cells tints one"
+cases="${CASES-wheel back jump type hover cells tints one one-2k one-5k}"
 
 # A copy of GPUI that holds our screens.
 copy_gpui() {
@@ -62,7 +63,7 @@ row() { # NAME CASE COMMAND...
 count() {
     printf '%-6s %-8s %8s %8s %8s %8s %8s   thousand instructions a step\n' case program input scene batches rest filter
     for c in $cases; do
-        case $c in cells | tints | one) ways="uniform cached" ;; *) ways="uniform any" ;; esac
+        case $c in cells | tints | one*) ways="uniform cached" ;; *) ways="uniform any" ;; esac
         row ichor "$c" "$out/ichor" count "$c" &
         for way in $ways; do row "$way" "$c" "$out/gpui-bench" "$way" count "$c" & done
         wait
