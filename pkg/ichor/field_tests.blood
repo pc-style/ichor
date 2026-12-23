@@ -165,6 +165,8 @@ fn sheet(mut ui: ichor.Ui, mut me: Sheet) {
 
 fn sheet_row(mut ui: ichor.Ui, mut me: Sheet, i: u64) fails { ichor.Done } {
     ui.row(width: .Fill(1.0), height: .Fixed(20.0)) { ui =>
+        // The row takes Up itself.
+        ui.on_key() { k => k.down && k.name is .Up }?
         if i == me.at { ui.field("Name", mut me.text, style: ichor.Style { width: .Fixed(100.0), height: .Fill(1.0) })? } else { ui.text("$i") }
     }
 }
@@ -184,7 +186,7 @@ fn edit_key(letter: str) -> ichor.event.WindowEvent {
 test "typing into a field that was scrolled out of sight brings it back, and copying does not" {
     let typed = [
         (key(letter("a")), true), (compose("n"), true), (.Commit("long"), true), (edit_key("x"), true)
-        // This goes no further, and there is nothing after it to delete.
+        // Shows the end of the selection, and after that changes nothing at all.
         (key(ichor.event.Key { down: true, name: .End }), true)
         (key(ichor.event.Key { down: false, name: .End }), false), (key(ichor.event.Key { down: true, name: .Up }), false), (edit_key("c"), false)
     ]
@@ -202,7 +204,94 @@ test "typing into a field that was scrolled out of sight brings it back, and cop
         assert !is_shown(ui) && ui.focused().is_some() && !ui.dirty
         ui.handle(mut me, 0, what.clone(), sheet)
         assert is_shown(ui) == shows && ui.dirty == shows
+        if !(what is .Key(k) && k.name is .End && k.down) { continue }
+        ui.handle(mut me, 0, .Wheel(wheel), sheet)
+        ui.paint(mut scene)
+        assert !is_shown(ui) && !ui.dirty
+        ui.handle(mut me, 0, what.clone(), sheet)
+        assert is_shown(ui) && ui.dirty
     } } }
+}
+
+struct Vault { password: str = "", secret: bool = true }
+
+fn vault(mut ui: ichor.Ui, mut me: Vault) {
+    try {
+        ui.column(text_size: 10.0) { ui =>
+            ui.on_copy() { "the document" }?
+            ui.on_copy(.Cut) { "the document" }?
+            ui.field("Password", mut me.password, style: ichor.Style { width: .Fixed(100.0) }, secret: me.secret)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn vault_click(mut ui: ichor.Ui, mut me: Vault, x: f32, clicks: u8 = 1) {
+    ui.handle(mut me, 0, mouse(down(clicks), x, 5.0), vault)
+    ui.handle(mut me, 0, mouse(.Up { button: .Left }, x, 5.0), vault)
+}
+
+test "a secret field shows dots, and its text is nowhere else in the interface" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Vault {}
+    ui.build(mut me, vault)
+    vault_click(mut ui, mut me, 5.0)
+    assert ui.find(.Text, "Password") is .Some(_)
+    // An input method is not told where to help.
+    assert ui.text_input() is .None && ui.focused() is .Some(_)
+    for c in ["q", "\u{E9}", "7", "\u{1F469}\u{200D}\u{1F4BB}", "z"] { ui.handle(mut me, 0, key(letter(c)), vault) }
+    assert me.password == "q\u{E9}7\u{1F469}\u{200D}\u{1F4BB}z"
+    assert ui.find(.Text, "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}") is .Some(_)
+    let field = ui.find(.TextField, "Password") ?? ui.tree.root()
+    let e = ui.entry(field.slot)
+    // A dot has three bytes.
+    assert e.text == "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" && e.selection == ichor.access.Selection { anchor: 15, caret: 15 }
+    // Neither do the steps to undo hold it, which a tool could read with the rest of the field's state.
+    for l in ui.kept().locals { for c in l.cells { if c is .Text(t) { assert t == "" } } }
+    for c in ["q", "\u{E9}", "7"] { assert !ui.outline().contains(c) }
+
+    // Whoever puts it there against all advice gets dots for unfinished text too.
+    ui.handle(mut me, 0, compose("xy"), vault)
+    assert ui.find(.Text, "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}") is .Some(_)
+    ui.handle(mut me, 0, compose(""), vault)
+
+    // The caret goes between the letters that the dots stand for.
+    vault_click(mut ui, mut me, 20.0)
+    ui.handle(mut me, 0, key(letter("!")), vault)
+    assert me.password == "q\u{E9}7\u{1F469}\u{200D}\u{1F4BB}!z"
+    ui.handle(mut me, 0, key(ichor.event.Key { down: true, name: .Backspace }), vault)
+    ui.handle(mut me, 0, key(ichor.event.Key { down: true, name: .Backspace }), vault)
+    assert me.password == "q\u{E9}7z" && ui.entry(field.slot).selection == ichor.access.Selection { anchor: 9, caret: 9 }
+}
+
+test "a secret text cannot be copied, cut or undone, and does not tell where its words end" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Vault { password: "one two" }
+    ui.build(mut me, vault)
+    vault_click(mut ui, mut me, 25.0, 2)
+    let field = ui.find(.TextField, "Password") ?? ui.tree.root()
+    assert ui.entry(field.slot).selection == ichor.access.Selection { anchor: 0, caret: 21 }
+    // Nor does the document around the field answer.
+    ui.handle(mut me, 0, edit_key("c"), vault)
+    ui.handle(mut me, 0, edit_key("x"), vault)
+    assert ui.copied is .None && me.password == "one two"
+    let mac = std.os.target() is .MacOs
+    let word = ichor.event.Mods { ctrl: !mac, alt: mac }
+    vault_click(mut ui, mut me, 25.0)
+    ui.handle(mut me, 0, key(ichor.event.Key { down: true, name: .Right, mods: word }), vault)
+    assert ui.entry(field.slot).selection == ichor.access.Selection { anchor: 21, caret: 21 }
+    vault_click(mut ui, mut me, 25.0)
+    ui.handle(mut me, 0, key(ichor.event.Key { down: true, name: .Backspace, mods: word }), vault)
+    assert me.password == "wo"
+    ui.handle(mut me, 0, edit_key("z"), vault)
+    assert me.password == "wo"
+    // Neither can what was typed while it was secret, once it is shown.
+    me.secret = false
+    ui.build(mut me, vault)
+    ui.handle(mut me, 0, edit_key("z"), vault)
+    assert me.password == "wo" && ui.find(.Text, "wo") is .Some(_) && ui.text_input() is .Some(_)
+    ui.handle(mut me, 0, edit_key("a"), vault)
+    ui.handle(mut me, 0, edit_key("c"), vault)
+    assert ui.copied == .Some("wo")
 }
 
 test "unfinished text is underlined at the caret and not in the application's text" {

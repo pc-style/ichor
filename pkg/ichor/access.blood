@@ -4,6 +4,11 @@ namespace ichor
 /// Fills `out` with what a tool has not heard yet: nothing at all until one listens. Call it after an
 /// event was handled.
 pub fn Ui.report(mut ui: Ui, mut out: ichor.access.Changes) {
+    let count = 1 + ui.above.layers.len()
+    for k in 0..count {
+        let layer = ui.told_layer(k)
+        ui.watch.layer(k, count, layer)
+    }
     ui.watch.report(ui.tree, mut out, { slot => ui.entry(slot) }, { slot => ui.placed(slot) })
     ui.watch.clear()
 }
@@ -14,12 +19,14 @@ pub fn Ui.entry(ui: Ui, slot: u32) -> ichor.access.Entry {
     let node = ui.nodes[i]
     let role = ui.role_of(slot)
     let clicks = ui.clicks[i] != 0
+    let id = ui.tree.id_at(slot)
     let presses = role is .Button | .Checkbox | .Switch
     let entry = ichor.access.Entry {
         role
         name: ui.label(slot).to_owned()
         disabled: ui.is_disabled(slot)
-        can: ichor.access.Can { press: presses || clicks, focus: presses || ui.is_focusable(ui.tree.id_at(slot)), edit: ui.can_overwrite(ui.tree.id_at(slot)) }
+        // Also while its layer does not show. That changes without a run of the view, and the layer says it.
+        can: ichor.access.Can { press: presses || clicks, focus: presses || clicks || ui.listens(id, .Text), edit: ui.can_overwrite(id) }
         clips: node.style.scroll_x || node.style.scroll_y
     }
     if ui.told[i] != 0 {
@@ -44,18 +51,38 @@ priv fn Ui.placed(ui: Ui, slot: u32) -> ichor.access.Place {
     ichor.access.Place { box: ui.box_in_parent(slot), scroll: ui.scrolls[slot.to_u64()] }
 }
 
+/// What a tool hears about layer `k`, where 0 is the root and the others are those of `Above`.
+priv fn Ui.told_layer(ui: Ui, k: u64) -> ichor.access.Layer {
+    if k == 0 { return ichor.access.Layer { id: ui.tree.root() } }
+    let layer = ui.above.layers[k - 1]
+    ichor.access.Layer {
+        id: layer.id
+        // One on its way out may still be painted, but there is nothing left to do in it.
+        hidden: layer.leaving || ui.is_hidden(layer.id.slot)
+        modal: ui.nodes[layer.id.slot.to_u64()].layer is .Modal
+    }
+}
+
+/// Whether a tool can do something to the node now. It may ask by what it heard before the last event.
+priv fn Ui.is_reachable(ui: Ui, id: ichor.core.NodeId) -> bool {
+    if !ui.tree.contains(id) { return false }
+    let top = ui.layer_of(id.slot)
+    (top == 0 || !ui.is_hidden(top)) && !ui.is_blocked(id)
+}
+
 /// Does what a tool asks for.
 fn Ui.answer<S: std.Storable>(mut ui: Ui, mut state: S, ask: ichor.access.Ask, view: fn(mut Ui, mut S) -> ()) {
     match ask {
         .Listen => ui.watch.listen(ui.tree, ui.focused() ?? ui.tree.root())
-        .Act { node, action } => match action {
+        .Act { node, action } if ui.is_reachable(node) => match action {
             .Press => { let _ = ui.activate(mut state, node, view) }
             .Focus => { let _ = ui.input.focus(ui.targets, .Some(node)) }
-            .Reveal => if ui.tree.contains(node) {
+            .Reveal => {
                 ui.reveal(node)
                 ui.dirty = true
             }
             .Write(text) => ui.overwrite(mut state, node, text, view)
         }
+        .Act { .. } => {}
     }
 }
