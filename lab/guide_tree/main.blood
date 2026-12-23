@@ -1,0 +1,172 @@
+/// The files in a folder as a tree. A worker reads each folder when it opens.
+namespace guide.tree
+
+/// A file or a folder. Its place in `Files.all` never changes, so that is its key.
+@derive(Eq, Hash)
+struct File {
+    name: str
+    path: str
+    folder: bool
+    inside: Vec<u64> = []
+    /// Reading the folder. The answer is what went wrong, if anything did.
+    reading: ichor.work.Fetch<Option<str>> = .Idle
+}
+
+@derive(Eq, Hash)
+struct Files {
+    /// The first one is the folder whose files are at the top of the tree.
+    all: Vec<File>
+    tree: ichor.Outline
+    asks: ichor.work.Asks<Read>
+}
+
+/// What a worker has to do: list the folder with this path.
+@derive(Eq, Hash)
+struct Read { path: str }
+
+@derive(Eq)
+struct Found { name: str, folder: bool }
+
+fn Files.new(path: str) -> Files {
+    let me = Files { all: [File { name: "", path: path.clone(), folder: true }], tree: ichor.Outline.new(), asks: ichor.work.Asks.new() }
+    read(mut me.all, mut me.asks, 0)
+    me
+}
+
+/// What the folder with this key holds, or for `None` what is at the top.
+fn inside(all: Vec<File>, folder: Option<u64>, mut out: Vec<ichor.Child>) {
+    for k in all[folder ?? 0].inside { out.push(ichor.Child { key: k, branch: all[k].folder }) }
+}
+
+/// Asks for what is in a folder, unless that is known or a worker is at it.
+fn read(mut all: Vec<File>, mut asks: ichor.work.Asks<Read>, k: u64) {
+    if all[k].reading is .Waiting(_) | .Ready(.None) { return }
+    all[k].reading.ask(mut asks, Read { path: all[k].path.clone() })
+}
+
+fn Files.pick(mut me: Files, p: ichor.Pick) {
+    me.tree.pick(p) { folder, out =>
+        read(mut me.all, mut me.asks, folder ?? 0)
+        inside(me.all, folder, mut out)
+    }
+}
+
+impl ichor.work.Program<Read, Result<Vec<Found>, str>> for Files {
+    fn take_asks(mut me: Files) -> ichor.work.Asks<Read> { me.asks.take() }
+    fn land(mut me: Files, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Result<Vec<Found>, str>) {
+        let problem: Option<str> = if answer is .Err(why) { .Some(why.clone()) } else { .None }
+        for k in 0..me.all.len() {
+            if !me.all[k].reading.land(ticket, problem.clone()) { continue }
+            if answer is .Ok(found) { for f in found { me.add(k, f) } }
+            me.tree.fill() { folder, out => inside(me.all, folder, mut out) }
+            return
+        }
+    }
+}
+
+fn Files.add(mut me: Files, folder: u64, f: Found) {
+    me.all[folder].inside.push(me.all.len())
+    me.all.push(File { name: f.name.clone(), path: "${me.all[folder].path}/${f.name}", folder: f.folder })
+}
+
+const LINE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(24.0), gap: 8.0, align_y: .Center }
+const CHOSEN: ichor.Style = ichor.Style { fill: ichor.Color.hex(0x2d54c2), ..LINE }
+const QUIET: ichor.Color = ichor.Color.hex(0xa8b0bb)
+
+fn files(mut ui: ichor.Ui, mut me: Files) {
+    try {
+        ui.tree("Files") { ui =>
+            ui.on_pick(one: true) { p => me.pick(p) }?
+            ui.on_letters() { word => me.tree.find(word) { key => me.all[key].name } }?
+            ui.list(mut me, me.tree.len(), { me, i => me.tree.row(i).key }, show: me.tree.chosen.show) { ui, me, i =>
+                file(mut ui, me, me.tree.row(i))
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn file(mut ui: ichor.Ui, me: Files, row: ichor.OutlineRow) {
+    let on = me.tree.chosen.has(row.key)
+    ui.row(if on { CHOSEN } else { LINE }) { ui =>
+        ui.role(.Row, me.all[row.key].name, selected: .Some(on))
+        ui.branch(row)
+        ui.text(me.all[row.key].name)
+        match me.all[row.key].reading {
+            .Waiting(_) => ui.text("Reading", color: QUIET)
+            .Ready(.Some(why)) => ui.text(why, color: QUIET)
+            _ => {}
+        }
+    }
+}
+
+/// Runs on a worker.
+fn list(job: Read) -> Result<Vec<Found>, str> needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(job.path) catch { std.sys.IoError { .. } => return .Err("Could not read this folder") }
+    .Ok([Found { name: f.name.clone(), folder: f.kind is .Dir } for f in found])
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    let options = ichor.platform.WindowOptions { title: "Files", appearance: .Some(.Dark), size: ichor.Size { w: 360.0, h: 480.0 } }
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let _ = ichor.work.staff<Read, Result<Vec<Found>, str>, Files>({ orders, done =>
+            ichor.work.serve(2, orders, done) { move job, _ => list(job) }
+        }) { desk => ichor.desktop.run_jobs(options, Files.new("."), files, move setup, mut desk)? }
+    }
+}
+
+fn job_name(job: Read) -> str { "read ${job.path}" }
+
+/// A test writes the files with a space between them, and a slash behind each folder.
+fn answer(move _job: Read, move reply: ichor.testing.Reply) -> Result<Vec<Found>, str> {
+    match move reply {
+        .Done(names) => .Ok([Found { name: n.replace("/", ""), folder: n.ends_with("/") } for n in names.split(" ")])
+        .Failed(why) => .Err(why)
+    }
+}
+
+test "a folder is read when it opens" {
+    let s = ichor.testing.show_jobs(files, Files.new("home"), job_name, answer)
+    s.finish("read home", .Done("books/ notes.txt"))
+    s.click(.Row, "books")
+    s.press("Right")
+    s.see(.Text, "Reading", within: "books")
+    s.finish("read home/books", .Done("dune.txt emma.txt"))
+    s.gone(.Text, "Reading")
+    s.press("Right")
+    assert s.find(.Row, "dune.txt").selected == .Some(true)
+}
+
+test "a folder that closes before it was read has its files when it opens again" {
+    let s = ichor.testing.show_jobs(files, Files.new("home"), job_name, answer)
+    s.finish("read home", .Done("books/ notes.txt"))
+    s.click(.Row, "books")
+    s.press("Right")
+    s.press("Left")
+    s.finish("read home/books", .Done("dune.txt emma.txt"))
+    s.gone(.Row, "dune.txt")
+    s.press("Right")
+    s.see(.Row, "dune.txt")
+    assert s.now().pending.is_empty()
+}
+
+test "a folder that could not be read is read again when it opens the next time" {
+    let s = ichor.testing.show_jobs(files, Files.new("home"), job_name, answer)
+    s.finish("read home", .Done("books/ notes.txt"))
+    s.click(.Row, "books")
+    s.press("Right")
+    s.finish("read home/books", .Failed("Could not read this folder"))
+    s.see(.Text, "Could not read this folder", within: "books")
+    s.press("Left")
+    s.press("Right")
+    s.finish("read home/books", .Done("dune.txt"))
+    s.see(.Row, "dune.txt")
+}
+
+fn answers(what: str) -> Vec<ichor.testing.Reply> { [.Done(if what == "read home" { "books/ notes.txt" } else { "dune.txt" }), .Failed("No")] }
+
+test "no order of clicks, keys and answers breaks a rule" {
+    let app = ichor.testing.job_app(files, job_name, answer)
+    app.app.targets = { me, calls => calls.list(mut me.tree.chosen.show) }
+    ichor.testing.prove(app, app.start(Files.new("home")), ichor.testing.basics(), keys: ["Tab", "Down", "Right", "Left"], answers: answers)
+}
