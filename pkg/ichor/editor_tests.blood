@@ -1,0 +1,399 @@
+namespace ichor.editor_tests
+
+priv const WINDOW: ichor.core.Size = ichor.core.Size { w: 200.0, h: 100.0 }
+
+priv fn key(k: ichor.event.Key) -> ichor.event.WindowEvent { .Key(k.clone()) }
+priv fn mouse(kind: ichor.event.PointerKind, x: f32, y: f32, shift: bool = false) -> ichor.event.WindowEvent {
+    .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x, y }, mods: ichor.event.Mods { shift } })
+}
+
+struct Note { body: ichor.edit.Document, tall: f32 = 60.0, sent: u64 = 0, locked: bool = false, runs: u64 = 0 }
+
+/// An editor with letters 5 points wide, 10 to a line, in lines 15 points tall. It shows four of them. There
+/// is no padding or border.
+fn note(mut ui: ichor.Ui, mut me: Note) {
+    me.runs += 1
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), text_size: 10.0) { ui =>
+            ui.on_key() { k =>
+                let sends = k.down && k.name is .Enter
+                if sends { me.sent += 1 }
+                sends
+            }?
+            ui.editor("Note", mut me.body, style: ichor.Style { width: .Fixed(51.5), height: .Fixed(me.tall) }, disabled: me.locked)?
+            ui.button("Done") { me.sent += 100 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Pad { ui: ichor.Ui, me: Note, scene: ichor.scene.Scene, now: u64 = 0 }
+
+fn pad(text: str) -> Pad {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Note { body: ichor.edit.Document.new(text) }
+    ui.build(mut me, note)
+    Pad { ui: move ui, me: move me, scene: ichor.scene.Scene.new(WINDOW) }
+}
+
+fn Pad.send(mut d: Pad, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, d.now, e, note) }
+fn Pad.press(mut d: Pad, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(key(ichor.event.Key { down: true, name, mods })) }
+fn Pad.write(mut d: Pad, text: str) { d.send(.Commit(text.clone())) }
+fn Pad.editor(d: Pad) -> ichor.core.NodeId { d.ui.find(.TextField, "Note") ?? d.ui.tree.root() }
+/// A pointer event at a point in the editor.
+fn Pad.point(mut d: Pad, kind: ichor.event.PointerKind, x: f32, y: f32) {
+    let box = d.ui.rect(d.editor())
+    d.send(mouse(kind, box.x + x, box.y + y))
+}
+fn Pad.click(mut d: Pad, x: f32, y: f32, clicks: u8 = 1) {
+    d.point(.Down { button: .Left, clicks }, x, y)
+    d.point(.Up { button: .Left }, x, y)
+}
+/// Presses the key for copying, cutting, pasting, selecting all or undoing.
+fn Pad.ask(mut d: Pad, letter: str, shift: bool = false) {
+    let mac = d.ui.mac_keys
+    d.send(key(ichor.event.Key { down: true, name: .Char, base: letter.clone(), mods: ichor.event.Mods { ctrl: !mac, meta: mac, shift } }))
+}
+/// The boxes that are drawn in a color, letters aside, from the corner of the editor.
+fn Pad.drawn(mut d: Pad, fill: ichor.scene.Color) -> Vec<ichor.core.Rect> {
+    d.ui.paint(mut d.scene)
+    let box = d.ui.rect(d.editor());
+    [ichor.core.Rect { x: q.x - box.x, y: q.y - box.y, w: q.w, h: q.h } for q in d.scene.quads if q.fill == .Solid(fill) && q.h == 15.0]
+}
+/// Where the caret is drawn in the editor, or none.
+fn Pad.caret(mut d: Pad) -> Option<(f32, f32)> {
+    let found = d.drawn(ichor.scene.Color.hex(0xe6e6e6))
+    assert found.len() < 2
+    if found.is_empty() { .None } else { .Some((found[0].x, found[0].y)) }
+}
+/// What is selected, as boxes in the editor.
+fn Pad.marked(mut d: Pad) -> Vec<(f32, f32, f32)> { [(r.x, r.y, r.w) for r in d.drawn(ichor.scene.Color.hex(0x2f4f8f))] }
+fn Pad.list(d: Pad) -> ichor.core.NodeId { d.ui.tree.id_at(d.ui.tree.first_child(d.editor().slot)) }
+/// The lines that can be seen, with where each is.
+fn Pad.seen(d: Pad) -> Vec<(f32, str)> {
+    let out: Vec<(f32, str)> = []
+    let box = d.ui.rect(d.editor())
+    let row = d.ui.tree.first_child(d.list().slot)
+    while row != ichor.tree.NONE {
+        let r = d.ui.rect(d.ui.tree.id_at(row))
+        if r.y + r.h > box.y && r.y < box.y + box.h { out.push((r.y - box.y, d.ui.label(d.ui.tree.first_child(row)).to_owned())) }
+        row = d.ui.tree.next_sibling(row)
+    }
+    out
+}
+fn numbered(n: u64) -> str {
+    let out = ""
+    for k in 0..n { out.push(if k == 0 { "0" } else { "\n$k" }) }
+    out
+}
+
+test "a person writes several lines, and Enter with Command goes to what is around" {
+    let d = pad("")
+    assert d.seen() == [(0.0, "Note")] && d.caret() is .None
+    d.press(.Tab)
+    assert d.caret() == .Some((0.0, 0.0))
+    d.write("a")
+    d.press(.Enter)
+    // Holding the key goes on.
+    d.send(key(ichor.event.Key { down: true, name: .Enter, repeat: true }))
+    d.write("b")
+    assert d.me.body.read() == "a\n\nb" && d.caret() == .Some((5.0, 30.0)) && d.me.sent == 0
+    d.press(.Enter, ichor.event.Mods { meta: true })
+    d.press(.Enter, ichor.event.Mods { ctrl: true })
+    assert d.me.body.read() == "a\n\nb" && d.me.sent == 2
+    d.press(.Backspace)
+    d.press(.Backspace)
+    assert d.me.body.read() == "a\n" && d.caret() == .Some((0.0, 15.0))
+    d.press(.Tab)
+    assert d.ui.focused() == d.ui.find(.Button, "Done") && d.caret() is .None
+}
+
+priv const LONG: str = "0123456789abcdefghijABCDEFGHIJ0123456789abcdefghijABCDEFGHIJ0123456789abcdefghijABCDEFGHIJ"
+
+test "Up and Down go by lines on the screen, and keep the distance from the left" {
+    let d = pad("0123456789abcde\nx\n0123456")
+    d.click(20.0, 3.0)
+    let seen: Vec<(f32, f32)> = []
+    for _ in 0..5 {
+        d.press(.Down)
+        seen.push(d.caret() ?? (-1.0, -1.0))
+    }
+    // The last Down goes to the end of the text.
+    assert seen == [(20.0, 15.0), (5.0, 30.0), (20.0, 45.0), (35.0, 45.0), (35.0, 45.0)]
+    seen.clear()
+    for _ in 0..5 {
+        d.press(.Up)
+        seen.push(d.caret() ?? (-1.0, -1.0))
+    }
+    assert seen == [(5.0, 30.0), (20.0, 15.0), (20.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    // The end of a line that goes on below is a place of its own.
+    d.press(.End)
+    assert d.caret() == .Some((50.0, 0.0))
+    d.press(.Right)
+    assert d.caret() == .Some((5.0, 15.0))
+    d.press(.Home)
+    assert d.caret() == .Some((0.0, 15.0))
+    d.press(.Home)
+    assert d.caret() == .Some((0.0, 15.0))
+}
+
+test "a line taller than the editor can be read and written to its end" {
+    // Nine lines on the screen in one line of text, and one more.
+    let d = pad("$LONG\nend")
+    d.click(10.0, 3.0)
+    for _ in 0..8 { d.press(.Down) }
+    assert d.me.body.selection().caret == 82 && d.caret() == .Some((10.0, 45.0))
+    d.write("!")
+    assert d.me.body.read() == "${LONG[..82]}!${LONG[82..]}\nend" && d.caret() == .Some((15.0, 45.0))
+    d.press(.PageUp)
+    assert d.me.body.selection().caret == 53 && d.caret() == .Some((15.0, 45.0))
+    for _ in 0..3 { d.press(.PageUp) }
+    assert d.caret() == .Some((0.0, 0.0))
+    // The caret stays at its height while pages go by, and gets to the ends all the same.
+    d.press(.Down)
+    d.press(.PageDown)
+    assert d.me.body.selection().caret == 43 && d.caret() == .Some((15.0, 15.0))
+    for _ in 0..4 { d.press(.PageDown) }
+    assert d.caret() == .Some((15.0, 45.0))
+}
+
+test "a press puts the caret under the pointer, and two or three select a word or a line" {
+    let d = pad("one two\n\n0123456789abcde fgh\nend")
+    d.click(12.0, 3.0)
+    assert d.caret() == .Some((10.0, 0.0))
+    // Right of a line, below the text and on an empty line.
+    d.click(49.0, 3.0)
+    assert d.caret() == .Some((35.0, 0.0))
+    d.click(30.0, 20.0)
+    assert d.caret() == .Some((0.0, 15.0))
+    d.click(22.0, 50.0)
+    assert d.me.body.selection().caret == 9 + 14
+    d.click(22.0, 3.0, 2)
+    assert d.me.body.selected() == (4, 7) && d.caret() is .None && d.marked() == [(20.0, 0.0, 15.0)]
+    d.click(22.0, 3.0, 3)
+    assert d.me.body.selected() == (0, 8) && d.marked() == [(0.0, 0.0, 35.0), (35.0, 0.0, 3.0)]
+    // A drag from there takes in whole lines, and one after a click single letters.
+    d.point(.Down { button: .Left, clicks: 3 }, 5.0, 20.0)
+    d.point(.Move, 5.0, 3.0)
+    assert d.me.body.selected() == (0, 9)
+    d.point(.Up { button: .Left }, 5.0, 3.0)
+    d.point(.Down { button: .Left, clicks: 1 }, 10.0, 3.0)
+    d.point(.Move, 15.0, 50.0)
+    assert d.me.body.selected() == (2, 22)
+    assert d.marked() == [(10.0, 0.0, 25.0), (35.0, 0.0, 3.0), (0.0, 15.0, 3.0), (0.0, 30.0, 50.0), (0.0, 45.0, 15.0)]
+    d.point(.Up { button: .Left }, 15.0, 50.0)
+    let box = d.ui.rect(d.editor())
+    d.send(mouse(.Down { button: .Left, clicks: 1 }, box.x + 10.0, box.y + 20.0, true))
+    assert d.me.body.selected() == (2, 8)
+}
+
+test "a drag beyond the edge goes on while the pointer rests there, up to the end of the text" {
+    let d = pad(numbered(30))
+    d.click(0.0, 3.0)
+    d.press(.Left)
+    d.point(.Down { button: .Left, clicks: 1 }, 0.0, 3.0)
+    d.point(.Move, 0.0, 55.0)
+    // Only the caret blinks. There is none during the drag.
+    assert d.ui.next_wake() is .None
+    d.point(.Move, 0.0, 63.0)
+    let wakes: u64 = 0
+    while d.ui.next_wake() is .Some(at) {
+        assert at > d.now && at - d.now <= 50_000_000
+        d.now = at
+        let was = d.me.body.selection().caret
+        d.ui.wake(mut d.me, at, note)
+        assert d.me.body.selection().caret > was
+        wakes += 1
+        if wakes > 40 { break }
+    }
+    assert d.me.body.text().place(d.me.body.selection().caret).line == 29 && wakes > 10 && wakes < 30
+    // Letting go ends it.
+    d.point(.Move, 0.0, -5.0)
+    assert d.ui.next_wake().is_some()
+    d.point(.Up { button: .Left }, 0.0, -5.0)
+    assert d.ui.next_wake() is .None
+}
+
+test "the keys for the clipboard, for selecting all and for undoing" {
+    let d = pad("one\ntwo\nthree")
+    d.click(5.0, 3.0)
+    d.press(.Down, ichor.event.Mods { shift: true })
+    d.ask("c")
+    assert d.ui.copied == .Some("ne\nt")
+    d.ask("x")
+    assert d.me.body.read() == "owo\nthree" && d.ui.copied == .Some("ne\nt")
+    d.ask("v")
+    assert d.ui.wants_paste
+    d.send(.Paste("1\r\n2"))
+    assert d.me.body.read() == "o1\n2wo\nthree" && d.caret() == .Some((5.0, 15.0))
+    let saved = d.me.body.stamp()
+    d.write("x")
+    d.ask("z")
+    assert d.me.body.stamp() == saved
+    d.ask("z")
+    d.ask("z")
+    assert d.me.body.read() == "one\ntwo\nthree" && d.me.body.selected() == (1, 5)
+    d.ask("z", true)
+    assert d.me.body.read() == "owo\nthree"
+    d.ask("a")
+    assert d.me.body.selected() == (0, 9)
+    d.press(.Delete)
+    // Nothing is selected, so Copy is for whoever is around. The editor still owns Undo.
+    d.ui.copied = .None
+    d.ask("c")
+    assert d.ui.copied is .None && d.seen() == [(0.0, "Note")]
+}
+
+test "selecting all leaves the user where he is, and typing brings him to the caret" {
+    let d = pad(numbered(100))
+    d.click(3.0, 20.0)
+    d.ask("a")
+    assert d.seen()[0] == (0.0, "0")
+    d.press(.Right)
+    assert d.seen() == [(0.0, "96"), (15.0, "97"), (30.0, "98"), (45.0, "99")]
+    // He scrolls away. The caret is not in view, and nothing brings it back before it is used.
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: 700.0, unit: .Points, phase: .Notch }))
+    let there = d.seen()
+    assert d.caret() is .None && d.ui.next_wake() is .None && there[0].1 != "96"
+    d.ui.build(mut d.me, note)
+    assert d.seen() == there
+    d.write("!")
+    assert d.seen()[3] == (45.0, "99!") && d.caret() == .Some((15.0, 45.0))
+    d.press(.Home, if d.ui.mac_keys { ichor.event.Mods { meta: true } } else { ichor.event.Mods { ctrl: true } })
+    assert d.seen()[0] == (0.0, "0") && d.caret() == .Some((0.0, 0.0))
+}
+
+priv fn compose(text: str, from: u32, to: u32) -> ichor.event.WindowEvent { .Compose(ichor.event.Composition { text: text.clone(), from, to }) }
+
+test "unfinished text of an input method is drawn at the caret and wraps, but is not in the text" {
+    let d = pad("one\n12345678\nend")
+    d.click(20.0, 20.0)
+    d.press(.Right, ichor.event.Mods { shift: true })
+    d.send(compose("abcd", 2, 4))
+    // It takes the place of what was selected.
+    assert d.me.body.read() == "one\n1234678\nend"
+    assert d.seen() == [(0.0, "one"), (15.0, "1234abcd678"), (45.0, "end")]
+    // The part that the input method works on is marked, and there is no caret.
+    assert d.marked() == [(30.0, 15.0, 10.0)] && d.caret() is .None
+    d.send(compose("abcdefg", 7, 7))
+    assert d.seen()[1] == (15.0, "1234abcdefg678") && d.caret() == .Some((5.0, 30.0))
+    let place = d.ui.text_input() ?? ichor.TextPlace { session: 0, caret: ichor.core.Rect {} }
+    let box = d.ui.rect(d.editor())
+    assert place.caret == ichor.core.Rect { x: box.x + 5.0, y: box.y + 30.0, w: 1.5, h: 15.0 }
+    d.write("日本")
+    assert d.me.body.read() == "one\n1234日本678\nend"
+    // Both are one step.
+    d.ask("z")
+    assert d.me.body.read() == "one\n12345678\nend" && d.me.body.selected() == (8, 9)
+    // A press keeps what was unfinished.
+    d.send(compose("x", 1, 1))
+    d.click(0.0, 3.0)
+    assert d.me.body.read() == "one\n1234x678\nend" && d.me.body.selection().caret == 0
+}
+
+test "what is in view stays there when lines come and go above it" {
+    let d = pad(numbered(100))
+    d.click(3.0, 3.0)
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: -304.0, unit: .Points, phase: .Notch }))
+    assert d.seen()[0] == (-4.0, "20")
+    let row = d.ui.find(.Text, "21")
+    let list = d.list()
+    d.me.body.edit([ichor.buffer.Edit { at: 0, add: "a\nb\nc\n" }, ichor.buffer.Edit { at: 4, cut: 2 }])
+    d.ui.build(mut d.me, note)
+    assert d.seen()[0] == (-4.0, "20") && d.ui.scroll(list).y != 304.0
+    // The boxes are the same ones, so nothing had to be laid out.
+    assert d.ui.find(.Text, "21") == row && d.ui.changed.is_empty()
+    // The caret moved along, and that is no reason to scroll either.
+    assert d.me.body.selection().caret == 7
+    // Without the lines in view, those below them take their place.
+    let text = d.me.body.text()
+    let from = text.line_start(15)
+    d.me.body.edit([ichor.buffer.Edit { at: from, cut: text.line_start(30) - from }])
+    d.ui.build(mut d.me, note)
+    assert d.seen()[1].1 == "28"
+}
+
+test "another document of the same age takes nothing over from the one before" {
+    let texts = ["aaaaaaaa\nb\nc", "dddddddd\ne\nf"]
+    for first in 0..2u64 {
+        let d = pad(texts[first])
+        d.click(20.0, 3.0)
+        d.press(.Down)
+        d.send(compose("xy", 2, 2))
+        let session = (d.ui.text_input() ?? ichor.TextPlace { session: 0, caret: ichor.core.Rect {} }).session
+        let other = ichor.edit.Document.new(texts[1 - first])
+        other.place(d.me.body.selection().caret)
+        assert other.text().revision == d.me.body.text().revision && other.stamp() != d.me.body.stamp()
+        d.me.body = other
+        d.ui.build(mut d.me, note)
+        // Tools hear the new text, and the input method starts anew.
+        assert d.ui.entry(d.editor().slot).text == texts[1 - first]
+        assert (d.ui.text_input() ?? ichor.TextPlace { session, caret: ichor.core.Rect {} }).session != session
+        assert d.seen()[1].1.len() == 1
+        // Up goes by where the caret is, and not by where Down came from in the other text.
+        d.press(.Up)
+        assert d.me.body.selection().caret == 1
+    }
+    // A drag that began in the old one does not go on in the new one.
+    let d = pad("one two three")
+    d.point(.Down { button: .Left, clicks: 1 }, 5.0, 3.0)
+    d.me.body = ichor.edit.Document.new("two two three")
+    d.ui.build(mut d.me, note)
+    d.point(.Move, 40.0, 3.0)
+    assert !d.me.body.has_selection()
+    d.point(.Up { button: .Left }, 40.0, 3.0)
+}
+
+test "an editor that is locked shows its text and scrolls, and takes nothing" {
+    let d = pad(numbered(50))
+    d.me.locked = true
+    d.ui.build(mut d.me, note)
+    d.click(3.0, 20.0)
+    d.write("x")
+    assert d.me.body.read() == numbered(50) && d.caret() is .None && d.ui.focused() is .None
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: -30.0, unit: .Points, phase: .Notch }))
+    assert d.seen()[0] == (0.0, "2")
+    let e = d.ui.entry(d.editor().slot)
+    assert e.disabled && !e.can.edit && e.text == numbered(50)
+}
+
+test "a tool replaces a text that it knows whole, and only reads the drawn lines of a longer one" {
+    let d = pad("one\ntwo")
+    d.click(5.0, 20.0)
+    let id = d.editor()
+    let e = d.ui.entry(id.slot)
+    assert e.role is .TextField && e.name == "Note" && e.text == "one\ntwo" && e.can.edit
+    assert e.selection == ichor.access.Selection { anchor: 5, caret: 5 }
+    d.send(.Access(.Listen))
+    d.send(.Access(.Act { node: id, action: .Write("a\nb") }))
+    assert d.me.body.read() == "a\nb"
+    // Just as much as tools hear, and then one letter more.
+    let line = "0123456\n"
+    let text = ""
+    for _ in 0..8192 { text.push(line) }
+    d.me.body = ichor.edit.Document.new(text)
+    d.ui.build(mut d.me, note)
+    assert d.ui.entry(id.slot).can.edit && d.ui.entry(id.slot).text.len() == 65536
+    d.write("x")
+    let e = d.ui.entry(id.slot)
+    assert !e.can.edit && e.can.focus && e.text.len() < 200 && e.text.starts_with("x0123456\n0123456\n")
+    d.send(.Access(.Act { node: id, action: .Write("gone") }))
+    assert d.me.body.text().len() == 65537
+    // The caret counts from the first line that they hear.
+    d.press(.End, if d.ui.mac_keys { ichor.event.Mods { meta: true } } else { ichor.event.Mods { ctrl: true } })
+    let e = d.ui.entry(id.slot)
+    assert e.text.ends_with("0123456\n") && e.selection.caret.to_u64() == e.text.len()
+    d.press(.Backspace)
+    assert d.ui.entry(id.slot).can.edit && d.ui.entry(id.slot).selection.caret == 65536
+}
+
+test "Tab goes past the lines of an editor without drawing them" {
+    let d = pad(numbered(5000))
+    d.press(.Tab)
+    assert d.ui.focused() == .Some(d.editor())
+    let runs = d.me.runs
+    d.press(.Tab)
+    assert d.ui.focused() == d.ui.find(.Button, "Done")
+    d.press(.Tab)
+    assert d.ui.focused() == .Some(d.editor()) && d.me.runs - runs < 12
+    assert d.seen()[0] == (0.0, "0")
+}
