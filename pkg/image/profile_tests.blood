@@ -1,0 +1,219 @@
+namespace ichor.image
+
+/// Numbers with 32 bits, as a profile holds them.
+priv fn words(all: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in all { for i in 0..4u32 { out.push((v.to_u32() >> (24 - i * 8)).to_u8()) } }
+    out
+}
+
+priv fn put(mut out: Vec<u8>, at: u64, bytes: [u8]) { for i in 0..bytes.len() { out[at + i] = bytes[i] } }
+
+/// The columns of Display P3, with 16 bits after the point. They come from its primaries (0.680, 0.320), (0.265, 0.690)
+/// and (0.150, 0.060) with the white of D65, moved to the white of ICC profiles.
+priv const P3: [[i32; 3]; 3] = [[33759, 15807, -69], [19135, 45367, 2745], [10296, 4363, 51385]]
+priv const SRGB: [[i32; 3]; 3] = [[28576, 14581, 912], [25239, 46983, 6361], [9375, 3972, 46787]]
+
+/// The curve of sRGB and Display P3, as phones write it: 2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92 and 0.04045.
+priv fn usual() -> Vec<u8> { curve(b"para", [3 << 16, 157286, 62119, 3417, 5072, 2651]) }
+
+priv fn curve(name: [u8], numbers: [i32]) -> Vec<u8> {
+    let out = name.to_vec()
+    out.push_bytes([0, 0, 0, 0])
+    out.push_bytes(words(numbers))
+    out
+}
+
+/// A curve of so many steps.
+priv fn steps(values: [u32]) -> Vec<u8> {
+    let out = curve(b"curv", [values.len().to_i32()])
+    for v in values { out.push_bytes([(v >> 8).to_u8(), (v & 255).to_u8()]) }
+    out
+}
+
+/// A profile whose three lights have the same curve, which begins at byte 264. The columns are before it, from 204 on
+/// with 20 bytes for each.
+priv fn profile(columns: [[i32; 3]; 3], curve: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, 0)
+    put(mut out, 12, b"mntrRGB XYZ ")
+    put(mut out, 36, b"acsp")
+    out.push_bytes(words([6]))
+    for k in 0..3u64 {
+        out.push_bytes([b"rXYZ", b"gXYZ", b"bXYZ"][k])
+        out.push_bytes(words([204 + k.to_i32() * 20, 20]))
+        out.push_bytes([b"rTRC", b"gTRC", b"bTRC"][k])
+        out.push_bytes(words([264, curve.len().to_i32()]))
+    }
+    for c in columns {
+        out.push_bytes(b"XYZ \0\0\0\0")
+        out.push_bytes(words(c))
+    }
+    out.push_bytes(curve)
+    out
+}
+
+/// A PNG file with `body` as its profile chunk.
+priv fn png_with(p: image.Image, body: [u8]) -> Vec<u8> fails { image.Error } {
+    let file = image.png_encode(p)?
+    let part = b"iCCP".to_vec()
+    part.push_bytes(body)
+    let out = file[0..33].to_vec()
+    out.push_bytes(words([body.len().to_i32()]))
+    out.push_bytes(part)
+    out.push_bytes(words([std.hash.crc32(part).to_i32()]))
+    out.push_bytes(file[33..])
+    out
+}
+
+priv fn packed(icc: [u8]) -> Vec<u8> {
+    let out = b"Any name\0\0".to_vec()
+    out.push_bytes(std.compress.deflate.deflate_zlib(icc))
+    out
+}
+
+/// Five pixels: three colors, a gray, and the first color half clear.
+priv fn five() -> image.Image {
+    image.Image { w: 5, h: 1, pixels: [200, 100, 50, 255, 60, 180, 90, 255, 10, 20, 30, 255, 128, 128, 128, 255, 200, 100, 50, 128] }
+}
+
+/// The same in sRGB when they are meant in Display P3. The formulas of both spaces give 214.9, 92.6, 31.0, then -0.0,
+/// 183.0, 77.7 and 7.1, 20.3, 30.9.
+priv const FIVE_IN_SRGB: [u8; 20] = [215, 93, 31, 255, 0, 183, 78, 255, 7, 20, 31, 255, 128, 128, 128, 255, 108, 47, 16, 128]
+/// The same if they count as sRGB. The last one is multiplied by its alpha.
+priv const FIVE_AS_THEY_ARE: [u8; 20] = [200, 100, 50, 255, 60, 180, 90, 255, 10, 20, 30, 255, 128, 128, 128, 255, 100, 50, 25, 128]
+
+priv fn seen(icc: [u8]) -> Vec<u8> fails { image.Error, Error } { decode(png_with(five(), packed(icc))?)?.texels().to_vec() }
+
+test "colors in Display P3 are converted to sRGB, before they are multiplied by alpha" {
+    assert seen(profile(P3, usual()))? == FIVE_IN_SRGB
+    // A file in sRGB keeps every value.
+    assert seen(profile(SRGB, usual()))? == FIVE_AS_THEY_ARE
+}
+
+test "each way to write a curve gives the same colors" {
+    let s: Vec<u32> = []
+    for i in 0..1024u32 {
+        let x = i.to_f64() / 1023.0
+        s.push(((if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }) * 65535.0 + 0.5).to_u32())
+    }
+    // A table, and a curve with two more numbers, which are 0.
+    assert seen(profile(P3, steps(s)))? == FIVE_IN_SRGB
+    assert seen(profile(P3, curve(b"para", [4 << 16, 157286, 62119, 3417, 5072, 2651, 0, 0])))? == FIVE_IN_SRGB
+    // A gamma of 2.2: 563 of 256 parts, and 144128 of 65536.
+    let short = curve(b"curv", [1])
+    short.push_bytes([2, 51])
+    let gamma = seen(profile(P3, short))?
+    // The formulas give 216.3, 92.5 and 23.7 for the first pixel, and 129.0 for the gray.
+    assert gamma[0] == 216 && gamma[2] == 24 && gamma[12] == 129
+    let powers: [[i32; 5]; 3] = [[0, 144128, 0, 0, 0], [1 << 16, 144128, 65536, 0, 0], [2 << 16, 144128, 65536, 0, 0]]
+    for same in powers { assert seen(profile(P3, curve(b"para", same)))? == gamma }
+    // A straight line, without numbers or with two. 0.2159 in light is 128, and 128 as light is 188.
+    let line = seen(profile(P3, curve(b"curv", [0])))?
+    assert line[12] == 188 && seen(profile(P3, steps([0, 65535])))? == line
+    // From -b / a on it is a power, and before that only the last number: 0.96 * x + 0.02, squared, and 0.0396.
+    let raised = seen(profile(P3, curve(b"para", [2 << 16, 131072, 62915, 1311, 2595])))?
+    // (0.96 * 128 / 255 + 0.02) ^ 2 + 0.0396 = 0.2915, which is 147.
+    assert raised[12] == 147
+}
+
+test "a photo with a long profile in several parts is converted and turned" {
+    let p = quarters(48, 32, [[200, 100, 50, 255], GREEN, BLUE, WHITE])
+    let icc = profile(P3, usual())
+    let parts: Vec<Vec<u8>> = [segment(0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"), exif(6, true)]
+    // The columns of red and green have a part of their own, and the last part is only padding.
+    let end = icc.len()
+    icc.push_bytes([0, 0, 0, 0])
+    for (n, from, to) in [(1u8, 0u64, 204u64), (2, 204, 224), (3, 224, 244), (4, 244, end), (5, end, end + 4)] {
+        let body = b"ICC_PROFILE\0".to_vec()
+        body.push_bytes([n, 5])
+        body.push_bytes(icc[from..to])
+        // Other programs use the same kind of segment for something else.
+        parts.push(segment(0xe2, b"MPF\0II*\0\x08\0\0\0\0\0"))
+        parts.push(segment(0xe2, body))
+    }
+    let right = decode(photo_with(p, parts.clone())?)?
+    let plain = decode(photo_with(p, [exif(6, true)])?)?
+    // At the top right is what the file has at the top left. JPEG is a little off.
+    let at = 31 * 4
+    assert (right.width(), right.height()) == (32, 48) && plain.texels()[at] < 204 && right.texels()[at] > 210 && right.texels()[at + 2] < 36
+    // The profile is in the parts 3, 5, 7, 9 and 11. With one missing, one twice or two swapped it is none, also where
+    // what is left looks sound: with red and green swapped, or without the padding.
+    let orders: [[u64; 5]; 5] = [[2, 5, 7, 9, 11], [3, 2, 7, 9, 11], [3, 5, 7, 9, 2], [3, 3, 5, 7, 9], [3, 7, 5, 9, 11]]
+    for order in orders {
+        let some = parts.clone()
+        for k in 0..5u64 { some[3 + k * 2] = parts[order[k]].clone() }
+        assert decode(photo_with(p, some)?)? == plain
+    }
+}
+
+test "a profile that makes no sense costs nothing: the picture counts as sRGB" {
+    let good = profile(P3, usual())
+    let bad: Vec<Vec<u8>> = [[], good[0..100].to_vec(), good[0..131].to_vec(), good[0..132].to_vec(), good[0..270].to_vec()]
+    // The bytes to change, and what is there then.
+    for (at, bytes) in [
+        // The mark of a profile, gray, print, and colors that are not XYZ.
+        (36u64, b"acsq"), (16, b"GRAY"), (16, b"CMYK"), (20, b"Lab "),
+        // No parts, and more than there is room for, the first of which has another name.
+        (128, b"\0\0\0\0"), (132, b"\xff\xff\xff\xff"),
+        // A part beyond the end, one that is too long, and one that is too short.
+        (136, b"\xff\xff\xff\xff"), (140, b"\xff\xff\xff\xff"), (140, b"\0\0\0\x13"), (152, b"\0\0\0\x0b"), (152, b"\0\0\0\x1f"),
+        // A column of another kind, one that is far too bright, one below black, and one that is missing in the white.
+        (204, b"text"), (212, b"\x7f\xff\0\0"), (212, b"\xff\xff\0\0"), (216, b"\0\0\0\0")
+        // A curve of another kind, one whose number of values is unknown, and gammas of 0, 0.1 and 20.
+        (264, b"text"), (272, b"\0\x05\0\0"), (276, b"\0\0\0\0"), (276, b"\0\0\x20\0"), (276, b"\0\x14\0\0")
+    ] {
+        let icc = good.clone()
+        put(mut icc, at, bytes)
+        bad.push(icc)
+    }
+    for c in [
+        // Fewer values than it says, one that goes down, one without light, one without black, one that jumps at its end.
+        curve(b"curv", [std.i32.MAX, 0]), curve(b"curv", [3, 0]), steps([65535, 0]), steps([0, 0, 0]), steps([65535, 65535]), steps([0, 0, 0, 65535]), steps([0, 40000, 20000, 65535])
+        // A slope of 0, by which it would divide, and results beyond every number.
+        curve(b"para", [1 << 16, 157286, 0, 0]), curve(b"para", [1 << 16, 157286, 0, 65536]), curve(b"para", [3 << 16, std.i32.MAX, std.i32.MAX, 0, 0, 0]), curve(b"para", [3 << 16, std.i32.MIN, 0, 0, 0, 0])
+    ] { bad.push(profile(P3, c)) }
+    // The numbers of those that count although they should not.
+    let counted = [i for i in 0..bad.len() if seen(bad[i])? != FIVE_AS_THEY_ARE]
+    assert "$counted" == "[]"
+    assert seen(good)? == FIVE_IN_SRGB
+}
+
+test "a profile that is packed badly costs nothing either" {
+    let good = packed(profile(P3, usual()))
+    let short = good[0..good.len() - 5].to_vec()
+    let sum = good.clone()
+    sum[sum.len() - 1] ^= 1
+    // More than a megabyte, behind a sound profile.
+    let long = profile(P3, usual())
+    long.push_bytes(Vec.filled(1_048_576, 0u8))
+    let none: Vec<u8> = []
+    for body in [none, b"A".to_vec(), b"A\0".to_vec(), b"A\0\0".to_vec(), b"no end of the name".to_vec(), short, sum, packed(long)] {
+        assert decode(png_with(five(), body)?)?.texels() == FIVE_AS_THEY_ARE
+    }
+    // The checksum of the chunk is wrong. The decoder does not look at it.
+    let file = png_with(five(), good)?
+    file[33 + 8 + good.len()] ^= 1
+    assert decode(file)?.texels() == FIVE_AS_THEY_ARE
+    file[33 + 8 + good.len()] ^= 1
+    assert decode(file)?.texels() == FIVE_IN_SRGB
+}
+
+test "whatever happens to a profile, the picture is there" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let icc = profile(P3, if t.pick(2) == 0 { usual() } else { steps([0, 3000, 14000, 34000, 65535]) })
+        for _ in 0..t.pick(4) + 1 {
+            // Not in the header, where most damage is the same.
+            let at = 128 + t.pick(icc.len() - 128)
+            match t.pick(4) {
+                0 => icc[at] = [0u8, 1, 0x7f, 0x80, 0xff][t.pick(5)]
+                1 => icc[at] = t.pick(256).to_u8()
+                2 => if t.pick(4) == 0 { icc.truncate(at + 1) }
+                _ => icc[at] = icc[at] ^ (1 << t.pick(8).to_u8())
+            }
+            if icc.len() < 140 { break }
+        }
+        let out = try { seen(icc)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } | Error.Damaged | Error.Unsupported | Error.TooLarge { .. } => return false }
+        // The gray in the middle is neither black nor white.
+        out.len() == 20 && out[13] > 40 && out[13] < 230
+    }
+}
