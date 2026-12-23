@@ -8,7 +8,7 @@
 
 | Question | Choice |
 |---|---|
-| Instance format | One struct per kind, plus a 16-byte slot that every kind shares |
+| Instance format | One struct per kind, plus a 16-byte slot, which most glyphs do without |
 | Order and batching | Overlap grid and levels, with no limit on either |
 | Plain, opaque boxes | Batches and a pipeline of their own, without blending |
 | Rounded clips | A chain of clips evaluated in the fragment shader |
@@ -25,7 +25,7 @@ Rune draws everything from one 128-byte instance (read, `rune-paint/src/instance
 
 Our kinds are 64 bytes for a quad, 44 for a shadow, 60 for an image, 56 for an outline and 32 for a glyph (verified, `pkg/scene/scene_tests.blood`). Sorting by kind already brings the pipeline changes down to a handful, so the uber instance has little left to save.
 
-A draw call reads `Slot { index, opacity, pixels }`. The slot points into the array of its kind, so sorting moves 16 bytes and not the primitive. `pixels` is the box to fill, worked out once on the CPU, so **all kinds share one vertex function** and both renderers visit exactly the same pixels.
+A draw call reads `Slot { index, opacity, pixels }`. The slot points into the array of its kind, so sorting moves 16 bytes and not the primitive. `pixels` is the box to fill, worked out once on the CPU, so both renderers visit exactly the same pixels.
 
 ## Batching: levels from an overlap grid
 
@@ -48,9 +48,32 @@ Costs of a warm frame, verified with `lab/render_cost` (best of 60, 2.6 GHz Xeon
 |---|---|---|---|---|---|
 | 10,000 quads in a grid | 0.11 ms | 0.45 ms | 1 | 1 | 0 |
 | 10,000 quads in a pile | 0.14 ms | 0.24 ms | 1 | 1 | 0 |
-| Cards with shadow, icon, text and menus | 0.38 ms | 0.92 ms | **14** | **3,300** | 0 |
+| Cards with shadow, icon, text and menus | 0.40 ms | 0.81 ms | **14** | **3,300** | 0 |
 
-Against the planner before plain boxes, a plan takes 25% to 49% fewer instructions on the screens of the bench with text, and 57% fewer for the pile. It takes 24% more for the grid and 8% more for the cards (verified, callgrind, script not kept), probably because each of their thousands of small boxes is tested for being plain and then still compared (unverified). The cards are the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
+The cards are the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
+
+**A group that fades** needs an offscreen texture only where its items overlap. The planner knows whether they do, and fades the items one by one otherwise. Passes for groups come first, so no pass is interrupted and resumed, which on a tile-based GPU would write the whole target to memory and read it back.
+
+## Most glyphs need no slot
+
+Text is most of a screen. The plan of `one`, 500 cells with 3,000 glyphs, took 948 thousand instructions, and 223 of them wrote a slot for each glyph. **Now a draw call for glyphs names a stretch of `Scene.glyphs`**, and the vertex shader finds the pixels of each glyph and cuts them to its clips. `DrawList.direct` alone decides that: the runs of the call have to follow each other in the scene, and none may fade. Otherwise the whole call has slots, so there are as many draw calls as before.
+
+| Thousand instructions for a plan | With slots | Without | GPUI |
+|---|---:|---:|---:|
+| `one` and `cells` of `lab/perf-gpui` | 948 | **690** | 1,619 and 1,615 |
+| `wheel`, a list with 1,113 glyphs | 200 | **115** | 478 |
+| `scroll-code` of the bench, 9,087 glyphs | 1,331 | **472** | not measured |
+| A table of 1,500 cells that each clip 8 letters | 3,328 | **2,375** | not measured |
+| The same with the letters of the cells on two pages in turns | 3,594 | 3,582 | not measured |
+
+Verified with callgrind. GPUI at 3a887c8 spends its share in `BoundsTree::insert` (794 for `one`), the sorting in `Scene::finish` (757) and the walk over the batches (68), and cached lines do not spare it that.
+
+- **The GPU takes the same time**: 97.5 to 97.9 us for a picture of `scroll-code` against 97.7 to 98.0 with slots, and 130.5 to 130.9 against 130.6 to 131.7 for the table. No screen was more than 0.1 us slower. These times do not compare with the ones of plain boxes below, which come from another run. The vertices alone take 9.7 us both ways (verified on the virtual M6, `lab/render_glyphs`).
+- **A scope costs nothing extra.** The table without its letters takes 1,109 thousand both ways, and 2,835 with 4,500 cells.
+- **One glyph from another page brings the slots back**, for example an emoji between two lines, because the runs around it no longer follow each other. So does text that fades. All 15 screens of the bench with text do without slots.
+- The pictures are equal at every pixel, on Metal in 900 random ones at 1x, 1.5x and 2x (verified, same lab, where 14 mistakes planted in the shader each show), and on the CPU in 200 (verified, `cpu_tests.blood`).
+
+What else we tried on the plan (verified with probes that are not kept): a tighter loop over the grid and a shorter one over glyphs save 4% together, and `std.simd` makes it 6% dearer. Keeping the order of the last frame takes `one` from 948 to 678 and `tints` to 442, and does nothing for `cells`. We left it out.
 
 ## Plain boxes: no blending, and a shader that only returns a color
 
@@ -62,16 +85,10 @@ GPU time for one picture of `lab/perf-gpui`, each drawn 64 times on the virtual 
 
 | Case | All boxes alike | Plain batches | And middles apart | GPUI | Draw calls |
 |---|---:|---:|---:|---:|---|
-| `cells`, 500 opaque cells with numbers | 114 us | 62 us | **62 us** | 74 us | 2, as at first |
-| `one`, the same with one change a step | 114 us | 62 us | **62 us** | 70 us | 2, as at first |
+| `cells` and `one`, 500 opaque cells with numbers | 114 us | 62 us | **62 us** | 74 and 70 us | 2, as at first |
 | `back`, a list with a search field | 122 us | 102 us | **65 us** | 61 us | 4 instead of 3 |
 
-One box with a border and round corners takes this long, in us (verified, `lab/render_wide`, within 0.03 for the first four):
-
-| Pixels | 64 x 64 | 112 x 56 | 128 x 128 | 512 x 48 | 2400 x 68 | 1700 x 1000 |
-|---|---:|---:|---:|---:|---:|---:|
-| Whole | 0.64 | 0.95 | 2.3 | 3.5 | 22 | 240 |
-| In parts | 0.28 | 0.27 | 0.5 | 0.4 | 1.3 | 13 to 18 |
+One box with a border and round corners takes 0.64 us whole and 0.28 in parts at 64 x 64 pixels, 2.3 and 0.5 at 128 x 128, 22 and 1.3 at 2400 x 68, and 240 and 13 to 18 at 1700 x 1000 (verified, `lab/render_wide`).
 
 So the GPU gains at any size, and the plan decides the limit: 16,384 pixels, the area of 128 by 128. With 4,096 the settings screens also split their buttons and take up to 1.9% more instructions a frame. With 16,384 no screen of the bench takes more than 0.7% more. Left whole: translucent boxes, gradients, boxes that fade or turn, and those under a rounded clip. So are boxes without a border or round corners that end between pixels, such as rows of 23.8 points. Splitting those too costs `scroll-list` 7.7% more instructions (verified).
 
@@ -101,9 +118,7 @@ The tolerance is **1 of 255 in every channel of every pixel**, and every compare
 
 | Picture | Size | Largest difference | Pixels that differ |
 |---|---|---|---|
-| Gallery at 2x | 1440 x 1320 | 1 | 1.1% |
-| Gallery at 1x | 720 x 660 | 1 | 1.1% |
-| Gallery at 1.5x | 1080 x 990 | 1 | 1.2% |
+| Gallery at 1x, 1.5x and 2x | up to 1440 x 1320 | 1 | 1.1% to 1.2% |
 | A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
 | `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
 | Large boxes in parts, on and between pixels, over shadows, clipped and fading | 840 x 660 | 1 | 3.7% |
@@ -176,10 +191,6 @@ A layer has three drawables. Once all are taken, `nextDrawable` blocks the main 
 
 `ichor.desktop` tells `ichor.app` when `present` waited for more than a quarter of a refresh, and the app gives the next refresh no picture. Each such wait costs one picture. Motion goes by the time of a frame, so the next picture is where it would have been anyway, and a click shows one refresh later at most (verified, `pkg/app/run_tests.blood`). GPUI asks for its drawable on another thread (read by 12), which costs no picture but needs a renderer that two threads share. **Not verified:** a real display, and 120 Hz.
 
-## Groups
-
-Fading a group as one picture needs an offscreen texture only where its items overlap. The planner knows whether they do, and fades the items one by one otherwise. Passes for groups come first, so no pass is interrupted and resumed, which on a tile-based GPU would write the whole target to memory and read it back.
-
 ## Outlines: coverage along the edge
 
 - **Triangles** need multisampling for smooth edges and have to be cut again when the scale changes.
@@ -209,9 +220,7 @@ Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shap
 |---|---|---|---|
 | 16 at 1x | 93, 9.9 | 90, 3.6 | 80, 9.7 |
 | 16 at 2x | 109, 6.7 | 107, 2.0 | 107, 6.7 |
-| 24 at 1x | 108, 6.2 | 99, 2.2 | 81, 6.6 |
 | 24 at 2x | 123, 3.7 | 110, 1.2 | 96, 4.0 |
-| 64 at 1x | 127, 3.8 | 104, 1.0 | 94, 3.9 |
 | 64 at 2x | **133**, 2.0 | not drawn | not drawn |
 
 So we are closer on average, and **our worst pixels are as bad as Chrome's or a little worse**. A sample of 8,013 icons from the ten sets at 24 points and 1x differs from Chrome by at most 211, and by more than 64 in 0.1% of the inked pixels. In the 100 icons that differ most, 46 pixels are more than 128 apart. Chrome is nearer to the truth in 28 of them and we are in 18 (verified once, script not kept).
@@ -252,5 +261,4 @@ A view cannot store a block, so `ui.canvas` runs its block at once and records w
 - A placed scene looks as if it had been drawn there, also when it is turned, squeezed or cut off (verified, `pkg/render/cpu_tests.blood`).
 - The view runs before layout, so a canvas paints for the size of the last one. When layout then gives it another size, the view runs once more at the end of the event, and never more than once. A canvas whose size never settles shows what it painted, cut off at its box (verified, `pkg/ichor/canvas_tests.blood`).
 - A warm canvas allocates nothing, also when it paints something else (verified, same tests).
-- Recording a line of 1,000 points takes 28 us, the sine for each point included (verified, `lab/render_paths`).
 - `fill` and `stroke` lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).
