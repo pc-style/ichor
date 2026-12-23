@@ -186,7 +186,7 @@ The list goes into the column, below the field. The column now needs `width: .Fi
 ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut ui, mut me, i)? }
 ```
 
-`ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list.
+`ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list. To show only some of the books, count and draw only those: a row that draws nothing still counts, and hundreds of them hide what comes after.
 
 The block gets the state back as `me`, so a handler in a row can change the list itself:
 
