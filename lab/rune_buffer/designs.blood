@@ -1,0 +1,232 @@
+namespace lab.rune_buffer
+
+/// The room in a page.
+const PAGE: u64 = 2048
+
+/// Design 1: the text is kept in pages, and an edit moves bytes inside a page.
+struct Pages { ix: Index, pages: Vec<Vec<u8>>, spare: Vec<u64> }
+
+/// Design 2: the text is never moved. An edit adds its text at the end of `store` and changes which
+/// stretches of `store` make up the document. `ends` has every line break in `store`.
+struct Pieces { ix: Index, store: Vec<u8>, ends: Vec<u32> }
+
+fn load_pages(text: [u8]) -> Pages {
+    let d = Pages { ix: new_index(), pages: [], spare: [] }
+    let at: u64 = 0
+    // Pages start three quarters full, so that the first edit in one does not split it.
+    let step = PAGE / 4 * 3
+    while at < text.len {
+        let to = if text.len - at < step { text.len } else { at + step }
+        let page: Vec<u8> = Vec.with_capacity(PAGE)
+        page.push_bytes(text[at..to])
+        d.ix.add(Item { from: d.pages.len(), len: (to - at).to_u32(), lines: breaks(text, at, to).to_u32() })
+        d.pages.push(move page)
+        at = to
+    }
+    if d.ix.blocks[0].items.is_empty() {
+        d.ix.add(Item { from: 0 })
+        d.pages.push(Vec.with_capacity(PAGE))
+    }
+    d
+}
+
+priv fn Pages.new_page(mut d: Pages) -> u64 {
+    if (try d.spare.pop()) is .Ok(p) { return p }
+    d.pages.push(Vec.with_capacity(PAGE))
+    d.pages.len() - 1
+}
+
+fn Pages.line_at(d: Pages, at: u64) -> u64 {
+    let p = d.ix.at_byte(at)
+    let it = d.ix.blocks[p.block].items[p.item]
+    p.line + breaks(d.pages[it.from], 0, at - p.byte)
+}
+
+fn Pages.line_start(d: Pages, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    let p = d.ix.at_line(line)
+    let it = d.ix.blocks[p.block].items[p.item]
+    p.byte + find_break(d.pages[it.from], line - p.line) + 1
+}
+
+fn Pages.read(d: Pages, from: u64, to: u64, mut out: Vec<u8>) {
+    let p = d.ix.at_byte(from)
+    let at = from
+    while at < to {
+        if p.item == d.ix.blocks[p.block].items.len() {
+            p.block += 1
+            p.item = 0
+        }
+        let it = d.ix.blocks[p.block].items[p.item]
+        let end = p.byte + it.len.to_u64()
+        if end > at {
+            let stop = if end < to { end } else { to }
+            out.push_bytes(d.pages[it.from][at - p.byte..stop - p.byte])
+            at = stop
+        }
+        p.byte = end
+        p.item += 1
+    }
+}
+
+fn Pages.edit(mut d: Pages, at: u64, cut: u64, add: [u8]) {
+    let left = cut
+    while left > 0 {
+        let p = d.ix.at_byte(at + 1)
+        let it = d.ix.blocks[p.block].items[p.item]
+        let from = at - p.byte
+        let len = it.len.to_u64()
+        let n = if len - from < left { len - from } else { left }
+        if n == len && d.ix.bytes > n {
+            d.pages[it.from].clear()
+            d.spare.push(it.from)
+            d.ix.take(p.block, p.item)
+        } else {
+            it.lines -= breaks(d.pages[it.from], from, from + n).to_u32()
+            it.len -= n.to_u32()
+            d.pages[it.from].copy_within(from, from + n, len - from - n)
+            d.pages[it.from].truncate(len - n)
+            d.ix.set(p.block, p.item, it)
+        }
+        left -= n
+    }
+    if add.len == 0 { return }
+    let p = d.ix.at_byte(at)
+    let it = d.ix.blocks[p.block].items[p.item]
+    let from = at - p.byte
+    let len = it.len.to_u64()
+    if len + add.len <= PAGE {
+        d.pages[it.from].resize_u8(len + add.len, 0)
+        d.pages[it.from].copy_within(from + add.len, from, len - from)
+        d.pages[it.from].copy_from_slice(from, add, 0, add.len)
+        d.ix.set(p.block, p.item, Item { from: it.from, len: it.len + add.len.to_u32(), lines: it.lines + breaks(add, 0, add.len).to_u32() })
+        return
+    }
+    // The page keeps what comes before the edit. The rest goes to new pages after it.
+    let rest: Vec<u8> = Vec.with_capacity(add.len + len - from)
+    rest.push_bytes(add)
+    rest.push_bytes(d.pages[it.from][from..len])
+    d.pages[it.from].truncate(from)
+    d.ix.set(p.block, p.item, Item { from: it.from, len: from.to_u32(), lines: breaks(d.pages[it.from], 0, from).to_u32() })
+    let done: u64 = 0
+    let b = p.block
+    let i = p.item + 1
+    while done < rest.len() {
+        let n = if rest.len() - done > PAGE { PAGE / 4 * 3 } else { rest.len() - done }
+        let page = d.new_page()
+        d.pages[page].push_bytes(rest[done..done + n])
+        let put = d.ix.put(b, i, Item { from: page, len: n.to_u32(), lines: breaks(rest, done, done + n).to_u32() })
+        b = put.0
+        i = put.1 + 1
+        done += n
+    }
+}
+
+fn load_pieces(text: [u8]) -> Pieces {
+    let d = Pieces { ix: new_index(), store: Vec.with_capacity(text.len + 1_000_000), ends: [] }
+    d.store.push_bytes(text)
+    d.note_breaks(0)
+    d.ix.add(Item { from: 0, len: text.len.to_u32(), lines: d.ends.len().to_u32() })
+    d
+}
+
+/// Adds the line breaks of `store` from `from` on to `ends`.
+@overflow(wrap)
+priv fn Pieces.note_breaks(mut d: Pieces, from: u64) {
+    let at = from
+    let to = d.store.len()
+    while at + 64 <= to {
+        let m = std.bytes.mask64(d.store, at, 10)
+        while m != 0 {
+            d.ends.push((at + m.trailing_zeros()).to_u32())
+            m = m & (m - 1)
+        }
+        at += 64
+    }
+    while at < to {
+        if d.store[at] == 10 { d.ends.push(at.to_u32()) }
+        at += 1
+    }
+}
+
+/// How many line breaks of `store` come before `at`.
+priv fn Pieces.ends_before(d: Pieces, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = d.ends.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if d.ends[mid].to_u64() < at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn Pieces.line_at(d: Pieces, at: u64) -> u64 {
+    let p = d.ix.at_byte(at)
+    let it = d.ix.blocks[p.block].items[p.item]
+    p.line + d.ends_before(it.from + at - p.byte) - d.ends_before(it.from)
+}
+
+fn Pieces.line_start(d: Pieces, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    let p = d.ix.at_line(line)
+    let it = d.ix.blocks[p.block].items[p.item]
+    p.byte + d.ends[d.ends_before(it.from) + line - p.line - 1].to_u64() - it.from + 1
+}
+
+fn Pieces.read(d: Pieces, from: u64, to: u64, mut out: Vec<u8>) {
+    let p = d.ix.at_byte(from)
+    let at = from
+    while at < to {
+        if p.item == d.ix.blocks[p.block].items.len() {
+            p.block += 1
+            p.item = 0
+        }
+        let it = d.ix.blocks[p.block].items[p.item]
+        let end = p.byte + it.len.to_u64()
+        if end > at {
+            let stop = if end < to { end } else { to }
+            out.push_bytes(d.store[it.from + at - p.byte..it.from + stop - p.byte])
+            at = stop
+        }
+        p.byte = end
+        p.item += 1
+    }
+}
+
+priv fn Pieces.piece(d: Pieces, from: u64, len: u64) -> Item {
+    Item { from: from, len: len.to_u32(), lines: (d.ends_before(from + len) - d.ends_before(from)).to_u32() }
+}
+
+fn Pieces.edit(mut d: Pieces, at: u64, cut: u64, add: [u8]) {
+    let left = cut
+    while left > 0 {
+        let p = d.ix.at_byte(at + 1)
+        let it = d.ix.blocks[p.block].items[p.item]
+        let from = at - p.byte
+        let len = it.len.to_u64()
+        let n = if len - from < left { len - from } else { left }
+        if n == len && d.ix.bytes > n { d.ix.take(p.block, p.item) } else if from == 0 {
+            d.ix.set(p.block, p.item, d.piece(it.from + n, len - n))
+        } else {
+            d.ix.set(p.block, p.item, d.piece(it.from, from))
+            if from + n < len { let _ = d.ix.put(p.block, p.item + 1, d.piece(it.from + from + n, len - from - n)) }
+        }
+        left -= n
+    }
+    if add.len == 0 { return }
+    let start = d.store.len()
+    d.store.push_bytes(add)
+    d.note_breaks(start)
+    let new = d.piece(start, add.len)
+    let p = d.ix.at_byte(at)
+    let it = d.ix.blocks[p.block].items[p.item]
+    let from = at - p.byte
+    let len = it.len.to_u64()
+    if from == len && it.from + len == start {
+        d.ix.set(p.block, p.item, Item { from: it.from, len: it.len + new.len, lines: it.lines + new.lines })
+    } else if from == 0 { let _ = d.ix.put(p.block, p.item, new) } else {
+        d.ix.set(p.block, p.item, d.piece(it.from, from))
+        let put = d.ix.put(p.block, p.item + 1, new)
+        if from < len { let _ = d.ix.put(put.0, put.1 + 1, d.piece(it.from + from, len - from)) }
+    }
+}

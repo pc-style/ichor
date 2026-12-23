@@ -1,0 +1,152 @@
+namespace lab.rune_buffer
+
+/// A stretch of text. `from` says where it is kept, in the terms of the design that uses it.
+@derive(Copy)
+struct Item { from: u64 = 0, len: u32 = 0, lines: u32 = 0 }
+
+/// Neighbouring stretches and their sums.
+struct Block { bytes: u64, lines: u64, items: Vec<Item> }
+
+/// All stretches in order. Two levels are enough: a scan over the sums of the blocks, then over one block.
+struct Index { blocks: Vec<Block>, bytes: u64, lines: u64 }
+
+/// An item, and what comes before it in the text.
+@derive(Copy)
+struct Place { block: u64, item: u64, byte: u64, line: u64 }
+
+const FULL: u64 = 256
+
+fn new_index() -> Index { Index { blocks: [Block { bytes: 0, lines: 0, items: [] }], bytes: 0, lines: 0 } }
+
+/// The item that holds the byte before `at`, or the first item. Typing at the end of a stretch then
+/// goes on in it.
+fn Index.at_byte(ix: Index, at: u64) -> Place {
+    let p = Place { block: 0, item: 0, byte: 0, line: 0 }
+    while p.block + 1 < ix.blocks.len() && p.byte + ix.blocks[p.block].bytes < at {
+        p.byte += ix.blocks[p.block].bytes
+        p.line += ix.blocks[p.block].lines
+        p.block += 1
+    }
+    let n = ix.blocks[p.block].items.len()
+    while p.item + 1 < n {
+        let it = ix.blocks[p.block].items[p.item]
+        if p.byte + it.len.to_u64() >= at { break }
+        p.byte += it.len.to_u64()
+        p.line += it.lines.to_u64()
+        p.item += 1
+    }
+    p
+}
+
+/// The item that holds line break number `line`, counted from 1.
+fn Index.at_line(ix: Index, line: u64) -> Place {
+    let p = Place { block: 0, item: 0, byte: 0, line: 0 }
+    while p.block + 1 < ix.blocks.len() && p.line + ix.blocks[p.block].lines < line {
+        p.byte += ix.blocks[p.block].bytes
+        p.line += ix.blocks[p.block].lines
+        p.block += 1
+    }
+    let n = ix.blocks[p.block].items.len()
+    while p.item + 1 < n {
+        let it = ix.blocks[p.block].items[p.item]
+        if p.line + it.lines.to_u64() >= line { break }
+        p.byte += it.len.to_u64()
+        p.line += it.lines.to_u64()
+        p.item += 1
+    }
+    p
+}
+
+/// Changes an item in place.
+fn Index.set(mut ix: Index, block: u64, item: u64, to: Item) {
+    let was = ix.blocks[block].items[item]
+    ix.bytes = ix.bytes + to.len.to_u64() - was.len.to_u64()
+    ix.lines = ix.lines + to.lines.to_u64() - was.lines.to_u64()
+    ix.blocks[block].bytes = ix.blocks[block].bytes + to.len.to_u64() - was.len.to_u64()
+    ix.blocks[block].lines = ix.blocks[block].lines + to.lines.to_u64() - was.lines.to_u64()
+    ix.blocks[block].items[item] = to
+}
+
+/// Puts an item before number `item` of a block, and returns where it ended up.
+fn Index.put(mut ix: Index, block: u64, item: u64, it: Item) -> (u64, u64) {
+    let b = block
+    let i = item
+    if ix.blocks[b].items.len() == FULL {
+        let half = Block { bytes: 0, lines: 0, items: Vec.with_capacity(FULL) }
+        for k in FULL / 2..FULL {
+            let x = ix.blocks[b].items[k]
+            half.bytes += x.len.to_u64()
+            half.lines += x.lines.to_u64()
+            half.items.push(x)
+        }
+        ix.blocks[b].items.truncate(FULL / 2)
+        ix.blocks[b].bytes -= half.bytes
+        ix.blocks[b].lines -= half.lines
+        let _ = try ix.blocks.insert(b + 1, move half)
+        if i > FULL / 2 {
+            b += 1
+            i -= FULL / 2
+        }
+    }
+    let _ = try ix.blocks[b].items.insert_copy(i, it)
+    ix.blocks[b].bytes += it.len.to_u64()
+    ix.blocks[b].lines += it.lines.to_u64()
+    ix.bytes += it.len.to_u64()
+    ix.lines += it.lines.to_u64()
+    (b, i)
+}
+
+/// Adds an item at the end, while loading. It leaves room in each block.
+fn Index.add(mut ix: Index, it: Item) {
+    if ix.blocks[ix.blocks.len() - 1].items.len() >= FULL / 2 { ix.blocks.push(Block { bytes: 0, lines: 0, items: Vec.with_capacity(FULL) }) }
+    let b = ix.blocks.len() - 1
+    ix.blocks[b].items.push(it)
+    ix.blocks[b].bytes += it.len.to_u64()
+    ix.blocks[b].lines += it.lines.to_u64()
+    ix.bytes += it.len.to_u64()
+    ix.lines += it.lines.to_u64()
+}
+
+/// Takes an item out, and its block with the last one.
+fn Index.take(mut ix: Index, block: u64, item: u64) {
+    ix.set(block, item, Item {})
+    let _ = try ix.blocks[block].items.remove_copy(item)
+    if ix.blocks[block].items.is_empty() && ix.blocks.len() > 1 { let _ = try ix.blocks.remove(block) }
+}
+
+/// How many line breaks are in `d[from..to]`.
+@overflow(wrap)
+fn breaks(d: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let at = from
+    while at + 64 <= to {
+        n += std.bytes.mask64(d, at, 10).popcount()
+        at += 64
+    }
+    while at < to {
+        if d[at] == 10 { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// Where line break number `nth` of `d` is, counted from 1.
+@overflow(wrap)
+fn find_break(d: [u8], nth: u64) -> u64 {
+    let left = nth
+    let at: u64 = 0
+    while at + 64 <= d.len {
+        let n = std.bytes.mask64(d, at, 10).popcount()
+        if n >= left { break }
+        left -= n
+        at += 64
+    }
+    while at < d.len {
+        if d[at] == 10 {
+            left -= 1
+            if left == 0 { return at }
+        }
+        at += 1
+    }
+    d.len
+}
