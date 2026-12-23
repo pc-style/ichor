@@ -200,3 +200,86 @@ test "a modal is a dialog, and a click behind it only closes it" {
     s.gone(.Dialog, "Delete a file")
     assert s.state().app.files == 2
 }
+
+@derive(Eq, Hash)
+struct Draft { text: str = "", kept: str = "" }
+
+/// "Keep" remembers what was typed.
+fn draft(mut ui: ichor.Ui, mut me: Draft) {
+    try {
+        ui.field("Draft", mut me.text)?
+        ui.button("Keep", disabled: me.text == "") { me.kept = me.text.clone() }?
+    } catch { ichor.Done {} => {} }
+}
+
+/// The ways to undo: the usual key, a letter of the application's own, a chord, and a key with a name.
+enum Undoes { Usual, Letter, Chord, Named }
+
+fn draft_with(how: Undoes) -> ichor.testing.App<Draft> {
+    match how {
+        .Usual => ichor.testing.app(draft, WINDOW)
+        .Letter => ichor.testing.app(draft, WINDOW, "Draft", { ui => ui.bind([ichor.input.Stroke { key: .Char('u'), mods: ichor.event.Mods { alt: true } }], ichor.Edit.Undo) })
+        .Chord => ichor.testing.app(draft, WINDOW, "Draft", { ui => ui.bind([ichor.input.Stroke { key: .Char('g'), mods: ichor.event.Mods { alt: true } }, ichor.input.Stroke { key: .Name(.End) }], ichor.Edit.Undo) })
+        .Named => ichor.testing.app(draft, WINDOW, "Draft", { ui => ui.bind([ichor.input.Stroke { key: .Name(.Backspace), mods: ichor.event.Mods { shift: true } }], ichor.Edit.Undo) })
+    }
+}
+
+/// Deleted text is in the field again although nobody typed.
+fn deleted_stays_away(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    if step is .Type(_) { return .None }
+    let .Some(i) = b.find(role: .TextField, name: "Draft") else { return .None }
+    let .Some(j) = s.find(role: .TextField, name: "Draft") else { return .None }
+    if b.nodes[i].value == "" && s.nodes[j].value != "" { .Some("the field says \"${s.nodes[j].value}\" again") } else { .None }
+}
+
+test "what was deleted counts as part of the screen only when a key can bring it back" {
+    let rules: Vec<ichor.testing.Rule> = [ichor.testing.Rule { name: "deleted text stays away", check: deleted_stays_away }]
+    // Without such a key every screen is visited, however often one types and deletes.
+    for how in [Undoes.Usual, Undoes.Letter, Undoes.Chord, Undoes.Named] {
+        let app = draft_with(how)
+        ichor.testing.prove(app, app.start(Draft {}), rules, states: 500)
+    }
+    let ways: [(Undoes, Vec<str>); 4] = [(.Usual, ["Main+z"]), (.Letter, ["Alt+u"]), (.Chord, ["Alt+g", "End"]), (.Named, ["Shift+Backspace"])]
+    for (how, keys) in ways {
+        let app = draft_with(how)
+        let .Broken(b) = ichor.testing.try_explore(app, app.start(Draft {}), rules, states: 500, longest: 1, keys: keys.clone()) else { return assert false }
+        assert b.shortest && b.steps.len() == 3 + keys.len()
+    }
+}
+
+/// Fields in the rows of a loop and of a list.
+fn drafts(mut ui: ichor.Ui, mut me: Draft) {
+    try {
+        for i in 0..1u64 { ui.keyed(i) { ui => ui.field("In a loop", mut me.text)? } }
+        ui.list(mut me, 1, { _, i => i }, style: ichor.Style { height: .Fixed(60.0) }) { ui, me, _ => ui.field("In a list", mut me.kept)? }
+    } catch { ichor.Done {} => {} }
+}
+
+test "typing and deleting comes back to the same screen in rows too" {
+    let app = ichor.testing.app(drafts, WINDOW)
+    ichor.testing.prove(app, app.start(Draft {}), ichor.testing.basics(), states: 500, longest: 1)
+}
+
+/// A field of the application's own, with a button that undoes.
+fn own_field(mut ui: ichor.Ui, mut me: Draft) {
+    try {
+        ui.local<ichor.edit.Line>() { ui, line =>
+            line.fit(me.text)
+            ui.button("Add") { if me.text == "" { line.insert(mut me.text, "a") } }?
+            ui.button("Clear") { line.select_all(me.text); line.insert(mut me.text, "") }?
+            ui.button("Undo") { if line.undo(mut me.text) && me.text == "a" { me.kept = "a" } }?
+        }
+        if me.kept != "" { ui.text("Undone") }
+    } catch { ichor.Done {} => {} }
+}
+
+fn nothing_undone(_b: ichor.testing.Snapshot, _step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    if s.find(role: .Text, name: "Undone") is .Some(_) { .Some("the text is back") } else { .None }
+}
+
+test "what a component of the application can undo by itself always counts" {
+    let app = ichor.testing.app(own_field, WINDOW)
+    let rules: Vec<ichor.testing.Rule> = [ichor.testing.Rule { name: "cleared text stays away", check: nothing_undone }]
+    let .Broken(b) = ichor.testing.try_explore(app, app.start(Draft {}), rules, states: 500) else { return assert false }
+    assert b.steps.len() == 3
+}
