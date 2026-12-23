@@ -932,6 +932,8 @@ fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 ```
 
+**This also changes a read-only file**, because `write` puts a new file in the place of the old one. An editor should ask first. [`disk.blood`](../lab/studio/disk.blood) opens the file for writing to find out, and its app then offers "Save Anyway".
+
 **`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
 
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
@@ -978,6 +980,47 @@ s.see(.Text, "The disk is full.")
 ```
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
+
+### Save several files
+
+[`lab/studio`](../lab/studio) is an editor with tabs. It has three workers, so that a long search holds up no save. Two saves of one file could then end in the wrong order, and the older text would stay. So each tab has only one save on its way, and keeps the next text until that one is done:
+
+```blood lab/studio/studio.blood
+/// Saves a tab if it has to be. Without `over` it stops when somebody else has changed the file.
+fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
+    if me.tabs[i].is_safe() { return }
+    let text = me.tabs[i].text.read()
+    me.tabs[i].sent = me.tabs[i].text.stamp()
+    if me.tabs[i].saving.waiting() { me.tabs[i].then = .Some(move text) } else { me.tabs[i].write(mut me.asks, move text, over) }
+}
+```
+
+`write` asks for the job. `sent` is the stamp of the text that was saved last, and says whether closing the tab would lose anything:
+
+```blood lab/studio/studio.blood
+/// Whether all of the text is in the file, or on its way there.
+fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.text.is_saved() } }
+```
+
+When the answer lands, the next text goes on its way. After an error it does not, because it would most likely fail too:
+
+```blood lab/studio/studio.blood
+/// Takes in what became of a save, and starts the next one if there is one.
+fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u64, u64), Trouble>) {
+    let next = std.mem.take(mut t.then)
+    match move done {
+        .Ok((stamp, seen)) => {
+            t.seen = seen
+            t.text.mark_saved(stamp)
+            t.saving = .Idle
+            if move next is .Some(text) { t.write(mut asks, move text, false) }
+        }
+        .Err(why) => t.saving = .Ready(move why)
+    }
+}
+```
+
+**A tab can close while its save is on its way, but its `Fetch` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
 
 ### Find things by name
 
