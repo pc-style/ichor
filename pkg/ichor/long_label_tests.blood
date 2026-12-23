@@ -1,0 +1,236 @@
+/// Labels so long that they keep only the glyphs around what shows of them.
+namespace ichor.tests
+
+/// A text in a box that shows a part of it.
+struct Banner {
+    text: str
+    size: f32 = 14.0
+    font: ichor.Font = .Sans
+    color: ichor.Color = ichor.Color.hex(0x112233)
+    /// The width to wrap at, or 0 for one line.
+    wrap: f32 = 0.0
+    left: f32 = 0.0
+    top: f32 = 0.0
+    room: ichor.Size = ichor.Size { w: 90.0, h: 40.0 }
+    /// A new one comes the way `enter` says.
+    id: u64 = 0
+    enter: Option<ichor.motion.Look> = .None
+    moves: bool = false
+}
+
+fn banner(mut ui: ichor.Ui, mut me: Banner) {
+    ui.column(width: .Fixed(me.room.w), height: .Fixed(me.room.h), scroll_x: true, scroll_y: true, bar: ichor.Color {}) { ui =>
+        ui.keyed(me.id) { ui =>
+            ui.column(pad: ichor.Edges { left: me.left, top: me.top }) { ui =>
+                ui.animate(enter: me.enter, moves: me.moves, how: ichor.motion.Transition.ease(.QuadOut, 0.5))
+                ui.text(me.text, width: if me.wrap > 0.0 { .Fixed(me.wrap) } else { .Hug }, text_size: me.size, font: me.font, color: me.color)
+            }
+        }
+    }
+}
+
+/// Letters that draw far from where they start. The second text has one glyph that is almost 10 times as wide as the text
+/// is large, and the third has arrows that a coding font draws to the left.
+priv const TEXTS: [str; 5] = [
+    "Ågo\u{302}\u{301}\u{323} Wj\u{338}f, ",
+    "نص طويل \u{FDFD} abc 123 ",
+    "a <!-- b ==> 🚀 ✅ ",
+    "Wave ",
+    "jog\ngypsy Ẫ\n\n"
+]
+
+priv fn long_text(n: u64) -> str {
+    let text = ""
+    for _ in 0..[5u64, 60, 120][n % 3] { text.push(TEXTS[n / 3 % TEXTS.len()]) }
+    text
+}
+
+priv fn banner_ui(size: ichor.Size, scale: f32) -> ichor.Ui needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    let ui = ichor.Ui.new(size, scale)
+    ui.add_font(.Sans, 400, font("Inter")?)?
+    ui.add_font(.Mono, 400, font("JetBrainsMono")?)?
+    ui.add_font(.Custom(1), 400, font("NotoSansArabic")?)?
+    ui.add_font(.Custom(2), 400, std.sys.Fs.read("pkg/text/fonts/NotoColorEmoji-Subset.ttf")?)?
+    ui
+}
+
+/// The rectangle of the label, and the whole pixel that it starts in.
+priv fn label_at(ui: ichor.Ui, me: Banner, scale: f32) -> (ichor.Rect, ichor.Point) {
+    let r = ui.rect(ui.find(.Text, me.text) ?? ui.tree.root())
+    (r, ichor.Point { x: std.f32.floor(r.x * scale) / scale, y: std.f32.floor(r.y * scale) / scale })
+}
+
+/// All glyphs of the label of `me`, placed from the whole pixel that it starts in. They come from a new interface that has
+/// room for the whole text.
+priv fn all_of(ui: ichor.Ui, me: Banner, scale: f32) -> Vec<Mark> needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    let r = label_at(ui, me, scale).0
+    let room = ichor.Size { w: 100000.0, h: 100000.0 }
+    let all = Banner { room, left: r.x - std.f32.floor(r.x), top: r.y - std.f32.floor(r.y), enter: .None, moves: false, ..me.clone() }
+    let fresh = banner_ui(room, scale)?
+    fresh.build(mut all, banner)
+    let from = label_at(fresh, all, scale).1
+    let scene = ichor.scene.Scene.new(room)
+    fresh.paint(mut scene)
+    let blank = Sheets {}
+    let out: Vec<Mark> = []
+    for m in marks(mut fresh, scene, mut blank) { out.push(Mark { x: m.x - from.x, y: m.y - from.y, ..m }) }
+    out
+}
+
+/// Those of `all` that the clip of `scene` leaves in sight.
+priv fn in_sight(all: Vec<Mark>, ui: ichor.Ui, me: Banner, scene: ichor.scene.Scene, scale: f32) -> Vec<Mark> {
+    let corner = label_at(ui, me, scale).1
+    // The label is the last thing in the picture, and nothing gets a scope after it.
+    let at = scene.scopes[scene.scopes.len() - 1]
+    let out: Vec<Mark> = []
+    for m in all {
+        let (x, y) = (corner.x + m.x, corner.y + m.y)
+        let seen = at.transform.bounds(x, y, m.w.to_f32() / scale, m.h.to_f32() / scale).intersect(scene.clip_bounds[at.clip.raw])
+        if !seen.is_empty() { out.push(Mark { x, y, ..m }) }
+    }
+    out
+}
+
+priv fn turn(mut ui: ichor.Ui, mut me: Banner, dx: f32, dy: f32) {
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 5.0, y: 5.0 }, dx, dy, unit: .Points, phase: .Notch }), banner)
+}
+
+/// A window that shows a banner, and the way it is being scrolled.
+priv struct Screen { ui: ichor.Ui, me: Banner, size: ichor.Size, scale: f32, now: u64, way: ichor.Point }
+
+/// Changes one thing. Mostly it scrolls on by a little, so that it gets to the end of the glyphs that the label has.
+priv fn change(mut s: Screen, mut t: std.Tape) {
+    match t.pick(32) {
+        0 => s.me.text = long_text(t.pick(15))
+        1 => {
+            s.me.size = [11.0f32, 14.0, 40.0][t.pick(3)]
+            s.me.font = if t.pick(2) == 0 { .Sans } else { .Mono }
+        }
+        2 => s.me.color = [ichor.Color.hex(0x112233), ichor.Color.hex(0xcc2200)][t.pick(2)]
+        3 => s.me.left = t.pick(40).to_f32() / 8.0
+        4 => s.me.top = t.pick(40).to_f32() / 8.0
+        5 => s.me.wrap = [0.0f32, 130.0, 700.0][t.pick(3)]
+        6 | 7 => s.me.room = ichor.Size { w: 20.0 + t.pick(300).to_f32(), h: 10.0 + t.pick(150).to_f32() }
+        8 | 9 => {
+            s.size = ichor.Size { w: 40.0 + t.pick(400).to_f32(), h: 30.0 + t.pick(200).to_f32() }
+            s.ui.handle(mut s.me, s.now, .Resized(ichor.event.Metrics { size: s.size, scale: s.scale }), banner)
+        }
+        10 => {
+            s.scale = 3.0 - s.scale
+            s.ui.handle(mut s.me, s.now, .Resized(ichor.event.Metrics { size: s.size, scale: s.scale }), banner)
+        }
+        11 | 12 => {
+            s.me.id += 1
+            s.me.moves = t.pick(2) == 0
+            let offset = ichor.Point { x: t.pick(900).to_f32() - 450.0, y: t.pick(90).to_f32() - 45.0 }
+            s.me.enter = .Some(ichor.motion.Look { offset, scale: [0.25f32, 1.0, 1.0, 3.0][t.pick(4)] })
+        }
+        13 => s.way.x = -s.way.x
+        14 => s.way.y = -s.way.y
+        15 => turn(mut s.ui, mut s.me, t.pick(4000).to_f32() - 2000.0, t.pick(400).to_f32() - 200.0)
+        _ => for _ in 0..t.pick(6) { turn(mut s.ui, mut s.me, s.way.x * t.pick(24).to_f32() / 2.0, s.way.y * t.pick(12).to_f32() / 2.0) }
+    }
+}
+
+test "of a long label everything in sight is drawn, however it scrolls, moves and changes" {
+    provide { std.sys.Host } {
+        verify.property(seed: 7, trials: 8) { mut t =>
+            let size = ichor.Size { w: 200.0, h: 100.0 }
+            let s = Screen {
+                ui: banner_ui(size, 2.0)?, me: Banner { text: long_text(t.pick(15)), font: if t.pick(2) == 0 { .Sans } else { .Mono } }, size, scale: 2.0, now: 1_000_000_000
+                way: ichor.Point { x: -1.0, y: -1.0 }
+            }
+            s.ui.build(mut s.me, banner)
+            let scene = ichor.scene.Scene.new(size)
+            let seen = Sheets {}
+            let same = true
+            for step in 0..60u64 {
+                change(mut s, mut t)
+                s.now += 40_000_000
+                s.ui.build(mut s.me, banner)
+                s.ui.paint(mut scene, .Some(s.now))
+                let got = marks(mut s.ui, scene, mut seen)
+                let want = in_sight(all_of(s.ui, s.me, s.scale)?, s.ui, s.me, scene, s.scale)
+                if got != want {
+                    t.show("step", step)
+                    t.show("glyphs shown and wanted", (got.len(), want.len()))
+                    same = false
+                    break
+                }
+            }
+            same
+        }
+    }
+}
+
+test "a long label that scrolls by a point at a time shows every glyph that reaches into the box" {
+    provide { std.sys.Host } {
+        for k in 0..TEXTS.len() * 4 {
+            let tall = k % 2 == 1
+            let me = Banner {
+                text: long_text(k / 4 * 3 + 1), font: if k % 4 < 2 { .Sans } else { .Mono }, size: 40.0, wrap: if tall { 300.0 } else { 0.0 }
+            }
+            let ui = banner_ui(WINDOW, 1.0)?
+            ui.build(mut me, banner)
+            let all = all_of(ui, me, 1.0)?
+            let scene = ichor.scene.Scene.new(WINDOW)
+            let seen = Sheets {}
+            // Into the middle, then back and forward past several ends of the glyphs that it has. Each text starts elsewhere,
+            // so that its lines lie differently at those ends.
+            let steps: Vec<f32> = [-400.0 - (k * 7).to_f32()]
+            for _ in 0..150 { steps.push(1.0) }
+            for _ in 0..300 { steps.push(-1.0) }
+            for by in steps {
+                turn(mut ui, mut me, if tall { 0.0 } else { by }, if tall { by } else { 0.0 })
+                ui.paint(mut scene)
+                assert scene.scopes.len() > 1 && marks(mut ui, scene, mut seen) == in_sight(all, ui, me, scene, 1.0)
+            }
+        }
+    }
+}
+
+test "letters far out of sight are not drawn before they come near" {
+    provide { std.sys.Host } {
+        let me = Banner { text: "${"a".repeat(400)}${"b".repeat(400)}${"c".repeat(400)}" }
+        let ui = banner_ui(WINDOW, 1.0)?
+        ui.build(mut me, banner)
+        let scene = ichor.scene.Scene.new(WINDOW)
+        // At the start, a little further, at the end, and back in the middle.
+        for (dx, new) in [(0.0f32, true), (-900.0, false), (-90000.0, true), (4500.0, true)] {
+            turn(mut ui, mut me, dx, 0.0)
+            ui.paint(mut scene)
+            assert scene.glyphs.len() > 5 && ui.textures.changes.is_empty() != new
+            ui.textures.clear()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scroll_warm(mut ui: ichor.Ui, mut me: Banner, mut scene: ichor.scene.Scene) {
+    for dx in [-25.0f32, 25.0] {
+        for _ in 0..40 {
+            turn(mut ui, mut me, dx, 0.0)
+            ui.paint(mut scene)
+        }
+    }
+}
+
+test "scrolling along a long label allocates nothing once warm" {
+    provide { std.sys.Host } {
+        let me = Banner { text: long_text(2) }
+        let ui = banner_ui(WINDOW, 2.0)?
+        ui.build(mut me, banner)
+        let scene = ichor.scene.Scene.new(WINDOW)
+        for _ in 0..2 {
+            for dx in [-25.0f32, 25.0] {
+                for _ in 0..40 {
+                    turn(mut ui, mut me, dx, 0.0)
+                    ui.paint(mut scene)
+                }
+            }
+        }
+        ui.textures.clear()
+        scroll_warm(mut ui, mut me, mut scene)
+        assert ui.textures.changes.is_empty()
+    }
+}
