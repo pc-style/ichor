@@ -626,3 +626,153 @@ test "a tool that heard only of changes knows what one that comes now is told" (
         true
     }
 }
+
+@derive(Eq)
+struct Grove {
+    names: Vec<str> = ["ash", "birch"]
+    order: u64 = 1
+    asked: bool = false
+    listed: bool = false
+    asking: bool = false
+    log: str = ""
+}
+
+fn grove(mut ui: ichor.Ui, mut me: Grove) {
+    try {
+        ui.menu("Edit") { ui =>
+            ui.entry("Rename") { me.log.push("rename ") }?
+            ui.submenu("Move") { ui => ui.entry("Up") { me.log.push("up ") }? }
+        }
+        ui.select("Order", mut me.order, [(0, "As added"), (1, "By name")])?
+        ui.button("Burn") { me.asking = true }?
+        ui.button("Bold", focus_on_click: false) { me.log.push("bold ") }?
+        if me.asking {
+            ui.modal("Burn all?") { ui =>
+                ui.on_dismiss() { me.asking = false }?
+                ui.button("No") { me.asking = false }?
+            }
+        }
+        ui.column(width: .Fill(1.0)) { ui =>
+            ui.text("page")
+            // As for the right button, and as below a text field.
+            if me.asked { ui.popover(focus: true) { ui => ui.on_dismiss() { me.asked = false }?; ui.action_entry("Copy", ichor.Edit.Copy) } }
+            if me.listed { ui.popover() { ui => ui.on_dismiss() { me.listed = false }?; ui.entry("ash") { me.log.push("ash ") }? } }
+        }
+        ui.list(mut me, me.names.len(), { _, i => i }, name: "Trees", style: ichor.Style { height: .Fixed(60.0) }) { ui, me, i =>
+            ui.row() { ui =>
+                ui.role(.Item, me.names[i])
+                ui.text("${me.names[i]} tree")
+                ui.button("Fell") { me.log.push("fell ") }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct GroveTool { ui: ichor.Ui, me: Grove, tool: ichor.access.Mirror }
+
+priv fn grove_tool(move me: Grove) -> GroveTool {
+    let d = GroveTool { ui: ichor.Ui.new(ichor.Size { w: 400.0, h: 400.0 }), me: move me, tool: ichor.access.Mirror.new() }
+    d.ui.build(mut d.me, grove)
+    d.ui.handle(mut d.me, 0, .Access(.Listen), grove)
+    let _ = hear(mut d.ui, mut d.tool)
+    d
+}
+
+/// What a tool finds with this name. A menu has the name of what opened it.
+priv fn GroveTool.find(d: GroveTool, name: str, menu: bool = false) -> ichor.core.NodeId {
+    let all: Vec<ichor.core.NodeId> = []
+    find_in(d.tool, d.tool.root(), mut all)
+    for id in all { if d.tool.entry(id).name == name && d.tool.is_menu(id) == menu { return id } }
+    d.tool.root()
+}
+
+priv fn GroveTool.ask(mut d: GroveTool, id: ichor.core.NodeId, action: ichor.access.Action) {
+    let .Some(ask) = d.tool.act(id, action) else { return assert false }
+    d.ui.handle(mut d.me, 0, .Access(ask), grove)
+    let _ = hear(mut d.ui, mut d.tool)
+}
+
+test "a tool finds a menu in what opened it, and closes it" {
+    let d = grove_tool(Grove {})
+    // Before the first key, a menu would have the focus itself.
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), grove)
+    let edit = d.find("Edit")
+    assert d.tool.entry(edit).opens_menu && !d.tool.is_entry(edit)
+    d.ask(edit, .Press)
+    let menu = d.find("Edit", true)
+    assert d.tool.parent(menu) == edit && d.tool.notices.contains(.Opened(menu))
+    let move_to = d.find("Move")
+    assert d.tool.is_entry(d.find("Rename")) && d.tool.is_entry(move_to) && d.tool.entry(move_to).opens_menu
+    // The tool never had the focus at this entry, and it comes back here all the same.
+    d.ask(move_to, .Press)
+    let inner = d.find("Move", true)
+    assert d.tool.parent(inner) == move_to && d.tool.chosen(menu) == .Some(move_to) && d.tool.chosen(inner) == .Some(d.find("Up"))
+    d.ask(inner, .Dismiss)
+    assert d.tool.focused() == move_to && d.find("Up") == d.tool.root()
+    d.ask(menu, .Dismiss)
+    assert d.tool.focused() == edit && d.find("Rename") == d.tool.root()
+    d.ask(edit, .Press)
+    d.ask(d.find("Rename"), .Press)
+    assert d.me.log == "rename " && d.find("Rename") == d.tool.root()
+}
+
+test "what a tool presses takes the focus as with a click, so it comes back there" {
+    let d = grove_tool(Grove {})
+    let order = d.find("Order")
+    for name in ["Edit", "Burn"] {
+        d.ask(order, .Focus)
+        let opener = d.find(name)
+        d.ask(opener, .Press)
+        assert d.tool.focused() != order && d.tool.focused() != opener
+        d.ask(if name == "Edit" { d.find("Rename") } else { d.find("No") }, .Press)
+        assert d.tool.focused() == opener
+    }
+    // The user of a tool knows where the focus is, so Enter presses it, also when the mouse was used before.
+    let blank = ichor.Point { x: 390.0, y: 390.0 }
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, .Up { button: .Left }] { d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind, at: blank }), grove) }
+    for name in ["Burn", "No"] { d.ask(d.find(name), .Press) }
+    assert !d.me.asking
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name: .Enter }), grove)
+    assert d.me.asking
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name: .Escape }), grove)
+    let _ = hear(mut d.ui, mut d.tool)
+    d.ask(order, .Focus)
+    d.ask(d.find("Bold"), .Press)
+    assert d.tool.focused() == order && d.me.log == "rename bold "
+}
+
+test "the entries of a select and of a menu without a button are in a menu, and what lies below a field is not" {
+    let d = grove_tool(Grove { asked: true, listed: true })
+    let copy = d.find("Copy")
+    assert d.tool.is_entry(copy) && d.tool.is_menu(d.tool.parent(copy))
+    assert d.find("ash") != d.tool.root() && !d.tool.is_entry(d.find("ash"))
+    let d = grove_tool(Grove {})
+    let order = d.find("Order")
+    d.ask(order, .Press)
+    let named = d.find("By name")
+    assert d.tool.is_entry(named) && d.tool.entry(named).state.selected == .Some(true) && d.tool.parent(d.tool.parent(named)) == order
+}
+
+test "a list with a name says it, and what is in an item is right in the list" {
+    let d = grove_tool(Grove {})
+    let trees = d.find("Trees")
+    assert d.tool.entry(trees).role is .List
+    let inside: Vec<ichor.core.NodeId> = []
+    d.tool.children(trees, mut inside)
+    assert [d.tool.entry(id).name.clone() for id in inside] == ["ash tree", "Fell", "birch tree", "Fell"]
+}
+
+fn orchard(mut ui: ichor.Ui, mut me: Grove) {
+    ui.table("Orchard") { ui => ui.list(mut me, me.names.len(), { _, i => i }, name: "Trees") { ui, me, i =>
+        ui.row() { ui =>
+            ui.role(.Row, me.names[i])
+            ui.text(me.names[i])
+        }
+    } }
+}
+
+test "a list in a table is not a list of its own" {
+    let (ui, me) = (ichor.Ui.new(ichor.Size { w: 400.0, h: 400.0 }), Grove {})
+    ui.build(mut me, orchard)
+    assert ui.find(.Table, "Orchard").is_some() && ui.find(.Row, "ash").is_some() && ui.find(.List, "Trees").is_none()
+}

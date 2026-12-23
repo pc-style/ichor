@@ -22,7 +22,7 @@ Ichor is an early version, so check this list first.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -317,7 +317,7 @@ fn book(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
 
 `book` is a **component**, which is a function like any other. One that contains handlers says `fails { ichor.Done }`, and its caller writes `?`. You can cut lines out of a view and put them in such a function at any time. If one container calls it twice, give each call [a key](#a-component-twice-in-one-container).
 
-`ui.role` tells screen readers what the row is and what it is called. Tests use that too:
+`ui.role` tells screen readers what the row is and what it is called. A list gets its name from `ui.list(.., name: "Books")`, which nothing shows. VoiceOver then says "Books list", and its user goes in once and is among the titles and the buttons. Tests use the names too:
 
 ```blood lab/guide/listing.blood
 s.click(.Button, "Read", within: "Emma")
