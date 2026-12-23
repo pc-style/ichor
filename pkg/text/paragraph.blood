@@ -258,6 +258,18 @@ priv fn push_control(e: TextEngine, fonts: Fonts, k: u64, style: Style, kind: Ru
     })
 }
 
+/// The largest sum of advances in one cluster, in font units.
+priv fn widest_cluster(b: ShapeBuffer) -> i64 {
+    let widest: i64 = 0
+    let sum: i64 = 0
+    for i in 0..b.slots.len() {
+        if i > 0 && b.slots[i].cluster != b.slots[i - 1].cluster { sum = 0 }
+        sum += b.slots[i].advance.to_i64()
+        widest = std.num.max(widest, sum)
+    }
+    widest
+}
+
 /// Shapes clusters `from..to` as one run and adds its glyphs and clusters.
 priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, mut out: Shaped) {
     let rtl = (level & 1) == 1
@@ -271,6 +283,15 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         font, from: e.clusters[from].to_u64(), to: e.clusters[to].to_u64(), script: e.scripts[from], rtl, features,
     })
     let k = style.size / face.units_per_em
+    // Emoji among the letters of a coding font take two cells each, so that columns stay in line.
+    let own = fonts.face(style.font)
+    let two_cells: f32 = if face.color && own.cell > 0 { 2.0 * own.cell.to_f32() * style.size / own.units_per_em } else { 0.0 }
+    if two_cells > 0.0 {
+        let widest = widest_cluster(e.shaper.buffer)
+        if widest > 0 { k = std.f32.min(k, two_cells / widest.to_f32()) }
+    }
+    let step = two_cells + 2.0 * style.letter_spacing
+    let steps: u32 = 0
     let space = face.glyph(' ')
     let glyph_start = out.glyphs.len()
     let cluster_start = out.clusters.len()
@@ -303,18 +324,24 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         joined = count == 1 && own_glyph != face.glyph(scalar) && is_blank(face, own_glyph)
         let width = advance.to_f32() * k + (if (flags & Cluster.LIGATED) == 0 { style.letter_spacing } else { 0.0 })
         let x = pen.to_f32() * k + spaced
+        if two_cells > 0.0 {
+            width = if advance > 0 { step } else { 0.0 }
+            x = steps.to_f32() * step
+            if advance > 0 { steps += 1 }
+        }
         // `glyph` holds the slot for now; `place_glyphs` turns it into a glyph.
         out.clusters.push(Cluster { start: e.offsets[first], glyph: i.to_u32(), x, width, flags })
         if (flags & Cluster.LIGATED) == 0 { spaced += style.letter_spacing }
         pen += advance
         i += count
     }
-    let width = pen.to_f32() * k + spaced
+    let width = if two_cells > 0.0 { steps.to_f32() * step } else { pen.to_f32() * k + spaced }
     share_ligatures(mut out, cluster_start)
-    place_glyphs(e.shaper.buffer, e.offsets, k, rtl, space, cluster_start, width, mut out)
-    let m = face.metrics(style.size)
+    place_glyphs(e.shaper.buffer, e.offsets, k, rtl, space, cluster_start, width, two_cells, mut out)
+    let size = k * face.units_per_em
+    let m = face.metrics(size)
     out.runs.push(Run {
-        kind: .Text, level, font, size: style.size, start: e.offsets[e.clusters[from]], end: e.offsets[e.clusters[to]],
+        kind: .Text, level, font, size, start: e.offsets[e.clusters[from]], end: e.offsets[e.clusters[to]],
         glyph_start: glyph_start.to_u32(), glyph_end: out.glyphs.len().to_u32(),
         cluster_start: cluster_start.to_u32(), cluster_end: out.clusters.len().to_u32(),
         width, ascent: m.ascent, descent: m.descent,
@@ -350,7 +377,7 @@ priv fn share_ligatures(mut out: Shaped, from: u64) {
 }
 
 /// Adds the buffer's glyphs in visual order and points each cluster at its first one.
-priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u32, from: u64, width: f32, mut out: Shaped) {
+priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u32, from: u64, width: f32, room: f32, mut out: Shaped) {
     let n = b.slots.len()
     let count = out.clusters.len()
     let base = out.glyphs.len()
@@ -372,6 +399,11 @@ priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u
         }
         let pen: i64 = 0
         let start = out.glyphs.len()
+        if room > 0.0 {
+            let advance: i64 = 0
+            for i in first..last { advance += b.slots[if rtl { n - 1 - i } else { i }].advance.to_i64() }
+            left += (room - advance.to_f32() * k) * 0.5
+        }
         for i in 0..last - first {
             let s = b.slots[if rtl { n - last + i } else { first + i }]
             if (s.info & SLOT_IGNORABLE) == 0 && s.glyph != space {
