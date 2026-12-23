@@ -27,9 +27,9 @@ fn rack(mut ui: ichor.Ui, mut me: Rack) {
 
 struct Show { ui: ichor.Ui, me: Rack, scene: ichor.scene.Scene, now: u64 }
 
-fn show(n: u64) -> Show needs { std.test.Asserts } {
+fn show(n: u64, scale: f32 = 1.0) -> Show needs { std.test.Asserts } {
     let s = Show {
-        ui: ichor.Ui.new(VIEW)
+        ui: ichor.Ui.new(VIEW, scale)
         me: Rack { slabs: [Slab { id: i + 1, tall: 5.0 + (i * 7919 % 40).to_f32() } for i in 0..n] }
         scene: ichor.scene.Scene.new(VIEW)
         now: 1_000_000_000
@@ -55,9 +55,9 @@ fn rest(mut s: Show) needs { std.test.Asserts } {
     assert !s.ui.dirty
 }
 
-/// A slab in the last picture: how far it is from where it rests, and its top.
+/// A slab in the last picture: how far it is from where it rests, its top and its height.
 @derive(Copy, Eq)
-struct Shown { id: u64, aside: f32, y: f32 }
+struct Shown { id: u64, aside: f32, y: f32, h: f32 }
 
 /// The slabs in the last picture that are not out of view, from top to bottom of the tree.
 fn shown(s: Show) -> Vec<Shown> {
@@ -66,7 +66,7 @@ fn shown(s: Show) -> Vec<Shown> {
         if q.w != 50.0 { continue }
         let t = s.scene.scopes[q.scope.raw].transform
         let y = q.y + t.ty
-        if q.fill is .Solid(c) && y < VIEW.h && y + q.h > 0.0 { out.push(Shown { id: (c.rgba & 0xffffff).to_u64(), aside: q.x + t.tx, y }) }
+        if q.fill is .Solid(c) && y < VIEW.h && y + q.h > 0.0 { out.push(Shown { id: (c.rgba & 0xffffff).to_u64(), aside: q.x + t.tx, y, h: q.h }) }
     }
     out
 }
@@ -180,7 +180,7 @@ test "a row on its way out goes along when the list scrolls, and takes no Tab, n
         s.ui.handle(mut s.me, 0, wheel(d), rack)
         y += d
         picture(mut s)
-        assert find(shown(s), was.id) == .Some(Shown { id: was.id, aside: (find(shown(s), was.id) ?? was).aside, y })
+        assert find(shown(s), was.id) == .Some(Shown { aside: (find(shown(s), was.id) ?? was).aside, y, ..was })
     }
     // A press where it is drawn goes to the row that has closed up, and Tab goes on to the one after.
     let at = ichor.Point { x: 20.0, y: y + 1.0 }
@@ -195,6 +195,63 @@ test "a row on its way out goes along when the list scrolls, and takes no Tab, n
     assert s.ui.tree.is_leaving(slot)
     rest(mut s)
     assert !s.ui.tree.has_leaving() && find(shown(s), was.id) is .None
+}
+
+/// A list far from its ends, in the first picture after some of its rows began to travel.
+fn setting_out(seed: u64, scale: f32) -> Show needs { std.test.Asserts } {
+    let s = show(200, scale)
+    // No whole number of points, so that a row is told apart from one that is moved by whole ones.
+    for x in mut s.me.slabs { x.tall += (x.id % 5).to_f32() / 16.0 }
+    s.ui.build(mut s.me, rack)
+    for _ in 0..20 { s.ui.handle(mut s.me, 0, wheel(-100.0), rack) }
+    rest(mut s)
+    let at: u64 = 0
+    while s.me.slabs[at].id != shown(s)[1].id { at += 1 }
+    match seed % 4 {
+        0 => s.me.slabs.insert(at + 1, Slab { id: 1000, tall: 23.0 }) catch { _ => { assert false } }
+        1 => { let _ = s.me.slabs.try_remove(at) }
+        2 => { s.me.slabs[at].tall += 31.0 }
+        _ => s.me.slabs.swap(at, at + 1)
+    }
+    s.ui.build(mut s.me, rack)
+    picture(mut s)
+    s
+}
+
+test "rows on their way go on when the list scrolls, and it moves them all by the same whole pixels" {
+    for start in 0..60u64 {
+        let seed = start / 4 + 1
+        let scale = [1.0f32, 1.5, 2.0][start % 3]
+        // Only one of the two scrolls.
+        let (still, s) = (setting_out(start, scale), setting_out(start, scale))
+        // A row that scrolls into view rests, so only those count that have been in view all the time.
+        let stay = [a.id for a in shown(s)]
+        let exact: f32 = 0.0
+        let on_the_way: u64 = 0
+        for _ in 0..50 {
+            // Up to 30 points, and parts of a pixel.
+            let d = (next(mut seed) % 3841).to_f32() / 64.0 - 30.0
+            if (exact + d).abs() > 45.0 { d = 0.0 - d }
+            exact += d
+            s.ui.handle(mut s.me, 0, wheel(d), rack)
+            picture(mut still)
+            picture(mut s)
+            let now = shown(s)
+            stay.retain({ id => find(now, id).is_some() })
+            let by: Option<f32> = .None
+            for a in shown(still) {
+                if !stay.contains(a.id) { continue }
+                let b = find(now, a.id) ?? a
+                if by is .None { by = .Some(b.y - a.y) }
+                assert (b.y - a.y - (by ?? 0.0)).abs() < 0.001 && b.h == a.h && b.aside == a.aside
+                if (b.y - s.ui.rect(s.ui.tree.id_at(row_of(s, a.id))).y).abs() > 1.0 { on_the_way += 1 }
+            }
+            let pixels = (by ?? 0.0) * scale
+            assert (pixels - std.f32.round(pixels)).abs() < 0.001
+            if by is .Some(y) { assert (y - exact).abs() < 0.52 / scale }
+        }
+        assert on_the_way > 0
+    }
 }
 
 fn drawer(mut ui: ichor.Ui, mut me: Rack) {
