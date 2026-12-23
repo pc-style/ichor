@@ -103,7 +103,7 @@ Limits are counted in steps of 1 to 8 ns, so the same font gives the same result
 | Limit | How much | When it is reached | Sound fonts need |
 |---|---|---|---|
 | One run | 1 million steps and 131,072 per character. From about 2,000 characters on, 268 million and 4,096 per character | The script loses its lookups. A long run only stops there | Under half |
-| All text of a font | 268 million steps to begin with. Each character earns 32,768, and no more than the first sum is saved | The font loses its lookups | 41 per character in the middle, 21,000 for the slowest |
+| All text of a font | 268 million steps to begin with. Each character earns 65,536, and no more than the first sum is saved | The font loses its lookups | 41 per character in the middle. 46,000 for typing Sanskrit in Noto Sans Grantha, the slowest, and 57,000 for its worst word |
 | Glyphs in a run | 256, and 32 per character | No more are added | 2 per character |
 | One plan | 2 million table entries | The other lookups are left out | 77,000 |
 | One glyph | 8.4 million steps, 65,536 points, 256 parts | It draws nothing | A 28th at 1,000 pixels |
