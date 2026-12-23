@@ -196,15 +196,18 @@ Not measured: the first frame, memory, and whole applications.
 - **View** compares each node's style with the last one, field by field with a branch for each: 143 instructions a node. Every feature above added a field.
 - **Place** copies each node to read a few fields, and asks three times whether it is in the tree.
 
-`lab/perf-fixes/nodes.patch` changes these three places, 29 lines more in all. All tests of the workspace pass with it. Measured on 89a2458 with `--lto full`:
+`lab/perf-fixes/nodes.patch` changes these three places, and all tests of the workspace pass with it. A frame gets up to 11% cheaper and in no workload more than 0.2% dearer. Measured on 0dbf6e8 with `--lto full`:
 
 | Phase | `scroll-code` | `settings-scroll`, or `settings-same` for the view |
 |---|---:|---:|
-| Input | 381 → 249 | |
-| View | 1,388 → 1,268 | 3,293 → 2,990 |
-| Place | 579 → 456 | 1,225 → 1,106 |
+| Input | 503 → 304 | |
+| View | 1,394 → 1,276 | 3,309 → 3,011 |
+| Place | 579 → 392 | 1,225 → 956 |
 
-**`--lto full` alone gives more than the patch.** It makes a frame 9% to 25% cheaper over the twelve workloads, and the patch on top another 6% in the best case. `settings-hover` gets 6% dearer with the patch, because `Ui.shows`, which it does not touch, compiles to 51 instead of 37 instructions. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
+- **The change to the view has a risk.** Its comparison is written by hand, and nothing notices when a new field is missing in it: Blood 0.0.19 also accepts a pattern that leaves fields out. It happened here: a merge added `Node.closes` while this was being measured.
+- **Input went on growing after eb5fe7d,** from 441 to 503. `list_controls` now also asks every list about every node (`Ui.pass_lists`), so its cost is nodes times lists.
+
+**`--lto full` alone gives more than the patch.** It makes a frame 9% to 25% cheaper over the twelve workloads. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
 
 `bench/` therefore builds with `--lto full` now and reports a phase only when it got more than 3% dearer. The smaller changes are in its table.
 
@@ -214,17 +217,17 @@ A frame has 8.3 ms, and a picture that should appear at the next refresh needs t
 
 The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.27 to 0.35 ms, so 12 million fit into 4.1 ms. Offscreen the same steps took six to nine times less. If a real Mac does not slow down in a window, there is far more room.
 
-| Phase | Budget, thousands | Highest now | Where |
+| Phase | Budget, thousands | Highest at 0dbf6e8 | Where |
 |---|---:|---:|---|
-| Input | 500 | 381 | `scroll-code` |
-| View | 3,500 | 3,294 | `settings-flip`, 5,283 nodes |
-| Layout | 1,000 | 1,017, and **16,626** | `settings-narrow`, and `resize` |
+| Input | 500 | **503** | `scroll-code` |
+| View | 3,500 | 3,310 | `settings-flip`, 5,283 nodes |
+| Layout | 1,000 | **1,015**, and **16,511** | `settings-narrow`, and `resize` |
 | Place | 1,200 | **1,342** | `deep-change`, 5,102 nodes |
-| Paint | 4,000 | **6,586** | `scroll-code`, 100 lines of 20 spans |
-| Encode | 1,800 | **2,647** | `scroll-code` |
+| Paint | 4,000 | **6,305** | `scroll-code`, 100 lines of 20 spans |
+| Encode | 1,800 | **2,663** | `scroll-code` |
 
 - The shares follow what the 5,283-node screen and the code editor need now. Paint and encode are set where the two local fixes of section 2 should bring them.
-- `scroll-code` takes 11.9 million in all and just fits. `resize` lays out 200 cards of wrapped text anew in every frame and does not fit.
+- `scroll-code` takes 11.7 million in all and just fits. `resize` lays out 200 cards of wrapped text anew in every frame and does not fit.
 - The GPU now takes 2.5 to 3.8 ms in a window. With the shader patch it takes 1.5 to 2.2.
 - Nothing enforces these budgets. `bench/` compares with its baseline only.
 
