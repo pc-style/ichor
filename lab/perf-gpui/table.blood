@@ -1,0 +1,167 @@
+/// Puts the marks of a program on a Mac beside what `probe.m` saw in it.
+namespace lab.perf_gpui
+
+/// The logs of one frame that Metal was given.
+@derive(Copy)
+struct Seen {
+    fill: u64 = 0
+    record: u64 = 0
+    committed: u64 = 0
+    /// The probe itself waited for the GPU this long.
+    waited: u64 = 0
+    /// The main thread waited for a drawable this long.
+    acquired: u64 = 0
+    gpu: u64 = 0
+    /// When the GPU had finished the picture.
+    ready: u64 = 0
+    /// When the display showed it. A virtual display does not say.
+    shown: u64 = 0
+}
+
+/// Numbers after the first word.
+priv fn numbers(line: str) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let words = line.split(" ")
+    for i in 1..words.len() {
+        let n: u64 = 0
+        for c in words[i].chars() { if c >= 48 && c <= 57 { n = n * 10 + (c - 48).to_u64() } }
+        all.push(n)
+    }
+    all
+}
+
+/// By number of the command buffer.
+fn read_probe(text: str) -> Vec<Seen> {
+    let all: Vec<Seen> = []
+    for line in text.lines() {
+        let n = numbers(line)
+        if n.len() != 3 { continue }
+        while all.len() <= n[0] { all.push(Seen {}) }
+        let s = all[n[0]]
+        let took = n[2] - std.num.min(n[1], n[2])
+        if line.starts_with("fill ") { s.fill = n[1] }
+        if line.starts_with("record ") { s.record = n[1] }
+        if line.starts_with("commit ") { s.committed = n[2] }
+        if line.starts_with("wait ") { s.waited = took }
+        if line.starts_with("acquire ") { s.acquired += took }
+        if line.starts_with("gpu ") {
+            s.gpu = took
+            s.ready = n[2]
+        }
+        if line.starts_with("shown ") { s.shown = n[1] }
+        all[n[0]] = s
+    }
+    all
+}
+
+/// A step and the frame that it drew, if it drew exactly one.
+struct Step { rep: u64, i: u64, start: u64, handled: u64, end: u64, frames: u64, seen: Seen }
+
+fn join(marks: str, seen: Vec<Seen>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for line in marks.lines() {
+        if !line.starts_with("step ") { continue }
+        let n = numbers(line)
+        steps.push(Step { rep: n[0], i: n[1], start: n[2], handled: n[3], end: n[4], frames: 0, seen: Seen {} })
+    }
+    let at: u64 = 0
+    for k in 0..steps.len() {
+        // In a window GPUI draws after its last mark, so there a step lasts until the next one begins.
+        let until = if steps[k].end > steps[k].handled { steps[k].end } else if k + 1 < steps.len() { steps[k + 1].start } else { std.u64.MAX }
+        while at < seen.len() && seen[at].fill < steps[k].start { at += 1 }
+        while at < seen.len() && seen[at].fill < until {
+            if steps[k].frames == 0 { steps[k].seen = seen[at] }
+            steps[k].frames += 1
+            at += 1
+        }
+    }
+    steps
+}
+
+priv fn nth(all: Vec<u64>, percent: u64) -> str {
+    if all.is_empty() { return "-" }
+    let sorted = all.clone()
+    sorted.sort()
+    at(sorted, percent)
+}
+
+priv fn cell(s: str) -> str { pad(s, 9) }
+
+/// Each step counts with its fastest run, part by part.
+fn fastest(steps: Vec<Step>) -> Vec<[u64; 5]> {
+    let last = if steps.is_empty() { 0 } else { steps[steps.len() - 1].i + 1 }
+    let best = [[std.u64.MAX; 5] for _ in 0..last]
+    for s in steps {
+        if s.frames != 1 { continue }
+        let parts: [u64; 5] = [
+            s.handled - s.start, s.seen.fill - s.handled, s.seen.record - s.seen.fill, s.seen.committed - s.seen.record
+            s.seen.gpu
+        ]
+        for p in 0..5 { best[s.i][p] = std.num.min(best[s.i][p], parts[p]) }
+    }
+    // A step that never drew exactly one frame stays out. The table counts those.
+    [b for b in best if b[0] != std.u64.MAX]
+}
+
+priv fn offscreen_row(steps: Vec<Step>) -> str {
+    let best = fastest(steps)
+    let total = [b[0] + b[1] + b[2] + b[3] for b in best]
+    let row = "${cell(nth(total, 50))}${cell(nth(total, 95))}${cell(nth(total, 100))}"
+    for p in 0..5 { row = "$row${cell(nth([b[p] for b in best], 50))}" }
+    row
+}
+
+/// The frames as they came, because in a window a slow one is seen.
+priv fn window_row(steps: Vec<Step>) -> str {
+    let cpu: Vec<u64> = []
+    let waits: Vec<u64> = []
+    let gpu: Vec<u64> = []
+    let ready: Vec<u64> = []
+    let glass: Vec<u64> = []
+    for s in steps {
+        if s.frames != 1 { continue }
+        cpu.push(s.seen.committed - s.start - s.seen.acquired)
+        waits.push(s.seen.acquired)
+        gpu.push(s.seen.gpu)
+        ready.push(s.seen.ready - std.num.min(s.start, s.seen.ready))
+        if s.seen.shown > s.start { glass.push(s.seen.shown - s.start) }
+    }
+    let begins = [steps[k].start - steps[k - 1].start for k in 1..steps.len()]
+    let row = ""
+    for part in [cpu, gpu, ready] { row = "$row${cell(nth(part, 50))}${cell(nth(part, 95))}${cell(nth(part, 100))}" }
+    "$row${cell(nth(waits, 50))}${cell(nth(glass, 50))}${cell(nth(begins, 50))}${cell("${late(begins)}")}"
+}
+
+/// How many refreshes went by without a new step.
+priv fn late(gaps: Vec<u64>) -> u64 {
+    if gaps.is_empty() { return 0 }
+    let sorted = gaps.clone()
+    sorted.sort()
+    let usual = sorted[sorted.len() / 2]
+    let n: u64 = 0
+    for g in gaps { n += (g + usual / 2) / usual - std.num.min(1, (g + usual / 2) / usual) }
+    n
+}
+
+/// Reads `DIR/MODE-CASE-WAY.marks` and `.probe` for every case and way there is.
+fn table(mode: str, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let in_window = mode == "window"
+    let head = if in_window {
+        "      cpu      p95    worst      gpu      p95    worst    ready      p95    worst drawable    glass  between     late"
+    } else { "    total      p95    worst    input  picture   upload   record      gpu" }
+    let out = "case   way     $head   odd steps   microseconds\n"
+    for c in CASES {
+        for way in ["ichor", "uniform", "any", "cached"] {
+            let base = "$dir/$mode-${c.name}-$way"
+            if !std.sys.Fs.exists("$base.marks")? { continue }
+            let marks = std.sys.Fs.read_text("$base.marks")?
+            let steps = join(marks, read_probe(std.sys.Fs.read_text("$base.probe")?))
+            let odd: u64 = 0
+            for s in steps { if s.frames != 1 { odd += 1 } }
+            let row = if in_window { window_row(steps) } else { offscreen_row(steps) }
+            let name = "${c.name}${" ".repeat(7 - c.name.len())}$way${" ".repeat(8 - way.len())}"
+            out = "$out$name$row${cell("$odd")}   ${marks.lines()[0]}\n"
+        }
+    }
+    out
+}

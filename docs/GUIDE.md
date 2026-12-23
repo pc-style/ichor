@@ -15,8 +15,8 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - There is no multi-line text editor. `ui.field` holds one line.
-- Few controls are ready: text, buttons, text fields, lists, menus, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
-- An app cannot add entries to the menu bar, open a file dialog, or choose between a light and a dark window.
+- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
 ## Set up
@@ -513,6 +513,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 |---|---|
 | A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
 | A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
+| Settings with checkboxes, switches, radio buttons and tabs | [`prefs.blood`](../lab/api_examples/prefs.blood) |
 | A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |
 | Several windows with one state | [`windows.blood`](../pkg/app/windows.blood) |
 | Keyboard shortcuts | [`action.blood`](../pkg/ichor/action.blood) |
