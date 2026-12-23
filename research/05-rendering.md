@@ -16,7 +16,7 @@
 | Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
 | Frame buffers | Three sets, reused when a shared event says the GPU is done |
 | Shaders | Structs generated from Blood, functions by hand |
-| Paths and icons | Outlines as coverage along their edge, worked out on the CPU in every frame |
+| Paths and icons | Outlines as coverage along their edge, worked out on the CPU and kept while it stays the same |
 
 ## One struct per kind keeps glyphs small
 
@@ -198,9 +198,29 @@ Damaged files, all verified with `lab/render_icons`:
 
 - 1,000,000 files with damaged text or numbers did not trap. 231,129 of them were still valid and were drawn. Reading took at most 0.7 ms and drawing 26 ms.
 - Reading a hostile file of 1 MB (`big.py`) takes at most 50 ms and 28 MB.
-- **Drawing has no such limit.** The time grows with each curve and shape. One valid file of 1 MB took up to 7 seconds to plan and draw with the CPU renderer, and 20 KB of curves took 0.14 s. Planning is repeated in every frame, so an app that shows files from strangers has to limit their length.
+- **Drawing has no such limit.** The time grows with each curve and shape. One valid file of 1 MB took up to 7 seconds to plan and draw with the CPU renderer, and 20 KB of curves took 0.14 s. That is paid when the file first shows and whenever it changes size, so an app that shows files from strangers has to limit their length.
 
-A warm frame with 200 icons at 16 points and 2x allocates nothing and takes **33.8 million instructions** to paint and plan, or 34.9 million when the view runs too (verified, `lab.render_icons frames` under cachegrind). That is 3.6 ms on the orb, nearly all of it in the rasterizer, and 5.1 ms at 24 points. Nothing is kept from one frame to the next, so a window full of icons pays this whenever anything in it changes. Keeping the coverage of outlines that did not change is the next thing to do here.
+## Coverage is kept from one frame to the next
+
+`DrawList` keeps what the outlines of the last frame covered, and copies it when the next frame draws the same (`pkg/scene/kept.blood`). Two outlines are the same if they have equal steps, fill rule or stroke, transform, size in pixels, and position within a pixel. The hash only finds candidates, and the steps are then compared, because two different outlines with one hash are easy to make (verified, `kept_tests.blood`).
+
+200 different Lucide icons at 16 points and 2x, in thousands of instructions a frame, view included, and the best time of the plan (verified, `lab.render_icons frames` under callgrind):
+
+| From one frame to the next | Before | Now | Plan before | Plan now |
+|---|---:|---:|---:|---:|
+| Nothing changes, and the view does not run | 34,582 | **1,386** | 3.4 ms | 0.06 ms |
+| Every icon gets another color | 35,541 | 2,428 | 3.4 ms | 0.06 ms |
+| All move by a whole pixel | 35,638 | 2,528 | 3.5 ms | 0.06 ms |
+| **All move by part of a pixel** | 35,997 | 33,945 | 3.5 ms | 3.5 ms |
+| All change size | 37,601 | 38,071 | 3.7 ms | 4.0 ms |
+
+- **Color, fading and whole pixels cost nothing extra.** Another size or another part of a pixel covers other pixels, so it is rasterized again, and so is an icon that turns. Finding that out costs 1%.
+- **Icons in a list that scrolls by parts of a pixel gain nothing**, except that equal icons are rasterized once for all of them: with 36 different icons among the 200 that frame takes 8.6 million instead of 34.6 million. Glyphs snap to whole pixels, and icons do not. If they did, scrolling would be as cheap as standing still.
+- An entry lives as long as every frame draws it. One frame without it drops it, so nothing has to be counted or limited.
+- It costs 278 KB of data for the 200 icons: 125 KB of coverage a second time, 91 KB of steps, and 62 KB of tables. What arrays reserve beyond that is not counted. A chart line of 10,000 points takes about 1.4 MB (computed).
+- Positions are rounded to 1/256 of a pixel, because an outline that moves by whole pixels lands on almost the same part of one, but seldom on exactly the same. No pixel of the 200 icons changed at seven sizes.
+
+A list draws the same whatever it drew before: 300 random histories gave the same slots, patches and bytes as a new list (verified, `kept_tests.blood`).
 
 Metal has not drawn icons (unverified). No shader changed for them, and both renderers read the same coverage.
 
