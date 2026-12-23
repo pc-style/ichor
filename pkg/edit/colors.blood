@@ -1,0 +1,178 @@
+/// The colors of a document in a programming language. A line's colors depend on its text and on what is open
+/// where it begins, such as a comment of several lines. A document keeps the second, so that a letter costs a
+/// look at its own line and not at the whole file.
+namespace ichor.edit
+
+/// A line of more bytes is plain, and the next one begins as it did. A file that was made to be small can have
+/// all of its text in one line, and nobody waits for that.
+priv const LONGEST: u32 = 20_000
+
+/// What the lexer knows where each line begins, as far as anyone has asked. It belongs to one document, which
+/// hands it out for a picture and gets it back.
+///
+/// Most lines begin like the one before them, so only the others are listed. `turns` says where those begin and
+/// `states` how. Behind the first `sure` of them come some from before the last changes: once a line that
+/// follows on `damaged` begins as it did then, all up to `known` are right again.
+pub struct Colors {
+    /// How the text begins. It also says the language.
+    priv first: syntax.Lexer
+    priv turns: ichor.buffer.Marks
+    priv states: Vec<syntax.Lexer> = []
+    priv sure: u64 = 0
+    /// All lines that begin here or before are right.
+    priv right: u32 = 0
+    /// How the line at `right` began before the changes.
+    priv old: syntax.Lexer
+    priv damaged: u32 = 0
+    priv known: u32 = 0
+    /// For reading lines.
+    priv line: str = ""
+    priv spans: Vec<syntax.Span> = []
+    priv new_turns: Vec<u32> = []
+    priv new_states: Vec<syntax.Lexer> = []
+}
+
+/// Whether text in a language can have colors. `name` is what `Document.new` takes, such as "blood", or the
+/// ending of a file name without the dot, such as "rs". Known are Blood, Rust, JavaScript, TypeScript, Python,
+/// shell, JSON, C, C++, Objective-C, SQL and diffs.
+pub fn knows_language(name: str) -> bool { !(syntax.lang_from_name(name) is .Plain) }
+
+fn new_colors(language: str) -> Colors { unread(syntax.start(language), 0) }
+
+/// Nothing is known but how the text begins.
+priv fn unread(first: syntax.Lexer, revision: u32) -> Colors {
+    Colors { first, old: first, turns: ichor.buffer.Marks { at: [], side: .After, revision } }
+}
+
+/// Whether the text has no colors.
+pub fn Colors.is_plain(c: Colors) -> bool { c.first.language is .Plain }
+
+/// Finds out what the changes to the text since the last picture leave of the notes.
+fn Colors.follow(mut c: Colors, b: ichor.buffer.Buffer) {
+    let now = b.text().revision
+    if c.turns.revision == now || c.is_plain() { return }
+    let .Some((from, to)) = b.touched(c.turns.revision) else {
+        // That was too long ago, and all of it may have changed.
+        c = unread(c.first, now)
+        return
+    }
+    if from < c.right {
+        let keep = c.turns.at[..c.sure].partition_point(|at: u32| -> bool { at <= from })
+        if c.right < c.known {
+            // The lines up to here were looked at after an earlier change, so they do not say how it was before.
+            c.damaged = std.num.max(c.damaged, c.right)
+            c.drop_turns(keep, c.sure)
+        } else {
+            c.damaged = 0
+            c.old = c.state_after(keep)
+        }
+        c.sure = keep
+        c.right = from
+    }
+    // A line that begins right where the change does stays there.
+    let edge = if c.sure > 0 { c.turns.at[c.sure - 1] } else { 0 }
+    c.turns.at.push(c.damaged)
+    c.turns.at.push(c.known)
+    let _ = c.turns.follow(b)
+    let known = c.turns.at.pop() ?? 0
+    c.damaged = std.num.max(c.turns.at.pop() ?? 0, to)
+    if from < c.known { c.known = known }
+    if c.sure > 0 { c.turns.at[c.sure - 1] = edge }
+    if c.right >= c.known {
+        // Nothing from before the changes is left.
+        c.drop_turns(c.sure, c.turns.at.len())
+        c.known = c.right
+    }
+}
+
+/// How the line that begins at `at` begins, for the lexer to go on from. To find out it reads the lines before
+/// that, as far as it has not yet, and counts their bytes down from `left`. None if that is not enough. Then it
+/// goes on from there when asked again.
+pub fn Colors.start_of(mut c: Colors, t: ichor.buffer.Text, at: u32, mut left: u32) -> Option<syntax.Lexer> {
+    // Where that brings back what was known before, it may have to go on from the end of it.
+    while at > c.right && left > 0 { c.read_on(t, at, mut left) }
+    if at > c.right { return .None }
+    .Some(c.state_after(c.turns.at[..c.sure].partition_point(|x: u32| -> bool { x <= at })))
+}
+
+/// The parts of a line that begins like this. A line that is too long to look at has none.
+pub fn Colors.read(mut c: Colors, begins: syntax.Lexer, line: str) -> [syntax.Span] from { c } {
+    c.spans.clear()
+    let l = begins
+    if line.len() <= LONGEST.to_u64() { syntax.lex_line(mut l, line, mut c.spans) }
+    c.spans[0..]
+}
+
+/// How lines begin after the first `n` turns.
+priv fn Colors.state_after(c: Colors, n: u64) -> syntax.Lexer { if n == 0 { c.first } else { c.states[n - 1] } }
+
+/// Reads lines from `right` up to the one that begins at `to`, or as far as `left` goes.
+priv fn Colors.read_on(mut c: Colors, t: ichor.buffer.Text, to: u32, mut left: u32) {
+    let walk = t.walk()
+    let n = t.place(c.right).line
+    let span = walk.span(n)
+    let state = c.state_after(c.sure)
+    // The first turn from before the changes that is still ahead.
+    let next = c.sure
+    let found: Vec<u32> = std.mem.take(mut c.new_turns)
+    let states: Vec<syntax.Lexer> = std.mem.take(mut c.new_states)
+    found.clear()
+    states.clear()
+    while c.right < to && left > 0 {
+        let after = state
+        if span.1 - span.0 <= LONGEST {
+            c.line.clear()
+            t.read(span.0, span.1, mut c.line)
+            syntax.lex_line(mut after, c.line, mut c.spans)
+            left = left.saturating_sub(span.1 - span.0 + 1)
+        }
+        n += 1
+        span = walk.span(n)
+        let start = span.0
+        if after != state {
+            found.push(start)
+            states.push(after)
+            state = after
+        }
+        c.right = start
+        while next < c.turns.at.len() && c.turns.at[next] <= start {
+            c.old = c.states[next]
+            next += 1
+        }
+        if start > c.damaged && start <= c.known && c.old == state {
+            // The same text after the same beginning: from here on nothing is new.
+            c.right = c.known
+            break
+        }
+    }
+    let after = c.turns.at.len() - next
+    // Only for the room.
+    c.turns.at.append_copy(found)
+    c.states.append_copy(states)
+    let end = c.sure + found.len()
+    move_items(mut c.turns.at, end, next, after)
+    move_items(mut c.states, end, next, after)
+    for k in 0..found.len() {
+        c.turns.at[c.sure + k] = found[k]
+        c.states[c.sure + k] = states[k]
+    }
+    c.sure = end
+    c.new_turns = move found
+    c.new_states = move states
+    if c.right >= c.known {
+        c.sure = c.turns.at.len()
+        c.known = c.right
+    }
+}
+
+priv fn Colors.drop_turns(mut c: Colors, from: u64, to: u64) {
+    let after = c.turns.at.len() - to
+    move_items(mut c.turns.at, from, to, after)
+    move_items(mut c.states, from, to, after)
+}
+
+/// Moves `n` items to `at`, and ends the list after them.
+priv fn move_items<T: std.Copy>(mut v: Vec<T>, at: u64, from: u64, n: u64) {
+    if at != from { v.copy_within(at, from, n) }
+    v.truncate(at + n)
+}
