@@ -1,0 +1,345 @@
+/// The screens of `gpui.rs` built with Ichor. Data, sizes, colors, font and events are the same in both files,
+/// so change both.
+namespace lab.perf_gpui
+
+priv const FONT: str = "pkg/text/fonts/Inter-Regular.ttf"
+priv const VIEW: ichor.core.Size = ichor.core.Size { w: 1200.0, h: 1000.0 }
+priv const MIDDLE: ichor.core.Point = ichor.core.Point { x: 600.0, y: 500.0 }
+priv const FILES: u64 = 10_000
+priv const COLUMNS: u64 = 20
+priv const LINES: u64 = 25
+/// How often a case runs from the start. Each step counts with its fastest run.
+priv const REPS: u64 = 9
+
+priv const PANEL: ichor.scene.Color = ichor.scene.Color.hex(0x202020)
+priv const RAISED: ichor.scene.Color = ichor.scene.Color.hex(0x2c2c2c)
+priv const FAINT: ichor.scene.Color = ichor.scene.Color.hex(0x808080)
+priv const TINTS: [ichor.scene.Color; 8] = [
+    ichor.scene.Color.hex(0x7a3b3b), ichor.scene.Color.hex(0x3b7a3b), ichor.scene.Color.hex(0x3b3b7a), ichor.scene.Color.hex(0x7a7a3b)
+    ichor.scene.Color.hex(0x7a3b7a), ichor.scene.Color.hex(0x3b7a7a), ichor.scene.Color.hex(0x5a5a5a), ichor.scene.Color.hex(0x8a5a2a)
+]
+priv const STATES: [str; 3] = ["changed", "same", "new"]
+priv const LETTERS: str = "etaoinshrdlucmfwypvbgkjqxz"
+
+@derive(Copy)
+struct Rng { state: u64 }
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    r.state = (r.state * 1_103_515_245 + 12_345) & 0x7fff_ffff
+    (r.state >> 8) % n
+}
+
+struct File { name: str, size: str, kind: u64, state: u64 }
+
+priv fn files() -> Vec<File> {
+    let rng = Rng { state: 7 }
+    let all: Vec<File> = []
+    for _ in 0..FILES {
+        let name = std.bytes.Bytes.with_capacity(48)
+        let left = 3 + rng.below(7)
+        for _ in 0..16 + rng.below(32) {
+            if left == 0 {
+                name.push_byte(' ')
+                left = 3 + rng.below(7)
+            } else {
+                let a = rng.below(26)
+                let b = rng.below(26)
+                name.push_byte(LETTERS.byte(std.num.min(a, b)))
+                left -= 1
+            }
+        }
+        let size = "${100 + rng.below(900)} KB"
+        let kind = rng.below(8)
+        all.push(File { name: name.to_str() ?? "", size, kind, state: rng.below(3) })
+    }
+    all
+}
+
+struct App {
+    files: Vec<File>
+    shown: Vec<u32>
+    find: str = ""
+    /// The text that `shown` belongs to.
+    seen: str = ""
+    picked: Option<u32> = .None
+    target: ichor.ListTarget = ichor.ListTarget.new()
+    values: Vec<u64>
+    turn: u64 = 0
+    is_cells: bool
+    renders: u64 = 0
+}
+
+/// The work of the application, the same in both programs. Counted apart.
+@inline(never)
+fn filter(files: Vec<File>, text: str) -> Vec<u32> {
+    let shown: Vec<u32> = []
+    for i in 0..files.len() { if files[i].name.contains(text) { shown.push(i.to_u32()) } }
+    shown
+}
+
+/// Always six digits, and no number twice in 1,800 turns.
+priv fn value(turn: u64, i: u64) -> u64 { (turn * COLUMNS * LINES + i) * 7919 % 900_000 + 100_000 }
+
+fn view(mut ui: ichor.Ui, mut me: App) {
+    me.renders += 1
+    if me.is_cells { return cells(mut ui, me) }
+    try { browser(mut ui, mut me)? } catch { ichor.Done {} => {} }
+}
+
+fn browser(mut ui: ichor.Ui, mut me: App) fails { ichor.Done } {
+    if me.find != me.seen {
+        me.shown = filter(me.files, me.find)
+        me.seen = me.find.clone()
+        // As in the other program. Without this the list would hold the first row that is still there.
+        me.target.row(0)
+    }
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), fill: PANEL) { ui =>
+        ui.row(width: .Fill(1.0), height: .Fixed(40.0), pad: ichor.layout.Edges.xy(12.0, 3.0)) { ui => ui.field("Search", mut me.find)? }
+        ui.list(mut me, me.shown.len(), { me, i => me.shown[i].to_u64() }, show: me.target) { ui, me, i => file(mut ui, mut me, i)? }
+    }
+}
+
+fn file(mut ui: ichor.Ui, mut me: App, i: u64) fails { ichor.Done } {
+    let id = me.shown[i]
+    let k = id.to_u64()
+    ui.row(
+        width: .Fill(1.0), height: .Fixed(32.0), pad: ichor.layout.Edges.xy(12.0, 0.0), gap: 12.0, align_y: .Center
+        fill: if me.picked == .Some(id) { RAISED } else { ichor.scene.Color {} }, hover: ichor.Tint { fill: RAISED }
+    ) { ui =>
+        ui.on_pointer() { p => if p.kind is .Down { me.picked = .Some(id) } }?
+        ui.stack(width: .Fixed(16.0), height: .Fixed(16.0), radius: 4.0, fill: TINTS[me.files[k].kind]) { _ => }
+        ui.text(me.files[k].name, width: .Fill(1.0))
+        ui.text(me.files[k].size, width: .Fixed(80.0), color: FAINT)
+        ui.text(STATES[me.files[k].state], width: .Fixed(80.0))
+    }
+}
+
+fn cells(mut ui: ichor.Ui, me: App) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), gap: 4.0, fill: PANEL) { ui =>
+        for line in 0..LINES {
+            ui.row(gap: 4.0) { ui =>
+                for column in 0..COLUMNS {
+                    let i = line * COLUMNS + column
+                    ui.stack(width: .Fixed(56.0), height: .Fixed(36.0), align_x: .Center, align_y: .Center, fill: TINTS[(i + me.turn) % 8]) { ui => ui.text("${me.values[i]}") }
+                }
+            }
+        }
+    }
+}
+
+struct Case { name: str, steps: u64 }
+
+/// The same names and steps as in `gpui.rs`.
+const CASES: [Case; 8] = [
+    // Three notches of 20 points at once, always into new rows.
+    Case { name: "wheel", steps: 120 }
+    // The same 20 times down and 20 times up.
+    Case { name: "back", steps: 120 }
+    // A far row at the top that was never shown.
+    Case { name: "jump", steps: 60 }
+    // Types "eta" into the field and deletes it again. Every key filters all files.
+    Case { name: "type", steps: 60 }
+    // The pointer goes to the next row, which lights up.
+    Case { name: "hover", steps: 60 }
+    // Every cell gets a new color and a new number.
+    Case { name: "cells", steps: 60 }
+    // Every cell gets a new color.
+    Case { name: "tints", steps: 60 }
+    // One cell gets a new number.
+    Case { name: "one", steps: 60 }
+]
+
+struct Rig { case: str, ui: ichor.Ui, app: App, scene: ichor.scene.Scene, plan: ichor.scene.DrawList }
+
+fn Rig.new(case: str, font: Vec<u8>) -> Rig fails { ichor.text.FontError } {
+    let ui = ichor.Ui.new(VIEW, 2.0)
+    ui.add_font(.Sans, 400, font.clone())?
+    let is_cells = case == "cells" || case == "tints" || case == "one"
+    let all = files()
+    let r = Rig {
+        case: case.clone(), ui: move ui, scene: ichor.scene.Scene.new(VIEW), plan: ichor.scene.DrawList.new()
+        app: App { shown: filter(all, ""), files: move all, values: [value(0, i) for i in 0..COLUMNS * LINES], is_cells }
+    }
+    r.ui.build(mut r.app, view)
+    if !is_cells { r.send(.Key(ichor.event.Key { down: true, name: .Tab })) }
+    r.point_at(MIDDLE.y)
+    let before: u64 = if case == "type" { 12 } else { 80 }
+    // Places and numbers that the steps that count do not use.
+    for i in 0..before { r.step(if case == "back" || case == "type" { i } else { i + 1000 }) }
+    r
+}
+
+priv fn Rig.send(mut r: Rig, what: ichor.event.WindowEvent) { r.ui.handle(mut r.app, 0, what, view) }
+
+priv fn Rig.point_at(mut r: Rig, y: f32) {
+    r.send(.Pointer(ichor.event.Pointer { kind: .Move, at: ichor.core.Point { x: MIDDLE.x, y } }))
+}
+
+priv fn Rig.wheel(mut r: Rig, dy: f32) {
+    r.send(.Wheel(ichor.event.Wheel { at: MIDDLE, dx: 0.0, dy, unit: .Points, phase: .Notch }))
+}
+
+/// What happened, an event or new data, and the runs of the view and the layout that follow from it.
+@inline(never)
+fn phase_input(mut r: Rig, i: u64) {
+    match r.case {
+        "wheel" => r.wheel(-60.0)
+        "hover" => r.point_at((72 + 32 * (i % 20)).to_f32())
+        "back" => r.wheel(if i % 40 >= 20 { 60.0 } else { -60.0 })
+        "jump" => {
+            // The list moves just far enough, so the last row in view puts `far` at the top.
+            r.app.target.row((i * 3_819 + 1_100) % (FILES - 40) + 29)
+            r.ui.build(mut r.app, view)
+        }
+        "type" => {
+            let turn = i % 6
+            let letter = if turn < 3 { "eta"[turn..turn + 1] } else { "" }
+            r.send(.Key(ichor.event.Key { down: true, name: if turn < 3 { .Char } else { .Backspace }, base: letter.clone(), text: move letter }))
+        }
+        "cells" => {
+            r.app.turn = i
+            for k in 0..r.app.values.len() { r.app.values[k] = value(i, k) }
+            r.ui.build(mut r.app, view)
+        }
+        "tints" => {
+            r.app.turn = i
+            r.ui.build(mut r.app, view)
+        }
+        _ => {
+            r.app.values[i * 37 % (COLUMNS * LINES)] = value(i, 0)
+            r.ui.build(mut r.app, view)
+        }
+    }
+}
+
+/// The picture of it.
+@inline(never)
+fn phase_scene(mut r: Rig) { r.ui.paint(mut r.scene, .Some(0)) }
+
+/// Groups the scene into draw calls and writes what the GPU reads.
+@inline(never)
+fn phase_batches(mut r: Rig) {
+    r.plan.build(r.scene, 2.0)
+    // A renderer has taken the new glyphs by now.
+    r.ui.textures.clear()
+}
+
+priv fn Rig.step(mut r: Rig, i: u64) {
+    phase_input(mut r, i)
+    phase_scene(mut r)
+    phase_batches(mut r)
+}
+
+// Callgrind collects inside these, which the steps before those that count do not call.
+
+@inline(never)
+fn counted_input(mut r: Rig, i: u64) { phase_input(mut r, i) }
+
+@inline(never)
+fn counted_scene(mut r: Rig) { phase_scene(mut r) }
+
+@inline(never)
+fn counted_batches(mut r: Rig) { phase_batches(mut r) }
+
+@inline(never)
+fn counted_filter(files: Vec<File>, text: str) -> u64 { filter(files, text).len() }
+
+/// What is on the screen, to compare with the other program.
+priv fn Rig.describe(r: Rig) -> str {
+    let what = if r.app.is_cells { "first ${r.app.values[0]}" } else { "${r.app.shown.len()} rows, ${r.top()}" }
+    "$what, ${r.scene.quads.len()} boxes, ${r.scene.glyphs.len()} glyphs, ${r.plan.batches.len()} draws, ${r.ui.tree.len()} nodes"
+}
+
+/// The first row in view, and how far it is scrolled out.
+priv fn Rig.top(r: Rig) -> str {
+    let pane = r.ui.tree.next_sibling(r.ui.tree.first_child(r.ui.tree.first_child(0)))
+    let edge = r.ui.rect(r.ui.tree.id_at(pane)).y
+    let at = r.ui.tree.first_child(pane)
+    let drawn: u64 = 0
+    let top = ""
+    while at != ichor.tree.NONE {
+        drawn += 1
+        let place = r.ui.rect(r.ui.tree.id_at(at))
+        if place.y <= edge && place.y + place.h > edge {
+            let name = r.ui.label(r.ui.tree.next_sibling(r.ui.tree.first_child(r.ui.tree.first_child(at))))
+            for i in 0..r.app.shown.len() { if r.app.files[r.app.shown[i].to_u64()].name == name { top = "top $i + ${edge - place.y}" } }
+        }
+        at = r.ui.tree.next_sibling(at)
+    }
+    "$top, $drawn rows drawn"
+}
+
+priv fn at(sorted: Vec<u64>, percent: u64) -> str {
+    let tenths = (sorted[(sorted.len() - 1) * percent / 100] + 50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn pad(s: str, w: u64) -> str { "${" ".repeat(w - std.num.min(w, s.len()))}$s" }
+
+fn timed(c: Case, font: Vec<u8>) -> str fails { ichor.text.FontError } {
+    let inputs = [std.u64.MAX for _ in 0..c.steps]
+    let scenes = [std.u64.MAX for _ in 0..c.steps]
+    let batches = [std.u64.MAX for _ in 0..c.steps]
+    let allocs: u64 = 0
+    let renders: u64 = 0
+    let shows = ""
+    for rep in 0..REPS {
+        let r = Rig.new(c.name, font)?
+        let made = std.perf.heap_allocs()
+        let ran = r.app.renders
+        for i in 0..c.steps {
+            let t0 = std.perf.now_ns()
+            phase_input(mut r, i)
+            let t1 = std.perf.now_ns()
+            phase_scene(mut r)
+            let t2 = std.perf.now_ns()
+            phase_batches(mut r)
+            let t3 = std.perf.now_ns()
+            inputs[i] = std.num.min(inputs[i], t1 - t0)
+            scenes[i] = std.num.min(scenes[i], t2 - t1)
+            batches[i] = std.num.min(batches[i], t3 - t2)
+        }
+        if rep == 0 {
+            allocs = std.perf.heap_allocs() - made
+            renders = r.app.renders - ran
+            shows = r.describe()
+        }
+    }
+    let total = [inputs[i] + scenes[i] + batches[i] for i in 0..c.steps]
+    total.sort()
+    inputs.sort()
+    scenes.sort()
+    batches.sort()
+    let mean = (total.fold(0u64) { a, b => a + b } / c.steps + 50) / 100
+    let hundredths = renders * 100 / c.steps
+    let ran = "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
+    "${pad(c.name, 6)}${pad("${mean / 10}.${mean % 10}", 9)}${pad(at(total, 50), 9)}${pad(at(total, 95), 9)}${pad(at(total, 100), 9)}${pad(at(inputs, 50), 9)}${pad(at(scenes, 50), 9)}${pad(at(batches, 50), 9)}${pad("${allocs / c.steps}", 8)}${pad(ran, 8)}  $shows"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ichor.text.FontError } {
+    let args = std.os.args()
+    let counting = args.len() == 2 && args[0] == "count"
+    let only = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    let font = std.sys.Fs.read(FONT)?
+    if counting && only == "filter" {
+        let all = files()
+        let found: u64 = 0
+        for text in ["e", "et", "eta", "et", "e", ""] { found += counted_filter(all, text) }
+        std.sys.Stdio.write_out("6 steps; what the keys of `type` filter, $found files\n")?
+        return 0
+    }
+    if !counting { std.sys.Stdio.write_out("  case     mean   median      p95    worst    input    scene  batches  allocs renders   microseconds a step\n")? }
+    for c in CASES {
+        if only != "" && c.name != only { continue }
+        if counting {
+            let r = Rig.new(c.name, font)?
+            for i in 0..c.steps {
+                counted_input(mut r, i)
+                counted_scene(mut r)
+                counted_batches(mut r)
+            }
+            std.sys.Stdio.write_out("${c.steps} steps; ${r.describe()}\n")?
+        } else { std.sys.Stdio.write_out("${timed(c, font)?}\n")? }
+    }
+    0
+}

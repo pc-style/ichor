@@ -25,6 +25,7 @@ Everything here was run on Blood 0.0.19 in an 8-vCPU orb (Xeon 2.6 GHz, KVM, Lin
 - **`blood profile --compare` passes everything unless you add `--no-checksum`**, to both the saved run and the compared one. With it, extra allocations exit 2 and a slowdown prints `SLOWER (advisory)` but exits 0.
 - `blood bench` reports 1 GiB peak RSS for every benchmark. An empty loop gets the same figure, and the same kind of binary run alone uses 1.5 MiB.
 - A benchmark whose checksum depends on how many iterations ran can fail `--compare` with `CHECKSUM_MISMATCH` on unchanged code. Return a value that one iteration determines.
+- **A partly filled build cache changes the generated code.** The same source gave up to 7% other instruction counts in total and 28% in one phase. Build both sides from an empty cache: `blood --db EMPTYDIR build --release`.
 - `blood test` and `blood run` build with `-O0`. A pass over 2,000 boxes took 13.2 ms there and 1.45 ms in release. Never quote a time from a test.
 
 ### How noisy it is
@@ -80,3 +81,100 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 3. Bind views of a table's vectors before the loop.
 4. Index by slot. Keep maps, `Vec.get` and string formatting out of the frame.
 5. Prove the frame allocates nothing: warm it up, then call it through a wrapper with `@budget(max_heap_allocs: 0)`.
+
+## 2. Ichor against GPUI
+
+**Ichor needs less work for a frame than GPUI in every case but one.** It runs 1.8 to 2.9 times fewer instructions, takes roughly 2.5 to 5 times less time, and allocates nothing, or 16 times in `type`, where GPUI allocates 560 to 20,700 times. The exception is a small change on a full screen when the GPUI program wraps its parts in cached views: there GPUI runs 1.8 times fewer instructions, and the times are about equal.
+
+This covers the CPU work from an event to a finished scene, on Linux, without a window or a GPU. It says nothing yet about a Mac, about frames on a display, or about whole applications.
+
+`lab/perf-gpui` holds the same screens for both, GPUI at 3a887c8. `run.sh build`, `run.sh count` and `run.sh time` repeat everything here. The window has 1200 by 1000 points at scale 2, and all text is Inter at 14 points.
+
+| Case | What happens in a step |
+|---|---|
+| wheel | 10,000 rows of 32 points, 30 in view: scroll by 60 points, always into new rows |
+| back | The same, 20 steps down and 20 up |
+| jump | Go to a far row that was never shown |
+| type | Type or delete a letter in the field above the list. The application filters all 10,000 names |
+| hover | The pointer moves to the next row, which lights up |
+| cells | 500 boxes with a number each, 1,027 nodes: every box gets a new color and a new number |
+| tints | The same boxes: every one gets a new color |
+| one | The same boxes: one gets a new number |
+
+### Instructions, in thousands a step
+
+GPUI has two lists. `list` measures each row, as `ui.list` does, so it is the fair match. `uniform_list` measures one row and takes the others to be as tall. In the last three cases the second GPUI column has a cached view around each of the 25 lines.
+
+| Case | Ichor | GPUI `uniform_list` | GPUI `list` | GPUI `list` / Ichor |
+|---|---:|---:|---:|---:|
+| wheel | 1,657 | 3,742 | 4,278 | 2.6 |
+| back | 1,594 | 3,779 | 3,773 | 2.4 |
+| jump | 6,263 | 11,019 | 13,390 | 2.1 |
+| type | 5,420 | 10,570 | 12,100 | 2.2 |
+| hover | 1,202 | 3,234 | 3,207 | 2.7 |
+
+| Case | Ichor | GPUI | GPUI, cached lines | Best GPUI / Ichor |
+|---|---:|---:|---:|---:|
+| cells | 15,389 | 44,316 | 42,875 | 2.8 |
+| tints | 5,067 | 9,967 | 10,284 | 2.0 |
+| **one** | 4,960 | 10,166 | **2,701** | **0.54** |
+
+`type` contains the filter of the application, which is not the work of either framework: 1,960 in Blood and about 1,230 in Rust, because `str.contains` is slower in Blood. Without it the frame costs 3,460 against 9,340 (`uniform_list`).
+
+### Time, in microseconds a step
+
+Each step counts with the fastest of 9 runs. The table has the median step, as the range over three rounds, and the worst step in any round.
+
+| Case | Ichor | GPUI `uniform_list` | GPUI `list` | Worst step: Ichor, `uniform_list`, `list` |
+|---|---:|---:|---:|---|
+| wheel | 112–125 | 470–524 | 553–582 | 242, 569, 650 |
+| back | 113–128 | 488–526 | 480–506 | 246, 581, 590 |
+| jump | 458–506 | 1,422–1,434 | 1,749–1,802 | 553, 1,614, 2,106 |
+| type | 575–599 | 1,661–1,753 | 1,911–2,043 | 926, 1,999, 2,343 |
+| hover | 91–104 | 345–398 | 350–370 | 109, 465, 407 |
+
+| Case | Ichor | GPUI | GPUI, cached lines | Worst step: Ichor, GPUI, cached |
+|---|---:|---:|---:|---|
+| cells | 1,106–1,145 | 5,062–5,162 | 5,063–5,383 | 1,228, 5,574, 5,709 |
+| tints | 369–408 | 1,112–1,245 | 1,244–1,377 | 442, 1,283, 1,465 |
+| **one** | 359–408 | 1,196–1,279 | **341–382** | 454, 1,386, 403 |
+
+Allocations a step: Ichor 0, and 16 in `type`, which include the growing result of the filter. GPUI 772 to 989 while scrolling, 3,194 to 4,623 for `type` and `jump`, 20,712 for `cells`, 560 for `hover`, 139 for `one` with cached lines.
+
+The times differ by more than the instructions do. Allocations and scattered memory in GPUI would explain that, but without hardware counters this is a guess.
+
+### Where the difference comes from
+
+- **Scrolling:** `ui.list` draws spare rows, so its view runs in one step of five. GPUI builds and paints all visible rows in every step.
+- **Hover:** the lit color is part of a style in Ichor, so the view does not run. GPUI builds the window again.
+- **New text:** shaping is about half of `cells` and `jump` in both. GPUI spends 22,300 on it in `cells` and 7,300 in `jump` with `list`, Ichor 8,200 and 3,600. Without it the ratios stay about the same, 3.1 and 2.2. GPUI shapes with cosmic-text on Linux and with Core Text on a Mac, so **expect other numbers for these two on a Mac**.
+- **The same text in new colors** (`tints`): both run the whole view and paint everything, and both keep layout and shaped text. GPUI builds and styles new elements for that, and sorts all primitives. Ichor compares each node with the one it has.
+
+### Where Ichor loses, and what a fix takes
+
+In `one`, a single text changes and Ichor still runs the view for all 500 boxes, paints all 3,000 glyphs again and plans all draw calls again. GPUI keeps 24 of 25 lines. Of the 2,701 that it has left, 1,900 go into copying the kept boxes into the new scene and sorting it. The instructions of Ichor, in thousands:
+
+| Part | Cost | What a fix takes |
+|---|---:|---|
+| Glyphs of each label: atlas lookup and place (`Typesetter.set_glyphs`) | 864 | Keep the finished run of a label, and use it while its text, color, quarter pixel and the atlas epoch are the same |
+| Bounds and clip of each glyph (`Scene.glyph_run`) | 968 | Keep the bounds with the run. Test single glyphs only when a clip cuts the run |
+| The rest of `Ui.paint` | 1,001 | Keep the piece of the scene of a subtree that did not change |
+| Draw plan (`DrawList.build`) | 1,094 | Plan again only what changed. The hardest part, because one new box can change the order |
+| View and tree (`Ui.build`) | 1,033 | Let a view say what it reads, so that it is skipped when that is the same. A change to the API |
+
+The first two rows are local changes to text painting. They would bring this case to about 3,100 at best (computed from the profile, not built) and make every other frame that shows unchanged text cheaper too. Getting clearly below GPUI needs one of the other three.
+
+One small fix was tried in a scratch copy: `Transform.bounds` calls `std.f32.min` and `max` 26,000 times in this frame, as calls that are not inlined. A shortcut for a scale above zero without rotation saves 4.6% of `one` and 4.7% of `wheel`.
+
+### What is not equal
+
+- **Checked to be the same:** rows in view and scroll position, the number of boxes on the screen, and glyphs. In `jump` every glyph of the list lies within one device pixel of its counterpart, in `cells` within two. Colors were not compared.
+- GPUI cuts a rounded box into 5 primitives, so it has 155 in the list where Ichor has 35. That is its own choice, for less shading on the GPU, and the GPU side is not measured.
+- Ichor's last phase writes what the GPU reads. GPUI only finds the ranges of its draw calls there, and its renderer copies the data later, which is not counted. This favors GPUI.
+- Draw calls cannot be compared. Without a renderer GPUI gives each glyph a texture of its own.
+- The field in GPUI is the one from its `examples/input.rs`, since GPUI has none. `ui.field` can also undo and tells assistive tools its text, and it draws a focus ring. Assistive technology is off in both.
+- After a key press GPUI takes nothing to be under the pointer, so the lit row is missing in `type`.
+- The cached lines are work for the author of a GPUI program, who gives each cached view a size and notifies it. Ichor has no such means.
+- Rust was built for x86-64-v3 like Blood, with thin LTO and one codegen unit. GPUI ran with its `test-support` feature on its test platform, because `bench-support` times every draw. Each program uses the allocator it comes with.
+
+Not measured: the first frame, memory, larger screens with cached views, and anything on a GPU.
