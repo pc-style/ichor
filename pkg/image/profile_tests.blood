@@ -31,6 +31,16 @@ priv fn steps(values: [u32]) -> Vec<u8> {
     out
 }
 
+/// The curve of sRGB and Display P3 in so many steps.
+priv fn table_of(count: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let x = i.to_f64() / (count - 1).to_f64()
+        out.push(((if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }) * 65535.0 + 0.5).to_u32())
+    }
+    out
+}
+
 /// A profile whose three lights have the same curve, which begins at byte 264. The columns are before it, from 204 on
 /// with 20 bytes for each.
 priv fn profile(columns: [[i32; 3]; 3], curve: [u8]) -> Vec<u8> {
@@ -86,18 +96,21 @@ priv fn seen(icc: [u8]) -> Vec<u8> fails { image.Error, Error } { decode(png_wit
 
 test "colors in Display P3 are converted to sRGB, before they are multiplied by alpha" {
     assert seen(profile(P3, usual()))? == FIVE_IN_SRGB
-    // A file in sRGB keeps every value.
-    assert seen(profile(SRGB, usual()))? == FIVE_AS_THEY_ARE
+    // Nearly sRGB is not sRGB: with a gamma of 2.2, the formulas give 2.7, 12.1 and 23.8 for the dark color.
+    assert seen(profile(SRGB, curve(b"para", [0, 144128])))?[8..12] == [3, 12, 24, 255]
+}
+
+test "a picture in sRGB keeps every value, whatever its profile rounds" {
+    let pixels: Vec<u8> = []
+    for i in 0..4096u32 { pixels.push_bytes([(i * 37 & 255).to_u8(), (i * 101 >> 3 & 255).to_u8(), (i * 59 >> 5 & 255).to_u8(), 255]) }
+    let p = image.Image { w: 64, h: 64, pixels }
+    // A display writes its curve as a table.
+    for c in [usual(), steps(table_of(1024))] { assert decode(png_with(p, packed(profile(SRGB, c)))?)?.texels() == p.pixels.view_of() }
 }
 
 test "each way to write a curve gives the same colors" {
-    let s: Vec<u32> = []
-    for i in 0..1024u32 {
-        let x = i.to_f64() / 1023.0
-        s.push(((if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }) * 65535.0 + 0.5).to_u32())
-    }
     // A table, and a curve with two more numbers, which are 0.
-    assert seen(profile(P3, steps(s)))? == FIVE_IN_SRGB
+    assert seen(profile(P3, steps(table_of(1024))))? == FIVE_IN_SRGB
     assert seen(profile(P3, curve(b"para", [4 << 16, 157286, 62119, 3417, 5072, 2651, 0, 0])))? == FIVE_IN_SRGB
     // A gamma of 2.2: 563 of 256 parts, and 144128 of 65536.
     let short = curve(b"curv", [1])
@@ -114,6 +127,20 @@ test "each way to write a curve gives the same colors" {
     let raised = seen(profile(P3, curve(b"para", [2 << 16, 131072, 62915, 1311, 2595])))?
     // (0.96 * 128 / 255 + 0.02) ^ 2 + 0.0396 = 0.2915, which is 147.
     assert raised[12] == 147
+    // All seven numbers: (0.95 * x + 0.03) ^ 2.2 + 0.0438 from 0.1 on, and 0.2 * x + 0.0269 before. That gives 52.3, 58.2
+    // and 67.8 for the dark color, and 141.4 for the gray.
+    let all = seen(profile(SRGB, curve(b"para", [4 << 16, 144179, 62259, 1966, 13107, 6554, 2870, 1763])))?
+    assert all[8..12] == [52, 58, 68, 255] && all[12] == 141
+}
+
+test "each light has its own curve" {
+    let icc = profile(SRGB, usual())
+    // Green gets a gamma of 2.2, which makes 12.1 of 20 and 129.0 of 128.
+    let gamma = curve(b"para", [0, 144128])
+    put(mut icc, 172, words([icc.len().to_i32(), gamma.len().to_i32()]))
+    icc.push_bytes(gamma)
+    let out = seen(icc)?
+    assert out[8..12] == [10, 12, 30, 255] && out[12..16] == [128, 129, 128, 255]
 }
 
 test "a photo with a long profile in several parts is converted and turned" {
@@ -169,9 +196,13 @@ test "a profile that makes no sense costs nothing: the picture counts as sRGB" {
     for c in [
         // Fewer values than it says, one that goes down, one without light, one without black, one that jumps at its end.
         curve(b"curv", [std.i32.MAX, 0]), curve(b"curv", [3, 0]), steps([65535, 0]), steps([0, 0, 0]), steps([65535, 65535]), steps([0, 0, 0, 65535]), steps([0, 40000, 20000, 65535])
+        // One that begins far above black, one that ends far below white, and one that goes on to 1.8 times as bright.
+        steps([20000, 30000, 65535]), steps([0, 10000, 20000]), curve(b"para", [1 << 16, 144128, 85197, 0])
         // A slope of 0, by which it would divide, and results beyond every number.
         curve(b"para", [1 << 16, 157286, 0, 0]), curve(b"para", [1 << 16, 157286, 0, 65536]), curve(b"para", [3 << 16, std.i32.MAX, std.i32.MAX, 0, 0, 0]), curve(b"para", [3 << 16, std.i32.MIN, 0, 0, 0, 0])
     ] { bad.push(profile(P3, c)) }
+    // Red is brighter than white and green is darker than black, but together with blue they are white.
+    bad.push(profile([[33759, 15807 + 131072, -69], [19135, 45367 - 131072, 2745], P3[2]], usual()))
     // The numbers of those that count although they should not.
     let counted = [i for i in 0..bad.len() if seen(bad[i])? != FIVE_AS_THEY_ARE]
     assert "$counted" == "[]"
