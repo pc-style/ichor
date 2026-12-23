@@ -1,0 +1,259 @@
+/// The menu bar. The first menu, with the name of the program, is ours. The others are those of the window that
+/// has the keyboard, or had it last.
+///
+/// Every entry has its action as the tag, so a choice never goes by a place in a bar that has changed since.
+/// The Edit entries send AppKit's own messages instead, such as `copy:`. Whatever has the keyboard answers
+/// those: our view, or the name field of a dialog to save.
+///
+/// A key that an entry shows goes to the view first, which hands it to the program like any other key. AppKit
+/// would run the entry itself, and swallow the key while the entry is disabled.
+namespace ichor.platform
+
+/// What the menu bar shows.
+priv struct MacMenu {
+    /// Whose menus they are. It can be closed by now.
+    owner: Option<ichor.event.WindowId> = .None
+    parts: Vec<ichor.input.MenuPart> = []
+    /// The menu item for each part, `.None` for a `Close`. The menus own them.
+    items: Vec<Option<Obj>> = []
+    /// The menus have to be built again. That waits for the top of `pump`, because AppKit may have one open.
+    late: bool = false
+}
+
+/// The entries of `ichor.Edit` with the messages of AppKit.
+priv fn mac_edits() -> [(ichor.Edit, std.ffi.CStr); 6] {
+    [(.Copy, c"copy:"), (.Cut, c"cut:"), (.Paste, c"paste:"), (.SelectAll, c"selectAll:"), (.Undo, c"undo:"), (.Redo, c"redo:")]
+}
+
+/// The addresses of the functions below.
+priv extern service MenuMethods {
+    @c_symbol("ichor_mac_choose") fn choose() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>;
+    @c_symbol("ichor_mac_edit") fn edit() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>;
+    @c_symbol("ichor_mac_validate") fn validate() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>;
+    @c_symbol("ichor_mac_key_equivalent") fn key_equivalent() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>;
+}
+
+/// What `IchorView` adds.
+priv fn mac_menu_view_methods(mut b: objc.ClassBuilder) needs { MenuMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    for (_, sel) in mac_edits() { mac_method(mut b, sel, MenuMethods.edit(), "v@:@") }
+    mac_method(mut b, c"validateMenuItem:", MenuMethods.validate(), "B@:@")
+    mac_method(mut b, c"performKeyEquivalent:", MenuMethods.key_equivalent(), "B@:@")
+}
+
+/// What `IchorDelegate` adds.
+priv fn mac_menu_delegate_methods(mut b: objc.ClassBuilder) needs { MenuMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    mac_method(mut b, c"ichorChoose:", MenuMethods.choose(), "v@:@")
+    mac_method(mut b, c"validateMenuItem:", MenuMethods.validate(), "B@:@")
+}
+
+/// The menu that macOS expects of every program: Command-H hides it, and Command-Q asks it to quit, which
+/// arrives as `QuitRequested`.
+priv fn mac_menu_start(app: Obj) needs { Cocoa } {
+    let name = read_text(.Some(Cocoa.process_name(Cocoa.process_info(Cocoa.ns_process_info()))))
+    let bar = Cocoa.new(Cocoa.ns_menu())
+    let item = Cocoa.new(Cocoa.ns_menu_item())
+    let menu = Cocoa.new(Cocoa.ns_menu())
+    mac_command_item(menu, "Hide $name", c"hide:", "h")
+    mac_command_item(menu, "Quit $name", c"terminate:", "q")
+    Cocoa.set_submenu(item, menu)
+    Cocoa.add_item(bar, item)
+    Cocoa.set_main_menu(app, .Some(bar))
+    for o in [menu, item, bar] { Cocoa.release(o) }
+}
+
+priv fn mac_command_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) needs { Cocoa } {
+    let label = ns_text(title)
+    let letter = ns_text(key)
+    let _ = Cocoa.add_command(menu, label, Cocoa.selector(action), letter)
+    Cocoa.release(label)
+    Cocoa.release(letter)
+}
+
+/// Keeps what a window wants in the menu bar, and shows it if it is that window's turn.
+priv fn mac_set_menu_bar(slot: u64, id: ichor.event.WindowId, parts: Vec<ichor.input.MenuPart>) needs { Cocoa } {
+    mac_with(slot) { mut s =>
+        s.windows[id.slot].menu_bar = parts.clone()
+        if !(s.menu.owner is .Some(o) && slots_has(s.slots, o)) { s.menu.owner = .Some(id) }
+    }
+    mac_menu_show(slot)
+}
+
+/// The window got the keyboard, so its menus show from now on.
+priv fn mac_menu_turn(slot: u64, window: Obj) needs { Cocoa } {
+    mac_with(slot) { mut s => if mac_find_window(s, window) is .Some(i) { s.menu.owner = .Some(mac_id(s, i)) } }
+    mac_menu_show(slot)
+}
+
+/// Brings the menu bar up to date. A bar of the same shape changes in place, also under the user's hand.
+priv fn mac_menu_show(slot: u64) needs { Cocoa } {
+    // Both are taken out, because no AppKit call may come while the state is borrowed.
+    let (want, had, items, delegate): (Vec<ichor.input.MenuPart>, Vec<ichor.input.MenuPart>, Vec<Option<Obj>>, Obj) = mac_with(slot) { mut s =>
+        let want: Vec<ichor.input.MenuPart> = if s.menu.owner is .Some(o) && slots_has(s.slots, o) { s.windows[o.slot].menu_bar.clone() } else { s.menu.parts.clone() }
+        s.menu.late = !same_shape(want, s.menu.parts)
+        if s.menu.late { (move want, [], [], s.delegate) } else { (move want, std.mem.take(mut s.menu.parts), std.mem.take(mut s.menu.items), s.delegate) }
+    }
+    if had.is_empty() { return }
+    let changed = false
+    for i in 0..want.len() {
+        if want[i] == had[i] { continue }
+        changed = true
+        if items[i] is .Some(item) { mac_menu_dress(item, want[i], delegate) }
+    }
+    // One that is open asks only now which entries are enabled.
+    if changed { for i in 0..want.len() { if want[i] is .Open(_) && items[i] is .Some(item) && Cocoa.submenu(item) is .Some(menu) { Cocoa.menu_update(menu) } } }
+    mac_menu_keep(slot, move want, move items)
+}
+
+/// Notes what the menu bar shows now.
+priv fn mac_menu_keep(slot: u64, move parts: Vec<ichor.input.MenuPart>, move items: Vec<Option<Obj>>) {
+    let s = std.hot.box_take<MacState>(slot)
+    s.menu.parts = parts
+    s.menu.items = items
+    std.hot.box_put<MacState>(slot, move s)
+}
+
+/// Whether two bars have the same menus with entries and lines at the same places.
+priv fn same_shape(a: Vec<ichor.input.MenuPart>, b: Vec<ichor.input.MenuPart>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match a[i] { .Open(_) => b[i] is .Open(_), .Close => b[i] is .Close, .Line => b[i] is .Line, .Entry(_) => b[i] is .Entry(_) }
+        if !same { return false }
+    }
+    true
+}
+
+/// Builds the menus again if they have another shape than what shows. Only for the top of `pump`, where no menu
+/// is open.
+priv fn mac_menu_rebuild(slot: u64) needs { Cocoa } {
+    let todo: Option<(Vec<ichor.input.MenuPart>, Obj, Obj)> = mac_with(slot) { mut s =>
+        if s.menu.late && s.menu.owner is .Some(o) && slots_has(s.slots, o) {
+            s.menu.late = false
+            .Some((s.windows[o.slot].menu_bar.clone(), s.app, s.delegate))
+        } else { .None }
+    }
+    let .Some((parts, app, delegate)) = move todo else { return }
+    let .Some(bar) = Cocoa.main_menu(app) else { return }
+    while Cocoa.item_count(bar) > 1 { Cocoa.remove_item(bar, 1) }
+    let menus: Vec<Obj> = [bar]
+    let items: Vec<Option<Obj>> = []
+    for part in parts {
+        if part is .Close {
+            menus.truncate(menus.len() - 1)
+            items.push(.None)
+            continue
+        }
+        let item = if part is .Line { Cocoa.retain(Cocoa.separator(Cocoa.ns_menu_item())) } else { Cocoa.new(Cocoa.ns_menu_item()) }
+        Cocoa.add_item(menus[menus.len() - 1], item)
+        if part is .Open(_) {
+            let menu = Cocoa.new(Cocoa.ns_menu())
+            Cocoa.set_submenu(item, menu)
+            menus.push(menu)
+            Cocoa.release(menu)
+        }
+        mac_menu_dress(item, part, delegate)
+        // Its menu has it.
+        Cocoa.release(item)
+        items.push(.Some(item))
+    }
+    mac_menu_keep(slot, move parts, move items)
+}
+
+/// Makes an item show its part. Whether an entry is enabled is not said here: AppKit asks `mac_validate`.
+priv fn mac_menu_dress(item: Obj, part: ichor.input.MenuPart, delegate: Obj) needs { Cocoa } {
+    match part {
+        .Close | .Line => {}
+        .Open(title) => {
+            let text = ns_text(title)
+            Cocoa.set_title(item, text)
+            // The bar shows the title of the menu, and a menu that of the item.
+            if Cocoa.submenu(item) is .Some(menu) { Cocoa.set_title(menu, text) }
+            Cocoa.release(text)
+        }
+        .Entry(e) => {
+            let text = ns_text(e.title)
+            Cocoa.set_title(item, text)
+            Cocoa.release(text)
+            Cocoa.set_tag(item, e.action)
+            Cocoa.set_state(item, if e.checked { 1 } else { 0 })
+            let edit = mac_edit_selector(e.action)
+            Cocoa.set_action(item, edit ?? Cocoa.selector(c"ichorChoose:"))
+            // Without a target, AppKit looks for one from what has the keyboard outwards.
+            Cocoa.set_target(item, if edit is .Some(_) { .None } else { .Some(delegate) })
+            let (name, mods): (str, ichor.event.Mods) = match e.shortcut { .Some(s) => (menu_key(s.key), s.mods), .None => ("", ichor.event.Mods {}) }
+            let key = ns_text(name)
+            Cocoa.set_key(item, key)
+            Cocoa.release(key)
+            Cocoa.set_key_mods(item, mac_flags_of(mods))
+        }
+    }
+}
+
+priv fn mac_edit_selector(action: u64) -> Option<objc.ObjcSel> needs { Cocoa } {
+    for (edit, sel) in mac_edits() { if ichor.Action.code(edit) == action { return .Some(Cocoa.selector(sel)) } }
+    .None
+}
+
+priv fn mac_flags_of(m: ichor.event.Mods) -> u64 {
+    (if m.shift { FLAG_SHIFT } else { 0 }) | (if m.ctrl { FLAG_CTRL } else { 0 }) | (if m.alt { FLAG_ALT } else { 0 }) | (if m.meta { FLAG_META } else { 0 })
+}
+
+/// Whether an entry is enabled. AppKit asks whenever it opens a menu, or looks for the entry of a key. An entry
+/// that a window no longer has is still in a menu that is open, and does nothing.
+@c_fn("ichor_mac_validate")
+pub fn mac_validate(this: Obj, cmd: objc.ObjcSel, item: Obj) -> bool {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return false }
+        let action = Cocoa.tag(item)
+        mac_with(slot) { mut s =>
+            let .Some(o) = s.menu.owner else { return false }
+            if !slots_has(s.slots, o) { return false }
+            for p in s.windows[o.slot].menu_bar { if p is .Entry(e) && e.action == action && e.enabled { return true } }
+            false
+        }
+    }
+}
+
+/// The user chose one of the program's own entries.
+@c_fn("ichor_mac_choose")
+pub fn mac_choose(this: Obj, cmd: objc.ObjcSel, item: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let action = Cocoa.tag(item)
+        let owner = mac_with(slot) { mut s => s.menu.owner }
+        if owner is .Some(id) { mac_push(slot, .Window { id, at: mac_now(), what: .Action(action) }) }
+    }
+}
+
+/// The user chose an Edit entry while our view has the keyboard.
+@c_fn("ichor_mac_edit")
+pub fn mac_edit(this: Obj, cmd: objc.ObjcSel, sender: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        for (edit, sel) in mac_edits() { if Cocoa.same_selector(cmd, Cocoa.selector(sel)) { return mac_tell(slot, this, mac_now(), .Action(ichor.Action.code(edit))) } }
+    }
+}
+
+/// AppKit offers a key that may be a shortcut before anything else has it. The view takes what an entry shows,
+/// and leaves the rest: Command-H and Command-Q are in our own menu, and Command-` goes on to the next window.
+@c_fn("ichor_mac_key_equivalent")
+pub fn mac_key_equivalent(this: Obj, cmd: objc.ObjcSel, e: Obj) -> bool {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 || Cocoa.kind(e) != EVENT_KEY_DOWN { return false }
+        let key = mac_key(e, true)
+        let ours = mac_with(slot) { mut s =>
+            // AppKit also asks a window behind a dialog.
+            if mac_find(s, this) is .Some(i) && s.windows[i].keyed { mac_shows_key(s.windows[i].menu_bar, key) } else { false }
+        }
+        if ours { mac_key_down(this, cmd, e) }
+        ours
+    }
+}
+
+priv fn mac_shows_key(parts: Vec<ichor.input.MenuPart>, key: ichor.event.Key) -> bool {
+    for p in parts { if p is .Entry(e) && e.shortcut is .Some(s) && s.fits(key) { return true } }
+    false
+}

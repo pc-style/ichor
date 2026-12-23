@@ -48,3 +48,72 @@ test "a window that waits for a worker closes when the answer comes, and not bef
     s.finish("save", .Done(""))
     assert s.closed()
 }
+
+@derive(Copy, ichor.Action)
+enum Do { Load, Wider, Louder }
+
+/// Loads files. A `stuck` one forgets to end the calls when the user cancels.
+@derive(Eq, Hash)
+struct Loader { loading: bool = false, stuck: bool = false, many: bool = false, got: u64 = 0, wide: bool = false, loud: bool = false }
+
+fn loader(mut ui: ichor.Ui, mut me: Loader) {
+    ui.menu_bar() { bar =>
+        bar.menu("File") { bar => bar.entry("Load…", Do.Load) }
+        bar.menu("Text") { bar => bar.entry("More", Do.Wider, checked: me.wide) }
+        bar.menu("Sound") { bar => bar.entry("More", Do.Louder) }
+    }
+    try {
+        if me.got < 2 { ui.on_action(Do.Load) { me.loading = true }? }
+        ui.on_action(Do.Wider) { me.wide = !me.wide }?
+        ui.on_action(Do.Louder) { me.loud = true }?
+        ui.button("Quiet") { me.loud = false }?
+        if me.loading {
+            ui.open_files(many: me.many) { paths =>
+                me.loading = me.stuck && paths.is_empty()
+                me.got = paths.len()
+            }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a test chooses entries by their titles, and by the menu when two have the same" {
+    let s = show(loader, Loader {})
+    assert Step.Choose { title: "More", within: "Text" }.code() == "s.choose(\"More\", within: \"Text\")"
+    s.choose("More", within: "Text")
+    assert s.state().app.wide && !s.state().app.loud && s.entry("More", within: "Text").checked
+    assert s.try_step(.Choose { title: "More", within: "" }) == .Some("2 entries of the menu bar are called \"More\": add `within:`")
+    assert !s.state().app.loud
+}
+
+test "until a dialog is answered, nothing else reaches the window" {
+    let s = show(loader, Loader {})
+    assert s.try_step(.Pick(["/a"])) == .Some("no dialog is open")
+    s.choose("Load…")
+    for step in [Step.Press("Enter"), Step.Click(Target { role: .Button, name: "Quiet" }), Step.Choose { title: "More", within: "Text" }] {
+        assert s.try_step(step).is_some()
+    }
+    assert !s.entry("Load…").enabled && !s.state().app.wide
+    assert s.try_step(.Pick(["/a", "/b"])).is_some() && s.state().app.loading
+    s.cancel_dialog()
+    assert s.state().app == Loader {} && s.entry("Load…").enabled
+    let several = show(loader, Loader { many: true })
+    several.choose("Load…")
+    several.pick(["/a", "/b"])
+    assert several.state().app.got == 2 && !several.entry("Load…").enabled
+}
+
+test "a dialog that opens again when it is answered is a fault" {
+    let s = show(loader, Loader { stuck: true })
+    s.choose("Load…")
+    s.pick(["/a"])
+    s.choose("Load…")
+    let .Some(why) = s.try_step(.Pick([])) else { return assert false }
+    assert why.starts_with(DIALOGS)
+}
+
+test "exploring goes through menus and dialogs, and finds the short way to a fault" {
+    let app = app(loader)
+    prove(app, app.start(Loader { many: true }), basics(), menus: true, files: ["/a", "/b"])
+    let .Broken(b) = try_explore(app, app.start(Loader { stuck: true }), basics(), Explore { menus: true }) else { return assert false }
+    assert b.rule == DIALOGS && b.steps == [Step.Choose { title: "Load…", within: "" }, Step.Pick([])]
+}

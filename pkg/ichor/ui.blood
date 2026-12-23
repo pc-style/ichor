@@ -39,6 +39,8 @@ pub struct Node {
     pub slides: bool = false
     pub layer: Layer = .None
     pub style: Style = Style {}
+    /// The size of the picture in it, whose shape the box takes on.
+    pub content: ichor.Size = ichor.Size {}
 }
 
 @derive(Copy, Eq)
@@ -46,7 +48,7 @@ priv enum Pass { Idle, Build, Input }
 
 /// What an input pass delivers to its target.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer, Dismiss }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -81,6 +83,7 @@ pub struct Ui {
     priv letters: Typesetter
     priv above: Above
     priv canvases: Canvases
+    pictures: Pictures
     priv mover: Mover
     bars: Bars
     /// The controls have to be listed again: one came, went, moved or was disabled.
@@ -118,11 +121,15 @@ pub struct Ui {
     pub copied: Option<str>
     /// Asks the program to read the clipboard and send `WindowEvent.Paste`.
     pub wants_paste: bool
+    menus: MenuBar
+    files: FileCalls
     /// What came of the wish to close the window. See `take_leave`.
     pub leave: Leave
     /// A handler ran while the view asked nothing, so there may be new work. `take_leave` clears it, so it does
     /// not last from one event to the next.
     pub acted: bool
+    /// The view itself wants its window closed, for a button that does so. `take_leave` clears it.
+    pub wants_out: bool
     priv asking: Asking
     /// A handler ran in this pass, and that ended it.
     priv handled: bool
@@ -162,6 +169,7 @@ pub struct Ui {
     called: Option<ichor.core.NodeId>
     /// The pointer on an entry of a menu.
     rest: Option<Rest>
+    tables: Tables
     /// The letters typed in a menu.
     word: Word
     /// The time of the last event, and when the caret appears or disappears next.
@@ -188,6 +196,14 @@ pub struct Ui {
     priv open_lists: Vec<u64>
     /// The run follows another one of the same state, because a list has to draw other rows.
     priv repeats: bool
+    /// By slot: the call that made the node. A node keeps it for as long as it lives, because its key says the
+    /// same.
+    priv sites: Vec<std.Site>
+    /// Times events and pictures while it is set. `Meter.end` after a picture gives what the frame cost.
+    pub meter: Option<ichor.perf.Meter>
+    /// `check_keys` also keeps the keys of all loops as text. See `keep_keys`.
+    priv keeps_keys: bool
+    priv keyed: Vec<Turn>
 }
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
@@ -216,6 +232,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         letters: new_typesetter(scale)
         above: Above {}
         canvases: new_canvases()
+        pictures: Pictures {}
         mover: new_mover()
         bars: Bars {}
         relist: false
@@ -240,8 +257,11 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         follows_focus: false
         copied: .None
         wants_paste: false
+        menus: MenuBar {}
+        files: FileCalls {}
         leave: .None
         acted: false
+        wants_out: false
         asking: Asking {}
         handled: false
         declined: false
@@ -263,6 +283,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         answered: []
         called: .None
         rest: .None
+        tables: Tables {}
         word: Word {}
         now: 0
         flip: 0
@@ -278,6 +299,10 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         waiting: []
         open_lists: []
         repeats: false
+        sites: [site_none()]
+        meter: .None
+        keeps_keys: false
+        keyed: []
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
     ui.targets.link(ui.tree.root(), .None)
@@ -287,14 +312,18 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
 
 /// Runs `view`, matches what it describes with what is there, and works out where everything goes.
 pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let was = ui.enter_phase(.Some(.Input))
     ui.describe(mut state, view)
     ui.settle_view(mut state, view)
     ui.fit(mut state, view)
+    ui.leave_phase(was)
 }
 
 /// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
 /// it.
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+    let was = ui.enter_phase(.Some(.Input))
+    defer ui.leave_phase(was)
     ui.now = at
     if holds_caret(what) { ui.light_caret() }
     ui.age_bars()
@@ -310,6 +339,8 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.skip_moves()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
+    if what is .Action(code) { ui.choose(mut state, code, view) }
+    if what is .Files(paths) { ui.answer_files(mut state, paths, view) }
     if what is .CloseRequested {
         ui.leave = .Waits
         ui.build(mut state, view)
@@ -463,6 +494,7 @@ priv fn Ui.show_focus<S: std.Storable>(mut ui: Ui, mut state: S, to: Option<icho
 
 priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
     ui.dirty = true
+    ui.menus.stale = true
     ui.session += 1
     ui.focus_went(to)
     ui.watch.focused(to ?? ui.tree.root())
@@ -472,12 +504,12 @@ priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
 @inline(always)
 pub fn Ui.is_focusable(ui: Ui, id: ichor.core.NodeId) -> bool { ui.tree.contains(id) && ui.is_control(id.slot.to_u64()) && !ui.is_dark(id.slot) }
 
-/// Whether the node in `slot`, which has to be in the tree, does something with a click, takes text or is a
-/// slider that the user can move.
+/// Whether the node in `slot`, which has to be in the tree, does something with a click, takes text, has rows
+/// to choose or is a slider that the user can move.
 @inline(always)
 fn Ui.is_control(ui: Ui, slot: u64) -> bool {
     let bits = ui.wants[slot].bits
-    ui.clicks[slot] != 0 || bits & bit_of(.Text) != 0 || bits & bit_of(.Key) != 0 && ui.nodes[slot].slides
+    ui.clicks[slot] != 0 || bits & TAKES_FOCUS != 0 || bits & bit_of(.Key) != 0 && ui.nodes[slot].slides
 }
 
 /// Whether the node is a slider that the user can move.
@@ -569,6 +601,7 @@ fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
         runs += 1
     }
     ui.list_controls()
+    ui.check_bars()
 }
 
 /// Runs the view, and again while a list has to draw other rows than it did.
@@ -587,13 +620,17 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.pass = .Build
     ui.stale = false
     ui.answers.clear()
+    ui.menus.begin()
+    ui.files.begin()
     ui.targets.begin_tags()
     ui.carets.clear()
+    ui.pictures.more = false
     ui.follows_focus = false
     ui.asking = ui.asking.again()
     if ui.checks_keys {
         ui.twin = .None
         ui.turns.clear()
+        ui.keyed.clear()
     }
     let marks = ui.marks
     ui.marks = .None
@@ -601,13 +638,17 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.spans.clear()
     ui.note_waiting()
     ui.begin_run()
+    let was = ui.enter_phase(.Some(.View))
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
     ui.settle_listeners()
+    ui.menus.finish()
+    ui.files.finish()
     ui.locals.close(ui.tree.root())
     ui.finish_run()
     ui.drop_scrolled_rows()
     ui.watch.changed(ui.changed)
+    ui.leave_phase(was)
     ui.arrange()
     // Only a caret that moved, so that the user can scroll it out of sight.
     if ui.marks != marks {
@@ -636,6 +677,7 @@ fn Ui.tell_followers(mut ui: Ui) {
         ui.targets.unlink(id)
         ui.locals.remove(id)
         ui.canvases.remove(id)
+        ui.pictures.remove(id)
         forget_motion(mut ui.mover, id)
     }
     // What leaves takes no more input, and neither does anything in it.
@@ -885,6 +927,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
+        ui.sites.push(site)
         ui.boxes.push(ichor.Rect {})
         ui.scrolls.push(ichor.Point {})
         ui.drawn_scrolls.push(ichor.Point {})
@@ -901,6 +944,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
         return found.id
     }
     if found.fresh {
+        ui.sites[i] = site
         ui.clicks[i] = 0
         ui.told[i] = 0
     }
@@ -937,6 +981,32 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
     found.id
 }
 
+/// The call in a view that made the node. For the root there is none.
+pub fn Ui.site(ui: Ui, slot: u32) -> std.Site { ui.sites[slot.to_u64()] }
+
+/// Ends the frame that `meter` times, and returns what it cost. None without a meter.
+pub fn Ui.end_frame(mut ui: Ui) -> Option<ichor.perf.Frame> {
+    let .Some(m) = ui.meter else { return .None }
+    let f = m.end(std.perf.now_ns())
+    ui.meter = .Some(m)
+    .Some(f)
+}
+
+/// Says which part of a frame begins, and returns the one that it interrupts.
+@inline(always)
+fn Ui.enter_phase(mut ui: Ui, p: Option<ichor.perf.Phase>) -> Option<ichor.perf.Phase> { if ui.meter.is_some() { ui.switch_phase(p) } else { .None } }
+
+@inline(always)
+fn Ui.leave_phase(mut ui: Ui, back: Option<ichor.perf.Phase>) { let _ = ui.enter_phase(back) }
+
+@cold
+priv fn Ui.switch_phase(mut ui: Ui, p: Option<ichor.perf.Phase>) -> Option<ichor.perf.Phase> {
+    let .Some(m) = ui.meter else { return .None }
+    let was = m.enter(std.perf.now_ns(), p)
+    ui.meter = .Some(m)
+    was
+}
+
 /// `blood build --strip-blame` gives every call the same site, and then nodes trade places without an
 /// error. Stop before that can happen.
 priv fn require_sites() {
@@ -944,5 +1014,6 @@ priv fn require_sites() {
     let b = site_here()
     sites_differ(a != b)
 }
+priv fn site_none() -> std.Site { std.Site { raw: 0 } }
 priv fn site_here(@caller site: std.Site) -> u64 { site.raw }
 priv fn sites_differ(ok: bool) requires ok {}

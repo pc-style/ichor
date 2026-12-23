@@ -1,0 +1,224 @@
+/// What the inspector says about a node, as plain data. Nothing here knows where it is shown.
+///
+/// A field for a password is shown without its text and without what is inside it, because the width of the
+/// dots alone tells how long the text is.
+namespace ichor.inspect
+
+/// One line about the node. `from` says where the value comes from if the node does not set it itself.
+@derive(Eq)
+pub struct Fact { pub name: str, pub value: str, pub color: ichor.Color = ichor.Color {}, pub from: str = "" }
+
+/// A node on the way from the root to the one that is shown, or right inside that one.
+@derive(Eq)
+pub struct Step { pub node: ichor.core.NodeId, pub depth: u32, pub kind: str, pub name: str, pub key: str }
+
+@derive(Eq)
+pub struct Facts {
+    pub node: ichor.core.NodeId
+    /// Its role, or the kind of container.
+    pub kind: str = ""
+    pub name: str = ""
+    /// The call in the program that made it. For a part of a control of Ichor, that is the call of the control.
+    pub place: Place = Place {}
+    pub box: ichor.Rect = ichor.Rect {}
+    /// The part of the window that it can show in.
+    pub clip: ichor.Rect = ichor.Rect {}
+    pub pad: ichor.Edges = ichor.Edges {}
+    pub about: Vec<Fact> = []
+    pub tree: Vec<Step> = []
+    /// How many nodes right inside it `tree` leaves out.
+    pub more: u64 = 0
+}
+
+/// The nodes right inside one that `Facts.tree` has at most. The rows of a list would push all else out of view.
+priv const INSIDE: u64 = 8
+
+/// The node to show for what is drawn on top at `at`.
+pub fn pick(ui: ichor.Ui, at: ichor.Point) -> ichor.core.NodeId { without_secret(ui, ui.under(at)) }
+
+/// The field for a password that holds the node, or the node itself.
+priv fn without_secret(ui: ichor.Ui, id: ichor.core.NodeId) -> ichor.core.NodeId {
+    let at = id.slot
+    while at != ichor.tree.NONE {
+        if is_secret(ui, at) { return ui.tree.id_at(at) }
+        at = ui.tree.parent_of(at)
+    }
+    id
+}
+
+priv fn is_secret(ui: ichor.Ui, slot: u32) -> bool { ui.role_of(slot) is .TextField && ui.access(slot).secret }
+
+pub fn facts(ui: ichor.Ui, node: ichor.core.NodeId) -> Facts needs { Sites } requires ui.tree.contains(node) {
+    let id = without_secret(ui, node)
+    let slot = id.slot
+    let out = Facts {
+        node: id, kind: kind(ui, slot), name: ui.label(slot).to_owned(), place: made_by(ui, slot)
+        box: ui.rect(id), clip: ui.clip(id), pad: ui.node(slot).style.pad
+    }
+    say_state(ui, slot, mut out.about)
+    say_layout(ui.node(slot).style, mut out.about)
+    say_look(ui, slot, mut out.about)
+    if ui.node(slot).flow is .Measured { say_text(ui, slot, mut out.about) }
+    let way: Vec<u32> = []
+    let at = slot
+    while at != ichor.tree.NONE { way.push(at); at = ui.tree.parent_of(at) }
+    for i in 0..way.len() { out.tree.push(step(ui, way[way.len() - 1 - i], i.to_u32())) }
+    if is_secret(ui, slot) { return out }
+    at = ui.tree.first_child(slot)
+    let n: u64 = 0
+    while at != ichor.tree.NONE {
+        if n < INSIDE { out.tree.push(step(ui, at, way.len().to_u32())) } else { out.more += 1 }
+        n += 1
+        at = ui.tree.next_sibling(at)
+    }
+    out
+}
+
+priv fn step(ui: ichor.Ui, slot: u32, depth: u32) -> Step {
+    Step { node: ui.tree.id_at(slot), depth, kind: kind(ui, slot), name: ui.label(slot).to_owned(), key: ui.key(slot) ?? "" }
+}
+
+/// The nearest call around the node that is not in Ichor itself.
+priv fn made_by(ui: ichor.Ui, slot: u32) -> Place needs { Sites } {
+    let at = slot
+    while at != 0 && at != ichor.tree.NONE {
+        let p = place(ui.site(at).raw)
+        if p.package != "ichor" { return p }
+        at = ui.tree.parent_of(at)
+    }
+    Place {}
+}
+
+priv fn kind(ui: ichor.Ui, slot: u32) -> str {
+    if slot == 0 { return "Window" }
+    let role = ui.role_of(slot)
+    if !(role is .Group) { return role.name() }
+    let node = ui.node(slot)
+    match (node.layer, node.flow) {
+        (.Popover { .. }, _) => "Popover"
+        (.Tooltip(_), _) => "Tooltip"
+        (.Modal, _) => "Modal"
+        (_, .Row) => "Row"
+        (_, .Overlay) => "Stack"
+        (_, .Measured) => "Text"
+        _ => "Column"
+    }
+}
+
+priv fn say(mut out: Vec<Fact>, name: str, value: str) { out.push(Fact { name: name.clone(), value: value.clone() }) }
+
+priv fn say_color(mut out: Vec<Fact>, name: str, c: ichor.Color, from: str = "") {
+    if !c.is_clear() { out.push(Fact { name: name.clone(), value: hex(c), color: c, from: from.clone() }) }
+}
+
+/// How the node behaves.
+priv fn say_state(ui: ichor.Ui, slot: u32, mut out: Vec<Fact>) {
+    let e = ui.access(slot)
+    let at = slot
+    while at != ichor.tree.NONE {
+        if ui.key(at) is .Some(k) {
+            out.push(Fact { name: "key", value: k.clone(), from: if at == slot { "" } else { kind(ui, at) } })
+            break
+        }
+        at = ui.tree.parent_of(at)
+    }
+    let h = ui.handlers(slot)
+    let takes: Vec<str> = []
+    if h.click { takes.push("click") }
+    if h.pointer { takes.push("pointer") }
+    if h.key { takes.push("keys") }
+    if h.text { takes.push("text") }
+    if h.action { takes.push("actions") }
+    if h.dismiss { takes.push("dismiss") }
+    if !takes.is_empty() { say(mut out, "takes", std.text.join(takes, ", ")) }
+    let is: Vec<str> = []
+    if e.disabled { is.push("disabled") }
+    if ui.focused() == .Some(ui.tree.id_at(slot)) { is.push("focused") }
+    if e.state.selected == .Some(true) { is.push("selected") }
+    if e.state.expanded is .Some(on) { is.push(if on { "expanded" } else { "collapsed" }) }
+    match e.state.value {
+        .Checked(on) => is.push(if on { "on" } else { "off" })
+        .Mixed => is.push("mixed")
+        .Number { at, .. } => is.push(short(at))
+        .None => {}
+    }
+    if !is.is_empty() { say(mut out, "is", std.text.join(is, ", ")) }
+}
+
+priv fn say_layout(s: ichor.Style, mut out: Vec<Fact>) {
+    say(mut out, "width", length(s.width, s.min_width, s.max_width))
+    say(mut out, "height", length(s.height, s.min_height, s.max_height))
+    if s.gap != 0.0 { say(mut out, "gap", short(s.gap)) }
+    if !(s.align_x is .Start) { say(mut out, "align x", align(s.align_x)) }
+    if !(s.align_y is .Start) { say(mut out, "align y", align(s.align_y)) }
+    if s.scroll_x || s.scroll_y { say(mut out, "scrolls", if s.scroll_x && s.scroll_y { "both ways" } else if s.scroll_x { "across" } else { "down" }) }
+}
+
+/// The colors of the moment, and which of them it has only now.
+priv fn say_look(ui: ichor.Ui, slot: u32, mut out: Vec<Fact>) {
+    let own = ui.node(slot).style
+    let now = ui.look(slot)
+    say_color(mut out, "fill", now.fill, tinted(own, own.fill, now.fill, { t => t.fill }))
+    if own.border > 0.0 { say_color(mut out, "border", now.border_color, tinted(own, own.border_color, now.border_color, { t => t.border_color })) }
+    if own.radius > 0.0 { say(mut out, "radius", short(own.radius)) }
+    if now.fill != own.hover.fill { say_color(mut out, "hover fill", own.hover.fill) }
+    if own.fade > 0.0 { say(mut out, "fade", "${short(own.fade)} s") }
+}
+
+/// Which tint brought a color, if not the style itself.
+priv fn tinted(own: ichor.Style, was: ichor.Color, now: ichor.Color, part: ichor.Tint -> ichor.Color) -> str {
+    if now == was { "" } else if now == part(own.pressed) { "pressed" } else if now == part(own.hover) { "hover" } else { "disabled" }
+}
+
+/// How the text looks, and the container that says so.
+priv fn say_text(ui: ichor.Ui, slot: u32, mut out: Vec<Fact>) {
+    let t = ui.text_style(slot)
+    let now = ui.look(slot).color
+    let color = if now.is_clear() { t.color } else { now }
+    say_color(mut out, "color", color, origin(ui, slot, { s => !s.color.is_clear() }))
+    out.push(Fact { name: "text size", value: short(t.size), from: origin(ui, slot, { s => s.text_size > 0.0 }) })
+    let font = match t.font { .Mono => "mono", .Custom(n) => "custom $n", _ => "sans" }
+    out.push(Fact { name: "font", value: "$font ${t.weight}", from: origin(ui, slot, { s => !(s.font is .Inherit) || s.weight > 0 }) })
+    if t.max_lines > 0 { say(mut out, "max lines", "${t.max_lines}") }
+}
+
+/// The nearest container whose style sets something, or nothing if the node does so itself.
+priv fn origin(ui: ichor.Ui, slot: u32, sets: ichor.Style -> bool) -> str {
+    let at = slot
+    while at != ichor.tree.NONE {
+        if sets(ui.node(at).style) { return if at == slot { "" } else { kind(ui, at) } }
+        // A layer does not take after what it was opened in.
+        at = if ui.is_layer(at) { ichor.tree.NONE } else { ui.tree.parent_of(at) }
+    }
+    "default"
+}
+
+priv fn length(l: ichor.layout.Length, low: f32, high: f32) -> str {
+    let out = match l { .Hug => "hug", .Fixed(n) => short(n), .Fill(n) => if n == 1.0 { "fill" } else { "fill ${short(n)}" } }
+    if low > 0.0 { out.push(", at least ${short(low)}") }
+    if std.f32.is_finite(high) { out.push(", at most ${short(high)}") }
+    out
+}
+
+priv fn align(a: ichor.layout.Align) -> str {
+    match a { .Start => "start", .Center => "center", .End => "end", .Baseline => "baseline", .Between => "between", .Around => "around", _ => "evenly" }
+}
+
+/// With at most one digit behind the point.
+pub fn short(x: f32) -> str {
+    let tenths = std.f32.floor(std.f32.abs(x) * 10.0 + 0.5).to_u64()
+    let sign = if x < 0.0 && tenths > 0 { "-" } else { "" }
+    if tenths % 10 == 0 { "$sign${tenths / 10}" } else { "$sign${tenths / 10}.${tenths % 10}" }
+}
+
+/// As it is written in code. A color that lets something through has its opacity behind it.
+priv fn hex(c: ichor.Color) -> str {
+    let out = "#"
+    for shift in [0u32, 8, 16] {
+        let b = (c.rgba >> shift) & 255
+        for d in [b >> 4, b & 15] { let k = d.to_u64(); out.push("0123456789abcdef"[k..k + 1]) }
+    }
+    let alpha = c.rgba >> 24
+    if alpha < 255 { out.push(" ${(alpha * 100 + 127) / 255}%") }
+    out
+}
