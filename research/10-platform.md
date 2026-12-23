@@ -19,7 +19,7 @@
 
 Blood's `objc` package can build classes at run time, so the view, the window delegate and the accessibility elements are Blood functions with C names (verified, `pkg/platform/mac_layer.blood`). That includes `NSTextInputClient`, where AppKit passes and expects `NSRange` and `NSRect` by value.
 
-Our macOS files have 2,794 lines of Blood. Blood's own `pkg/ui` has 7,285 lines of Objective-C for the same job (read, `shell_mac.m` and `a11y_mac.m`), GPUI 13,109 lines of Rust and Rune 13,384 (read, `wc -l`). They all do more than we do, so the numbers show scale and not quality.
+Our macOS files have 3,000 lines of Blood. Blood's own `pkg/ui` has 7,285 lines of Objective-C for the same job (read, `shell_mac.m` and `a11y_mac.m`), GPUI 13,109 lines of Rust and Rune 13,384 (read, `wc -l`). They all do more than we do, so the numbers show scale and not quality.
 
 Five facts about Blood 0.0.19 cost time (verified, each by a failing run):
 
@@ -70,14 +70,30 @@ So the platform takes the quit event itself, keeps it with `suspendCurrentAppleE
 - The bar changes in place while a menu is open: a title changed ten times a second under the open menu, and a submenu opened as fast as one in Finder, after about 245 ms. A bar with other entries is built once no menu is open, because emptying an open one would close it.
 - Switching windows brings the other bar. Command-Q and Command-\` are left to AppKit.
 - While Japanese composes, Command-D goes to the input method and nothing runs. Choosing the entry by mouse keeps the unfinished text and then runs it once.
+- With keys only, the open dialog gave one file, two chosen with Shift-Down and three with Command-A, and the window took keys again right after.
 - Under a dialog the entries of the program are disabled, and the Edit entries work in its name field. Jobs and frames go on. Its answer comes once, or an empty one after Cancel.
 - After a quit event under a dialog, the dialog stays. Once it was cancelled, the question about unsaved work showed, and "Save" there wrote the text and closed the window.
 
 Three facts about AppKit cost time:
 
-- After a sheet, no window of ours has the keyboard, and typing goes nowhere until a click. The platform makes the window key in `windowDidEndSheet:`. We do not know why AppKit does not do it. One guess, not tried: `[NSApp run]` calls `updateWindows` after each event, `pkg/ui` does so too (read, `shell_mac.m:3208`), and our `pump` does not.
+- After a sheet, AppKit gave the keyboard to no window. That hit our window after a dialog, and the open dialog after its own "Go to Folder" (Command-Shift-G). AppKit asks `isRunning` first, and that is false because `[NSApp run]` never runs here. Our application is a subclass that answers yes. In a plain Swift program that pulls events, this answer alone cured it, and calling `updateWindows` did not (verified, macOS 27.3.1).
 - Command-Q does nothing under a sheet, but a quit event from the Dock or a logout arrives.
 - The first of two windows that open at the start never becomes key, so AppKit never says that it is not. It blinked a caret behind the other one. The platform now says `Focused(false)` for a window that opens without the keyboard.
+
+## VoiceOver reads a table whose rows come and go
+
+A `ui.table` has nodes only for the rows near the viewport. AppKit gets those as the rows, together with the number of all rows and the true index of each (verified with an `AXUIElement` client and VoiceOver on 5,000 rows, `lab/platform_table`):
+
+- VoiceOver says "file 2 column 1, row 2", and "Size 51 KB" when it enters another column. It walked from row 2 to 20, past the 13 rows that existed at first, and each row it read became the selected one.
+- A tool can add a row to the selection, take one out, set several or none, and sort by pressing a header. Selecting tells it `AXSelectedRowsChanged`. AppKit has no notification for sorting.
+- VoiceOver selects by index: it asks for entry 13 of `AXRows` alone. When we answered with the rows that have nodes, it selected file 15 while it read file 14, and then none. `accessibilityArrayAttributeValues:index:maxCount:` now goes by the number of the row.
+- Counting only the rows with nodes, as WebKit does for web pages, was worse. VoiceOver skipped row 14 and stuck at row 16. It did not read `AXARIARowIndex` either.
+
+Two limits remain. A tool that reads the whole of `AXRows` gets only the rows with nodes, although the count says 5,000. And the rows of `ui.table` lie in a part that scrolls, which `ichor.access` has to leave out before AppKit finds them. These runs had that change in `Mirror`; it is not in this package.
+
+## Photos
+
+A JPEG of 12 megapixels, stored on its side, showed upright, in full and in the right colors (verified, `lab/platform_photo`). A worker decoded it in 50 ms, to the same pixels as on Linux. The idle window took no CPU afterwards. VoiceOver says "Holiday photo, image", and does not find a picture without a name.
 
 ## A window can choose its look
 
@@ -172,6 +188,5 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 - A window's look cannot change while it is open, which a program with a light and a dark theme will want.
 - The menu bar has no Window or Help menu, no recent files and no Services. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
-- The dialog to open files has a sheet of its own for "Go to Folder" (Command-Shift-G). After that one the dialog takes no keys until a click (verified, the program then has no key window). Choosing one file or one folder works. Several at once was not seen to work or to fail, because this got in the way.
-- VoiceOver ran once on the satellite, with `lab/platform_bar`. It said "In, button", "Text, edit text", and "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that. Nothing else was tried with it.
+- VoiceOver was tried with `lab/platform_bar`, `lab/platform_table` and `lab/platform_photo` only, moved by its script commands and not by its keys. In the first it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
 - Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, and a person at the keyboard and trackpad.
