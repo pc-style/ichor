@@ -142,6 +142,9 @@ pub struct Ui {
     pub copied: Option<str>
     /// Asks the program to read the clipboard and send `WindowEvent.Paste`.
     pub wants_paste: bool
+    /// Nothing here used the last key that went down, nothing is bound to it, and no menu is open. The system may do
+    /// something with it. Each key sets it anew, so `kept` leaves it out.
+    pub left_key: bool
     menus: MenuBar
     files: FileCalls
     drops: Drops
@@ -299,11 +302,12 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         follows_focus: false
         copied: .None
         wants_paste: false
+        left_key: false
         menus: MenuBar {}
         files: FileCalls {}
         drops: Drops {}
         looks: Looks {}
-        colors: DARK
+        colors: LIGHT
         leave: .None
         wrote_leaving: false
         wants_out: false
@@ -399,10 +403,16 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.skip_moves()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
+    // The user clicked the close button or an entry of the system's menu bar, which no event of the pointer tells.
+    // Only a key that was left right before can have done it too, as Command-W does.
+    let left = std.mem.replace(mut ui.left_key, false)
+    if what is .CloseRequested | .Action(_) && !left { ui.input.state.keyboard = false }
     if what is .Action(code) { ui.choose(mut state, code, view) }
     if what is .Files(paths) { ui.answer_files(mut state, paths, view) }
     if what is .Drop(d) { ui.drag_files(mut state, d, view) }
     if what is .CloseRequested {
+        // Or `before_close` would not know of a word that the input method has not finished.
+        ui.finish_composition(mut state, view)
         ui.leave = .Waits
         ui.build(mut state, view)
     }
@@ -455,6 +465,8 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
     // What the program has scrolled out of sight before this event is not the user's doing.
     let hidden = ui.focused() is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
     let was = ui.focused()
+    // Set once an action is offered, also when nobody does it.
+    let bound = false
     while ui.next_step() is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
@@ -491,10 +503,16 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                 .Text(t) => ui.type_text(mut state, t, view)
                 .Nothing => {}
             }
-            .Action { binding, .. } => while ui.input.visit() is .Some(v) {
-                if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
+            .Action { binding, .. } => {
+                bound = true
+                ui.left_key = false
+                while ui.input.visit() is .Some(v) {
+                    if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
+                }
             }
-            .Key(k) => if !ui.type_key(mut state, k.clone(), view) {
+            .Key(k) => {
+                ui.left_key = false
+                if ui.type_key(mut state, k.clone(), view) { continue }
                 if ui.walks(k) {
                     // A handler that let the key go on may have removed the control or the menu with the focus.
                     ui.settle_view(mut state, view)
@@ -505,7 +523,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                 } else if ui.spells(k) {
                     ui.settle_view(mut state, view)
                     ui.jump(k)
-                }
+                } else if !(k.name is .Escape) { ui.left_key = k.down && !bound && ui.menu_in_use() is .None }
                 ui.escape(mut state, k, view)
             }
         }
@@ -688,15 +706,20 @@ fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
     ui.check_bars()
 }
 
-/// Runs the view, and again while a list has to draw other rows than it did.
+/// Runs the view, and again while a list has to draw other rows than it did. If the colors have changed on the way,
+/// it runs once more too, because a canvas may have been drawn before.
 priv fn Ui.run_rows<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.run_view(mut state, view)
     let runs: u64 = 1
     ui.repeats = true
-    while runs < RUNS && ui.fit_lists() {
+    // Only once, or a view that always changes them would never be done.
+    let late = ui.looks.late
+    while runs < RUNS && (late || ui.fit_lists()) {
+        late = false
         ui.run_view(mut state, view)
         runs += 1
     }
+    ui.looks.late = false
     ui.repeats = false
 }
 
@@ -711,7 +734,10 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.pictures.begin()
     ui.dividers.all.clear()
     ui.follows_focus = false
-    ui.looks = Looks { system: ui.looks.system }
+    let themed = ui.looks.chosen.is_some()
+    ui.looks.asked = false
+    ui.looks.chosen = .None
+    ui.looks.lacks = .None
     ui.asking = ui.asking.again()
     if ui.checks_keys {
         ui.twin = .None
@@ -731,6 +757,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.begin_run()
     let was = ui.enter_phase(.Some(.View))
     view(mut ui, mut state)
+    ui.end_theme(themed)
     ui.settle_clicks(ui.tree.root())
     ui.settle_listeners()
     ui.menus.finish()
@@ -1008,6 +1035,7 @@ pub const BUTTON: Style = Style {
     align_y: .Center
     radius: 6.0
     fill: CONTROL
+    color: TEXT
     hover: Tint { fill: CONTROL_HOVER }
     pressed: Tint { fill: CONTROL_PRESSED }
     disabled: Tint { fill: ichor.Color { rgba: 0x33808080 }, color: TEXT_DISABLED }

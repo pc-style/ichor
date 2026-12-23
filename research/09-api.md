@@ -215,16 +215,16 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
 - **Short names:** `Color`, `Edges`, `Point`, `Size` and `Rect` are in `ichor`, next to `Style`. `ichor.scene`, `ichor.layout` and `ichor.core` declare them there, because those packages need them too and Blood has no aliases.
-- **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
+- **Tokens:** constants. A color in them can be a name, such as `ichor.TEXT` or `ichor.Color.own(0)`, and `ui.theme` says what it is in a light and in a dark window.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
 **`align_x` and `align_y` place the text of a text or a button too**, each line of it. One pair of names does for both, because nothing has children and text of its own. `BUTTON` and `TAB` center theirs, and an `ENTRY` of a menu starts at the left. Layout decides how far down the text starts (`Layout.content_span`), so the letters, the caret, the selection, clicks and the baseline of a row all go by one rule.
 
 In a box that is too short, centered text sticks out as far above as below. Text at the top still starts at the top, because a paragraph that is cut should show its beginning. Only `End` shows the end.
 
-A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
+A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. What `on_pointer` holds, such as a slider or a divider, keeps both until the button is up, wherever the pointer goes, and nothing beside it lights up meanwhile. A button goes out when the pointer leaves it, because letting go there does not press it. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
-The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+Named colors are looked up when the window is painted, and not by the renderer, which the lab also tried. A theme change therefore runs the view once. That costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
 ## A menu closes when an entry is picked
 
@@ -240,7 +240,8 @@ This took 17 lines with `ui.local`, `ui.popover` and `ui.on_dismiss`, and every 
 - **`ui.entry` is a button that then dismisses the popover around it,** through that popover's `on_dismiss`. So entries also work in a popover that the application opens, such as a menu for the right mouse button.
 - **It goes on to the popovers further out that have entries of their own.** That tells a menu in a menu from a menu in a panel of settings, without an option.
 - **The handler runs before the menu closes,** because without the menu the view would not come to the handler. If it removes the row of the menu, `on_dismiss` does not run.
-- **Enter and Space only press what the user can see marked.** A menu that a click opened has the focus itself, because the ring shows only for a user at the keyboard. Before, its first entry had the focus unseen: Enter ran it, and Down went to the second one. The trial on a Mac found that. When the pointer is on an entry, that one is lit, so Enter picks it and the arrow keys go on from it, as on macOS. A menu opened by key starts at its first entry. The same holds for submenus, for a select without a chosen value, and for a popover with entries. A field at the top of one still gets the focus at once.
+- **Enter and Space only press what the user can see marked.** A menu that a click opened has the focus itself, because the ring shows only for a user at the keyboard. Before, its first entry had the focus unseen: Enter ran it, and Down went to the second one. The trial on a Mac found that. When the pointer is on an entry, that one is lit, so Enter picks it and the arrow keys go on from it, as on macOS. A menu opened by key starts at its first entry. The same holds for submenus and for a select without a chosen value.
+- **It is one rule for all layers that take the focus,** so also for a modal and a popover with a form. When one opens and the ring would not show, the layer has the focus itself until Tab, or until an arrow key in a popover. So a "Save changes?" that a click opens does not save on Enter. After a key it opens with the ring on its first control. A field or an editor at the top gets the focus at once, because its caret shows where typing goes. macOS marks a default button for Enter, which Ichor does not have yet.
 - **`ui.menu` takes no `?`,** because a click on its button changes only what `menu` keeps, and the rest of the view may run on.
 
 ## A control with a value does not say that it changed
@@ -344,6 +345,8 @@ ui.row(ROOM) { ui =>
 
 **The smallest sizes are those of the panes,** `min_width` and `min_height`. The divider reads them and stops there, and also where the other panes have no more to give.
 
+**A maximum holds for the pane that the divider sizes, and between two shares for the other one too.** Past that only the number would go on, and the next change of the window would show it. A `.Fixed` pane gets smaller past the maximum of its neighbor, and room stays free behind. To stop there would be a trap in a wide window that has such room from the start: the user could make the pane larger and never smaller again.
+
 **In a narrow window layout takes from the panes, and the number stays.** With 240, 300 and 200 points as above and an outline on the right:
 
 | Window | Files, 240, at least 160 | Middle, at least 300 | Outline, 200, at least 120 |
@@ -416,7 +419,7 @@ A row that shows takes 24 bytes. Opening and closing move those after it, which 
 
 What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. For the same reason `Outline.find` cannot call `Chosen.find` (`call_aliases`), and has the same loop. The block can use other fields, such as `me.all`, but no method of all of `me`.
 
-A branch that has its own key among the rows inside it opens without end. Each key may show once, as in a list, and nothing checks that yet when a branch opens.
+**A branch does not open inside itself.** Each key may show once, as in a list, but data can be wrong, and a link can lead back up. `fill` and `pick` leave a row closed when an open branch around it has the same key. They compare only with the branches around, so that costs by the depth. Both rows count as chosen then, and `check_keys` finds them in a test.
 
 Not there: dragging rows, and opening a branch together with all that is in it.
 
@@ -426,4 +429,3 @@ Not there: dragging rows, and opening a branch together with all that is in it.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
-- The tree and the divider on a Mac. `mac_access.blood` gives a tree the role of a table, and does not say which row is in which.
