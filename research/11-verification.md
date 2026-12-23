@@ -80,7 +80,7 @@ ichor.testing.prove(app, app.start(state), rules)     // also fails when it coul
 - It says nothing if two of the rows read the same, if a number in a text of its own counts them, if a helper shows A or B in one place, if a plain loop is only sorted, or about how far a row is scrolled.
 - It can be wrong in a list of two rows whose texts say only what state they are in, such as "More" and "Less".
 
-`basics()` holds five rules for every app: controls have names, focus is never lost, Escape closes the top dialog, a dialog blocks what is behind it, and nothing overflows. An app adds its own as a function of the screen before, the step, and the screen after.
+`basics()` holds six rules for every app: controls have names, focus is never lost, Escape closes the top dialog, a dialog blocks what is behind it, nothing overflows, and no modal, popover or window has two default buttons. An app adds its own as a function of the screen before, the step, and the screen after.
 
 ## Exploring finds what a click test misses
 

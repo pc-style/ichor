@@ -241,7 +241,7 @@ This took 17 lines with `ui.local`, `ui.popover` and `ui.on_dismiss`, and every 
 - **It goes on to the popovers further out that have entries of their own.** That tells a menu in a menu from a menu in a panel of settings, without an option.
 - **The handler runs before the menu closes,** because without the menu the view would not come to the handler. If it removes the row of the menu, `on_dismiss` does not run.
 - **Enter and Space only press what the user can see marked.** A menu that a click opened has the focus itself, because the ring shows only for a user at the keyboard. Before, its first entry had the focus unseen: Enter ran it, and Down went to the second one. The trial on a Mac found that. When the pointer is on an entry, that one is lit, so Enter picks it and the arrow keys go on from it, as on macOS. A menu opened by key starts at its first entry. The same holds for submenus and for a select without a chosen value.
-- **It is one rule for all layers that take the focus,** so also for a modal and a popover with a form. When one opens and the ring would not show, the layer has the focus itself until Tab, or until an arrow key in a popover. So a "Save changes?" that a click opens does not save on Enter. After a key it opens with the ring on its first control. A field or an editor at the top gets the focus at once, because its caret shows where typing goes. macOS marks a default button for Enter, which Ichor does not have yet.
+- **It is one rule for all layers that take the focus,** so also for a modal and a popover with a form. When one opens and the ring would not show, the layer has the focus itself until Tab, or until an arrow key in a popover. So a "Save changes?" that a click opens does not save on Enter. After a key it opens with the ring on its first control. A field or an editor at the top gets the focus at once, because its caret shows where typing goes. A [default button](#a-default-button-takes-enter-from-anywhere-in-its-layer) shows by its color that it takes Enter, so it works at once.
 - **`ui.menu` takes no `?`,** because a click on its button changes only what `menu` keeps, and the rest of the view may run on.
 
 ## A control with a value does not say that it changed
@@ -340,7 +340,7 @@ ui.on_key() { k => me.key(k, page) }?
 The outline goes with a click, but the focus stays where it was. So a click on an empty place, on the close button or in the menu bar left a button that Enter pressed unseen. A click on "Remove eggs" was the worst: the row went, the focus went on to a button of the next row, and Enter pressed that one.
 
 - **With an outline the control takes the key.** An entry that the pointer lights in an open menu counts as well.
-- **Without one, Enter is for the containers around the control.** If none of them takes it, a button that was just clicked does. Any other only gets its outline back, and the next Enter presses it.
+- **Without one, Enter is for the containers around the control.** Then comes the default button of the layer, and then a button that was just clicked. Any other only gets its outline back, and the next Enter presses it.
 - **Space goes to a button that was just clicked,** and otherwise only brings the outline back.
 - **A tool that moves the focus shows the outline,** because whoever uses one is not at the mouse.
 - **The box of a menu or a modal never has an outline,** also while it has the focus itself. Nothing in it would be pressed.
@@ -348,6 +348,25 @@ The outline goes with a click, but the focus stays where it was. So a click on a
 `Ui.kept` has whether the last click was on the control with the focus, because the same screen goes on in another way with it.
 
 **A divider does not inherit the focus of a control that is gone.** The next arrow key would move it, and the user never went there. The focus goes on to the control after it, or back to the one before. Tab still stops at the divider.
+
+## A default button takes Enter from anywhere in its layer
+
+```blood
+ui.modal("Save changes?") { ui =>
+    ui.default_button("Save") { me.save() }?
+    ui.button("Don't Save") { me.leaving = .Yes }?
+}
+```
+
+It is a call of its own and not an option of `ui.button`, because it differs in what the keyboard does and in its color. The color is what tells the user that Enter works, so the two belong together.
+
+- **Whatever else uses Enter goes first:** a control with an outline, an editor, a table, and an `ui.on_key` around the focus. A button that was only clicked comes after it, because "Save" still looks like the answer to Enter then.
+- **Each layer has its own.** Enter in a modal without one presses nothing, also not in the window behind it. The layer is fixed before any handler runs, so the Enter that opens a question never answers it. A held key presses nothing, and neither does the Enter that ends a word in an input method.
+- **A disabled one keeps Enter.** Otherwise Enter would press whatever was clicked last, only because a form is not filled in yet.
+- **A modal that a key opened begins at its default button,** unless a field comes first. It used to begin at the first control. With "Don't Save" in front, as macOS orders them, the outline would stand there and Enter would throw the work away.
+- **Two in one layer is a mistake that the types do not show.** Enter presses the first. `ichor.testing.basics()` reports it with both names.
+
+`ACCENT_HOVER` and `ACCENT_PRESSED` are darker than `ACCENT` in both looks, because white text on a lighter blue falls below 4.5 to 1. White on them has 5.45 and 6.32.
 
 ## Ichor as a Git dependency
 

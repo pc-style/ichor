@@ -1,0 +1,203 @@
+/// What Enter does where there is a default button.
+namespace ichor.default_tests
+
+struct Form {
+    name: str = ""
+    code: str = ""
+    text: ichor.edit.Document
+    log: str = ""
+    /// "Save" is disabled.
+    off: bool = false
+    /// The container around the controls uses Enter.
+    takes: bool = false
+    /// "Save", "Other" and the container ask first.
+    asks: bool = false
+    asking: bool = false
+    /// The question is a popover and not a modal, and has a default button.
+    small: bool = false
+    own: bool = true
+    /// It has the field before "No".
+    types: bool = false
+}
+
+priv fn Form.did(mut me: Form, what: str) {
+    me.log.push("$what ")
+    if me.asks { me.asking = true }
+}
+
+priv fn form(mut ui: ichor.Ui, mut me: Form) {
+    try {
+        ui.column() { ui =>
+            ui.on_key() { k =>
+                let on = me.takes && k.is_press(.Enter)
+                if on { me.did("around") }
+                on
+            }?
+            ui.field("Name", mut me.name)?
+            ui.editor("Text", mut me.text)?
+            ui.button("Other") { me.did("other") }?
+            ui.default_button("Save", disabled: me.off) { me.did("save") }?
+        }
+        if me.asking {
+            if me.small { ui.popover(focus: true) { ui => question(mut ui, mut me)? } } else { ui.modal("Sure?") { ui => question(mut ui, mut me)? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn question(mut ui: ichor.Ui, mut me: Form) fails { ichor.Done } {
+    if me.types { ui.field("Code", mut me.code)? }
+    ui.button("No") { me.log.push("no ") }?
+    if !me.types { ui.field("Code", mut me.code)? }
+    if me.own { ui.default_button("Yes") { me.log.push("yes ") }? }
+}
+
+priv struct User { ui: ichor.Ui, me: Form }
+
+priv fn user(move me: Form) -> User {
+    let u = User { ui: ichor.Ui.new(ichor.Size { w: 300.0, h: 400.0 }), me: move me }
+    u.ui.build(mut u.me, form)
+    u
+}
+
+priv fn new_form() -> Form { Form { text: ichor.edit.Document.new("") } }
+
+priv fn User.send(mut u: User, what: ichor.event.WindowEvent) { u.ui.handle(mut u.me, 0, what, form) }
+priv fn User.press(mut u: User, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}, repeat: bool = false) { u.send(.Key(ichor.event.Key { down: true, name, mods, repeat })) }
+priv fn User.space(mut u: User) { u.send(.Key(ichor.event.Key { down: true, name: .Char, base: " ", text: " " })) }
+
+/// Clicks a control, or a place with nothing for "".
+priv fn User.click(mut u: User, name: str) {
+    let at = ichor.Point { x: 299.0, y: 399.0 }
+    for role in [ichor.access.Role.Button, .TextField] { if u.ui.find(role, name) is .Some(id) { let r = u.ui.rect(id); at = ichor.Point { x: r.x + 4.0, y: r.y + 4.0 } } }
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, .Up { button: .Left }] { u.send(.Pointer(ichor.event.Pointer { kind, at })) }
+}
+
+priv fn User.focus(u: User) -> str { if u.ui.focused() is .Some(id) { u.ui.label(id.slot).to_owned() } else { "-" } }
+
+/// What it did since this was asked last.
+priv fn User.did(mut u: User) -> str { std.mem.take(mut u.me.log) }
+
+priv fn User.enter(mut u: User) -> str {
+    let _ = u.did()
+    u.press(.Enter)
+    u.did()
+}
+
+test "Enter presses the default button from anywhere, unless something else uses it" {
+    let u = user(new_form())
+    // Nothing has the focus.
+    assert u.enter() == "save "
+    u.click("Name")
+    assert u.enter() == "save " && u.me.name == ""
+    // An editor starts a new line.
+    u.click("Text")
+    assert u.enter() == "" && u.me.text.read() == "\n"
+    // Tab goes to "Other", which has an outline then, and to "Save" itself.
+    u.press(.Tab)
+    assert u.enter() == "other "
+    u.press(.Tab)
+    assert u.enter() == "save "
+    // Without the outline nobody can tell that "Other" has the focus, and "Save" still looks like the default.
+    u.click("Other")
+    assert u.enter() == "save "
+    u.click("Other")
+    let _ = u.did()
+    u.space()
+    assert u.did() == "other "
+    u.click("")
+    assert u.enter() == "save "
+    u.me.takes = true
+    for name in ["Name", "Other", ""] {
+        u.click(name)
+        assert u.enter() == "around "
+    }
+}
+
+test "only Enter alone presses it, and once for each press" {
+    let u = user(new_form())
+    u.click("Name")
+    for mods in [ichor.event.Mods { shift: true }, ichor.event.Mods { ctrl: true }, ichor.event.Mods { alt: true }] { u.press(.Enter, mods) }
+    u.press(.Enter, ichor.event.Mods {}, true)
+    u.send(.Key(ichor.event.Key { down: false, name: .Enter }))
+    u.space()
+    assert u.did() == "" && u.me.name == " "
+    u.press(.Enter)
+    u.press(.Enter, ichor.event.Mods {}, true)
+    assert u.did() == "save "
+}
+
+test "a disabled default button keeps Enter from everything after it" {
+    let u = user(Form { off: true, ..new_form() })
+    for name in ["", "Name"] {
+        u.click(name)
+        assert u.enter() == "" && !u.ui.left_key
+    }
+    u.click("Other")
+    assert u.enter() == ""
+    // What comes before it still gets the key.
+    u.click("Text")
+    assert u.enter() == "" && u.me.text.read() == "\n"
+    u.press(.Tab)
+    assert u.enter() == "other "
+}
+
+test "in a modal or a popover Enter presses its own default button, and never the one behind it" {
+    for small in [false, true] {
+        for own in [true, false] {
+            let u = user(Form { small, own, asks: true, ..new_form() })
+            let yes = if own { "yes " } else { "" }
+            // After a click the layer has the focus itself.
+            u.click("Save")
+            assert u.me.asking && u.enter() == yes
+            u.click("Code")
+            assert u.enter() == yes
+            u.click("No")
+            assert u.enter() == (if own { "yes " } else { "no " })
+            u.click("Code")
+            u.press(.Tab, ichor.event.Mods { shift: true })
+            assert u.enter() == "no "
+        }
+    }
+}
+
+test "the Enter that opens a question does not answer it, also when it is held" {
+    for small in [false, true] {
+        for (by, did) in [("Name", "save "), ("Other", "other "), ("around", "around ")] {
+            let u = user(Form { small, asks: true, takes: by == "around", ..new_form() })
+            u.click("Name")
+            if by == "Other" { for _ in 0..2 { u.press(.Tab) } }
+            assert u.enter() == did && u.me.asking
+            for _ in 0..3 { u.press(.Enter, ichor.event.Mods {}, true) }
+            u.send(.Key(ichor.event.Key { down: false, name: .Enter }))
+            assert u.did() == ""
+            assert u.enter() == "yes "
+        }
+    }
+}
+
+test "a question that a key opened begins at a field, at its default button or at its first control" {
+    for small in [false, true] {
+        for (own, types, name) in [(true, false, "Yes"), (true, true, "Code"), (false, false, "No"), (false, true, "Code")] {
+            let u = user(Form { small, own, types, asks: true, ..new_form() })
+            u.press(.Enter)
+            assert u.focus() == name
+            // It stays where the user goes.
+            u.press(.Tab)
+            let next = u.focus()
+            u.ui.build(mut u.me, form)
+            assert next != name && u.focus() == next
+        }
+    }
+}
+
+test "the Enter that ends a word in an input method presses nothing" {
+    let u = user(new_form())
+    u.click("Name")
+    u.send(.Compose(ichor.event.Composition { text: "に" }))
+    assert u.enter() == "" && u.me.name == ""
+    u.send(.Commit("日"))
+    // It is still down, and a platform tells of that only as a key that is held.
+    u.press(.Enter, ichor.event.Mods {}, true)
+    assert u.did() == "" && u.me.name == "日"
+    assert u.enter() == "save "
+}
