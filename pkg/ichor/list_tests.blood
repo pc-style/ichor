@@ -465,6 +465,29 @@ fn span(ui: ichor.Ui) -> ((u64, f32), (u64, f32)) needs { std.test.Asserts } {
     (first ?? (0, std.f32.INFINITY), last)
 }
 
+test "a list that is given another target goes where that one asks, and a new one asks for nothing" {
+    let me = Long { count: 1000 }
+    let ui = ichor.Ui.new(VIEW)
+    // Both have been called once.
+    let (one, two) = (ichor.ListTarget.new(), ichor.ListTarget.new())
+    one.row(600)
+    two.row(300)
+    for (target, to) in [(one, 600u64), (two, 300u64)] {
+        me.target = target
+        ui.build(mut me, long)
+        let (a, z) = span(ui)
+        assert a.0 <= to && to <= z.0
+    }
+    ui.handle(mut me, 0, wheel(-70.0), long)
+    let was = span(ui)
+    // The list has answered `two`, also when it had a new one in between.
+    for target in [ichor.ListTarget.new(), two] {
+        me.target = target
+        ui.build(mut me, long)
+        assert span(ui) == was
+    }
+}
+
 test "a list of 1,000,000 rows is exact at every distance, and draws a few of them" {
     let me = Long { count: 1_000_000 }
     let ui = ichor.Ui.new(VIEW)
@@ -929,4 +952,159 @@ test "the focus of a control that vanishes goes to the next row, also from the l
         assert me.cut == [i] && focus_of(ui) == "Keep ${i + 1}"
     }
     assert last > 0
+}
+
+/// A list with a chosen row that Page Up and Page Down move. `behind` asks for the page after the list.
+struct Pages { tall: Vec<f32>, at: u64 = 0, target: ichor.ListTarget = ichor.ListTarget.new(), behind: bool = false, gap: f32 = 0.0 }
+
+fn Pages.key(mut me: Pages, k: ichor.event.Key, page: ichor.Page) -> bool {
+    match k.name {
+        .PageUp => me.at = page.up
+        .PageDown => me.at = page.down
+        _ => return false
+    }
+    me.target.row(me.at)
+    true
+}
+
+fn paged(mut ui: ichor.Ui, mut me: Pages) {
+    try {
+        ui.button("here", style: ichor.Style { height: .Fixed(10.0) }) {}?
+        if !me.behind {
+            let page = ui.page(me.at)
+            ui.on_key() { k => me.key(k, page) }?
+        }
+        ui.list(mut me, me.tall.len(), { _, i => i }, show: me.target, style: ichor.Style { gap: me.gap, ..FULL }) { ui, me, i => ui.text("row $i", height: .Fixed(me.tall[i])) }
+        if me.behind {
+            let page = ui.page(me.at)
+            ui.on_key() { k => me.key(k, page) }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn named_key(name: ichor.event.KeyName) -> ichor.event.WindowEvent { .Key(ichor.event.Key { down: true, name }) }
+
+/// The last row that fits with `at` in the viewport. Rows the list did not draw are `other` points tall.
+fn fits(ui: ichor.Ui, me: Pages, down: bool, other: f32) -> u64 {
+    let drawn = [r.index for r in ui.lists[0].rows]
+    let room = ui.rect(ui.lists[0].id).h
+    let i = me.at
+    loop {
+        room -= if drawn.contains(i) { me.tall[i] } else { other }
+        if room < 0.0 { return if down { std.num.max(i - 1, std.num.min(me.at + 1, me.tall.len() - 1)) } else { std.num.min(i + 1, me.at.saturating_sub(1)) } }
+        if i == (if down { me.tall.len() - 1 } else { 0 }) { return i }
+        i = if down { i + 1 } else { i - 1 }
+        room -= me.gap
+    }
+}
+
+test "a page goes to the edge of the view and then one view further, among rows of any height" {
+    let edges: u64 = 0
+    let further: u64 = 0
+    for start in 1..=24u64 {
+        let seed = start
+        let me = Pages { tall: [tall(i * 13 + start) for i in 0..3 + next(mut seed) % 120], behind: start % 2 == 0, gap: (start % 3).to_f32() * 2.0 }
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, paged)
+        ui.handle(mut me, 0, tab(false), paged)
+        for _ in 0..60 {
+            let op = next(mut seed) % 6
+            if op == 0 { ui.handle(mut me, 0, wheel((next(mut seed) % 400).to_f32() - 200.0), paged) }
+            if op == 1 {
+                me.at = next(mut seed) % me.tall.len()
+                ui.build(mut me, paged)
+            }
+            let down = next(mut seed) % 2 == 0
+            let was = me.at
+            // The rows wholly in view, by what is on screen.
+            let list = ui.rect(ui.lists[0].id)
+            let whole: Vec<u64> = []
+            let shows = false
+            for r in ui.lists[0].rows {
+                let box = ui.rect(r.id)
+                if box.y >= list.y && box.y + box.h <= list.y + list.h { whole.push(r.index) }
+                if r.index == was { shows = box.y < list.y + list.h && box.y + box.h > list.y }
+            }
+            let edge = if whole.is_empty() { was } else if down { whole[whole.len() - 1] } else { whole[0] }
+            // Of the rows that are not drawn it says only that they are between 10 and 40 points tall.
+            let (near, far) = (fits(ui, me, down, 40.0), fits(ui, me, down, 10.0))
+            ui.handle(mut me, 0, named_key(if down { .PageDown } else { .PageUp }), paged)
+            if shows && (if down { edge > was } else { edge < was }) {
+                edges += 1
+                assert me.at == edge
+            } else {
+                further += 1
+                assert me.at >= std.num.min(near, far) && me.at <= std.num.max(near, far)
+            }
+            let box = ui.rect(ui.find(.Text, "row ${me.at}") ?? ui.tree.root())
+            assert box.y >= list.y - 0.1 && box.y + box.h <= list.y + list.h + 0.1
+        }
+        // It stops at both ends, and gets there one row at a time at worst.
+        for (key, end) in [(ichor.event.KeyName.PageDown, me.tall.len() - 1), (ichor.event.KeyName.PageUp, 0)] {
+            for _ in 0..me.tall.len() { ui.handle(mut me, 0, named_key(key), paged) }
+            assert me.at == end
+        }
+    }
+    assert edges > 200 && further > 200
+}
+
+test "a page is exact among 1,000,000 rows of one height, also far from the rows in view" {
+    let me = Pages { tall: Vec.filled(1_000_000, 20.0f32) }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, paged)
+    ui.handle(mut me, 0, tab(false), paged)
+    // Four rows fit in the 90 points of the list.
+    for want in [3u64, 6, 9] {
+        ui.handle(mut me, 0, named_key(.PageDown), paged)
+        assert me.at == want
+    }
+    // Rows 6 to 9 are in view now.
+    for want in [6u64, 3, 0, 0] {
+        ui.handle(mut me, 0, named_key(.PageUp), paged)
+        assert me.at == want
+    }
+    for (at, key, want) in [(700_000u64, ichor.event.KeyName.PageDown, 700_003u64), (500_000, .PageUp, 499_997), (999_998, .PageDown, 999_999), (1, .PageUp, 0)] {
+        me.at = at
+        ui.build(mut me, paged)
+        ui.handle(mut me, 0, named_key(key), paged)
+        assert me.at == want
+    }
+}
+
+test "a page is at least one row when two do not fit" {
+    let me = Pages { tall: Vec.filled(4, 60.0f32) }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, paged)
+    ui.handle(mut me, 0, tab(false), paged)
+    for (key, want) in [(ichor.event.KeyName.PageDown, 1u64), (.PageDown, 2), (.PageDown, 3), (.PageDown, 3), (.PageUp, 2), (.PageUp, 1), (.PageUp, 0), (.PageUp, 0)] {
+        ui.handle(mut me, 0, named_key(key), paged)
+        assert me.at == want
+    }
+}
+
+/// Two lists, the first of which can come later. The pages from row 0 are asked for before both, behind them and
+/// in a container of its own.
+@derive(Copy)
+struct Lists { first: bool = false, before: ichor.Page = ichor.Page { up: 9, down: 9 }, behind: ichor.Page = ichor.Page { up: 9, down: 9 }, beside: ichor.Page = ichor.Page { up: 9, down: 9 } }
+
+fn two_lists(mut ui: ichor.Ui, mut me: Lists) {
+    me.before = ui.page(0)
+    if me.first { ui.list(mut me, 50, { _, i => i }) { ui, _, i => ui.text("tall $i", height: .Fixed(24.0)) } }
+    ui.list(mut me, 50, { _, i => i }) { ui, _, i => ui.text("low $i", height: .Fixed(10.0)) }
+    ui.column() { ui => me.beside = ui.page(0) }
+    me.behind = ui.page(0)
+}
+
+test "a page is about the first list in the container around the call" {
+    let me = Lists {}
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, two_lists)
+    ui.build(mut me, two_lists)
+    assert me.before == (ichor.Page { up: 0, down: 9 }) && me.behind == me.before
+    me.first = true
+    ui.build(mut me, two_lists)
+    ui.build(mut me, two_lists)
+    // Each list has 50 points now.
+    assert me.before == (ichor.Page { up: 0, down: 1 }) && me.behind == me.before
+    assert me.beside == (ichor.Page { up: 0, down: 0 })
 }
