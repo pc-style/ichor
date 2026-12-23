@@ -1,0 +1,938 @@
+/// Selecting text that is there to be read: with the pointer, next to other controls, and while the text changes.
+/// Without a font, letters are blocks 5 wide in lines 15 tall.
+namespace ichor.selectable_tests
+
+priv const PAGE: ichor.Size = ichor.Size { w: 200.0, h: 1000.0 }
+priv const CTRL: ichor.event.Mods = ichor.event.Mods { ctrl: true }
+priv const SHIFT: ichor.event.Mods = ichor.event.Mods { shift: true }
+priv const MARKED: ichor.Color = ichor.LIGHT.at(ichor.SELECTION)
+
+@derive(Copy, Eq)
+enum Kind {
+    Text
+    Link
+    /// A text in a row that takes clicks.
+    Row
+    Button
+    /// Two texts side by side, `text` and "and".
+    Pair
+    /// A text that shows its first line only.
+    Cut
+    /// A box that takes the pointer for itself.
+    Grab
+    Field
+    Editor
+    Icon
+}
+
+@derive(Eq)
+struct Part { id: u64, text: str, kind: Kind = .Text }
+
+struct Talk {
+    parts: Vec<Part> = []
+    /// What was clicked.
+    log: str = ""
+    draft: str = "draft"
+    body: ichor.edit.Document
+    /// The menu in the column, as in a right click.
+    menu: bool = false
+    /// A question in front of everything.
+    asks: bool = false
+    /// The height of the part of the window that scrolls, or 0 for none.
+    tall: f32 = 0.0
+    plain: bool = false
+    runs: u32 = 0
+}
+
+fn talk(mut ui: ichor.Ui, mut me: Talk) {
+    me.runs += 1
+    try {
+        ui.column(text_size: 10.0, width: .Fill(1.0)) { ui =>
+            ui.field("Draft", mut me.draft, style: ichor.Style { width: .Fill(1.0) })?
+            ui.column(width: .Fill(1.0), height: if me.tall > 0.0 { .Fixed(me.tall) } else { .Hug }, scroll_y: me.tall > 0.0) { ui =>
+                ui.column(width: .Fill(1.0)) { ui =>
+                    if !me.plain { ui.selectable() }
+                    for i in 0..me.parts.len() { ui.keyed(me.parts[i].id) { ui => part(mut ui, mut me, i)? } }
+                    if me.menu {
+                        ui.popover(focus: true) { ui =>
+                            ui.on_dismiss() { me.menu = false }?
+                            ui.action_entry("Copy", ichor.Edit.Copy)
+                            ui.action_entry("Select All", ichor.Edit.SelectAll)
+                        }
+                    }
+                }
+            }
+            ui.button("After", style: ichor.Style {}) { me.log.push("after ") }?
+            if me.asks { ui.modal("Sure?") { ui => ui.button("Yes") { me.asks = false }? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn part(mut ui: ichor.Ui, mut me: Talk, i: u64) fails { ichor.Done } {
+    let text = me.parts[i].text.clone()
+    let wide = ichor.Style { width: .Fill(1.0) }
+    match me.parts[i].kind {
+        .Text => ui.text(text)
+        .Link => ui.link(text) { me.log.push("$text ") }?
+        .Row => ui.row(wide) { ui =>
+            ui.on_click() { me.log.push("$text ") }?
+            ui.text(text)
+        }
+        .Button => ui.button(text, style: wide) { me.log.push("$text ") }?
+        .Pair => ui.row(gap: 10.0) { ui =>
+            ui.text(text)
+            ui.text("and")
+        }
+        .Cut => ui.text(text, width: .Fixed(30.0), max_lines: 1)
+        .Grab => ui.row(wide) { ui =>
+            ui.on_pointer() { p => me.log.push("${p.kind} ") }?
+            ui.text(text)
+        }
+        .Field => ui.field(text, mut me.draft, style: wide)?
+        .Editor => ui.editor(text, mut me.body, style: ichor.Style { width: .Fill(1.0), height: .Fixed(15.0) })?
+        .Icon => ui.icon(ichor.scene.Scene.new(ichor.Size { w: 10.0, h: 10.0 }), text)
+    }
+}
+
+struct Desk { ui: ichor.Ui, me: Talk, now: u64 = 0 }
+
+priv fn desk(parts: [(str, Kind)], tall: f32 = 0.0) -> Desk {
+    let d = Desk { ui: ichor.Ui.new(PAGE, 1.0, false), me: Talk { body: ichor.edit.Document.new("body text"), tall } }
+    for k in 0..parts.len() { d.me.parts.push(Part { id: k, text: parts[k].0.clone(), kind: parts[k].1 }) }
+    d.ui.build(mut d.me, talk)
+    d
+}
+
+priv fn Desk.point(mut d: Desk, kind: ichor.event.PointerKind, at: ichor.Point, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.ui.handle(mut d.me, d.now, .Pointer(ichor.event.Pointer { kind, at, mods }), talk)
+}
+
+priv fn Desk.down(mut d: Desk, at: ichor.Point, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.point(.Move, at)
+    d.point(.Down { button: .Left, clicks }, at, mods)
+}
+
+priv fn Desk.up(mut d: Desk, at: ichor.Point) { d.point(.Up { button: .Left }, at) }
+
+/// Presses at one place and lets go at another. Returns what was clicked, and what a copy then has.
+priv fn Desk.drag(mut d: Desk, a: ichor.Point, b: ichor.Point, clicks: u8 = 1) -> str {
+    d.down(a, clicks)
+    d.point(.Move, b)
+    d.up(b)
+    d.told()
+}
+
+priv fn Desk.key(mut d: Desk, name: ichor.event.KeyName, base: str = "", mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.ui.handle(mut d.me, d.now, .Key(ichor.event.Key { down: true, name, base: base.clone(), text: if mods == CTRL { "" } else { base.clone() }, mods }), talk)
+}
+
+/// What the key for copying puts on the clipboard, or "-".
+priv fn Desk.copied(mut d: Desk) -> str {
+    d.ui.copied = .None
+    d.key(.Char, "c", CTRL)
+    std.mem.take(mut d.ui.copied) ?? "-"
+}
+
+priv fn Desk.told(mut d: Desk) -> str {
+    let log = std.mem.take(mut d.me.log)
+    "$log[${d.copied()}]"
+}
+
+priv fn Desk.build(mut d: Desk) { d.ui.build(mut d.me, talk) }
+
+/// Who has the focus.
+priv fn Desk.who(d: Desk) -> str {
+    let id = d.ui.focused() ?? return "nobody"
+    if d.ui.only_reads(id.slot.to_u64()) { "text" } else { d.ui.label(id.slot).to_owned() }
+}
+
+/// In front of letter `n` in the first line of the text or the control that says `name`.
+priv fn Desk.at(d: Desk, name: str, n: f32 = 0.0) -> ichor.Point {
+    let slot: u32 = 0
+    while slot != ichor.tree.NONE && !(d.ui.label(slot) == name && !(d.ui.role_of(slot) is .Group)) { slot = d.ui.after(slot) }
+    assert slot != ichor.tree.NONE
+    let r = d.ui.rect(d.ui.tree.id_at(slot))
+    ichor.Point { x: r.x + 5.0 * n, y: r.y + 7.0 }
+}
+
+/// The boxes behind selected letters, with their color.
+priv fn Desk.marked(mut d: Desk, color: ichor.Color = MARKED) -> Vec<(f32, f32, f32)> {
+    let scene = ichor.scene.Scene.new(PAGE)
+    d.ui.paint(mut scene)
+    [(q.x, q.y, q.w) for q in scene.quads if q.fill == .Solid(color)]
+}
+
+// ---- What a press begins on
+
+test "a drag selects from letter to letter in reading order, up and down" {
+    let d = desk([("one two", .Text), ("three", .Text), ("four five", .Text)])
+    assert d.drag(d.at("one two", 4.0), d.at("four five", 4.0)) == "[two\nthree\nfour]"
+    let top = d.at("one two").y - 7.0
+    assert d.marked() == [(20.0, top, 15.0), (0.0, top + 15.0, 25.0), (0.0, top + 30.0, 20.0)]
+    assert d.drag(d.at("four five", 4.0), d.at("one two", 4.0)) == "[two\nthree\nfour]"
+    // Within one text, and back to where it began.
+    assert d.drag(d.at("three", 4.0), d.at("three", 1.0)) == "[hre]"
+    d.down(d.at("three", 1.0))
+    d.point(.Move, d.at("three", 4.0))
+    d.point(.Move, d.at("three", 1.0))
+    d.up(d.at("three", 1.0))
+    assert d.told() == "[-]" && d.marked().is_empty()
+    // The nearest letter counts, and beyond the texts the nearest text.
+    assert d.drag(ichor.Point { x: 12.0, ..d.at("one two") }, ichor.Point { x: 13.0, ..d.at("one two") }) == "[e]"
+    assert d.drag(d.at("three", 2.0), ichor.Point { x: 190.0, y: 900.0 }) == "[ree\nfour five]"
+    // Where two texts touch, the lower one begins.
+    assert d.drag(ichor.Point { x: 5.0, y: top + 15.0 }, ichor.Point { x: 15.0, y: top + 15.0 }) == "[hr]"
+}
+
+@derive(Copy)
+struct Odd {}
+fn odd(mut ui: ichor.Ui, mut _me: Odd) {
+    ui.column(text_size: 10.0) { ui =>
+        ui.selectable()
+        ui.stack() { ui =>
+            ui.text("under")
+            ui.text("above")
+        }
+        ui.text("padded", pad: ichor.Edges { left: 20.0, top: 30.0 })
+        ui.column(height: .Fixed(45.0), pad: ichor.Edges { bottom: 15.0 }, scroll_y: true) { ui =>
+            for i in 0..5u64 { ui.keyed(i) { ui => ui.text("row $i") } }
+        }
+    }
+}
+
+test "a drag finds the text on top, one with a margin, and in a box that scrolls only what shows" {
+    let ui = ichor.Ui.new(PAGE, 1.0, false)
+    let me = Odd {}
+    ui.build(mut me, odd)
+    // The stack ends at 15, the text with the margin at 60, and the box at 105.
+    let cases = [
+        ((5.0f32, 5.0f32), (15.0f32, 5.0f32), "bo", false), ((25.0, 50.0), (35.0, 50.0), "ad", false)
+        // Its padding counts as beyond the edge, for a window that ends there.
+        ((0.0, 65.0), (15.0, 85.0), "row 0\nrow", false), ((0.0, 65.0), (15.0, 91.0), "row 0\nrow 1\nrow", true), ((0.0, 65.0), (15.0, 900.0), "row 0\nrow 1\nrow", true)
+    ]
+    for (a, b, all, goes_on) in cases {
+        for (kind, at) in [(ichor.event.PointerKind.Move, a), (.Down { button: .Left, clicks: 1 }, a), (.Move, b)] {
+            ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: at.0, y: at.1 } }), odd)
+        }
+        assert "$b ${ui.deadline().is_some()}" == "$b $goes_on"
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: ichor.Point { x: b.0, y: b.1 } }), odd)
+        assert ui.deadline() is .None
+        ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: "c", mods: CTRL }), odd)
+        assert "$b ${ui.copied ?? "-"}" == "$b $all"
+    }
+}
+
+test "a link and a row take a click until the pointer has moved by 4 points, and a button takes every press" {
+    let d = desk([("a link", .Link), ("a row", .Row), ("a button", .Button), ("a grip", .Grab), ("the end", .Text)])
+    for name in ["a link", "a row"] {
+        let p = d.at(name, 2.0)
+        assert d.drag(p, p) == "$name [-]"
+        assert d.drag(p, ichor.Point { x: p.x + 2.5, y: p.y + 3.0 }) == "$name [-]"
+        assert d.drag(p, ichor.Point { x: p.x + 4.0, ..p }) == "[${name[2..3]}]"
+        // Once it selects, there is no way back to a click, and Enter does not click it either.
+        d.down(p)
+        let lit = d.ui.input.state.hover.len()
+        d.point(.Move, d.at("the end", 3.0))
+        d.point(.Move, p)
+        // Nor does it look pressed.
+        assert d.ui.input.state.hover.len() < lit
+        d.up(p)
+        d.key(.Enter)
+        assert d.told() == "[-]" && d.who() == "text"
+        // Two quick clicks are two clicks.
+        d.down(p, 2)
+        d.up(p)
+        assert d.told() == "$name [-]"
+    }
+    assert d.drag(d.at("a link", 2.0), d.at("the end", 3.0)) == "[link\na row\na grip\nthe]"
+    // What is selected stays, because the focus is still in the container.
+    assert d.drag(d.at("a button", 2.0), d.at("the end", 7.0)) == "[link\na row\na grip\nthe]"
+    assert d.drag(d.at("a button", 2.0), d.at("a button", 3.0)) == "a button [link\na row\na grip\nthe]"
+    assert d.drag(d.at("a grip", 2.0), d.at("the end", 7.0)) == "PressKind.Down PressKind.Drag PressKind.Up [link\na row\na grip\nthe]"
+    // A text needs no way to go.
+    assert d.drag(d.at("the end", 1.4), d.at("the end", 1.6)) == "[h]"
+}
+
+struct Card { log: str = "" }
+fn card(mut ui: ichor.Ui, mut me: Card) {
+    try {
+        ui.column(text_size: 10.0) { ui =>
+            ui.on_click() { me.log.push("card ") }?
+            ui.column() { ui =>
+                ui.selectable()
+                ui.text("in a card")
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a click on text reaches what is around the container, and a drag does not" {
+    let ui = ichor.Ui.new(PAGE, 1.0, false)
+    let me = Card {}
+    ui.build(mut me, card)
+    for (to, log) in [(1.0f32, "card "), (30.0, "")] {
+        me.log.clear()
+        for (kind, x) in [(ichor.event.PointerKind.Move, 1.0f32), (.Down { button: .Left, clicks: 1 }, 1.0), (.Move, to), (.Up { button: .Left }, to)] {
+            ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y: 5.0 } }), card)
+        }
+        assert me.log == log
+    }
+    assert !ui.reading.spans.is_empty()
+    // The card is not in the container, so two clicks take a word.
+    for kind in [ichor.event.PointerKind.Move, .Down { button: .Left, clicks: 2 }, .Up { button: .Left }] {
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 1.0, y: 5.0 } }), card)
+    }
+    assert ui.reading.spans.len() == 1 && ui.reading.spans[0].to == 2
+}
+
+test "two clicks take a word and three the text, and a drag goes on by those" {
+    let d = desk([("one two, three", .Text), ("four five six", .Text), ("last one", .Text)])
+    let first = "one two, three"
+    let second = "four five six"
+    d.down(d.at(first, 5.0), 2)
+    assert d.told() == "[two]"
+    // The word that it began with stays, whichever way the drag goes.
+    d.point(.Move, d.at(first, 11.0))
+    assert d.told() == "[two, three]"
+    d.point(.Move, d.at(first, 1.0))
+    assert d.told() == "[one two]"
+    d.point(.Move, d.at(second, 6.0))
+    assert d.told() == "[two, three\nfour five]"
+    d.up(d.at(second, 6.0))
+    d.down(d.at(second, 6.0), 2)
+    d.point(.Move, d.at(first, 11.0))
+    d.up(d.at(first, 11.0))
+    assert d.told() == "[three\nfour five]"
+    d.down(d.at(second, 6.0), 3)
+    assert d.told() == "[four five six]"
+    d.point(.Move, d.at("last one", 1.0))
+    assert d.told() == "[four five six\nlast one]"
+    d.point(.Move, d.at(first, 11.0))
+    d.up(d.at(first, 11.0))
+    assert d.told() == "[one two, three\nfour five six]"
+    // What was a word at the press stays selected in one piece.
+    d.down(d.at(first, 5.0), 2)
+    d.me.parts[0].text = "one t-wo, three"
+    d.build()
+    d.point(.Move, d.at("one t-wo, three", 4.0))
+    assert d.told() == "[t-wo]"
+    d.up(d.at("one t-wo, three", 4.0))
+}
+
+test "a click with Shift goes on from where the last one was, also on a link" {
+    let d = desk([("one two", .Text), ("a link", .Link), ("four five", .Text)])
+    let _ = d.drag(d.at("one two", 4.0), d.at("one two", 4.0))
+    for (name, n, all) in [("four five", 4.0f32, "[two\na link\nfour]"), ("a link", 1.0, "[two\na]"), ("one two", 0.0, "[one ]")] {
+        d.down(d.at(name, n), 1, SHIFT)
+        d.up(d.at(name, n))
+        assert d.told() == all
+    }
+    // After a selection that went up, it goes on from the lower end.
+    let _ = d.drag(d.at("four five", 4.0), d.at("one two", 4.0))
+    d.down(d.at("four five", 9.0), 1, SHIFT)
+    d.point(.Move, d.at("four five", 7.0))
+    d.up(d.at("four five", 7.0))
+    assert d.told() == "[ fi]"
+}
+
+/// Whether "Copy" in the menu bar can be picked.
+priv fn can_copy(ui: ichor.Ui) -> bool {
+    for p in ui.menu_parts()[0..] { if p is .Entry(e) && e.title == "Copy" { return e.enabled } }
+    false
+}
+
+test "a drag runs no view, and the pointer is a beam on text and while it selects" {
+    let d = desk([("one two", .Text), ("a link", .Link), ("a button", .Button), ("four five", .Text)])
+    d.down(d.at("one two", 4.0))
+    let _ = d.ui.take_menu_bar()
+    assert !can_copy(d.ui)
+    let runs = d.me.runs
+    for k in 0..20u64 { d.point(.Move, ichor.Point { x: k.to_f32() * 5.0, y: d.at("one two").y + k.to_f32() * 3.0 }) }
+    assert d.ui.cursor() is .Text
+    assert d.ui.take_menu_bar() && can_copy(d.ui)
+    // Only another letter makes it draw again.
+    d.point(.Move, d.at("one two", 1.0))
+    assert d.ui.dirty && d.marked() == [(5.0, d.at("one two").y - 7.0, 15.0)] && !d.ui.dirty
+    d.point(.Move, d.at("one two", 1.2))
+    assert !d.ui.dirty
+    d.point(.Move, d.at("one two", 2.0))
+    assert d.ui.dirty
+    d.up(d.at("a button", 1.0))
+    assert d.me.runs == runs && d.copied() != "-" && d.me.runs == runs
+    let shows = [("one two", 1.0f32, true), ("one two", 9.0, false), ("a button", 1.0, false), ("After", 1.0, false), ("four five", 8.0, true)]
+    for (name, n, beam) in shows {
+        d.point(.Move, d.at(name, n))
+        assert d.ui.cursor() is .Text == beam
+    }
+    d.point(.Move, d.at("a link", 1.0))
+    assert d.ui.cursor() is .Hand
+}
+
+// ---- The focus, and what an action is about
+
+test "a press on text takes the focus from a field, and the actions are then about the text" {
+    let d = desk([("one two", .Text), ("a link", .Link), ("a button", .Button), ("four five", .Text)])
+    d.down(d.at("Draft", 2.0))
+    d.up(d.at("Draft", 2.0))
+    d.key(.Char, "a", CTRL)
+    assert d.told() == "[draft]" && d.who() == "Draft" && d.ui.text_input() is .Some(_)
+    assert d.drag(d.at("one two", 4.0), d.at("four five", 4.0)) == "[two\na link\nfour]"
+    assert d.who() == "text" && d.ui.text_input() is .None
+    d.key(.Char, "x")
+    assert d.me.draft == "draft"
+    d.key(.Char, "a", CTRL)
+    assert d.told() == "[one two\na link\nfour five]"
+    // It stays on a control in there, and goes with the focus.
+    d.key(.Tab)
+    assert d.who() == "a link" && d.told() == "[one two\na link\nfour five]"
+    d.key(.Tab)
+    d.key(.Tab)
+    assert d.who() == "After" && d.told() == "[-]" && d.marked().is_empty()
+    d.key(.Tab, "", SHIFT)
+    assert d.who() == "a button" && d.told() == "[-]"
+    let _ = d.drag(d.at("one two", 4.0), d.at("four five", 4.0))
+    d.down(d.at("Draft", 2.0))
+    d.up(d.at("Draft", 2.0))
+    assert d.who() == "Draft" && d.told() == "[-]" && d.marked().is_empty()
+}
+
+test "a field or an editor in the container has a selection of its own" {
+    let d = desk([("one two", .Text), ("Note", .Field), ("Body", .Editor), ("four five", .Text)])
+    for (name, own) in [("Note", "[draft]"), ("Body", "[body text]")] {
+        assert d.drag(d.at("one two", 4.0), d.at("four five", 4.0)) == "[two\nfour]"
+        d.down(d.at(name, 1.0))
+        d.up(d.at(name, 1.0))
+        assert d.who() == name && d.told() == "[-]"
+        d.key(.Char, "a", CTRL)
+        assert d.told() == own
+    }
+    assert d.drag(d.at("one two", 4.0), d.at("four five", 4.0)) == "[two\nfour]" && d.who() == "text"
+    // Nor does a drag begin in one.
+    let _ = d.drag(d.at("Note", 1.0), d.at("four five", 4.0))
+    assert d.who() == "Note" && d.marked().len() == 1
+}
+
+test "a right press never changes what is selected" {
+    let d = desk([("one two", .Text), ("a link", .Link), ("a row", .Row), ("a button", .Button), ("four five", .Text)])
+    let _ = d.drag(d.at("one two", 4.0), d.at("a link", 4.0))
+    for name in ["one two", "a link", "a row", "a button", "four five"] {
+        let p = d.at(name, 1.0)
+        d.point(.Move, p)
+        d.point(.Down { button: .Right, clicks: 1 }, p)
+        d.point(.Move, d.at("four five", 4.0))
+        d.point(.Up { button: .Right }, d.at("four five", 4.0))
+        assert d.told() == "[two\na li]"
+    }
+    // The left button is not down for a drag any more once another one is.
+    let p = d.at("one two", 1.0)
+    d.down(p)
+    d.point(.Down { button: .Right, clicks: 1 }, p)
+    d.point(.Up { button: .Left }, p)
+    d.point(.Up { button: .Right }, p)
+    d.point(.Move, d.at("four five", 4.0))
+    assert d.told() == "[-]"
+}
+
+test "the focus goes to the next control when one in the container goes away, and stays on the text otherwise" {
+    let d = desk([("one", .Text), ("a button", .Button), ("two", .Text), ("a link", .Link), ("three", .Text)])
+    d.key(.Tab)
+    d.key(.Tab)
+    assert d.who() == "a button"
+    let _ = d.me.parts.try_remove(1)
+    d.build()
+    assert d.who() == "a link"
+    let _ = d.drag(d.at("three", 1.0), d.at("three", 4.0))
+    assert d.who() == "text"
+    d.me.parts[0].text = "another"
+    d.build()
+    assert d.who() == "text"
+    let _ = d.me.parts.try_remove(2)
+    d.build()
+    assert d.who() == "text" && d.told() == "[hre]"
+    // Tab goes on into the container, or behind it.
+    d.key(.Tab)
+    assert d.who() == "After"
+    // Without another control in the container the focus leaves it, and nothing is selected any more.
+    d.me.parts.push(Part { id: 9, text: "more", kind: .Button })
+    d.build()
+    let _ = d.drag(d.at("three", 1.0), d.at("three", 4.0))
+    assert d.drag(d.at("more", 1.0), d.at("more", 1.0)) == "more [hre]"
+    let _ = d.me.parts.try_remove(3)
+    d.build()
+    assert d.who() == "After" && d.told() == "[-]"
+}
+
+test "a menu that opens from the text keeps what is selected, and so does one next to it" {
+    let d = desk([("one two", .Text), ("four five", .Text)])
+    let _ = d.drag(d.at("one two", 4.0), d.at("four five", 4.0))
+    d.me.menu = true
+    d.build()
+    assert d.who() == "Copy" && d.told() == "[two\nfour]" && d.marked().len() == 2
+    // Nobody would see what this does.
+    d.key(.Char, "a", CTRL)
+    assert d.told() == "[two\nfour]"
+    d.key(.Escape)
+    assert !d.me.menu && d.who() == "text" && d.told() == "[two\nfour]"
+    // Opened with the pointer it chooses no entry, although it learns only after the build which of them work.
+    d.down(d.at("one two", 0.0))
+    d.point(.Move, d.at("one two", 3.0))
+    d.up(d.at("one two", 3.0))
+    d.me.menu = true
+    d.build()
+    assert d.who() == ""
+    d.key(.Down)
+    assert d.who() == "Copy"
+    d.key(.Enter)
+    assert d.ui.copied == .Some("one") && d.who() == "text"
+}
+
+test "a press ends when a question opens in front of the text, and a selection waits behind it" {
+    let d = desk([("one two", .Text), ("four five", .Text)])
+    d.down(d.at("one two", 4.0))
+    d.me.asks = true
+    d.build()
+    d.point(.Move, d.at("four five", 4.0))
+    assert d.who() == "Yes" && d.marked().is_empty()
+    d.key(.Enter)
+    d.point(.Move, d.at("four five", 3.0))
+    d.up(d.at("four five", 3.0))
+    assert !d.me.asks && d.marked().is_empty()
+    assert d.drag(d.at("one two", 4.0), d.at("four five", 4.0)) == "[two\nfour]"
+    d.me.asks = true
+    d.build()
+    assert d.who() == "Yes" && d.told() == "[-]" && d.marked().len() == 2
+    d.key(.Enter)
+    assert d.who() == "text" && d.told() == "[two\nfour]"
+}
+
+test "a tool hears of the texts and not of the container, and that the focus is on the window" {
+    let d = desk([("one two", .Text), ("four five", .Text)])
+    let m = ichor.access.Mirror.new()
+    let out = ichor.access.Changes {}
+    d.ui.handle(mut d.me, 0, .Access(.Listen), talk)
+    d.ui.report(mut out)
+    m.apply(out)
+    d.key(.Tab)
+    d.ui.report(mut out)
+    m.apply(out)
+    assert m.entry(m.focused()).name == "Draft"
+    let _ = d.drag(d.at("one two", 4.0), d.at("four five", 4.0))
+    d.ui.report(mut out)
+    m.apply(out)
+    assert m.focused() == m.root()
+    let kids: Vec<ichor.core.NodeId> = []
+    m.children(m.root(), mut kids)
+    assert [m.entry(k).name.clone() for k in kids] == ["Draft", "one two", "four five", "After"]
+    // One that begins to listen now hears the same.
+    d.ui.handle(mut d.me, 0, .Access(.Listen), talk)
+    d.ui.report(mut out)
+    m = ichor.access.Mirror.new()
+    m.apply(out)
+    assert m.focused() == m.root()
+    let late = desk([("one two", .Text)])
+    let _ = late.drag(late.at("one two", 1.0), late.at("one two", 4.0))
+    late.ui.handle(mut late.me, 0, .Access(.Listen), talk)
+    late.ui.report(mut out)
+    assert out.focus == .Some(late.ui.tree.root())
+    // No ring around the text either, once a key was pressed.
+    let scene = ichor.scene.Scene.new(PAGE)
+    d.ui.paint(mut scene)
+    for q in scene.quads { assert q.border.left == 0.0 }
+}
+
+// ---- What is copied
+
+test "a copy has a space between texts side by side, and the whole of a text that is cut off" {
+    let d = desk([("one", .Pair), ("a picture", .Icon), ("cut off here", .Cut), ("", .Text), ("last", .Text)])
+    assert d.drag(d.at("one", 1.0), d.at("last", 4.0)) == "[ne and\ncut off here\nlast]"
+    d.key(.Char, "a", CTRL)
+    assert d.told() == "[one and\ncut off here\nlast]"
+    // Beside the first of them the first is nearest, and beyond both the second.
+    assert d.drag(d.at("one", 1.0), ichor.Point { x: 17.0, ..d.at("one") }) == "[ne]"
+    assert d.drag(d.at("one", 1.0), ichor.Point { x: 150.0, ..d.at("one") }) == "[ne and]"
+    // The part that shows is what can be marked.
+    d.down(d.at("cut off here", 1.0), 3)
+    d.up(d.at("cut off here", 1.0))
+    assert d.told() == "[cut off here]" && d.marked().len() == 1
+}
+
+@derive(Copy)
+struct Article {}
+fn article(mut ui: ichor.Ui, mut _me: Article) {
+    try {
+        ui.column(text_size: 16.0, width: .Fixed(150.0), pad: ichor.Edges.all(9.0)) { ui =>
+            ui.selectable()
+            ui.text("Ada said שלום עולם to all of them", width: .Fill(1.0), align_x: .End)
+            ui.paragraph() { ui =>
+                ui.span("Read ")
+                ui.link("the long guide", weight: 700) {}?
+                ui.span(" first, café", text_size: 20.0)
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "with fonts, a drag over any letter selects just that one, in both directions of writing and in each line" {
+    provide { std.sys.Host } {
+        let ui = ichor.Ui.new(PAGE, 1.0, false)
+        ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+        ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/NotoSansHebrew-Regular.ttf")?)?
+        let me = Article {}
+        ui.build(mut me, article)
+        for (text, tall) in [("Ada said שלום עולם to all of them", 2u64), ("Read the long guide first, café", 2)] {
+            let node = ui.find(.Text, text) ?? ui.tree.root()
+            let from: u64 = 0
+            let tops: Vec<f32> = []
+            while from < text.len() {
+                let to = text.next_grapheme(from)
+                ui.find_marked(node, from.to_u32(), to.to_u32())
+                let r = if ui.letters.marked.is_empty() { ichor.Rect {} } else { ui.letters.marked[0] }
+                if text[from..to] != " " {
+                    assert ui.letters.marked.len() == 1 && r.w > 2.0
+                    if !tops.contains(r.y) { tops.push(r.y) }
+                    let y = r.y + r.h / 2.0
+                    for (kind, x) in [(ichor.event.PointerKind.Move, 0.1f32), (.Down { button: .Left, clicks: 1 }, 0.1), (.Move, 5.0), (.Move, 0.9), (.Up { button: .Left }, 0.9)] {
+                        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: r.x + r.w * x, y } }), article)
+                    }
+                    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: "c", mods: CTRL }), article)
+                    assert ui.copied == .Some(text[from..to].clone())
+                }
+                from = to
+            }
+            assert tops.len() >= tall
+        }
+    }
+}
+
+@derive(Copy)
+struct Shop {}
+fn shop(mut ui: ichor.Ui, mut me: Shop) {
+    ui.column(text_size: 10.0) { ui =>
+        ui.selectable()
+        ui.text("first")
+        ui.list(mut me, 2, { _, i => i }) { ui, _, i => ui.text("row $i") }
+        ui.table("A table") { ui => ui.text("in a table") }
+        ui.tree("A tree") { ui => ui.text("in a tree") }
+        ui.text("last")
+    }
+}
+
+test "lists, tables and trees are not part of the text around them" {
+    let ui = ichor.Ui.new(PAGE, 1.0, false)
+    let me = Shop {}
+    ui.build(mut me, shop)
+    let box = ui.tree.id_at(ui.tree.first_child(0))
+    for name in ["row 1", "in a table", "in a tree"] {
+        let r = ui.rect(ui.find(.Text, name) ?? ui.tree.root())
+        for (kind, x) in [(ichor.event.PointerKind.Move, 1.0f32), (.Down { button: .Left, clicks: 1 }, 1.0), (.Move, 12.0), (.Up { button: .Left }, 12.0)] {
+            ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: r.x + x, y: r.y + 7.0 } }), shop)
+        }
+        assert "$name ${ui.reading.spans.len()} ${ui.cursor()}" == "$name 0 ${ichor.event.Cursor.Arrow}"
+    }
+    ui.act_on_prose(box, ichor.code_of(ichor.Edit.SelectAll))
+    ui.act_on_prose(box, ichor.code_of(ichor.Edit.Copy))
+    assert ui.copied == .Some("first\nlast")
+}
+
+@derive(Copy)
+struct Sheet {}
+fn sheet(mut ui: ichor.Ui, mut _me: Sheet) {
+    ui.column(text_size: 10.0) { ui =>
+        ui.selectable()
+        for r in 0..2u64 {
+            ui.keyed(r) { ui =>
+                ui.row() { ui =>
+                    for c in 0..2u64 {
+                        ui.keyed(c) { ui =>
+                            ui.row() { ui =>
+                                ui.role(.Cell, "")
+                                ui.text("cell $r$c")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ui.row() { ui =>
+            ui.column() { ui =>
+                ui.role(.List, "Not a list that scrolls")
+                ui.text("left")
+                ui.text("below")
+            }
+            ui.column() { ui =>
+                ui.text("right")
+                ui.text("under")
+            }
+        }
+    }
+}
+
+test "cells are apart by tabs, and texts in columns side by side by line breaks" {
+    let ui = ichor.Ui.new(PAGE, 1.0, false)
+    let me = Sheet {}
+    ui.build(mut me, sheet)
+    ui.act_on_prose(ui.tree.id_at(ui.tree.first_child(0)), ichor.code_of(ichor.Edit.SelectAll))
+    ui.act_on_prose(ui.tree.id_at(ui.tree.first_child(0)), ichor.code_of(ichor.Edit.Copy))
+    assert ui.copied == .Some("cell 00\tcell 01\ncell 10\tcell 11\nleft\nbelow\nright\nunder")
+}
+
+@derive(Copy)
+struct Nest { open: bool = false }
+fn nest(mut ui: ichor.Ui, mut me: Nest) {
+    ui.column(text_size: 10.0) { ui =>
+        ui.selectable()
+        ui.text("outside")
+        ui.column() { ui =>
+            ui.selectable(ichor.Color.hex(1))
+            ui.text("inside")
+            if me.open {
+                ui.popover(distance: 0.0, style: ichor.Style { pad: ichor.Edges.all(2.0), text_size: 10.0, ..ichor.POPOVER }) { ui =>
+                    ui.selectable(ichor.Color.hex(2))
+                    ui.text("in front")
+                }
+            }
+        }
+        ui.text("below")
+    }
+}
+
+test "containers in one another are one, and a layer in front has its own" {
+    let ui = ichor.Ui.new(PAGE, 1.0, false)
+    let me = Nest { open: true }
+    ui.build(mut me, nest)
+    let said = ["outside\ninside\nbelow", "in front"]
+    for (name, k) in [("inside", 0u64), ("in front", 1)] {
+        let r = ui.rect(ui.find(.Text, name) ?? ui.tree.root())
+        for clicks in [1u8, 3] {
+            for kind in [ichor.event.PointerKind.Move, .Down { button: .Left, clicks }, .Up { button: .Left }] {
+                ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: r.x + 6.0, y: r.y + 7.0 } }), nest)
+            }
+        }
+        for base in ["a", "c"] { ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: base.clone(), mods: CTRL }), nest) }
+        assert ui.copied == .Some(said[k].clone())
+        assert ui.color(ui.reading.spans[0].color) == [MARKED, ichor.Color.hex(2)][k]
+    }
+    // Shift does not go on from one into the other.
+    let (r, below) = (ui.rect(ui.find(.Text, "in front") ?? ui.tree.root()), ui.rect(ui.find(.Text, "below") ?? ui.tree.root()))
+    let press = ichor.event.PointerKind.Down { button: .Left, clicks: 1 }
+    for (kind, x, y, mods) in [(press, r.x + 5.0, 5.0f32, CTRL), (.Up { button: .Left }, r.x + 5.0, 5.0, CTRL), (press, r.x + 5.0, r.y + 7.0, SHIFT), (.Move, r.x + 20.0, r.y + 7.0, SHIFT), (.Up { button: .Left }, r.x + 20.0, r.y + 7.0, SHIFT)] {
+        if kind is .Down { .. } { ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x, y } }), nest) }
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y }, mods }), nest)
+    }
+    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: "c", mods: CTRL }), nest)
+    assert "[${ui.copied ?? "-"}]" == "[n f]"
+    // The edge of the layer lies over "below", and nobody can point through it.
+    let edge = ichor.Point { x: r.x - 1.0, y: r.y - 1.0 }
+    assert below.contains(edge)
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: edge }), nest)
+    assert ui.cursor() is .Arrow
+}
+
+// ---- Text that scrolls
+
+test "a drag past the edge goes on by itself, from the box that scrolls around its start" {
+    let lines: Vec<(str, Kind)> = [("line $i", .Text) for i in 10..30u64]
+    let d = desk(lines, 60.0)
+    let top = d.at("line 10").y - 7.0
+    d.down(d.at("line 10", 5.0))
+    d.point(.Move, ichor.Point { x: 25.0, y: top + 80.0 })
+    // Only what shows can be reached at once.
+    assert d.copied() == "10\nline 11\nline 12\nline "
+    let seen = 4u64
+    for _ in 0..40 {
+        let due = d.ui.deadline() ?? break
+        d.now = due
+        d.ui.wake(mut d.me, d.now, talk)
+        assert d.ui.reading.spans.len() >= seen
+        seen = d.ui.reading.spans.len()
+    }
+    assert seen == 20 && d.ui.deadline() is .None
+    // Back up, while the wheel turns under a pointer that stays.
+    d.point(.Move, ichor.Point { x: 25.0, y: top + 30.0 })
+    let before = d.ui.reading.spans.len()
+    d.ui.handle(mut d.me, d.now, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 25.0, y: top + 30.0 }, dx: 0.0, dy: 3.0, unit: .Lines, phase: .Notch }), talk)
+    assert d.ui.reading.spans.len() < before
+    // What is selected stays when it is scrolled out of sight.
+    d.up(ichor.Point { x: 25.0, y: top + 30.0 })
+    let all = d.copied()
+    for _ in 0..10 { d.ui.handle(mut d.me, d.now, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 25.0, y: top + 30.0 }, dx: 0.0, dy: 3.0, unit: .Lines, phase: .Notch }), talk) }
+    assert d.copied() == all && d.ui.deadline() is .None
+    // It stops with the drag.
+    d.down(ichor.Point { x: 25.0, y: top + 30.0 })
+    d.point(.Move, ichor.Point { x: 25.0, y: top + 80.0 })
+    assert d.ui.deadline() is .Some(_)
+    d.me.parts.clear()
+    d.build()
+    assert d.ui.deadline() is .None
+}
+
+// ---- Text that changes
+
+test "what is selected stays with its letters while a text changes, and never cuts one in two" {
+    let d = desk([("one two", .Text), ("three", .Text), ("four five", .Text)])
+    let _ = d.drag(d.at("one two", 4.0), d.at("four five", 4.0))
+    let cases = [
+        // In front of an end, behind it, and in the selection.
+        (0u64, "so one two", "[two\nthree\nfour]"), (0, "so one two and", "[two and\nthree\nfour]"), (1, "", "[two and\nfour]"), (1, "3", "[two and\n3\nfour]")
+        // At the end, as in a chat, and cut short.
+        (2, "four five and more", "[two and\n3\nfour]"), (2, "fo", "[two and\n3\nfo]"), (2, "", "[two and\n3]"), (2, "four", "[two and\n3]")
+        // Nothing is left of the letters.
+        (0, "xyz", "[xyz\n3]"), (0, "", "[3]")
+    ]
+    for (i, text, all) in cases {
+        d.me.parts[i].text = text.clone()
+        d.build()
+        assert d.told() == all
+    }
+    // Of two equal pieces the second one is gone, also if that was selected.
+    d.me.parts[2].text = "abab"
+    d.build()
+    let _ = d.drag(d.at("abab", 2.0), d.at("abab", 3.0))
+    d.me.parts[2].text = "ab"
+    d.build()
+    assert d.told() == "[-]"
+    // The accent joins the letter before the end, and the second part of the flag that after it.
+    let e = desk([("cafe", .Text), ("\u{1F1F5}", .Text)])
+    let _ = e.drag(e.at("cafe", 1.0), e.at("cafe", 4.0))
+    e.me.parts[0].text = "cafe\u{301}s"
+    e.build()
+    assert e.told() == "[afe\u{301}]"
+    let _ = e.drag(e.at("\u{1F1F5}", 0.0), e.at("\u{1F1F5}", 1.0))
+    e.me.parts[1].text = "\u{1F1F5}\u{1F1F1}"
+    e.build()
+    assert e.told() == "[\u{1F1F5}\u{1F1F1}]"
+    // An é and an ö begin with the same byte. The é was selected, and it is gone.
+    e.me.parts[0].text = "aéö"
+    e.build()
+    let _ = e.drag(e.at("aéö", 1.0), e.at("aéö", 2.0))
+    e.me.parts[0].text = "aö"
+    e.build()
+    assert e.told() == "[-]" && e.marked().is_empty()
+    // The same letters are the second part of a flag now.
+    e.me.parts[0].text = "a\u{1F1F1}"
+    e.build()
+    let _ = e.drag(e.at("a\u{1F1F1}", 1.0), e.at("a\u{1F1F1}", 2.0))
+    e.me.parts[0].text = "b\u{1F1F5}\u{1F1F1}"
+    e.build()
+    assert e.told() == "[-]"
+}
+
+test "a text that goes away takes the selection along only if an end was in it" {
+    let d = desk([("one two", .Text), ("three", .Text), ("four five", .Text), ("a card", .Row)])
+    let all = d.drag(d.at("one two", 4.0), d.at("four five", 4.0))
+    d.me.parts.push(Part { id: 9, text: "more" })
+    let _ = d.me.parts.try_remove(1)
+    d.build()
+    assert all == "[two\nthree\nfour]" && d.told() == "[two\nfour]"
+    let _ = d.me.parts.try_remove(1)
+    d.build()
+    assert d.told() == "[-]" && d.who() == "text"
+    // It is there, but no text to select any more.
+    let _ = d.drag(d.at("one two", 4.0), d.at("one two", 6.0))
+    d.me.plain = true
+    d.build()
+    assert d.told() == "[-]" && d.marked().is_empty() && d.who() != "text" && d.ui.reading.readers.is_empty()
+    d.me.plain = false
+    d.build()
+    let _ = d.drag(d.at("one two", 4.0), d.at("one two", 6.0))
+    d.me.parts[0].kind = .Button
+    d.build()
+    assert d.told() == "[-]"
+}
+
+test "a drag goes on when the text under the pointer goes away, and ends without a click when its start does" {
+    let d = desk([("a row", .Row), ("three", .Text), ("four five", .Text), ("six", .Text)])
+    d.down(d.at("a row", 2.0))
+    d.point(.Move, d.at("four five", 4.0))
+    let _ = d.me.parts.try_remove(2)
+    d.build()
+    // "six" is under the pointer now.
+    assert d.told() == "[row\nthree\nsix]"
+    let _ = d.me.parts.try_remove(1)
+    d.me.parts[0].text = "the row"
+    d.build()
+    d.point(.Move, d.at("six", 1.0))
+    assert d.told() == "[row\ns]"
+    let _ = d.me.parts.try_remove(0)
+    d.build()
+    let at = d.at("six", 2.0)
+    d.point(.Move, at)
+    d.up(at)
+    assert d.told() == "[-]"
+    // The next press is one like any other.
+    assert d.drag(d.at("six", 1.0), d.at("six", 3.0)) == "[ix]"
+    // The key for all of the text ends a drag, so nothing goes to the pointer any more.
+    d.me.parts.push(Part { id: 20, text: "seven" })
+    d.build()
+    d.down(d.at("six", 1.0))
+    d.point(.Move, d.at("six", 2.0))
+    d.key(.Char, "a", CTRL)
+    d.point(.Move, d.at("six", 3.0))
+    assert d.told() == "[six\nseven]"
+    let _ = d.me.parts.try_remove(1)
+    d.build()
+    assert d.told() == "[-]"
+    d.up(d.at("six", 3.0))
+    // The last text goes as well.
+    d.down(d.at("six", 1.0))
+    d.point(.Move, d.at("six", 2.0))
+    d.me.parts.clear()
+    d.build()
+    d.point(.Move, ichor.Point { x: 9.0, y: 40.0 })
+    d.up(ichor.Point { x: 9.0, y: 40.0 })
+    assert d.told() == "[-]"
+}
+
+// ---- What it looks like, and what it costs
+
+test "the selection is paler in a window without the keyboard" {
+    let d = desk([("one two", .Text)])
+    // Without a key, or the outline around the focus would have to be drawn again anyway.
+    d.down(d.at("one two", 4.0))
+    d.point(.Move, d.at("one two", 7.0))
+    d.up(d.at("one two", 7.0))
+    assert d.marked().len() == 1 && !d.ui.dirty
+    d.ui.handle(mut d.me, 0, .Focused(false), talk)
+    assert d.ui.dirty && d.marked().is_empty() && d.marked(MARKED.with_alpha(0.5)).len() == 1
+    d.ui.handle(mut d.me, 0, .Focused(true), talk)
+    assert d.ui.dirty && d.marked().len() == 1
+}
+
+test "a tool that compares states finds what is selected and what the button holds" {
+    let d = desk([("one two", .Text), ("three", .Text)])
+    d.point(.Leave, ichor.Point {})
+    let before = d.ui.kept()
+    let last: Vec<ichor.Kept> = []
+    d.down(d.at("one two", 4.0))
+    assert d.ui.kept().hold is .Some(h) && h.from.1 == 4 && h.clicks == 1 && !h.selects
+    for (name, n) in [("one two", 4.0f32), ("one two", 5.0), ("three", 5.0)] {
+        d.point(.Move, d.at(name, n))
+        let now = d.ui.kept()
+        assert now != before && !last.contains(now)
+        last.push(move now)
+    }
+    d.up(d.at("three", 5.0))
+    d.point(.Leave, ichor.Point {})
+    assert d.ui.kept().hold is .None && !last.contains(d.ui.kept())
+    d.down(d.at("Draft", 1.0))
+    assert d.ui.kept().picked is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sweep(mut d: Desk, mut scene: ichor.scene.Scene, from: ichor.Point) {
+    for k in 0..60u64 {
+        d.point(.Move, ichor.Point { x: k.to_f32() * 2.0, y: from.y + k.to_f32() * 10.0 })
+        d.ui.paint(mut scene)
+    }
+}
+
+test "a drag over many texts allocates nothing once warm" {
+    let lines: Vec<(str, Kind)> = [("text number $i", .Text) for i in 0..40u64]
+    let d = desk(lines)
+    let scene = ichor.scene.Scene.new(PAGE)
+    let from = d.at("text number 0", 4.0)
+    d.down(from)
+    for _ in 0..2 { for k in 0..60u64 { d.point(.Move, ichor.Point { x: k.to_f32() * 2.0, y: from.y + k.to_f32() * 10.0 }); d.ui.paint(mut scene) } }
+    sweep(mut d, mut scene, from)
+    assert d.ui.reading.spans.len() == 40
+}
