@@ -1,0 +1,164 @@
+/// Holds what an assistive tool knows after any mix of steps against what one that arrives now is told. The
+/// first has heard changes only, sometimes several steps at once.
+namespace lab.testing_hunt
+
+/// Random numbers that are the same each time.
+@derive(Copy)
+priv struct Dice { seed: u64, thrown: u64 = 0 }
+
+priv fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.thrown += 1
+    std.rand.splitmix_mix(d.seed ^ std.rand.splitmix_mix(d.thrown)) % n
+}
+
+/// Every node that a tool finds, in reading order, with its place among the others.
+priv struct Known { ids: Vec<ichor.core.NodeId> = [], parents: Vec<ichor.core.NodeId> = [], frames: Vec<ichor.Rect> = [], entries: Vec<ichor.access.Entry> = [], focus: Option<ichor.core.NodeId> = .None }
+
+priv fn know(m: ichor.access.Mirror) -> Known {
+    let out = Known {}
+    if !m.contains(m.root()) { return out }
+    collect(m, m.root(), mut out)
+    out.focus = .Some(m.focused())
+    out
+}
+
+priv fn collect(m: ichor.access.Mirror, id: ichor.core.NodeId, mut out: Known) {
+    let inside: Vec<ichor.core.NodeId> = []
+    m.children(id, mut inside)
+    for c in inside {
+        out.ids.push(c)
+        out.parents.push(m.parent(c))
+        out.frames.push(m.frame(c))
+        out.entries.push(m.entry(c).to_owned())
+        collect(m, c, mut out)
+    }
+}
+
+priv fn Known.read(k: Known) -> str {
+    let out: str = ""
+    for i in 0..k.ids.len() { out.push("${k.ids[i].slot}.${k.ids[i].gen} in ${k.parents[i].slot} ${k.entries[i].role.text()} \"${k.entries[i].name}\" ${k.frames[i].x},${k.frames[i].y} ${k.frames[i].w}x${k.frames[i].h}${if k.focus == .Some(k.ids[i]) { " focus" } else { "" }}\n") }
+    out
+}
+
+/// How two tools differ in what they know.
+priv fn unlike(a: ichor.access.Mirror, b: ichor.access.Mirror, ever: Vec<ichor.core.NodeId>, mut d: Dice) -> Option<str> {
+    let (x, y) = (know(a), know(b))
+    if x.ids != y.ids || x.parents != y.parents || x.frames != y.frames || x.focus != y.focus { return .Some("they find other things\n${ichor.testing.line_diff(x.read(), y.read())}") }
+    for i in 0..x.ids.len() { if x.entries[i] != y.entries[i] { return .Some("${x.ids[i].slot}: ${x.entries[i]} is ${y.entries[i]}") } }
+    for id in ever {
+        if a.contains(id) != b.contains(id) { return .Some("only one knows ${id.slot}.${id.gen}") }
+        if !a.contains(id) { continue }
+        for what in [ichor.access.Action.Press, .Focus, .Write("z"), .Reveal] {
+            if a.takes(id, what) != b.takes(id, what) { return .Some("only one lets ${id.slot}.${id.gen} take $what") }
+        }
+        // Whatever is not found, nor inside something that is, takes nothing.
+        if a.takes(id, .Press) && !x.ids.contains(id) { return .Some("${id.slot}.${id.gen} \"${a.entry(id).name}\" takes a press and is not found") }
+    }
+    for _ in 0..6 {
+        let at = ichor.Point { x: d.pick(200).to_f32(), y: d.pick(140).to_f32() }
+        if a.hit(at) != b.hit(at) { return .Some("another node at ${at.x},${at.y}") }
+    }
+    .None
+}
+
+/// A change that the tool was not told of, or was told of for nothing.
+priv fn untold(was: Known, now: Known, notices: Vec<ichor.access.Notice>) -> Option<str> {
+    if was.focus is .None { return .None }
+    if (was.ids != now.ids || was.parents != now.parents || was.frames != now.frames) && !notices.contains(.Arranged) { return .Some("nodes moved") }
+    if was.focus != now.focus {
+        let focus = now.focus ?? return .Some("no focus")
+        if !notices.contains(.Focused(focus)) { return .Some("the focus moved") }
+    } else { for n in notices { if n is .Focused(_) { return .Some("the focus did not move") } } }
+    for i in 0..now.ids.len() {
+        let id = now.ids[i]
+        let k: u64 = 0
+        while k < was.ids.len() && was.ids[k] != id { k += 1 }
+        if k == was.ids.len() { continue }
+        let (a, b) = (was.entries[k].clone(), now.entries[i].clone())
+        if (a.name != b.name) != notices.contains(.Named(id)) { return .Some("name of ${b.name}") }
+        if (a.state.value != b.state.value || a.text != b.text) != notices.contains(.Valued(id)) { return .Some("value of ${b.name}") }
+        if (a.selection != b.selection) != notices.contains(.Caret(id)) { return .Some("caret in ${b.name}") }
+        if (a.state.selected != b.state.selected) != notices.contains(.Selected(id)) { return .Some("selection of ${b.name}") }
+        if (a.state.expanded != b.state.expanded) != notices.contains(.Expanded(id)) { return .Some("unfolding of ${b.name}") }
+    }
+    .None
+}
+
+/// A control that a person can use now, and that the tool does not find by the same name.
+priv fn unfound(seen: ichor.testing.Snapshot, k: Known) -> Option<str> {
+    let top = seen.top_modal()
+    for i in 0..seen.nodes.len().to_u32() {
+        let n = seen.nodes[i]
+        if !n.role.acts() || n.unseen || n.front.is_some() { continue }
+        if top is .Some(t) && !seen.inside(i, t) { continue }
+        let found = false
+        for j in 0..k.ids.len() { if k.entries[j].role == n.role && k.entries[j].name == n.name && k.frames[j] == n.rect { found = true } }
+        if !found { return .Some("nobody finds ${n.role.text()} \"${n.name}\"") }
+    }
+    .None
+}
+
+/// What went wrong, and what was done before. `walks` start anew from `start`.
+pub fn tool_keeps_up<S: ichor.work.Program<News, News> + Eq + Clone + Storable>(p: ichor.testing.JobApp<S, News, News>, start: ichor.testing.Busy<S, News>, o: ichor.testing.Explore, walks: u64, steps: u64, seed: u64) -> str {
+    let (done, reports): (u64, u64) = (0, 0)
+    for w in 0..walks {
+        let d = Dice { seed: std.rand.splitmix_mix(seed + w) }
+        // The first is told of a tool, and the other never is.
+        let heard = ichor.testing.Run<ichor.testing.Busy<S, News>> { state: start.clone() }
+        let deaf = ichor.testing.Run<ichor.testing.Busy<S, News>> { state: start.clone() }
+        let tool = ichor.access.Mirror.new()
+        let ever: Vec<ichor.core.NodeId> = []
+        let begins = d.pick(6)
+        let way: str = ""
+        for n in 0..steps {
+            if n == begins {
+                heard.state.live.ui.handle(mut heard.state.live.app, heard.state.live.at, .Access(.Listen), p.app.view)
+                way.push("    a tool listens\n")
+            }
+            let seen = ichor.testing.look(p, deaf.state, deaf.now)
+            let choices: Vec<ichor.testing.Step> = []
+            seen.choices(o, mut choices)
+            if n > begins && !ever.is_empty() && d.pick(4) == 0 {
+                let id = ever[d.pick(ever.len())]
+                let what: ichor.access.Action = match d.pick(6) { 0 | 1 => .Press, 2 => .Focus, 3 => .Write("z"), _ => .Reveal }
+                if tool.act(id, what) is .Some(ask) {
+                    way.push("    the tool asks for $what of ${id.slot}.${id.gen} ${tool.entry(id).name}\n")
+                    let e = ichor.testing.Input.Event(.Window { id: ichor.event.WindowId { slot: 0, gen: 0 }, at: deaf.now, what: .Access(ask) })
+                    ichor.testing.Stage.send(p, mut heard.state, e)
+                    ichor.testing.Stage.send(p, mut deaf.state, e)
+                }
+            } else if !choices.is_empty() {
+                let step = choices[d.pick(choices.len())].clone()
+                if deaf.perform(p, seen, step) is .Some(_) { continue }
+                if heard.perform(p, seen, step) is .Some(why) { return "only the one with a tool cannot do ${step.code()}: $why after\n$way" }
+                way.push("    ${step.code()}\n")
+            }
+            if d.pick(3) == 0 {
+                let _ = ichor.testing.frame(p, mut heard.state)
+                let _ = ichor.testing.frame(p, mut deaf.state)
+            }
+            done += 1
+            if heard.state != deaf.state { return "a tool changes what happens, after\n$way" }
+            if n < begins || d.pick(3) == 0 { continue }
+            reports += 1
+            let out = ichor.access.Changes {}
+            heard.state.live.ui.report(mut out)
+            for c in out.entries { if !ever.contains(c.id) { ever.push(c.id) } }
+            let was = know(tool)
+            tool.apply(out)
+            let now = know(tool)
+            way.push("    (told)\n")
+            let ui = deaf.state.live.ui.clone()
+            let app: S = deaf.state.live.app.clone()
+            ui.handle(mut app, deaf.state.live.at, .Access(.Listen), p.app.view)
+            let all = ichor.access.Changes {}
+            ui.report(mut all)
+            let fresh = ichor.access.Mirror.new()
+            fresh.apply(all)
+            if unlike(tool, fresh, ever, mut d) is .Some(why) { return "walk $w: a tool that was there and one that comes now: $why after\n$way" }
+            if untold(was, now, tool.notices) is .Some(why) { return "walk $w: not told right: $why after\n$way" }
+            if unfound(ichor.testing.look(p, deaf.state, deaf.now), now) is .Some(why) { return "walk $w: $why after\n$way${ichor.testing.look(p, deaf.state, deaf.now).text(.Layout)}\n${now.read()}" }
+        }
+    }
+    "$walks walks, $done steps, $reports reports: a tool that heard only changes knows what a new one is told"
+}

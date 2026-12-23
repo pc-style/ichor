@@ -20,14 +20,25 @@ pub struct Setup {
 priv fn no_start() -> fn(mut ichor.Ui) -> () { nothing }
 priv fn nothing(mut _ui: ichor.Ui) {}
 
+/// What came of a picture that `draw` was given.
+@derive(Copy, Eq, Show)
+pub enum Drawn {
+    /// It is on its way to the screen.
+    Shown
+    /// So is this one, but it had to wait until the screen took an earlier one. The display's next refresh
+    /// gets none, or each picture after it would wait as long and be shown as late.
+    Waited
+    /// There is none. Nothing of that call may have been applied, and the next one brings it again, after
+    /// 100 ms at first and after 1 s in the end.
+    Failed
+}
+
 /// Opens a window, shows `view` of `state` in it, and returns what the user left of the state once they
-/// close the window or quit.
+/// close the window or quit. `ichor.Ui.before_close` lets the view ask about unsaved work first.
 ///
 /// `draw` puts a finished scene on the surface, after it applied `textures`, which holds the glyphs that
-/// are new since the last scene. It returns false when no picture came about. Nothing of that call may then
-/// have been applied, and the next one brings it again, after 100 ms at first and after 1 s in the end.
-/// `draw` is called only when the picture changed or the system asks for one, so a window that rests costs
-/// nothing.
+/// are new since the last scene, and says what came of it. It is called only when the picture changed or
+/// the system asks for one, so a window that rests costs nothing.
 ///
 /// ```text
 /// let count = ichor.app.run(options, 0u64, counter, ichor.app.Setup { fonts: [ichor.app.FontFile { data }] }) { surface, scene, textures, metrics, _ =>
@@ -39,7 +50,7 @@ pub fn run<S: std.Storable>(
     move state: S
     view: fn(mut ichor.Ui, mut S) -> ()
     move setup: Setup
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
     let state = move state
     let shell = open(options, mut state, view, move setup)?
@@ -68,7 +79,9 @@ linear struct Shell {
     again: Option<u64>
     /// How long that is after the last try.
     pause: u64
-    /// Nobody asked the window to close.
+    /// Pictures for an earlier time are left out, so that the screen can catch up.
+    rest_until: u64
+    /// The user has not closed the window.
     open: bool
     /// Where typed text goes, as the platform was last told.
     typing: Option<ichor.TextPlace>
@@ -96,7 +109,7 @@ fn open<S: std.Storable>(
     let at = ichor.platform.Platform.now()
     ui.handle(mut state, at, .Resized(metrics), view)
     ui.build(mut state, view)
-    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, again: .None, pause: 0, open: true, typing: .None, secret: false, cursor: .Arrow }
+    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, again: .None, pause: 0, rest_until: 0, open: true, typing: .None, secret: false, cursor: .Arrow }
     // Before the first event, because a field can have the focus from the start.
     shell.serve(mut state, at, view)
     shell
@@ -112,13 +125,15 @@ fn Shell.turn<S: std.Storable>(
     view: fn(mut ichor.Ui, mut S) -> ()
     until: u64
     woken: (mut Shell, mut S) -> ()
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) needs { ichor.platform.Platform } {
     sh.ask_frame()
     ichor.platform.Platform.pump(sh.due(until), { e =>
+        // The view has agreed to close, and what comes now would be lost with it.
+        if !sh.open { return }
         match e {
             .App { what, at } => {
-                if what is .QuitRequested { sh.open = false }
+                if what is .QuitRequested { sh.ask_to_close(mut state, at, view) }
                 if what is .ReduceMotion(on) { sh.ui.reduce_motion(on) }
                 if what is .Wake {
                     sh.ui.wake(mut state, at, view)
@@ -127,14 +142,29 @@ fn Shell.turn<S: std.Storable>(
                     sh.publish()
                 }
             }
-            .Window { what, at, .. } => {
-                if what is .CloseRequested { sh.open = false }
-                sh.take(mut state, at, what, view, draw)
-            }
+            .Window { what, at, .. } => sh.take(mut state, at, what, view, draw)
         }
+        sh.settle_leave()
         // Not only before the next `pump`: while the user holds a window's edge, this one does not return.
         sh.ask_frame()
     })
+}
+
+/// Asks the view whether the window may close. The user may be elsewhere, and has to see the question.
+fn Shell.ask_to_close<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(mut ichor.Ui, mut S) -> ()) needs { ichor.platform.Platform } {
+    sh.ui.handle(mut state, at, .CloseRequested, view)
+    if sh.ui.leave is .Waits { ichor.platform.Platform.raise(sh.window) }
+    sh.serve(mut state, at, view)
+    sh.publish()
+}
+
+/// Carries out what came of the wish to close the window.
+priv fn Shell.settle_leave(mut sh: Shell) needs { ichor.platform.Platform } {
+    match sh.ui.take_leave() {
+        .None | .Waits => {}
+        .Agreed => { sh.open = false }
+        .Refused => ichor.platform.Platform.refuse_quit()
+    }
 }
 
 /// When the window has something to do even if nothing happens, or `until` if that is earlier.
@@ -161,26 +191,37 @@ fn Shell.take<S: std.Storable>(
     at: u64
     what: ichor.event.WindowEvent
     view: fn(mut ichor.Ui, mut S) -> ()
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) needs { ichor.platform.Platform } {
     if what is .Resized(m) {
         sh.metrics = m
         // The new size may be what was missing.
         sh.again = .None
     }
+    if what is .CloseRequested { return sh.ask_to_close(mut state, at, view) }
     if what is .Frame(frame) {
         sh.asked = false
         if !sh.has_pixels() { return }
+        // What moves goes by the time, so it takes a larger step in the next picture. A window that changes
+        // its size needs every one.
+        if frame.target < sh.rest_until && !frame.live {
+            // Put off and not dropped, also if it was the system that asked for it.
+            sh.ui.dirty = true
+            return
+        }
         sh.ui.paint(mut sh.scene, .Some(frame.target))
-        if draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame) {
-            sh.ui.textures.clear()
-            sh.again = .None
-            sh.pause = 0
-        } else {
+        let drawn = draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame)
+        if drawn is .Failed {
             sh.ui.dirty = true
             sh.pause = std.num.clamp(sh.pause * 2, SHORT_PAUSE, LONG_PAUSE)
             // Not from `frame`, because `draw` itself may have waited for the GPU.
             sh.again = .Some(ichor.platform.Platform.now() + sh.pause)
+        } else {
+            sh.ui.textures.clear()
+            sh.again = .None
+            sh.pause = 0
+            // Between the next refresh and the one after it. Nothing is left out if nobody asks until then.
+            if drawn is .Waited { sh.rest_until = frame.target + frame.period + frame.period / 2 }
         }
     } else {
         sh.ui.handle(mut state, at, what, view)

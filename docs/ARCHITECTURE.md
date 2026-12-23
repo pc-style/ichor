@@ -10,7 +10,7 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).
 - `ichor.event` holds everything a platform can tell a program, as plain data that input, testing and replay share. `ichor.platform` is the service that delivers it. The program owns the loop and calls `Platform.pump` with a handler.
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.
-- A logout or restart waits until the `Platform` layer ends, so a program can save after its window closed. No program can refuse yet, for example to ask "Save changes?" (`research/10-platform.md`).
+- A logout or restart waits until the `Platform` layer ends, so a program can save after its window closed. A program can also refuse, once its user says so (`research/10-platform.md`).
 - An application takes in Ichor as a Git submodule. Blood refuses `std.Unsafe` to every fetched package, so a Git dependency could not open a window (`research/09-api.md`).
 - Animation takes absolute time. Each frame samples its tracks at `Frame.target`, the time it is expected on screen, so any frame can be replayed alone.
 - Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
@@ -69,6 +69,8 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 - `ListTarget.row` brings a row into view by its index. `ListTarget.key` may ask for the key of every row.
 - When the row that the list holds is gone, the list asks for every key once. That takes 13 ms with 1,000,000 rows.
 
+**Scroll bars take no room and are no nodes.** One shows at the edge while its content moves and for a second after. The pointer can drag its thumb, or press beside it to move by a page. The thumb of a list goes by rows, because nobody knows how tall the rows are that were never drawn. While the user drags a thumb it keeps its length and stays under the pointer. `Style.bar` is its color, and a clear one means no bar.
+
 **Menus, popovers, tooltips and modals are layers above the rest.** `ui.popover`, `ui.tooltip` and `ui.modal` are called inside the container they belong to, and one is open for as long as the view calls it (`lab/layout_above`). `ui.on_dismiss() { me.menu = false }?` runs on Escape, on a press outside, and when the user scrolls a menu that has the focus out of sight. A layer without it stays. Clicks, hover and the wheel stop at a layer. Keys and actions go on from a menu to the container that opened it, but never past a modal. `focus: true` moves the focus into a popover and keeps it there, which a menu wants and a list of completions does not. In such a popover Up, Down, Home, End, Page Up and Page Down move the focus as Tab does, and like Tab they do not reach what is behind it. `at:` opens a popover at a point of its container, such as where the pointer was pressed. A modal needs a name, because a screen reader says it.
 
 `ui.menu("More") { ui => .. }?` is a button with such a popover, and keeps by itself whether that is open. `ui.entry("Remove") { .. }?` runs its handler and then dismisses the popover around it, and those further out that have entries of their own. So it works in a popover of the application too.
@@ -76,6 +78,8 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 **A control with a value takes it as `mut`, changes only that, and ends the pass.** `ui.checkbox`, `ui.switch`, `ui.radios` and `ui.tabs` do not return that they changed something. Code that follows a change stands in the `catch` of the call, because below it the view would go on with state that is no longer what it was built from (`lab/api_told`, `research/09-api.md`). Radio buttons and tabs are one Tab stop, and the arrow keys choose.
 
 **Several windows show one state.** `ichor.desktop.run_windows` asks the state which windows are open (`ichor.app.Windows`), so a handler opens or closes one by changing the state. Name a window by something that stays, such as the id of its document.
+
+**The view asks about unsaved work, and Ichor decides when.** `ui.before_close(mut me.leaving, me.text != me.saved)` says what is unsaved. The close button, Cmd-Q and a logout set `leaving` to `.Asks`, and the view shows its question in a modal. The window closes once nothing is unsaved or `leaving` is `.Yes`, so "Save" only saves, also when a job does it. Quitting asks one window after the other and closes none before all agreed. A handler that runs in another window while one asks takes every "Don't Save" back, because it may have changed any document. A job that lands does not, so what it changes then can be lost.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
