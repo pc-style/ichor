@@ -1,0 +1,164 @@
+/// What stays in its place when the interface moves: `ichor.testing` finds rows whose key says where they
+/// are and helpers that are called twice, and leaves apps alone that only look like it.
+namespace lab.testing_ui.tests
+
+@derive(Copy, Eq, Hash)
+enum Loop {
+    /// `ui.list`, with the place or an id as the key.
+    ListPlace
+    ListId
+    /// A loop with `keyed`, or without any key.
+    KeyPlace
+    KeyId
+    Bare
+    /// The state is around the box of the row, and not in it.
+    Beside
+}
+
+@derive(Eq, Hash)
+struct Rack { loop_by: Loop, books: Vec<(u64, str)>, next: u64, numbered: bool, sorts: bool = false }
+
+fn rack_with(loop_by: Loop, numbered: bool) -> Rack { Rack { loop_by, books: [(7, "Dune"), (9, "Emma"), (4, "Ulysses")], next: 20, numbered } }
+
+fn rack(mut ui: ichor.Ui, mut me: Rack) {
+    try {
+        ui.column() { ui =>
+            if me.sorts { ui.button("Turn around") { me.books.reverse() }? } else { ui.button("Add on top") {
+                me.next += 1
+                me.books.push((me.next, "New ${me.next}"))
+                for i in 0..me.books.len() - 1 { me.books.swap(i, me.books.len() - 1) }
+            }? }
+            let look = ichor.Style { height: .Fixed(300.0) }
+            match me.loop_by {
+                .ListPlace => ui.list(mut me, me.books.len(), { _, i => i }, style: look) { ui, me, i => boxed(mut ui, mut me, i)? }
+                .ListId => ui.list(mut me, me.books.len(), { me, i => me.books[i].0 }, style: look) { ui, me, i => boxed(mut ui, mut me, i)? }
+                .KeyPlace => for i in 0..me.books.len() { ui.keyed(i) { ui => boxed(mut ui, mut me, i)? } }
+                .KeyId => for i in 0..me.books.len() { ui.keyed(me.books[i].0) { ui => boxed(mut ui, mut me, i)? } }
+                .Bare => for i in 0..me.books.len() { boxed(mut ui, mut me, i)? }
+                .Beside => for i in 0..me.books.len() { ui.keyed(i) { ui => ui.local<bool>() { ui, open => ui.row() { ui => book_row(mut ui, mut me, i, mut open)? } } } }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn boxed(mut ui: ichor.Ui, mut me: Rack, i: u64) fails { ichor.Done } {
+    ui.row() { ui => ui.local<bool>() { ui, open => book_row(mut ui, mut me, i, mut open)? } }
+}
+
+fn book_row(mut ui: ichor.Ui, mut me: Rack, i: u64, mut open: bool) fails { ichor.Done } {
+    ui.role(.Item, me.books[i].1)
+    ui.text(if me.numbered { "${i + 1}. ${me.books[i].1}" } else { me.books[i].1.clone() })
+    ui.button("More") { open = !open }?
+    if open { ui.button("Remove") { let _ = me.books.try_remove(i) }? }
+}
+
+const RULE: str = "a row takes along what it keeps"
+
+/// The steps to the first broken rule and what it says, or nothing.
+fn stays<S: Eq + Hash + Clone + std.Storable>(view: fn(mut ichor.Ui, mut S) -> (), move start: S, keys: Vec<str> = []) -> str {
+    let app = ichor.testing.app(view)
+    let .Broken(b) = ichor.testing.try_explore(app, app.start(move start), [], states: 300, walks: 0, keys: keys.clone()) else { return "" }
+    let out = ""
+    for s in b.steps { out.push("${s.code()} ") }
+    "$out${b.rule}: ${b.why}"
+}
+
+test "a key that says where a row is leaves its state to the next one" {
+    for by in [Loop.ListPlace, .KeyPlace, .Bare, .Beside] { for numbered in [false, true] {
+        assert stays(rack, rack_with(by, numbered)).starts_with("s.click(.Button, \"More\", within: \"Dune\") s.click(.Button, \"Add on top\") $RULE: what a component keeps went from \"Dune\" to \"New 21\"")
+    } }
+    assert stays(rack, Rack { sorts: true, ..rack_with(.ListPlace, false) }).starts_with("s.click(.Button, \"More\", within: \"Dune\") s.click(.Button, \"Turn around\") $RULE: what a component keeps went from \"Dune\" to \"Ulysses\"")
+    for by in [Loop.ListId, .KeyId] { for numbered in [false, true] { assert stays(rack, rack_with(by, numbered)) == "" } }
+}
+
+@derive(Copy, Eq, Hash)
+enum Part { Picker, Field }
+
+@derive(Eq, Hash)
+struct Twice { part: Part, keyed: bool = false, first: bool = true, second: bool = true, a: str = "", b: str = "", drops_first: bool = true }
+
+fn picker(mut ui: ichor.Ui, name: str) fails { ichor.Done } {
+    ui.local<bool>() { ui, open =>
+        ui.button(name) { open = !open }?
+        if open { ui.text("choices") }
+    }
+}
+
+fn part(mut ui: ichor.Ui, which: Part, name: str, mut text: str) fails { ichor.Done } {
+    match which {
+        .Picker => picker(mut ui, name)?
+        .Field => ui.field(name, mut text)?
+    }
+}
+
+/// One helper, called twice. The first field goes as soon as something is in it.
+fn twice(mut ui: ichor.Ui, mut me: Twice) {
+    try {
+        ui.column() { ui =>
+            if me.first && (!me.drops_first || me.a.is_empty()) {
+                if me.keyed { ui.keyed("a") { ui => part(mut ui, me.part, "Ada", mut me.a)? } } else { part(mut ui, me.part, "Ada", mut me.a)? }
+            }
+            if me.second {
+                if me.keyed { ui.keyed("b") { ui => part(mut ui, me.part, "Bob", mut me.b)? } } else { part(mut ui, me.part, "Bob", mut me.b)? }
+            }
+            ui.button("Hide") { if me.drops_first { me.first = false } else { me.second = !me.second } }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a helper that is called twice leaves its state and the focus to the second call when the first goes" {
+    assert stays(twice, Twice { part: .Picker }).starts_with("s.click(.Button, \"Ada\") s.click(.Button, \"Hide\") $RULE: what a component keeps went from \"Ada\" to \"Bob\"")
+    assert stays(twice, Twice { part: .Field }).starts_with("s.click(.TextField, \"Ada\") s.type_text(\"a\") $RULE: the focus went from \"Ada\" to \"Bob\"")
+    let s = ichor.testing.show(twice, Twice { part: .Picker })
+    s.click(.Button, "Ada")
+    assert (s.try_step(.Click(ichor.testing.Target { role: .Button, name: "Hide" })) ?? "").starts_with("$RULE: ")
+    for part in [Part.Picker, .Field] {
+        assert stays(twice, Twice { part, keyed: true }) == ""
+        // The second one may come and go: the first keeps its place in the order.
+        assert stays(twice, Twice { part, drops_first: false }) == ""
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum Close { Playing, Seats, Numbers, Untitled }
+
+@derive(Eq, Hash)
+struct Near { which: Close, now: str, queue: Vec<(u64, str)>, seats: Vec<str>, changed: bool, open: u64 }
+
+/// Each is right, but a text goes from one box to another while what is kept stays.
+fn near(mut ui: ichor.Ui, mut me: Near) {
+    try {
+        ui.column() { ui =>
+            match me.which {
+                // The details stay open while one track follows the other.
+                .Playing => {
+                    ui.row() { ui => ui.role(.Item, me.now); picker(mut ui, "Details")? }
+                    for i in 0..me.queue.len() { ui.keyed(me.queue[i].0) { ui => ui.row() { ui => ui.role(.Item, me.queue[i].1); picker(mut ui, "Details")? } } }
+                    if !me.queue.is_empty() { ui.button("Next") { me.now = me.queue.try_remove(0).map({ move it => it.1.clone() }) ?? "" }? }
+                }
+                // A seat has the same number, whoever sits there.
+                .Seats => {
+                    for i in 0..me.seats.len() { ui.keyed(i) { ui => ui.row() { ui => ui.role(.Item, me.seats[i]); picker(mut ui, "Seat")? } } }
+                    ui.button("Change seats") {
+                        me.seats.swap(0, 1)
+                        me.changed = !me.changed
+                    }?
+                    if me.changed { ui.text("Not as you booked") }
+                }
+                // Opening one closes the other. Only a number tells them apart, or nothing does.
+                .Numbers | .Untitled => ui.list(mut me, if me.which is .Numbers { 2 } else { 3 }, { _, i => i }, style: ichor.Style { height: .Fixed(200.0) }) { ui, me, i =>
+                    ui.row() { ui =>
+                        ui.role(.Item, if me.which is .Numbers { "Row ${i + 1}" } else { "Untitled" })
+                        ui.button(if me.open == i { "Less" } else { "More" }) { me.open = i }?
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a box may take over a text and keep its own state" {
+    for which in [Close.Playing, .Seats, .Numbers, .Untitled] {
+        assert stays(near, Near { which, now: "Dune", queue: [(1, "Emma"), (2, "Ulysses")], seats: ["Ada", "", "Bob"], changed: false, open: 0 }, ["Tab"]) == ""
+    }
+}
