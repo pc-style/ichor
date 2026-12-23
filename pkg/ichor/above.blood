@@ -97,6 +97,17 @@ priv struct Raised {
     /// The view does not open it any more, or not the container it is in. It may still be painted, but
     /// does nothing else.
     leaving: bool = false
+    claim: Claim = .Keeps
+}
+
+/// Whether a layer that wants the focus gets it.
+@derive(Copy, Eq)
+priv enum Claim {
+    Keeps
+    /// It is out of sight, and the focus is where it would be without the layer.
+    Waits
+    /// It is back in sight, but the user went on somewhere else in the meantime, and stays there.
+    Yields
 }
 
 /// The layers.
@@ -185,7 +196,7 @@ fn Ui.around(ui: Ui, slot: u32) -> u32 {
 }
 
 /// Whether `slot` is `outer` or lies inside it.
-priv fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
+fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
     let at = slot
     while at != ichor.tree.NONE && at != outer { at = ui.tree.parent_of(at) }
     at == outer
@@ -236,7 +247,7 @@ fn Ui.prune_layers(mut ui: Ui) {
         if !ui.tree.contains(layer.id) { continue }
         let leaving = is_going(ui.tree, ui.nodes, layer.id.slot)
         if layer.leaving && !leaving {
-            layer.opened = ui.run
+            layer = Raised { id: layer.id, opened: ui.run }
             // The window may have changed its size in the meantime.
             ui.layout.set_style(layer.id, ui.fitted(ui.nodes[layer.id.slot.to_u64()]))
         }
@@ -372,6 +383,35 @@ fn Ui.is_hidden(ui: Ui, slot: u32) -> bool {
     !(ui.is_pointed(of) && !ui.input.presses(of) || ui.input.state.keyboard && ui.input.state.focus.contains(of))
 }
 
+/// Whether the node is in a popover that is out of sight together with its container. Then it cannot
+/// have the focus.
+fn Ui.is_dark(ui: Ui, slot: u32) -> bool {
+    // The clip of a layer holds for everything in it, so most nodes need no way up.
+    if !ui.clips[slot.to_u64()].is_empty() { return false }
+    let top = ui.layer_of(slot).to_u64()
+    ui.nodes[top].layer is .Popover { .. } && ui.clips[top].is_empty()
+}
+
+/// Notes which popovers went out of sight or came back, once all boxes are placed. One that comes back
+/// takes the focus as if it had just opened, unless the focus is outside its container by then.
+fn Ui.note_dark_layers(mut ui: Ui) {
+    for k in 0..ui.above.layers.len() {
+        let layer = ui.above.layers[k]
+        let dark = ui.is_dark(layer.id.slot)
+        if layer.leaving || dark == (layer.claim is .Waits) { continue }
+        let gone_on = ui.focused() is .Some(id) && !ui.holds(ui.tree.parent_of(layer.id.slot), id.slot)
+        ui.above.layers[k].claim = if dark { .Waits } else if gone_on { .Yields } else { .Keeps }
+        ui.relist = true
+    }
+}
+
+/// The next step of an event. Scrolling changes which controls there are when it takes a menu out of
+/// sight, and input has to know before it hands out the next key.
+fn Ui.next_step(mut ui: Ui) -> Option<ichor.input.Step> {
+    ui.list_controls()
+    ui.input.next(ui.targets, ui.keymap)
+}
+
 /// The node's box inside its parent, for a reader that follows the tree.
 fn Ui.box_in_parent(ui: Ui, slot: u32) -> ichor.core.Rect {
     if !ui.nodes[slot.to_u64()].layer.starts() { return ui.layout.rect(ui.tree.id_at(slot)) }
@@ -401,17 +441,22 @@ fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
     }
     if slot == ichor.tree.NONE { return }
     // In a modal it is the box, because keys go there while nothing inside has the focus.
-    let holds = match ui.nodes[slot.to_u64()].layer { .Panel => true, .Popover { focus, .. } => focus, _ => false }
+    let holds = match ui.nodes[slot.to_u64()].layer { .Panel => true, .Popover { focus, .. } => focus && ui.keeps_focus(slot), _ => false }
     if holds {
         ui.targets.open_scope(ichor.input.Scope { node: ui.tree.id_at(slot), trap: true })
         ui.above.holders.push(slot)
     }
 }
 
+priv fn Ui.keeps_focus(ui: Ui, slot: u32) -> bool {
+    for layer in ui.above.layers { if layer.id.slot == slot { return layer.claim is .Keeps } }
+    false
+}
+
 /// Takes a press that is meant for layers rather than for what it hits. It dismisses the layers above
 /// the one that it hits, the newest first. On what a modal dims it dismisses the modal, but only when
 /// nothing above it had to go. Returns whether the press is used up: one that closed a menu does
-/// nothing else, unless it lands in the menu that opened it.
+/// nothing else, unless it lands in the menu that opened it or nobody could see the closed one.
 fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.core.Point, view: fn(mut Ui, mut S) -> ()) -> bool {
     if ui.above.layers.is_empty() { return false }
     // Keys that wait for the rest of a chord were typed before the press, so they are meant for the
@@ -423,7 +468,9 @@ fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.core.Po
     let k = ui.above.layers.len()
     while k > 0 && ui.above.layers[k - 1].id != under {
         k -= 1
-        if ui.dismiss(mut state, ui.above.layers[k].id, view) { closed = true }
+        let id = ui.above.layers[k].id
+        let dark = ui.is_dark(id.slot)
+        if ui.dismiss(mut state, id, view) && !dark { closed = true }
         // The view may have closed more than it was asked to.
         k = std.num.min(k, ui.above.layers.len())
     }
@@ -443,7 +490,7 @@ fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view
         n -= 1
         if ui.above.layers[n].leaving { continue }
         let id = ui.above.layers[n].id
-        if ui.can_dismiss(id) {
+        if ui.listens(id, .Dismiss) {
             let _ = ui.dismiss(mut state, id, view)
             return
         }
@@ -459,13 +506,9 @@ fn is_escape(b: ichor.input.Binding<ActionCode>) -> bool {
     match b.chord[0].key { .Name(n) => n is .Escape, .Code(c) => c == 0x29, .Char(_) => false }
 }
 
-/// Whether the user can see the layer and its view can close it.
-priv fn Ui.can_dismiss(ui: Ui, id: ichor.core.NodeId) -> bool {
-    ui.listens(id, .Dismiss) && !ui.is_hidden(id.slot)
-}
-
+/// Asks the view to close the layer, also when that is out of sight.
 priv fn Ui.dismiss<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
-    ui.can_dismiss(id) && ui.deliver(mut state, id, .Dismiss, view)
+    ui.listens(id, .Dismiss) && ui.deliver(mut state, id, .Dismiss, view)
 }
 
 /// Whether a layer keeps the user from a node behind it. A modal does so in every way, and a layer that
@@ -478,7 +521,7 @@ fn Ui.is_blocked(ui: Ui, id: ichor.core.NodeId, escape: bool = false) -> bool {
         let layer = ui.above.layers[k]
         if layer.id.slot == own { return false }
         if layer.leaving { continue }
-        if ui.nodes[layer.id.slot.to_u64()].layer is .Modal || escape && ui.can_dismiss(layer.id) { return true }
+        if ui.nodes[layer.id.slot.to_u64()].layer is .Modal || escape && ui.listens(layer.id, .Dismiss) { return true }
     }
     false
 }

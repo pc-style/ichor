@@ -1,0 +1,176 @@
+/// Where the focus goes when its control is removed or disabled, in lists and under layers.
+namespace ichor.tests
+
+enum Sale { Removes, Rests, Asks }
+
+/// Rows of a list. Those in `with` have a button, which removes the row, disables itself, or asks first.
+struct Stock {
+    rows: Vec<u64>
+    with: Vec<u64>
+    does: Sale = .Removes
+    off: Option<u64> = .None
+    asked: Option<u64> = .None
+    /// It asks in a menu and not in a modal, and in the row and not in the window.
+    menu: bool = false
+    inside: bool = false
+    busy: bool = false
+    after: bool = true
+    boxed: bool = false
+}
+
+priv fn stock_of(n: u64, with: Vec<u64>) -> Stock { Stock { rows: [i + 1 for i in 0..n], with: with.clone() } }
+
+fn stock(mut ui: ichor.Ui, mut me: Stock) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            if me.boxed { ui.on_click() {}? }
+            ui.list(mut me, me.rows.len(), { me, i => me.rows[i] }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(100.0) }) { ui, me, i =>
+                let id = me.rows[i]
+                ui.row(height: .Fixed(20.0)) { ui =>
+                    if me.with.contains(id) {
+                        ui.button("Sell $id", disabled: me.off == .Some(id), style: ichor.Style { height: .Fixed(10.0) }) {
+                            match me.does {
+                                .Removes => { let _ = try me.rows.remove(i) }
+                                .Rests => { me.off = .Some(id) }
+                                .Asks => { me.asked = .Some(id) }
+                            }
+                        }?
+                    }
+                    if me.inside && me.asked == .Some(id) { layer(mut ui, mut me)? }
+                }
+            }
+            if me.after { ui.button("After", style: ichor.Style { height: .Fixed(10.0) }) {}? }
+            if !me.inside && me.asked.is_some() { layer(mut ui, mut me)? }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn layer(mut ui: ichor.Ui, mut me: Stock) fails { ichor.Done } {
+    if me.menu { ui.popover(focus: true) { ui => question(mut ui, mut me)? } } else { ui.modal("Sell?") { ui => question(mut ui, mut me)? } }
+}
+
+fn question(mut ui: ichor.Ui, mut me: Stock) fails { ichor.Done } {
+    ui.button("Keep") { me.asked = .None }?
+    ui.button("Yes", disabled: me.busy) {
+        me.rows.retain({ r => me.asked != .Some(r) })
+        me.asked = .None
+    }?
+}
+
+priv struct Shop { ui: ichor.Ui, me: Stock }
+
+priv fn shop(move me: Stock) -> Shop {
+    let s = Shop { ui: ichor.Ui.new(ichor.core.Size { w: 200.0, h: 200.0 }), me: move me }
+    s.ui.build(mut s.me, stock)
+    s
+}
+
+/// The name of what has the focus after these keys.
+priv fn Shop.after(mut s: Shop, keys: Vec<ichor.event.Key>) -> str {
+    for k in keys { s.ui.handle(mut s.me, 0, .Key(k.clone()), stock) }
+    s.name()
+}
+
+priv fn Shop.name(s: Shop) -> str { match s.ui.focused() { .Some(id) => s.ui.label(id.slot).to_owned(), .None => "-" } }
+
+priv fn Shop.rebuilt(mut s: Shop) -> str {
+    s.ui.build(mut s.me, stock)
+    s.name()
+}
+
+priv const BACK: ichor.event.Key = ichor.event.Key { mods: SHIFT, ..TAB }
+
+/// Whether the control with the focus is in the part of the list that shows.
+priv fn Shop.shows(s: Shop) -> bool {
+    let r = s.ui.rect(s.ui.focused() ?? s.ui.tree.root())
+    r.y >= 0.0 && r.y + r.h <= 100.0
+}
+
+test "the focus goes on to a row that was not drawn, then to what follows the list, or back" {
+    let s = shop(stock_of(60, [1, 30, 60]))
+    assert s.after([TAB]) == "Sell 1"
+    assert s.after([ENTER]) == "Sell 30" && s.shows()
+    assert s.after([ENTER]) == "Sell 60" && s.shows()
+    assert s.after([ENTER]) == "After" && s.me.rows.len() == 57
+    let last = shop(Stock { after: false, ..stock_of(60, [1, 60]) })
+    assert last.after([TAB, TAB]) == "Sell 60"
+    assert last.after([ENTER]) == "Sell 1" && last.shows()
+    assert last.after([ENTER]) == "-" && last.me.rows.len() == 58
+}
+
+test "a control around a list gets the focus before another row does" {
+    let s = shop(Stock { boxed: true, ..stock_of(5, [1, 2, 3]) })
+    assert s.after([TAB, TAB, TAB]) == "Sell 2"
+    let _ = s.after([ENTER])
+    assert s.ui.focused() == .Some(s.ui.tree.id_at(s.ui.tree.first_child(0)))
+}
+
+test "a button in a row that disables itself keeps the focus, and Tab goes on from it" {
+    let s = shop(Stock { does: .Rests, ..stock_of(60, [1, 2, 40]) })
+    assert s.after([TAB, TAB, ENTER, ENTER]) == "Sell 2" && s.me.off == .Some(2)
+    let back = Shop { ui: s.ui.clone(), me: Stock { does: .Rests, off: .Some(2), ..stock_of(60, [1, 2, 40]) } }
+    assert back.after([BACK]) == "Sell 1"
+    assert s.after([TAB]) == "Sell 40" && s.shows()
+}
+
+test "the focus stays in a modal or a menu when the row behind it goes, and moves on after it" {
+    for menu in [false, true] {
+        let s = shop(Stock { does: .Asks, menu, ..stock_of(5, [1, 2, 3]) })
+        assert s.after([TAB, TAB, ENTER]) == "Keep"
+        let _ = try s.me.rows.remove(1)
+        assert s.rebuilt() == "Keep"
+        assert s.after([TAB]) == "Yes" && s.after([TAB]) == "Keep" && s.after([BACK]) == "Yes"
+        assert s.after([BACK, ENTER]) == "Sell 3"
+        // The row goes together with the layer that asks about it.
+        for inside in [false, true] {
+            let both = shop(Stock { does: .Asks, menu, inside, ..stock_of(5, [1, 2, 3]) })
+            assert both.after([TAB, TAB, ENTER, TAB]) == "Yes"
+            assert both.after([ENTER]) == "Sell 3" && both.me.rows == [1, 3, 4, 5]
+        }
+    }
+}
+
+test "a disabled control in a modal or a menu keeps the focus, and gives it to its neighbour when it goes" {
+    for menu in [false, true] {
+        for inside in [false, true] {
+            let s = shop(Stock { does: .Asks, menu, inside, ..stock_of(5, [1, 2, 3]) })
+            assert s.after([TAB, ENTER, TAB]) == "Yes"
+            s.me.busy = true
+            assert s.rebuilt() == "Yes" && s.after([ENTER]) == "Yes" && s.me.rows.len() == 5
+            assert s.after([TAB]) == "Keep" && s.after([TAB]) == "Keep" && s.after([BACK]) == "Keep"
+        }
+    }
+}
+
+test "a modal or a menu gives the focus back to a button that was disabled in the meantime" {
+    for menu in [false, true] {
+        for inside in [false, true] {
+            let s = shop(Stock { does: .Asks, menu, inside, ..stock_of(5, [1, 2, 3]) })
+            assert s.after([TAB, TAB, ENTER]) == "Keep"
+            s.me.off = .Some(2)
+            assert s.rebuilt() == "Keep"
+            assert s.after([ENTER]) == "Sell 2" && s.me.asked is .None
+            assert s.after([ENTER]) == "Sell 2" && s.me.asked is .None
+            assert s.after([TAB]) == "Sell 3"
+        }
+    }
+}
+
+test "Tab goes around in a list that is all there is, however few of its controls are drawn" {
+    let cases: Vec<Vec<u64>> = [[1, 60], [1, 3, 58, 60]]
+    for with in cases {
+        let s = shop(Stock { after: false, ..stock_of(60, with) })
+        assert s.after([TAB]) == "Sell 1" && s.after([BACK]) == "Sell 60" && s.shows()
+        assert s.after([TAB]) == "Sell 1" && s.shows()
+    }
+}
+
+test "Tab in a modal or a menu does not look through the list behind it" {
+    for menu in [false, true] {
+        let s = shop(Stock { menu, asked: .Some(1), ..stock_of(400, []) })
+        assert s.name() == "Keep"
+        let runs = s.ui.run
+        assert s.after([TAB]) == "Yes" && s.after([TAB]) == "Keep" && s.after([BACK]) == "Yes"
+        assert s.ui.run == runs
+    }
+}
