@@ -1,0 +1,137 @@
+namespace lab.platform_bar
+
+@derive(Copy, ichor.Action)
+enum Act { Count, Left, Wrap, Grow, Tick, Save, Open, OpenMany, OpenFolder }
+
+@derive(Copy)
+enum Shows { Nothing, Save, Open { many: bool, folders: bool } }
+
+struct Page { id: u64, name: str, text: str = "", key: str = "", shows: Shows = .Nothing, leaving: ichor.Leaving = .No }
+
+struct Bar {
+    pages: Vec<Page>
+    ticks: u64 = 0
+    tick: ichor.work.Fetch<u64> = .Idle
+    asks: ichor.work.Asks<str>
+    /// What the user did since the last tick.
+    log: str = ""
+    wraps: bool = false
+    grown: bool = false
+    /// "Once" was pressed, so it is disabled.
+    spent: bool = false
+}
+
+/// The first row. Command-D means something else in there.
+const FIRST: ichor.input.Tag = ichor.input.Tag { id: 1 }
+
+fn Bar.did(mut me: Bar, i: u64, what: str) { me.log.push("${me.pages[i].name}: $what\n") }
+
+/// The next tick prints the log.
+fn Bar.go_on(mut me: Bar) { me.tick.ask(mut me.asks, std.mem.replace(mut me.log, "")) }
+
+impl ichor.work.Program<str, u64> for Bar {
+    fn take_asks(mut me: Bar) -> ichor.work.Asks<str> { me.asks.take() }
+    fn land(mut me: Bar, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: u64) {
+        if me.tick.land(ticket, answer) { me.ticks += 1; me.go_on() }
+    }
+}
+
+impl ichor.app.Windows<u64> for Bar {
+    fn list_windows(me: Bar, mut out: Vec<ichor.app.OpenWindow<u64>>) {
+        for p in me.pages { out.push(ichor.app.OpenWindow { at: p.id, options: ichor.platform.WindowOptions { title: p.name.clone(), size: ichor.Size { w: 420.0, h: 300.0 } } }) }
+    }
+    fn view_window(mut me: Bar, mut ui: ichor.Ui, at: u64) {
+        for i in 0..me.pages.len() { if me.pages[i].id == at { return page(mut ui, mut me, i) } }
+    }
+    fn close_window(mut me: Bar, at: u64) { me.pages.retain { p => p.id != at } }
+}
+
+fn page(mut ui: ichor.Ui, mut me: Bar, i: u64) {
+    ui.menu_bar() { bar =>
+        bar.menu("Do") { bar =>
+            bar.entry("Count", Act.Count)
+            bar.entry("Left", Act.Left)
+            bar.menu("More") { bar =>
+                bar.entry("Wrap Lines", Act.Wrap, checked: me.wraps)
+                bar.entry("Grow", Act.Grow)
+            }
+            bar.line()
+            bar.entry("Tick ${me.ticks}", Act.Tick)
+            if me.grown { bar.entry("Grown", Act.Grow) }
+        }
+        bar.menu("File ${me.pages[i].name}") { bar =>
+            bar.entry("Save As…", Act.Save)
+            bar.entry("Open…", Act.Open)
+            bar.entry("Open Many…", Act.OpenMany)
+            bar.entry("Open Folder…", Act.OpenFolder)
+        }
+        bar.edit()
+    }
+    try {
+        ui.on_action(Act.Count) { me.did(i, "count") }?
+        ui.on_action(Act.Wrap) { me.wraps = !me.wraps; me.did(i, "wrap ${me.wraps}") }?
+        ui.on_action(Act.Grow) { me.grown = !me.grown; me.did(i, "grow ${me.grown}") }?
+        ui.on_action(Act.Save) { me.pages[i].shows = .Save }?
+        ui.on_action(Act.Open) { me.pages[i].shows = .Open { many: false, folders: false } }?
+        ui.on_action(Act.OpenMany) { me.pages[i].shows = .Open { many: true, folders: false } }?
+        ui.on_action(Act.OpenFolder) { me.pages[i].shows = .Open { many: false, folders: true } }?
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 10.0, fill: ichor.Color.hex(0xf4f4f5)) { ui =>
+            ui.row(gap: 8.0) { ui =>
+                ui.tag(FIRST)
+                ui.on_action(Act.Left) { me.did(i, "left") }?
+                ui.button("In") { me.did(i, "in") }?
+                ui.button("Once", disabled: me.spent) { me.spent = true; me.did(i, "once") }?
+            }
+            ui.field("Text", mut me.pages[i].text, focus: true)?
+            ui.field("Key", mut me.pages[i].key, secret: true)?
+            ui.text("tick ${me.ticks}")
+            ui.text("[${me.pages[i].text}]")
+        }
+        match me.pages[i].shows {
+            .Nothing => {}
+            .Save => ui.save_file("/tmp/bar/Plan ${me.pages[i].name}.txt") { path =>
+                me.pages[i].shows = .Nothing
+                me.did(i, "save ${path ?? "cancelled"}")
+            }?
+            .Open { many, folders } => ui.open_files(many: many, folders: folders) { paths =>
+                me.pages[i].shows = .Nothing
+                me.did(i, "open ${paths.len()} ${std.text.join(paths.to_vec(), " ")}")
+            }?
+        }
+        ui.before_close(mut me.pages[i].leaving, me.pages[i].text != "")
+        if me.pages[i].leaving is .Asks {
+            ui.modal("Throw the text away?") { ui =>
+                ui.on_dismiss() { me.pages[i].leaving = .No }?
+                ui.button("Throw Away") { me.pages[i].leaving = .Yes }?
+                ui.button("Keep") { me.pages[i].leaving = .No }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn start(mut ui: ichor.Ui) {
+    let main = ichor.event.Mods { meta: true }
+    let d = ichor.input.Stroke { key: .Char('d'), mods: main }
+    ui.bind([d], Act.Count)
+    ui.bind([d], Act.Left, .Some(FIRST))
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: ichor.event.Mods { shift: true, ..main } }], Act.Save)
+    ui.bind([ichor.input.Stroke { key: .Char('o'), mods: main }], Act.Open)
+}
+
+/// Start it in the repository, where it finds the font.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }], start }
+    let me = Bar { pages: [Page { id: 1, name: "One" }, Page { id: 2, name: "Two" }], asks: ichor.work.Asks.new() }
+    me.go_on()
+    let begun = std.sys.Clock.now()
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let end = ichor.work.staff<str, u64, Bar>({ orders, done =>
+            ichor.work.serve(1, orders, done) { move said, stop =>
+                let _ = stop.token().wait_timeout(100_000_000)
+                if said != "" { std.sys.Stdio.eprintln("${(std.sys.Clock.now() - begun) / 1_000_000} ms ${said.trim_end()}") }
+                1
+            }
+        }) { desk => ichor.desktop.run_windows_jobs<Bar, u64, str, u64>(move me, move setup, mut desk)? }
+        std.sys.Stdio.eprintln("closed after ${end.ticks} ticks")
+    }
+}

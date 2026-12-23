@@ -1,0 +1,273 @@
+/// Labels with parts in other colors.
+namespace ichor.tests
+
+priv const BASE: ichor.Color = ichor.Color.hex(0x112233)
+priv const WORD: ichor.Color = ichor.Color.hex(0xc02040)
+priv const NOTE: ichor.Color = ichor.Color.hex(0x20a060)
+priv const PAGE: ichor.Size = ichor.Size { w: 200.0, h: 3000.0 }
+
+/// A line of a poem. `new` says that its tones are others than in the last build, so that the view tells them.
+struct Verse { id: u64, text: str, tones: Vec<ichor.Tone> = [], plain: bool = false, new: bool = true }
+
+struct Poem {
+    verses: Vec<Verse>
+    color: ichor.Color = BASE
+    width: f32 = 190.0
+    lines: u32 = 0
+    exit: Option<ichor.motion.Look> = .None
+}
+
+fn label(mut ui: ichor.Ui, text: str, lines: u32, @caller site: std.Site) -> ichor.core.NodeId {
+    ui.leaf(site, ichor.Node { role: .Text, flow: .Measured, style: ichor.Style { max_lines: lines } }, text)
+}
+
+/// Keeps the tones when it can, as an editor does.
+fn poem(mut ui: ichor.Ui, mut me: Poem) {
+    ui.column(width: .Fixed(me.width), color: me.color, text_size: 10.0) { ui =>
+        for v in mut me.verses {
+            ui.keyed(v.id) { ui =>
+                ui.column() { ui =>
+                    if me.exit.is_some() { ui.animate(exit: me.exit, how: ichor.motion.Transition.ease(.QuadOut, 0.5)) }
+                    let id = label(mut ui, v.text, me.lines)
+                    if !(ui.pass is .Build) || v.plain { return }
+                    if v.new || !ui.keep_tones(id) { ui.tone(id, v.tones) }
+                    v.new = false
+                }
+            }
+        }
+    }
+}
+
+priv fn tone(from: u32, to: u32, color: ichor.Color) -> ichor.Tone { ichor.Tone { from, to, color } }
+
+/// The color of every character that draws something, one by one. `room` is how many of a verse show.
+priv fn colors_of(me: Poem, room: u64) -> Vec<ichor.Color> {
+    let out: Vec<ichor.Color> = []
+    for v in me.verses {
+        let n: u64 = 0
+        for _ in v.text.chars() { n += 1 }
+        let k: u64 = 0
+        let byte: u64 = 0
+        for c in v.text.chars() {
+            if k == room { break }
+            k += 1
+            let color = me.color
+            if !v.plain { for t in v.tones { if t.from.to_u64() <= byte && byte < t.to.to_u64() { color = t.color } } }
+            if k == room && n > room { color = me.color }
+            if c != 32 || k == room && n > room { out.push(color) }
+            byte += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        }
+    }
+    out
+}
+
+priv fn block_colors(mut ui: ichor.Ui) -> Vec<ichor.Color> {
+    let scene = ichor.scene.Scene.new(PAGE)
+    ui.paint(mut scene)
+    [match q.fill { .Solid(c) => c, _ => ichor.Color {} } for q in scene.quads]
+}
+
+priv fn some_tones(mut t: std.Tape, text: str) -> Vec<ichor.Tone> {
+    let out: Vec<ichor.Tone> = []
+    let end = text.len().to_u32()
+    let at = t.pick(4).to_u32()
+    while at < end && t.pick(6) != 0 {
+        let to = std.num.min(at + t.pick(6).to_u32(), end)
+        out.push(tone(at, to, [WORD, NOTE, BASE][t.pick(3)]))
+        at = to + t.pick(3).to_u32()
+    }
+    out
+}
+
+priv const VERSES: [str; 6] = ["let x = 1", "a", "", "né 🚀 ok", "fn main() { }", "    return none of these"]
+
+/// Changes one thing. A verse gets new tones when its text changes, because the old ones are for other letters.
+priv fn revise(mut me: Poem, mut t: std.Tape, mut ids: u64) {
+    let i = t.pick(me.verses.len() + 1)
+    match t.pick(9) {
+        0 => {
+            ids += 1
+            let text = VERSES[t.pick(VERSES.len())].clone()
+            me.verses.push(Verse { id: ids, tones: some_tones(mut t, text), text, plain: t.pick(4) == 0 })
+            me.verses.swap(i, me.verses.len() - 1)
+        }
+        1 => if i < me.verses.len() { let _ = me.verses.try_remove(i) }
+        2 => if i < me.verses.len() {
+            let text = VERSES[t.pick(VERSES.len())].clone()
+            me.verses[i].new = text == me.verses[i].text
+            me.verses[i].text = text
+            me.verses[i].tones = some_tones(mut t, me.verses[i].text)
+        }
+        3 | 4 => if i < me.verses.len() {
+            me.verses[i].tones = some_tones(mut t, me.verses[i].text)
+            me.verses[i].new = true
+        }
+        5 => if i < me.verses.len() { me.verses[i].plain = !me.verses[i].plain }
+        6 => if i > 0 && i < me.verses.len() { me.verses.swap(i, i - 1) }
+        7 => me.color = [BASE, WORD][t.pick(2)]
+        _ => me.lines = t.pick(3).to_u32()
+    }
+}
+
+test "every character has the color of its tone, whatever changes in between" {
+    verify.property(seed: 11, trials: 60) { mut t =>
+        let ui = ichor.Ui.new(PAGE)
+        let me = Poem { verses: [], width: 40.0 }
+        let ids: u64 = 0
+        let was: Vec<ichor.Color> = []
+        for step in 0..40u64 {
+            revise(mut me, mut t, mut ids)
+            ui.build(mut me, poem)
+            let told = ui.dirty
+            // Eight blocks of 5 points fit in a line.
+            let want = colors_of(me, if me.lines == 0 { std.u64.MAX } else { me.lines.to_u64() * 8 })
+            let got = block_colors(mut ui)
+            if got != want || (got != was && !told) {
+                t.show("step", step)
+                t.show("told", told)
+                return false
+            }
+            was = move got
+            // Nothing changed, so there is nothing to draw, also when a verse gets the same tones again. Nothing is
+            // left of verses that are gone.
+            for v in mut me.verses { v.new = t.pick(2) == 0 }
+            ui.build(mut me, poem)
+            let toned: u64 = 0
+            for v in me.verses { if !v.plain { toned += 1 } }
+            if ui.dirty || ui.letters.toning != toned { return false }
+        }
+        true
+    }
+}
+
+priv fn inked_ui() -> ichor.Ui needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    let ui = signs_ui(2.0)?
+    ui.add_font(.Custom(1), 400, emoji_in_text_color()?)?
+    ui
+}
+
+test "tones change the picture without anything else, and need no text to be shaped or wrapped again" {
+    provide { std.sys.Host } {
+        // The two marks are drawn in the color of the text, in pixels of their own for each color.
+        let ui = inked_ui()?
+        let seen = Sheets {}
+        let me = Poem { verses: [Verse { id: 1, text: "a né\u{2705}b\u{2705}", tones: [tone(0, 1, WORD), tone(3, 8, NOTE), tone(8, 9, WORD)] }] }
+        ui.build(mut me, poem)
+        let first = glyphs_shown(mut ui, mut seen)
+        assert [m.color for m in first] == [WORD, BASE, NOTE, NOTE, WORD, BASE] && first[3].ink != first[5].ink
+        let work = ui.letters.cache.work()
+
+        // The same as a label of its own in each color.
+        for (color, k) in [(NOTE, 3u64), (BASE, 5)] {
+            let whole = Poem { verses: [Verse { id: 1, text: me.verses[0].text.clone() }], color }
+            let fresh = inked_ui()?
+            fresh.build(mut whole, poem)
+            assert glyphs_shown(mut fresh, mut Sheets {})[k] == first[k]
+        }
+
+        ui.build(mut me, poem)
+        assert !ui.dirty && glyphs_shown(mut ui, mut seen) == first
+        // Another color of the text reaches only what no tone covers.
+        me.color = WORD
+        ui.build(mut me, poem)
+        assert [m.color for m in glyphs_shown(mut ui, mut seen)] == [WORD, WORD, NOTE, NOTE, WORD, WORD]
+        me.verses[0].tones = [tone(0, 100, NOTE)]
+        me.verses[0].new = true
+        ui.build(mut me, poem)
+        assert ui.dirty && ui.changed.is_empty()
+        assert [m.color for m in glyphs_shown(mut ui, mut seen)] == [NOTE, NOTE, NOTE, NOTE, NOTE, NOTE]
+        me.verses[0].plain = true
+        ui.build(mut me, poem)
+        assert ui.dirty && [m.color for m in glyphs_shown(mut ui, mut seen)] == [WORD, WORD, WORD, WORD, WORD, WORD]
+        assert ui.letters.cache.work() == work
+    }
+}
+
+test "a glyph for several letters has the color of the first, in both directions, and an ellipsis that of the text" {
+    provide { std.sys.Host } {
+        let ui = banner_ui(PAGE, 1.0)?
+        let me = Poem { verses: [Verse { id: 1, text: "ne\u{301}", tones: [tone(1, 2, WORD), tone(2, 4, NOTE)] }] }
+        ui.build(mut me, poem)
+        let seen = Sheets {}
+        assert [m.color for m in glyphs_shown(mut ui, mut seen)] == [BASE, WORD]
+        // The first letter of Arabic is on the right.
+        me = Poem { verses: [Verse { id: 1, text: "د ر", tones: [tone(0, 2, WORD), tone(3, 5, NOTE)] }] }
+        ui.build(mut me, poem)
+        let arabic = glyphs_shown(mut ui, mut seen)
+        assert [m.color for m in arabic] == [NOTE, WORD] && arabic[0].x < arabic[1].x
+        me = Poem { verses: [Verse { id: 1, text: "one two three four", tones: [tone(0, 99, WORD)] }], width: 40.0, lines: 1 }
+        ui.build(mut me, poem)
+        let cut = glyphs_shown(mut ui, mut seen)
+        assert cut.len() > 3 && cut[cut.len() - 1].color == BASE
+        for m in cut[..cut.len() - 1] { assert m.color == WORD }
+    }
+}
+
+test "a label that is leaving keeps its tones, also when it comes back" {
+    let ui = ichor.Ui.new(PAGE)
+    let me = Poem { verses: [Verse { id: 1, text: "ab", tones: [tone(0, 1, WORD)] }, Verse { id: 2, text: "cd", tones: [tone(1, 2, NOTE)] }], exit: .Some(ichor.motion.Look { opacity: 0.0 }) }
+    let scene = ichor.scene.Scene.new(PAGE)
+    ui.build(mut me, poem)
+    ui.paint(mut scene, .Some(1_000_000_000))
+    let verse = me.verses.remove(0) ?? Verse { id: 0, text: "" }
+    ui.build(mut me, poem)
+    ui.paint(mut scene, .Some(1_010_000_000))
+    ui.paint(mut scene, .Some(1_200_000_000))
+    assert ui.tree.has_leaving() && [q.fill for q in scene.quads] == [.Solid(WORD), .Solid(BASE), .Solid(BASE), .Solid(NOTE)]
+    me.verses.push(move verse)
+    me.verses.swap(0, 1)
+    ui.build(mut me, poem)
+    ui.paint(mut scene, .Some(1_210_000_000))
+    assert !ui.tree.has_leaving() && [q.fill for q in scene.quads] == [.Solid(WORD), .Solid(BASE), .Solid(BASE), .Solid(NOTE)]
+    // Gone for good.
+    let _ = me.verses.try_remove(0)
+    ui.build(mut me, poem)
+    ui.paint(mut scene, .Some(1_220_000_000))
+    ui.paint(mut scene, .Some(9_000_000_000))
+    ui.build(mut me, poem)
+    ui.paint(mut scene, .Some(9_010_000_000))
+    assert !ui.tree.has_leaving() && ui.letters.toning == 1 && block_colors(mut ui) == [BASE, NOTE]
+}
+
+test "what is kept tells tones apart that the state does not" {
+    let me = Poem { verses: [Verse { id: 1, text: "ab", tones: [tone(0, 1, WORD)] }] }
+    let ui = ichor.Ui.new(PAGE)
+    ui.build(mut me, poem)
+    let first = ui.kept()
+    // A mistake: the view does not say that they are new.
+    me.verses[0].tones = [tone(1, 2, WORD)]
+    ui.build(mut me, poem)
+    let fresh = ichor.Ui.new(PAGE)
+    fresh.build(mut me, poem)
+    assert ui.kept() == first && fresh.kept() != first && fresh.kept().hash() != first.hash()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn color_warm(mut ui: ichor.Ui, mut me: Poem, mut scene: ichor.scene.Scene) {
+    for _ in 0..4 {
+        for v in mut me.verses {
+            v.tones.swap(0, 1)
+            v.tones[0].from = 0
+            v.tones[1].from = v.tones[0].to
+            v.tones[1].to = 9
+            v.new = v.id % 2 == 0
+        }
+        ui.build(mut me, poem)
+        ui.paint(mut scene)
+    }
+}
+
+test "tones that change in every frame allocate nothing once warm" {
+    provide { std.sys.Host } {
+        let ui = banner_ui(PAGE, 2.0)?
+        let me = Poem { verses: [Verse { id: i, text: "line $i of it", tones: [tone(0, 4, WORD), tone(4, 9, NOTE)] } for i in 0..20u64] }
+        let scene = ichor.scene.Scene.new(PAGE)
+        for _ in 0..3 {
+            for v in mut me.verses { v.new = true }
+            ui.build(mut me, poem)
+            ui.paint(mut scene)
+        }
+        color_warm(mut ui, mut me, mut scene)
+        assert scene.glyphs.len() > 100
+    }
+}
