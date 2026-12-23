@@ -1,0 +1,162 @@
+/// Entries in the menu bar of the system. An entry names an action, as a key does, so both do the same.
+namespace ichor
+
+/// What `Ui.menu_bar` lends to the view.
+pub struct MenuBar {
+    /// What the last build said. A build compares and writes over it, so a bar that stays costs nothing.
+    priv parts: Vec<ichor.input.MenuPart> = []
+    /// How many of them the build that runs has come to.
+    priv at: u64 = 0
+    /// The view has a bar of its own.
+    priv own: bool = false
+    /// It differs from what `take_menu_bar` last told.
+    priv news: bool = false
+    /// `enabled` and `shortcut` may be out of date.
+    stale: bool = false
+}
+
+pub struct MenuEntryOptions {
+    /// Shows a check mark.
+    pub checked: bool = false
+}
+
+/// Says what the menu bar holds while this window has the keyboard. Without it, that is the Edit menu. Call it
+/// in every build, next to what the window shows. Several calls add to one another.
+///
+/// Choosing an entry does what `Ui.on_action` says for its action: the innermost container around the focus
+/// that has a handler runs it. Without one the entry is disabled. It shows the key that asks for its action
+/// there, unless that takes several keys in a row.
+///
+/// ```text
+/// ui.menu_bar() { bar =>
+///     bar.menu("File") { bar =>
+///         bar.entry("Save", Act.Save)
+///         bar.line()
+///         bar.menu("Export") { bar => bar.entry("As Text", Act.Export(.Text)) }
+///     }
+///     bar.edit()
+///     bar.menu("View") { bar => bar.entry("Wrap Lines", Act.Wrap, checked: me.wraps) }
+/// }
+/// ```
+///
+/// macOS puts a menu with the name of the program in front. Hiding and quitting are in there.
+@inline
+pub fn Ui.menu_bar(mut ui: Ui, body: (mut MenuBar) -> ()) {
+    if !(ui.pass is .Build) { return }
+    // `body` cannot reach `ui`, which is lent to this call.
+    let bar = std.mem.replace(mut ui.menus, MenuBar {})
+    bar.own = true
+    body(mut bar)
+    ui.menus = move bar
+}
+
+/// A menu, or a submenu when it is inside of one.
+@inline
+pub fn MenuBar.menu(mut bar: MenuBar, title: str, body: (mut MenuBar) -> ()) {
+    if !(bar.last() is .Some(.Open(t)) && t == title) { bar.write(.Open(title.clone())) }
+    bar.at += 1
+    body(mut bar)
+    if !(bar.last() is .Some(.Close)) { bar.write(.Close) }
+    bar.at += 1
+}
+
+/// An entry that asks for `action`.
+pub fn MenuBar.entry<A: Action>(mut bar: MenuBar, title: str, action: A, options: MenuEntryOptions = MenuEntryOptions {}) {
+    let code = code_of(action).id
+    if !(bar.last() is .Some(.Entry(e)) && e.action == code && e.checked == options.checked && e.title == title) {
+        bar.write(.Entry(ichor.input.MenuEntry { title: title.clone(), action: code, checked: options.checked }))
+    }
+    bar.at += 1
+}
+
+/// A line between two groups of entries.
+pub fn MenuBar.line(mut bar: MenuBar) {
+    if !(bar.last() is .Some(.Line)) { bar.write(.Line) }
+    bar.at += 1
+}
+
+/// The usual Edit menu, for text and whatever else answers the actions of `ichor.Edit`.
+pub fn MenuBar.edit(mut bar: MenuBar) {
+    bar.menu("Edit") { bar =>
+        bar.entry("Undo", Edit.Undo)
+        bar.entry("Redo", Edit.Redo)
+        bar.line()
+        bar.entry("Cut", Edit.Cut)
+        bar.entry("Copy", Edit.Copy)
+        bar.entry("Paste", Edit.Paste)
+        bar.entry("Select All", Edit.SelectAll)
+    }
+}
+
+/// What the last build had at this place.
+priv fn MenuBar.last(bar: MenuBar) -> Option<view ichor.input.MenuPart> { if bar.at < bar.parts.len() { .Some(bar.parts[bar.at]) } else { .None } }
+
+/// Puts something new at this place.
+priv fn MenuBar.write(mut bar: MenuBar, move part: ichor.input.MenuPart) {
+    bar.news = true
+    if bar.at < bar.parts.len() { bar.parts[bar.at] = move part } else { bar.parts.push(move part) }
+}
+
+/// Before a run of the view.
+fn MenuBar.begin(mut bar: MenuBar) {
+    bar.at = 0
+    bar.own = false
+}
+
+/// After it.
+fn MenuBar.finish(mut bar: MenuBar) {
+    if !bar.own { bar.edit() }
+    if bar.at < bar.parts.len() {
+        bar.parts.truncate(bar.at)
+        bar.news = true
+    }
+    bar.stale = true
+}
+
+/// The menu bar, as of the last `take_menu_bar`.
+pub fn Ui.menu_parts(ui: Ui) -> view Vec<ichor.input.MenuPart> { ui.menus.parts }
+
+/// Brings the menu bar up to date with the focus and the last build. Returns whether it changed since the last
+/// call, and the platform has to show it anew. The program calls this after each event.
+pub fn Ui.take_menu_bar(mut ui: Ui) -> bool {
+    if ui.menus.stale {
+        ui.menus.stale = false
+        ui.input.aim(ui.targets)
+        for k in 0..ui.menus.parts.len() {
+            let .Entry(e) = ui.menus.parts[k] else { continue }
+            let code = ActionCode { id: e.action }
+            let enabled = ui.taker(code).is_some()
+            let shortcut = ui.input.shortcut(ui.keymap, code)
+            if e.enabled == enabled && e.shortcut == shortcut { continue }
+            ui.menus.news = true
+            match move std.mem.replace(mut ui.menus.parts[k], .Line) {
+                .Entry(e) => { ui.menus.parts[k] = .Entry(ichor.input.MenuEntry { enabled, shortcut, ..move e }) }
+                _ => {}
+            }
+        }
+    }
+    std.mem.replace(mut ui.menus.news, false)
+}
+
+/// The node that takes an action from the menu bar: the innermost one on the way of the last `aim` that has an
+/// answer for it. `.None` also while a dialog of the system waits, because that one has the keyboard.
+priv fn Ui.taker(ui: Ui, action: ActionCode) -> Option<ichor.core.NodeId> {
+    if ui.files.open is .Some(_) { return .None }
+    let route = ui.input.aimed()
+    let k = route.len()
+    while k > 0 {
+        k -= 1
+        if !ui.is_blocked(route[k]) && ui.answer_of(route[k], action) is .Some(runs) { return if runs { .Some(route[k]) } else { .None } }
+    }
+    .None
+}
+
+/// Does what the user chose from the menu bar. The bar on the screen can be older than this build, so the
+/// handler is looked up again, and without one nothing happens.
+fn Ui.choose<S: std.Storable>(mut ui: Ui, mut state: S, action: u64, view: fn(mut Ui, mut S) -> ()) {
+    // As a click elsewhere does.
+    ui.finish_composition(mut state, view)
+    ui.input.aim(ui.targets)
+    let code = ActionCode { id: action }
+    if ui.taker(code) is .Some(node) { let _ = ui.run_action(mut state, node, code, view) }
+}

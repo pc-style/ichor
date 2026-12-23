@@ -1,0 +1,173 @@
+namespace ichor.tests
+
+priv const INNER: ichor.input.Tag = ichor.input.Tag { id: 7 }
+
+@derive(Copy, ichor.Action)
+enum Deed { Left, Any, Wrap, Nothing }
+
+@derive(Eq, Hash)
+struct Plank { left: u32 = 0, any: u32 = 0, wraps: bool = false, asks: bool = false, bare: bool = false, note: str = "", key: str = "", taken: str = "" }
+
+/// `Any` works everywhere, and `Left` only around the first button.
+fn plank(mut ui: ichor.Ui, mut me: Plank) {
+    if !me.bare {
+        ui.menu_bar() { bar =>
+            bar.menu("Do") { bar =>
+                bar.entry("Left", Deed.Left)
+                bar.menu("More") { bar => bar.entry("Any", Deed.Any); bar.entry("Nothing", Deed.Nothing) }
+                bar.line()
+                bar.entry("Wrap", Deed.Wrap, checked: me.wraps)
+            }
+        }
+        ui.menu_bar() { bar => bar.edit() }
+    }
+    try {
+        ui.on_action(Deed.Any) { me.any += 1 }?
+        ui.on_action(Deed.Wrap) { me.wraps = !me.wraps }?
+        ui.on_copy() { "plank" }?
+        ui.column() { ui =>
+            ui.row() { ui =>
+                ui.tag(INNER)
+                ui.on_action(Deed.Left) { me.left += 1 }?
+                ui.button("In") {}?
+            }
+            ui.button("Out") {}?
+            ui.field("Note", mut me.note)?
+            ui.field("Key", mut me.key, secret: true)?
+            if me.asks { ui.modal("Sure?") { ui => ui.button("Yes") { me.asks = false }? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Stand { ui: ichor.Ui, me: Plank }
+
+priv fn stand(move me: Plank) -> Stand {
+    let s = Stand { ui: ichor.Ui.new(WINDOW, 1.0, false), me }
+    s.ui.bind([on_ctrl('d')], Deed.Any)
+    s.ui.bind([on_ctrl('d')], Deed.Left, .Some(INNER))
+    s.ui.bind([on_ctrl('k'), on_ctrl('w')], Deed.Wrap)
+    s.ui.build(mut s.me, plank)
+    let _ = s.ui.take_menu_bar()
+    s
+}
+
+priv fn Stand.sends(mut s: Stand, move what: ichor.event.WindowEvent) -> bool {
+    s.ui.handle(mut s.me, 0, what, plank)
+    s.ui.take_menu_bar()
+}
+
+priv fn Stand.focus(mut s: Stand, role: ichor.access.Role, name: str) -> bool {
+    let at = s.ui.rect(s.ui.find(role, name) ?? s.ui.tree.root())
+    let p = ichor.Point { x: at.x + 5.0, y: at.y + 5.0 }
+    // It moves with the press, not with the release.
+    let news = s.sends(.Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: p }))
+    s.sends(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: p })) || news
+}
+
+priv fn Stand.entry(s: Stand, title: str) -> ichor.input.MenuEntry {
+    for p in s.ui.menu_parts()[0..] { if p is .Entry(e) && e.title == title { return e.clone() } }
+    ichor.input.MenuEntry { title: "none", action: 0 }
+}
+
+/// The titles of the entries that are enabled.
+priv fn Stand.enabled(s: Stand) -> str {
+    let out: str = ""
+    for p in s.ui.menu_parts()[0..] { if p is .Entry(e) && e.enabled { out.push(e.title); out.push(" ") } }
+    out
+}
+
+test "a menu bar reads as the view wrote it, and one that says nothing has the Edit menu" {
+    let s = stand(Plank { wraps: true })
+    let out: str = ""
+    for p in s.ui.menu_parts()[0..] {
+        match p { .Open(t) => out.push("$t( "), .Close => out.push(") "), .Line => out.push("- "), .Entry(e) => out.push(if e.checked { "[${e.title}] " } else { "${e.title} " }) }
+    }
+    assert out == "Do( Left More( Any Nothing ) - [Wrap] ) Edit( Undo Redo - Cut Copy Paste Select All ) "
+    s.me.bare = true
+    s.ui.build(mut s.me, plank)
+    assert s.ui.take_menu_bar()
+    let .Open(first) = s.ui.menu_parts()[0] else { return assert false }
+    assert first == "Edit" && s.ui.menu_parts().len() == 9
+}
+
+test "an entry is enabled where a handler hears of its action, and shows the key that asks for it there" {
+    let s = stand(Plank {})
+    assert s.enabled() == "Any Wrap Copy "
+    let _ = s.focus(.Button, "In")
+    let d: Option<ichor.input.Stroke> = .Some(on_ctrl('d'))
+    assert s.entry("Left").enabled && s.entry("Left").shortcut == d
+    // The same key does something else here.
+    assert s.entry("Any").enabled && s.entry("Any").shortcut is .None
+    // A key that comes after another, and an action that nobody has bound.
+    assert s.entry("Wrap").shortcut is .None && s.entry("Nothing").shortcut is .None
+    assert s.focus(.Button, "Out")
+    assert !s.entry("Left").enabled && s.entry("Left").shortcut is .None && s.entry("Any").shortcut == d
+    // The letters, and not the keys of old keyboards.
+    assert s.entry("Copy").shortcut == .Some(on_ctrl('c'))
+}
+
+test "choosing an entry runs the innermost handler, and nothing without one" {
+    let s = stand(Plank {})
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Left)))
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Nothing)))
+    assert s.me == Plank {}
+    let _ = s.focus(.Button, "In")
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Left)))
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Any)))
+    assert s.sends(.Action(ichor.Action.code(Deed.Wrap)))
+    assert s.me == Plank { left: 1, any: 1, wraps: true } && s.entry("Wrap").checked
+}
+
+test "a question in front disables every entry behind it" {
+    let s = stand(Plank { asks: true })
+    assert s.enabled() == ""
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Any)))
+    assert s.me.any == 0
+    let _ = s.focus(.Button, "Yes")
+    assert !s.me.asks
+    assert s.enabled() == "Any Wrap Copy "
+}
+
+test "nobody copies out of a secret field, and nothing around it is copied instead" {
+    let s = stand(Plank { note: "open", key: "secret" })
+    let _ = s.focus(.TextField, "Note")
+    let _ = s.sends(.Action(ichor.Action.code(ichor.Edit.SelectAll)))
+    assert s.enabled() == "Any Wrap Undo Redo Cut Copy Paste Select All "
+    let _ = s.focus(.TextField, "Key")
+    let _ = s.sends(.Action(ichor.Action.code(ichor.Edit.SelectAll)))
+    assert s.enabled() == "Any Wrap Undo Redo Paste Select All "
+    let _ = s.sends(.Action(ichor.Action.code(ichor.Edit.Copy)))
+    let _ = s.sends(.Key(ctrl("c")))
+    assert s.ui.copied is .None && s.me.key == "secret"
+}
+
+test "choosing an entry keeps what the input method has not finished" {
+    let s = stand(Plank {})
+    let _ = s.focus(.TextField, "Note")
+    let _ = s.sends(.Compose(ichor.event.Composition { text: "ab", from: 2, to: 2 }))
+    assert s.me.note == ""
+    let _ = s.sends(.Action(ichor.Action.code(Deed.Wrap)))
+    assert s.me.note == "ab" && s.me.wraps
+}
+
+test "a menu bar that stays the same allocates nothing and is not news" {
+    let s = stand(Plank {})
+    let _ = s.focus(.Button, "In")
+    s.ui.build(mut s.me, plank)
+    let _ = s.ui.take_menu_bar()
+    assert !same_plank(mut s.ui, mut s.me)
+    // A key that changes nothing, and the focus that goes to where all the same entries work.
+    assert !s.sends(.Key(ctrl("j")))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_plank(mut ui: ichor.Ui, mut me: Plank) -> bool {
+    ui.build(mut me, plank)
+    ui.take_menu_bar()
+}
+
+test "a key bound later shows in the menus" {
+    let s = stand(Plank {})
+    s.ui.bind([on_ctrl('m')], Deed.Any)
+    assert s.ui.take_menu_bar() && s.entry("Any").shortcut == .Some(on_ctrl('m'))
+}
