@@ -826,6 +826,7 @@ From top to bottom, the sheet shows:
 
 - the line of your code that made it, and the containers around it, which you can click too
 - its box and padding, its style, and for colors and fonts the container they come from
+- the words of a text that look different from the rest of it
 - its role, name and key, and what it takes, such as clicks or keys
 - what the last frame cost, without the work of the GPU
 
