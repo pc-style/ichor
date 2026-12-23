@@ -20,6 +20,7 @@ Ichor is an early version, so check this list first.
 - The user can select and copy text only in a text field or an editor.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
+- A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has read three small programs aloud, and no whole app. It takes a tree for a table, so it does not say how deep a row is. Nobody has tried full screen, several displays or 120 Hz.
@@ -727,6 +728,29 @@ Know three things about photos:
 - **Ichor draws in sRGB.** `decode` converts a file whose color profile says something else, such as Display P3, which many phones and Macs use. The strongest reds and greens of such a photo lose some of their color, because sRGB cannot show them.
 - **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
+
+### Take a photo that the user drops
+
+`ui.on_drop` takes files that the user drags from Finder and drops on the container around the call. Here that is the whole window, and `open` asks for the photo as before:
+
+```blood lab/guide/photo.blood
+ui.on_drop() { d => me.open(d.paths[0]) }?
+```
+
+While the user holds files over the container, it has an outline in the `ring` color of its style. Of several containers inside each other, the innermost one with an `ui.on_drop` gets the files, and nothing behind a modal or a menu does. To take none for a while, leave the call out.
+
+**Anything can be dropped: a folder, or a file of another kind.** `load` answers with a text then, and the window shows it. A keyboard cannot drop, so offer `ui.open_files` for the same, as in [section 14](#14-fill-the-menu-bar-and-ask-for-a-file).
+
+A test drops on whatever lies in the container, and fails if nothing there takes files:
+
+```blood lab/guide/photo.blood
+s.drop_files(.Text, "On the beach", ["/photos"])
+s.finish("load /photos", .Failed("This file cannot be read."))
+```
+
+`prove` and `explore` drop what you pass in `files` on every such place.
+
+### Photos in a list
 
 A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 

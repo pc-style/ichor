@@ -19,7 +19,7 @@
 
 Blood's `objc` package can build classes at run time, so the view, the window delegate and the accessibility elements are Blood functions with C names (verified, `pkg/platform/mac_layer.blood`). That includes `NSTextInputClient`, where AppKit passes and expects `NSRange` and `NSRect` by value.
 
-Our macOS files have 3,000 lines of Blood. Blood's own `pkg/ui` has 7,285 lines of Objective-C for the same job (read, `shell_mac.m` and `a11y_mac.m`), GPUI 13,109 lines of Rust and Rune 13,384 (read, `wc -l`). They all do more than we do, so the numbers show scale and not quality.
+Our macOS files have 3,200 lines of Blood. Blood's own `pkg/ui` has 7,285 lines of Objective-C for the same job (read, `shell_mac.m` and `a11y_mac.m`), GPUI 13,109 lines of Rust and Rune 13,384 (read, `wc -l`). They all do more than we do, so the numbers show scale and not quality.
 
 Five facts about Blood 0.0.19 cost time (verified, each by a failing run):
 
@@ -107,6 +107,22 @@ These runs had VoiceOver as a user has it, started at login or with Command-F5. 
 ## Photos
 
 A JPEG of 12 megapixels, stored on its side, showed upright, in full and in the right colors (verified, `lab/platform_photo`). A worker decoded it in 50 ms, to the same pixels as on Linux. The idle window took no CPU afterwards. VoiceOver says "Holiday photo, image", and does not find a picture without a name.
+
+## Files from Finder go to the innermost place
+
+`ui.on_drop` takes files that the user drags onto its container, and `Platform.set_takes_files` tells the platform whether something under the pointer wants them. AppKit asks for that answer inside its call, so the event goes to the program before the call returns, as with a step of a live resize. The drop itself waits in the queue, because Finder waits for that call to end.
+
+Dragged from Finder with the real pointer (verified, `lab/platform_drop`):
+
+- One file, three files with a folder, and a name with a space or `é` all arrived with their paths. The outline sat on the innermost container that takes files.
+- After Escape, after leaving the window and over a place that takes nothing, no outline stayed and nothing arrived.
+- The view may change under a resting pointer. When the inner container stopped taking files, the outline moved to the outer one, and a modal that opened took it away.
+- With Command held, Finder only offers to move the files. Ichor takes them only as a copy, so they stay where they are.
+- An open file dialog keeps files from the window behind it. Dropped on the dialog itself, a file gets selected there, which macOS does.
+- A window behind Finder shows the outline too, and macOS brings it to the front while the files rest. A plain AppKit window that accepts files does the same.
+- A folder from the Desktop arrived in a `.app` made by `ichor.bundle`. A scratch program in one could list the folder.
+
+The outline costs one more instruction for each node, 0.05% of all instructions in our benchmark (verified, `ichor.bench`).
 
 ## A window can choose its look
 
@@ -199,6 +215,7 @@ All of this section is unverified.
 | Scale | `fractional-scale-v1`, known only after the window shows, so it arrives as `Resized` | `WM_DPICHANGED` |
 | Text input | `text-input-v3` | Text Services Framework, or IMM32 to begin with |
 | `NativeSurface` | Display and surface pointers for Vulkan | `HWND` |
+| Dropped files | `wl_data_device`, answered with `wl_data_offer.accept` | `IDropTarget`, which wants its answer at once, as AppKit does |
 | `raise` | `xdg-activation-v1`, which the desktop may ignore | `SetForegroundWindow`, which often only flashes the taskbar |
 | `refuse_quit` | No protocol. The session manager of the desktop asks over D-Bus | `WM_QUERYENDSESSION` wants its answer at once, so refuse with a reason and ask the user after that |
 
@@ -213,4 +230,6 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 - The menu bar has no Window or Help menu, no recent files and no Services. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
+- A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out. Files dropped on the icon in the Dock do not arrive.
+- macOS asks before a program reads the Desktop. On the satellite it did not ask, even for a file that nobody had dropped, so we have not seen that a drop alone gives a `.app` the right to read.
 - Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, and a person at the keyboard and trackpad.
