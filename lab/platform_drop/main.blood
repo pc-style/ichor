@@ -1,0 +1,83 @@
+namespace lab.platform_drop
+
+/// Waits this many seconds.
+@derive(Eq, Hash)
+struct Wait { seconds: u64 }
+
+/// What changes while files rest over the window, without any input to it.
+@derive(Copy, Eq, Hash)
+enum Later { Nothing, Closes, Asks }
+
+struct Boxes {
+    crate_open: bool = true
+    asks: bool = false
+    choosing: bool = false
+    got: Vec<str> = []
+    later: Later = .Nothing
+    wait: ichor.work.Fetch<bool> = .Idle
+    asked: ichor.work.Asks<Wait>
+}
+
+impl ichor.work.Program<Wait, bool> for Boxes {
+    fn take_asks(mut me: Boxes) -> ichor.work.Asks<Wait> { me.asked.take() }
+    fn land(mut me: Boxes, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: bool) {
+        if !me.wait.land(ticket, answer) { return }
+        if me.later is .Closes { me.crate_open = false }
+        if me.later is .Asks { me.asks = true }
+    }
+}
+
+fn Boxes.keep(mut me: Boxes, by: str, d: ichor.Dropped) { me.got.push("$by at ${d.at.x.to_u32()}, ${d.at.y.to_u32()}: ${std.text.join(d.paths, " | ")}") }
+
+fn Boxes.start(mut me: Boxes, later: Later) {
+    me.later = later
+    me.wait.ask(mut me.asked, Wait { seconds: 5 })
+}
+
+const PAGE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 12.0, fill: ichor.Color.hex(0x18181b) }
+const SHELF: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(12.0), gap: 8.0, radius: 8.0, fill: ichor.Color.hex(0x24303a), ring: ichor.Color.hex(0x5fb3f9) }
+const CRATE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(70.0), radius: 6.0, ring: ichor.Color.hex(0xf9b35f) }
+const FULL: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(10.0), fill: ichor.Color.hex(0x3a3024) }
+const WALL: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(12.0), radius: 8.0, fill: ichor.Color.hex(0x2a2a2e) }
+
+fn boxes(mut ui: ichor.Ui, mut me: Boxes) {
+    try {
+        ui.column(PAGE) { ui =>
+            ui.row(width: .Fill(1.0), height: .Fixed(180.0), gap: 12.0) { ui =>
+                ui.column(SHELF) { ui =>
+                    ui.role(.Group, "Shelf")
+                    ui.on_drop() { d => me.keep("shelf", d) }?
+                    ui.text("Shelf")
+                    ui.row(CRATE) { ui =>
+                        ui.role(.Group, "Crate")
+                        if me.crate_open { ui.on_drop() { d => me.keep("crate", d) }? }
+                        // It fills the crate, so the outline has to be drawn over it.
+                        ui.row(FULL) { ui => ui.text(if me.crate_open { "Crate" } else { "Closed crate" }) }
+                    }
+                }
+                ui.column(WALL) { ui => ui.role(.Group, "Wall"); ui.text("Wall") }
+            }
+            ui.row(gap: 8.0) { ui =>
+                ui.button("Ask") { me.asks = true }?
+                ui.button("Choose") { me.choosing = true }?
+                ui.button("Close later") { me.start(.Closes) }?
+                ui.button("Ask later") { me.start(.Asks) }?
+                ui.button("Reset") { me.crate_open = true; me.got.clear() }?
+            }
+            for i in 0..me.got.len() { ui.text(me.got[i]) }
+        }
+        if me.asks { ui.modal("Sure?") { ui => ui.on_dismiss() { me.asks = false }?; ui.button("Yes") { me.asks = false }? } }
+        if me.choosing { ui.open_files() { _ => me.choosing = false }? }
+    } catch { ichor.Done {} => {} }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let font = ichor.app.resource("pkg/text/fonts/Inter-Regular.ttf")?
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read(font)? }] }
+    let options = ichor.platform.WindowOptions { title: "Drop", appearance: .Some(.Dark), size: ichor.Size { w: 520.0, h: 400.0 } }
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let _ = ichor.work.staff<Wait, bool, Boxes>({ orders, done =>
+            ichor.work.serve(1, orders, done) { move job, stop => !stop.token().wait_timeout(job.seconds * 1_000_000_000) }
+        }) { desk => ichor.desktop.run_jobs(options, Boxes { asked: ichor.work.Asks.new() }, boxes, move setup, mut desk)? }
+    }
+}
