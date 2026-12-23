@@ -116,7 +116,9 @@ The cost shows with two windows: if opening the second one can fail, the first h
 
 ## A session can be replayed
 
-`Platform.Record` writes down every answer and event of a session as JSON, and `Platform.Replay` gives them back. A headless session replays exactly (verified, `pkg/platform/session_tests.blood`). A session recorded on a Mac has not been replayed on Linux yet.
+`Platform.Record` writes down every answer and event of a session as JSON, and `Platform.Replay` gives them back. A headless session replays exactly (verified, `pkg/platform/session_tests.blood`).
+
+So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). In 14 s the user typed, scrolled, wrote Japanese with the input method, dragged the window's corner through 79 sizes, switched to dark and back, copied, pasted and quit. On Linux the same program printed the same 9,300 bytes about it, and recording the replay gave the same file. The file is as the Mac wrote it.
 
 ## What Wayland and Win32 would need
 
