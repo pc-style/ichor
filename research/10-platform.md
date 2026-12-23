@@ -69,7 +69,13 @@ Three rules came from failures:
 
 - A held key does not go to the input method outside a composition. macOS would offer accents instead of repeating it.
 - In a composition, a key stays with the input method if that says it handled it and no command came back.
-- With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified).
+- With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified). Backspace takes back a dead key that waits and leaves the text alone (verified).
+
+`set_secret_input` hides the keys from other programs while a password field has the focus. macOS counts these claims per program, so the platform holds at most one, and only while the window that asked has the keyboard (verified, `lab/platform_field`, `lab/platform_windows` and `lab/window_login`):
+
+- An event tap in another program saw no key typed in the password field, and saw those typed in the field beside it.
+- The claim ends when the focus leaves the field, the field is disabled, another window or program comes forward, or the window is hidden, minimised or closed. It also ends when the program is killed.
+- The first click on a window behind only brings it forward. A password field that had the focus still has it then, so the keys are hidden until the next click.
 
 ## Linear windows work, with one cost
 
@@ -107,6 +113,4 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 ## Open
 
 - A window follows the system's light or dark look. A program cannot choose one, so a dark window has a white title bar in light mode.
-- Password fields do not turn on secure event input, so other programs can still watch the keys.
-- Backspace after a waiting dead key drops the accent and also deletes a letter (from reading the code, not run).
 - Not tried on a Mac: 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
