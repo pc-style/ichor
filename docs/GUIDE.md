@@ -15,7 +15,7 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` shows plain text whose lines wrap. It has no syntax colors or bold text, and one caret.
-- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
@@ -220,7 +220,7 @@ For code, `numbers: true` shows the number of each line on its left, and `style:
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
-`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 10. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 11 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
+`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 10. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 12 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -516,7 +516,57 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 11. Ask before unsaved work is lost
+## 11. Show a photo
+
+`ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
+
+The answer of the job is a picture, or a text that says why there is none:
+
+```blood lab/guide/photo.blood
+@derive(Eq, Hash)
+enum Loaded { Photo(ichor.Picture), Nothing(str) }
+```
+
+```blood lab/guide/photo.blood
+/// Runs on a worker. The window is 800 points wide, which is 1,600 pixels on a Retina display.
+fn load(job: Load) -> Loaded needs { std.sys.Fs } {
+    try { .Photo(ichor.image.decode(std.sys.Fs.read(job.path)?, longest: 1600)?) } catch {
+        ichor.image.Error.TooLarge { .. } => .Nothing("This photo is too large.")
+        ichor.image.Error.Damaged | ichor.image.Error.Unsupported => .Nothing("This file is damaged, or it is no PNG or JPEG.")
+        std.sys.IoError { .. } => .Nothing("This file cannot be read.")
+    }
+}
+```
+
+`longest` is the longer side in pixels. Pass about what you show: a picture that is drawn at less than half its size looks rough, and a larger one only takes memory. Whatever is in the file, `decode` gives a picture or an error.
+
+The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
+
+```blood lab/guide/photo.blood
+const FRAME: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(240.0), align_x: .Center, align_y: .Center }
+```
+
+```blood lab/guide/photo.blood
+ui.column(FRAME) { ui =>
+    match me.photo {
+        .Ready(.Photo(p)) => ui.image(p, "Holiday photo", width: .Fill(1.0), height: .Fill(1.0))
+        .Ready(.Nothing(why)) => ui.text(why)
+        .Idle | .Waiting(_) => ui.text("Loading")
+    }
+}
+```
+
+The whole photo shows, as large as it fits. `fit: .Cover` fills the frame instead and cuts off what sticks out, and `radius: 8.0` rounds the corners. A screen reader says the name. Leave it empty for a picture that only decorates.
+
+Know three things about photos:
+
+- **Colors outside sRGB look dull.** Ichor ignores color profiles. Many phones save photos with more colors, in Display P3.
+- **A photo on the screen takes its memory twice**, once in your state and once on the GPU, with 4 bytes for each pixel. At 1,600 by 1,200 that is 15 MB. A photo that leaves the screen may stay on the GPU for a while. All of those together take at most 64 MB.
+- **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
+
+A clone of a picture copies its pixels, which takes about 2.6 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+
+## 12. Ask before unsaved work is lost
 
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
@@ -553,7 +603,7 @@ s.click(.Button, "Cancel")
 assert !s.closed()
 ```
 
-## 12. Let a test look for trouble
+## 13. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 

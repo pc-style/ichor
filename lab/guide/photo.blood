@@ -1,0 +1,79 @@
+/// A photo from a file, decoded off the main thread.
+namespace guide.photo
+
+/// What a worker is asked: the photo in this file.
+@derive(Eq, Hash)
+struct Load { path: str }
+
+/// What came of the file: a picture, or a text that says why there is none.
+@derive(Eq, Hash)
+enum Loaded { Photo(ichor.Picture), Nothing(str) }
+
+@derive(Eq, Hash)
+struct Viewer {
+    photo: ichor.work.Fetch<Loaded> = .Idle
+    pub asks: ichor.work.Asks<Load>
+}
+
+fn Viewer.new(path: str) -> Viewer {
+    let me = Viewer { asks: ichor.work.Asks.new() }
+    me.photo.ask(mut me.asks, Load { path: path.clone() })
+    me
+}
+
+impl ichor.work.Program<Load, Loaded> for Viewer {
+    fn take_asks(mut me: Viewer) -> ichor.work.Asks<Load> { me.asks.take() }
+    fn land(mut me: Viewer, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Loaded) {
+        let _ = me.photo.land(ticket, move answer)
+    }
+}
+
+/// The box has its size before the photo is there, so nothing around it moves.
+const FRAME: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(240.0), align_x: .Center, align_y: .Center }
+
+fn viewer(mut ui: ichor.Ui, mut me: Viewer) {
+    ui.column(pad: ichor.Edges.all(16.0), gap: 12.0, width: .Fill(1.0)) { ui =>
+        ui.column(FRAME) { ui =>
+            match me.photo {
+                .Ready(.Photo(p)) => ui.image(p, "Holiday photo", width: .Fill(1.0), height: .Fill(1.0))
+                .Ready(.Nothing(why)) => ui.text(why)
+                .Idle | .Waiting(_) => ui.text("Loading")
+            }
+        }
+        ui.text("On the beach")
+    }
+}
+
+/// Runs on a worker. The window is 800 points wide, which is 1,600 pixels on a Retina display.
+fn load(job: Load) -> Loaded needs { std.sys.Fs } {
+    try { .Photo(ichor.image.decode(std.sys.Fs.read(job.path)?, longest: 1600)?) } catch {
+        ichor.image.Error.TooLarge { .. } => .Nothing("This photo is too large.")
+        ichor.image.Error.Damaged | ichor.image.Error.Unsupported => .Nothing("This file is damaged, or it is no PNG or JPEG.")
+        std.sys.IoError { .. } => .Nothing("This file cannot be read.")
+    }
+}
+
+fn job_name(job: Load) -> str { "load ${job.path}" }
+
+fn answer(move _job: Load, move reply: ichor.testing.Reply) -> Loaded {
+    match move reply {
+        .Done(_) => try { .Photo(ichor.Picture.from_rgba(2, 1, [255, 0, 0, 255, 0, 0, 255, 255])?) } catch { ichor.PictureError { .. } => .Nothing("") }
+        .Failed(why) => .Nothing(why)
+    }
+}
+
+test "nothing moves when the photo arrives" {
+    let s = ichor.testing.show_jobs(viewer, Viewer.new("beach.jpg"), job_name, answer)
+    let before = s.find(.Text, "On the beach").rect
+    s.finish("load beach.jpg", .Done(""))
+    s.see(.Image, "Holiday photo")
+    assert s.find(.Text, "On the beach").rect == before
+}
+
+test "a file that is no photo says so" {
+    provide { std.sys.Host } {
+        assert load(Load { path: "lab/guide/books.png" }) is .Photo(_)
+        assert load(Load { path: "lab/guide/books.blood" }) is .Nothing("This file is damaged, or it is no PNG or JPEG.")
+        assert load(Load { path: "lab/guide/nowhere.png" }) is .Nothing("This file cannot be read.")
+    }
+}
