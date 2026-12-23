@@ -349,7 +349,7 @@ s.click(.Button, "Down")
 
 Each row remembers for itself whether its menu is open. `Books` does not have to know, because only the screen cares. For such a value of your own there is `ui.local<bool>() { ui, open => .. }`. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
 
-A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`.
+A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`. Both keep to the same rule: after a click Enter presses none of their buttons, until Tab goes to one. A text field at the top has the focus at once.
 
 The program for this section leaves out the text field, and is then small enough to check completely:
 
@@ -778,7 +778,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 }
 ```
 
-**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again. If the question opens after a click, Enter saves nothing until Tab goes to "Save", as in every modal.
 
 **An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
