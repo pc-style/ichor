@@ -10,6 +10,8 @@ struct Screen {
     layers: Vec<ichor.access.Layer> = []
     focus: ichor.core.NodeId
     out: ichor.access.Changes = ichor.access.Changes {}
+    /// The menus that the last report closed.
+    closed: Vec<ichor.core.NodeId> = []
     mirror: ichor.access.Mirror
 }
 
@@ -58,6 +60,7 @@ fn Screen.report(mut s: Screen) {
     for k in 0..s.layers.len() { s.watch.layer(k, s.layers.len(), s.layers[k]) }
     s.watch.report(s.tree, mut s.out, { slot => s.entries[slot].clone() }, { slot => s.places[slot] })
     s.watch.clear()
+    s.mirror.closing(s.out, mut s.closed)
     s.mirror.apply(s.out)
 }
 
@@ -75,6 +78,7 @@ struct Found {
     /// The layer does not show, or a modal lies above it.
     shut: bool
     listed: bool
+    menu: bool
 }
 
 /// The place of the layer that starts at `id`, or 0.
@@ -100,10 +104,22 @@ priv fn has_parts(s: Screen, slot: u32) -> bool {
     false
 }
 
+/// Whether something in `slot`, but not in another layer, is an entry.
+priv fn has_entries(s: Screen, slot: u32) -> bool {
+    let at = s.tree.first_child(slot)
+    while at != ichor.tree.NONE {
+        if layer_at(s, s.tree.id_at(at)) == 0 && (s.entries[at].in_menu || has_entries(s, at)) { return true }
+        at = s.tree.next_sibling(at)
+    }
+    false
+}
+
 /// `named` says that the control around `slot` has a name, which a tool reads in place of the text inside, and
 /// `table` that a part that scrolls would hold the rows of a table.
 priv fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool, table: bool, x: f32, y: f32, clip: ichor.Rect, mut out: Vec<Found>) {
     let at = s.tree.first_child(slot)
+    // What comes first can have opened the menus beside it.
+    let opener: Option<ichor.core.NodeId> = .None
     while at != ichor.tree.NONE {
         let e = s.entries[at].clone()
         let p = s.places[at]
@@ -117,12 +133,24 @@ priv fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named:
         let plain = !e.can.press && !e.can.focus
         let left_out = if e.role is .Group { e.name == "" && (!e.clips || told || table && own == 0) } else { e.role is .Text | .Image && told || e.role is .Text && has_parts(s, at) }
         let shut = is_shut(s, mine)
-        let listed = !shut && !(plain && left_out)
-        out.push(Found { id, parent, frame, clip: around, layer: mine, outermost: own > 0, shut, listed })
+        let keeps = own > 0 && s.layers[own].keeps_focus
+        let opened = keeps && !shut && opener.is_some()
+        let menu = keeps && (opened || has_entries(s, at))
+        let holder = if opened { opener ?? parent } else { parent }
         let control = e.role is .Button | .Checkbox | .Switch | .Slider | .Cell | .ColumnHeader
         let names = if control { e.name != "" } else { told && plain }
         let rows = e.role is .Table || !control && plain && !(e.role is .Row) && table && own == 0
-        walk(s, at, if listed { id } else { parent }, mine, names, rows, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut out)
+        let inside: Vec<Found> = []
+        walk(s, at, id, mine, names, rows, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut inside)
+        // An item goes when something in it says its name.
+        if e.role is .Item && e.state == (ichor.access.State {}) {
+            if e.name == "" { left_out = true }
+            for f in inside { if f.listed && f.layer == mine && s.entries[f.id.slot].role is .Text | .Button | .Checkbox | .Switch | .Link && s.entries[f.id.slot].name.contains(e.name) { left_out = true } }
+        }
+        let listed = !shut && (menu || !(plain && left_out))
+        out.push(Found { id, parent: holder, frame, clip: around, layer: mine, outermost: own > 0, shut, listed, menu })
+        for f in inside { out.push(Found { parent: if !listed && f.parent == id { holder } else { f.parent }, ..f }) }
+        if at == s.tree.first_child(slot) && own == 0 && e.opens_menu && listed { opener = .Some(id) }
         at = s.tree.next_sibling(at)
     }
 }
@@ -134,7 +162,47 @@ fn all_nodes(s: Screen) -> Vec<Found> {
     out
 }
 
-fn expected(s: Screen) -> Vec<Found> { [f for f in all_nodes(s) if f.listed] }
+/// Those that a tool finds, each with what is in it after it.
+fn expected(s: Screen) -> Vec<Found> {
+    let out: Vec<Found> = []
+    put_inside(all_nodes(s), s.tree.root(), mut out)
+    out
+}
+
+fn put_inside(all: Vec<Found>, parent: ichor.core.NodeId, mut out: Vec<Found>) {
+    for f in all {
+        if !f.listed || f.parent != parent { continue }
+        out.push(f)
+        put_inside(all, f.id, mut out)
+    }
+}
+
+/// The menus that a tool finds.
+fn menus_of(s: Screen) -> Vec<ichor.core.NodeId> {
+    let all = all_nodes(s)
+    let out: Vec<ichor.core.NodeId> = []
+    for l in s.layers { for f in all { if f.id == l.id && f.menu && !f.shut { out.push(f.id) } } }
+    out
+}
+
+/// Whether the copy knows the menus, their entries, and which of those the user is at.
+fn knows_menus(s: Screen, all: Vec<Found>, focus: ichor.core.NodeId) -> bool {
+    let shown = [f for f in all if f.listed]
+    for f in shown {
+        let entry = s.entries[f.id.slot].in_menu && !([g for g in shown if g.menu && g.layer == f.layer].is_empty())
+        if s.mirror.is_menu(f.id) != f.menu || s.mirror.is_entry(f.id) != entry { return false }
+        let at: Option<ichor.core.NodeId> = .None
+        let up = focus
+        while f.menu && at.is_none() && up != s.tree.root() {
+            let around = up
+            for g in all { if g.id == up { around = g.parent } }
+            if around == f.id { at = .Some(up) }
+            up = around
+        }
+        if f.menu && s.mirror.chosen(f.id) != at { return false }
+    }
+    true
+}
 
 /// What a tool should find at a point: the highest layer that has anything there decides.
 fn expected_at(s: Screen, all: Vec<Found>, at: ichor.Point) -> ichor.core.NodeId {
@@ -203,16 +271,21 @@ fn agrees(s: Screen, at: ichor.Point) -> bool {
         if m.act(f.id, .Reveal).is_some() == f.shut { return false }
         if f.id == s.focus && !f.shut { focus = f.id }
     }
-    m.focused() == focus && m.hit(at) == expected_at(s, all, at)
+    m.focused() == focus && m.hit(at) == expected_at(s, all, at) && knows_menus(s, all, focus)
 }
 
 /// A group that may take a press, or something with a role that may have no name.
 fn any_control(group: bool, mut t: std.Tape) -> ichor.access.Entry {
     let can = ichor.access.Can { press: t.pick(3) == 0 }
-    if group { return ichor.access.Entry { can, clips: t.pick(2) == 0 } }
+    let (in_menu, opens_menu) = (t.pick(5) == 0, t.pick(3) == 0)
+    if group { return ichor.access.Entry { can, clips: t.pick(2) == 0, in_menu, opens_menu } }
     let roles = [ichor.access.Role.Button, .Checkbox, .Switch, .Slider, .Item, .Row, .Cell, .ColumnHeader]
     let n = t.pick(4)
-    ichor.access.Entry { role: roles[t.pick(8)], name: if n == 0 { "" } else { "row $n" }, can }
+    let role = roles[t.pick(8)]
+    let state = ichor.access.State { selected: if role is .Item && t.pick(4) == 0 { .Some(true) } else { .None } }
+    // Some have the name of a text in them.
+    let name = if n == 0 { "" } else if t.pick(3) == 0 { "text ${n % 2}" } else { "row $n" }
+    ichor.access.Entry { role, name, state, can, in_menu, opens_menu }
 }
 
 /// Says whether the open node starts a layer. A new one may go below others, as in a program where one
@@ -238,6 +311,7 @@ fn move_any(mut s: Screen, mut t: std.Tape) {
         if t.pick(3) == 0 { s.layers[k].hidden = !s.layers[k].hidden }
         if t.pick(6) == 0 { s.layers[k].modal = !s.layers[k].modal }
         if t.pick(2) == 0 { s.layers[k].explains = !s.layers[k].explains }
+        if t.pick(3) == 0 { s.layers[k].keeps_focus = !s.layers[k].keeps_focus }
     }
     let all = all_nodes(s)
     if !all.is_empty() && t.pick(3) == 0 {
@@ -304,6 +378,7 @@ test "a tool finds what is on screen after any runs" (seed: u64) {
         for _ in 0..quiet { run_any(mut s, mut tape) }
         s.listen()
         let ok = true
+        let menus: Vec<ichor.core.NodeId> = []
         for _ in 0..6 {
             for _ in 0..tape.pick(4) { run_any(mut s, mut tape) }
             move_any(mut s, mut tape)
@@ -311,10 +386,19 @@ test "a tool finds what is on screen after any runs" (seed: u64) {
             let after: Vec<ichor.core.NodeId> = []
             if s.mirror.contains(s.mirror.root()) { collect(s.mirror, s.mirror.root(), mut before) }
             let focus = s.mirror.focused()
+            let started = s.mirror.contains(s.mirror.root())
             s.report()
             collect(s.mirror, s.mirror.root(), mut after)
             if before != after && !s.mirror.notices.contains(.Arranged) { ok = false }
             if focus != s.mirror.focused() && !s.mirror.notices.contains(.Focused(s.mirror.focused())) { ok = false }
+            let (all, now) = (all_nodes(s), menus_of(s))
+            for f in all { if s.mirror.notices.contains(.Opened(f.id)) != (started && now.contains(f.id) && !menus.contains(f.id)) { ok = false } }
+            // One that only lost its entries has not closed.
+            let closed = [m for m in menus if [f for f in all if f.id == m && !f.shut].is_empty()]
+            // The one on top first.
+            closed.reverse()
+            if s.closed != closed { ok = false }
+            menus = now
             let at = ichor.Point { x: tape.pick(300).to_f32(), y: tape.pick(300).to_f32() }
             if !agrees(s, at) { ok = false }
         }

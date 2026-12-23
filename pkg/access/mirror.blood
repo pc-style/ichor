@@ -20,6 +20,8 @@ pub enum Notice {
     Expanded(ichor.core.NodeId)
     /// It became disabled, or can be used again.
     Enabled(ichor.core.NodeId)
+    /// This menu opened. `Mirror.closing` says which ones close.
+    Opened(ichor.core.NodeId)
     /// Nodes came, went or moved.
     Arranged
     Focused(ichor.core.NodeId)
@@ -47,6 +49,8 @@ pub struct Mirror {
     priv layers: Vec<Layer>
     /// The topmost modal that shows, or 0. A tool finds nothing in the layers before it.
     priv floor: u32
+    /// The menus that a tool finds, from bottom to top.
+    priv menus: Vec<ichor.core.NodeId>
 }
 
 priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
@@ -55,7 +59,7 @@ priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
 pub fn Mirror.new() -> Mirror {
     Mirror {
         notices: [], worded: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
-        starts: [], layers: [Layer { id: ROOT }], floor: 0
+        starts: [], layers: [Layer { id: ROOT }], floor: 0, menus: []
     }
 }
 
@@ -109,6 +113,7 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
         m.notices.push(.Arranged)
         if c.picked is .Some(id) && m.contains(id) && m.is_shown(id.slot) { m.tell_rows(id) }
     }
+    m.note_menus(!starts)
     if c.focus is .Some(id) { m.focus = id }
     if m.focused() != focused { m.notices.push(.Focused(m.focused())) }
     if !starts {
@@ -133,8 +138,10 @@ pub fn Mirror.focused(m: Mirror) -> ichor.core.NodeId {
     if m.contains(m.focus) && m.is_reachable(m.focus.slot) { m.focus } else { ROOT }
 }
 
-/// The node that a tool finds `id` in. The root is its own parent.
+/// The node that a tool finds `id` in. That of a menu is what opened it. The root is its own parent.
 pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requires m.contains(id) {
+    let by = m.opener(id.slot)
+    if by != ichor.tree.NONE { return m.id_at(by) }
     let up = m.parents[id.slot]
     while up != ichor.tree.NONE && !m.is_shown(up) { up = m.parents[up] }
     if up == ichor.tree.NONE { ROOT } else { m.id_at(up) }
@@ -143,16 +150,66 @@ pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requ
 /// Fills `out` with what a tool finds in `id`, in reading order. What is in a group that only serves
 /// layout counts as being in `id`. Text in a button, checkbox, switch, slider, cell or header is left out
 /// when that has a name, or a tool would say both. Text in a text field is always left out. The rows of a table
-/// are in the table and not in the part of it that scrolls. A text with links counts as a group: a tool finds the
-/// links and the words between them. Also left out is a layer that does not show, and everything below a modal, but
-/// not a layer that was opened in there and shows.
+/// are in the table and not in the part of it that scrolls. An item of a list is left out when it only repeats what
+/// is in it. A text with links counts as a group: a tool finds the links and the words between them. A menu is in the
+/// control that opened it. Also left out is a layer that does not show, and everything below a modal, but not a layer
+/// that was opened in there and shows.
 pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
     out.clear()
     let at = m.first[id.slot]
     while at != ichor.tree.NONE {
+        let elsewhere = m.opener(at) != ichor.tree.NONE
         let shown = m.is_shown(at)
-        if shown { out.push(m.id_at(at)) }
-        at = m.after(at, id.slot, !shown)
+        if shown && !elsewhere { out.push(m.id_at(at)) }
+        at = m.after(at, id.slot, !shown && !elsewhere)
+    }
+    if !m.entries[id.slot].opens_menu { return }
+    at = m.next[id.slot]
+    while at != ichor.tree.NONE {
+        if m.opener(at) == id.slot { out.push(m.id_at(at)) }
+        at = m.next[at]
+    }
+}
+
+/// Whether a tool finds a menu in the node: a layer that keeps the keyboard, and has an entry or was opened by a control for
+/// menus.
+pub fn Mirror.is_menu(m: Mirror, id: ichor.core.NodeId) -> bool requires m.contains(id) {
+    if !m.layers[m.starts[id.slot]].keeps_focus { return false }
+    if m.opener(id.slot) != ichor.tree.NONE { return true }
+    let at = m.first[id.slot]
+    while at != ichor.tree.NONE {
+        if m.starts[at] == 0 && m.entries[at].in_menu { return true }
+        at = m.after(at, id.slot, m.starts[at] == 0)
+    }
+    false
+}
+
+/// Whether the node is an entry of a menu.
+pub fn Mirror.is_entry(m: Mirror, id: ichor.core.NodeId) -> bool requires m.contains(id) {
+    m.entries[id.slot].in_menu && m.is_menu(m.id_at(m.layer_around(id.slot)))
+}
+
+/// What in a menu has the focus, or leads to the menu that has it.
+pub fn Mirror.chosen(m: Mirror, menu: ichor.core.NodeId) -> Option<ichor.core.NodeId> requires m.contains(menu) {
+    let at = m.focused()
+    while at != ROOT {
+        let up = m.parent(at)
+        if up == menu { return .Some(at) }
+        at = up
+    }
+    .None
+}
+
+/// Fills `out` with the menus that `c` closes, the one opened last first. Ask before `apply`: a tool has to hear of it while
+/// the menu is still there.
+pub fn Mirror.closing(m: Mirror, c: Changes, mut out: Vec<ichor.core.NodeId>) {
+    out.clear()
+    let k = m.menus.len()
+    while k > 0 {
+        k -= 1
+        let stays = c.layers.is_empty()
+        for l in c.layers { if l.id == m.menus[k] { stays = !l.hidden } else if l.modal && !l.hidden { stays = false } }
+        if !stays { out.push(m.menus[k]) }
     }
 }
 
@@ -334,6 +391,7 @@ pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool re
         .Size(_) => can.step && m.entries[id.slot].role is .Splitter && enabled
         .Select(_) => can.select && enabled
         .Expand(_) => can.expand && enabled
+        .Dismiss => can.dismiss && enabled
         .Reveal => true
     }
 }
@@ -341,9 +399,33 @@ pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool re
 /// Whether the layer of the node shows, with no modal above it. Everything that finds a node or acts on
 /// one asks this, so that a tool cannot press what it does not list.
 priv fn Mirror.is_reachable(m: Mirror, slot: u32) -> bool {
+    let layer = m.starts[m.layer_around(slot)]
+    layer >= m.floor && !m.layers[layer].hidden
+}
+
+/// The outermost node of the layer that the node is in.
+priv fn Mirror.layer_around(m: Mirror, slot: u32) -> u32 {
     let at = slot
     while m.starts[at] == 0 && m.parents[at] != ichor.tree.NONE { at = m.parents[at] }
-    m.starts[at] >= m.floor && !m.layers[m.starts[at]].hidden
+    at
+}
+
+/// The control that opened the menu which starts at `slot`, or `NONE`. It comes first in the container that both are in.
+priv fn Mirror.opener(m: Mirror, slot: u32) -> u32 {
+    if m.starts[slot] == 0 || !m.layers[m.starts[slot]].keeps_focus || m.parents[slot] == ichor.tree.NONE { return ichor.tree.NONE }
+    let first = m.first[m.parents[slot]]
+    if m.starts[first] == 0 && m.entries[first].opens_menu && m.is_reachable(slot) && m.is_shown(first) { first } else { ichor.tree.NONE }
+}
+
+/// Notes which menus a tool finds, and with `tell` lists the new ones.
+priv fn Mirror.note_menus(mut m: Mirror, tell: bool) {
+    let before = std.mem.take(mut m.menus)
+    for k in 1..m.layers.len() {
+        let id = m.layers[k].id
+        if !m.contains(id) || !m.is_reachable(id.slot) || !m.is_menu(id) { continue }
+        if tell && !before.contains(id) { m.notices.push(.Opened(id)) }
+        m.menus.push(id)
+    }
 }
 
 /// Whether a tool hears of the node, and not only of what is in it.
@@ -355,10 +437,11 @@ priv fn Mirror.is_shown(m: Mirror, slot: u32) -> bool {
 /// Whether there is more to the node than how it lays out what is in it.
 priv fn Mirror.says_something(m: Mirror, slot: u32) -> bool {
     if m.entries[slot].can.press || m.entries[slot].can.focus { return true }
+    if m.starts[slot] != 0 && m.is_menu(m.id_at(slot)) { return true }
     if m.entries[slot].role is .Group {
         if !m.entries[slot].name.is_empty() { return true }
         if !m.entries[slot].clips { return false }
-    } else if !(m.entries[slot].role is .Text | .Image) { return true }
+    } else if m.entries[slot].role is .Item { return !m.repeats(slot) } else if !(m.entries[slot].role is .Text | .Image) { return true }
     if m.has_parts(slot) { return false }
     // Text, a picture, or a part that scrolls: a text field has the first and the last, and is one thing to a tool. The name of a
     // control does not stand for the tooltip or the menu that was opened in it.
@@ -374,6 +457,20 @@ priv fn Mirror.says_something(m: Mirror, slot: u32) -> bool {
         up = if m.starts[up] == 0 { m.parents[up] } else { ichor.tree.NONE }
     }
     true
+}
+
+/// Whether the item of a list says nothing that a text or a control in it does not say. The user of a screen reader would
+/// have to go into the list and then into the item to get to a button.
+priv fn Mirror.repeats(m: Mirror, slot: u32) -> bool {
+    if m.entries[slot].state != (State {}) { return false }
+    if m.entries[slot].name.is_empty() { return true }
+    let at = m.first[slot]
+    while at != ichor.tree.NONE {
+        let says = m.starts[at] == 0 && (m.entries[at].role is .Text || m.entries[at].role.is_pressed()) && m.is_shown(at)
+        if says && m.entries[at].name.contains(m.entries[slot].name) { return true }
+        at = m.after(at, slot, m.starts[at] == 0)
+    }
+    false
 }
 
 /// Whether it is a text with links, which says nothing that the nodes in it do not say.
