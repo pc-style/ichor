@@ -62,6 +62,8 @@ So the platform takes the quit event itself, keeps it with `suspendCurrentAppleE
 
 "Don't Save" stays in the state until every window has agreed, and Ichor takes it back after a no. It also does so when a handler ran in any window while another one asked, and then asks again, because that handler may have changed any document (`pkg/app/leave_tests.blood`).
 
+Work that arrives late is not lost either (verified with `lab/platform_leave`, for Command-Q, a quit event and a real restart). The first window had agreed to close, and then its text changed: once through the answer of a job that ran for 8 s, once through a file chosen in a dialog that was open before the quit. Each time Ichor asked about the first window again after the second. While a file dialog covers a window, the question of that window is behind it, and shows once the dialog is closed.
+
 ## The menu bar follows the window, and dialogs are sheets
 
 `ui.menu_bar`, `ui.open_files` and `ui.save_file` say what the window wants, and the platform carries it out with `NSMenu`, `NSSavePanel` and `NSOpenPanel`, in Blood too (`pkg/platform/mac_menu.blood`, `mac_files.blood`). These hold on a Mac (verified, `lab/platform_bar` and `lab/guide_files`):
@@ -89,7 +91,18 @@ A `ui.table` has nodes only for the rows near the viewport. AppKit gets those as
 - VoiceOver selects by index: it asks for entry 13 of `AXRows` alone. When we answered with the rows that have nodes, it selected file 15 while it read file 14, and then none. `accessibilityArrayAttributeValues:index:maxCount:` now goes by the number of the row.
 - Counting only the rows with nodes, as WebKit does for web pages, was worse. VoiceOver skipped row 14 and stuck at row 16. It did not read `AXARIARowIndex` either.
 
-Two limits remain. A tool that reads the whole of `AXRows` gets only the rows with nodes, although the count says 5,000. And the rows of `ui.table` lie in a part that scrolls, which `ichor.access` has to leave out before AppKit finds them. These runs had that change in `Mirror`; it is not in this package.
+One limit remains. A tool that reads the whole of `AXRows` gets only the rows with nodes, although the count says 5,000.
+
+## What VoiceOver hears, and in which order
+
+These runs had VoiceOver as a user has it, started at login or with Command-F5. Started from a shell by its binary, it does not bring windows to the front, and a test of the first point below passes when it should fail.
+
+- **The layout notice comes last but one.** On `AXLayoutChanged`, VoiceOver looks for the element under its cursor. If that is gone, it focuses one next to it and makes that window the main one. After "Don't Save" in one window it so took the user back from the next window, which had just been raised to ask. The platform now posts the notice after the program is done with the event (`mac_access_tell`).
+- **Alerts come last.** VoiceOver read the editor again over an alert that was posted before the layout notice. In the right order it says the message of the next error after F8, and the texts inside an alert without a name (verified, `lab/platform_alert`).
+- **AppKit has two questions about what a tool may set.** After a no from `isAccessibilitySelectorAllowed:` it asks `accessibilityIsAttributeSettable:`, and its own answer there is yes for each setter that the class has. A tool heard that it may write the value of a button and of a disabled field. Both now say no.
+- A tool can set the selection of a field while Japanese composes. The unfinished text stays as typed, and the letters that the tool asked for are selected (verified with an `AXUIElement` client).
+- VoiceOver says the text of a tooltip after the name of its button, and says nothing more for one that repeats the name. This run alone had it started from a shell.
+- It reads a paragraph with links in parts, says "link" once for each, and Control-Option-Space follows it. For a link that wraps it frames the first line. Its rotor had no list of links.
 
 ## Photos
 
@@ -97,7 +110,7 @@ A JPEG of 12 megapixels, stored on its side, showed upright, in full and in the 
 
 ## A window can choose its look
 
-macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). It counts when the window opens.
+macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.title_bar` changes it while the window is open, and an open file dialog follows its window (verified, `lab/platform_look`).
 
 `Platform.appearance` and its event stay about the system. A view hears only when its own look changes, which a window that chose one never does, so the platform observes the application instead. With one light and one dark window open, switching the system brought one event, and opening them brought none (verified, `lab/platform_windows`).
 
@@ -128,6 +141,8 @@ Three rules came from failures:
 - A held key does not go to the input method outside a composition. macOS would offer accents instead of repeating it.
 - In a composition, a key stays with the input method if that says it handled it and no command came back.
 - With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified). Backspace takes back a dead key that waits and leaves the text alone (verified).
+
+A press with Control is one of the right button until it ends, also when the user lets go of Control first (verified, `lab/platform_alert`).
 
 macOS can ask to replace a part of the text. A range inside the composition is honoured as `NSTextView` does it: the new text takes its place, only that part stays marked, and the rest is kept (verified, `lab/platform_ranges`). Ranges into other text depend on whether the input method can read it. The same input was given to our field, which shows it none, and to a plain `NSTextInputClient` that shows all of it (verified on macOS 27.3.1):
 
@@ -186,7 +201,6 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 ## Open
 
-- A window's look cannot change while it is open, which a program with a light and a dark theme will want.
 - The menu bar has no Window or Help menu, no recent files and no Services. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
-- VoiceOver was tried with `lab/platform_bar`, `lab/platform_table` and `lab/platform_photo` only, moved by its script commands and not by its keys. In the first it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
+- VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
 - Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, and a person at the keyboard and trackpad.

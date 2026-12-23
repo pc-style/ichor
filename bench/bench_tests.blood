@@ -23,7 +23,7 @@ priv fn picture(r: ichor.bench.Rig) -> str {
 
 test "a workload shows after a period what it showed before, and something else in between" {
     provide { std.sys.Host, ichor.perf.Perf.Off } {
-        for name in ["scroll-list", "scroll-table", "scroll-code", "type", "deep-change", "resize", "drag-divider", "settings-flip", "settings-scroll", "settings-scroll-slow", "settings-scroll-1.5x", "settings-narrow"] {
+        for name in ["scroll-list", "scroll-table", "scroll-code", "type", "type-file", "deep-change", "resize", "drag-divider", "settings-flip", "settings-scroll", "settings-scroll-slow", "settings-scroll-1.5x", "settings-narrow"] {
             let r = rig(name)?
             let n = r.workload.period
             run(mut r, 0, n)
@@ -37,20 +37,41 @@ test "a workload shows after a period what it showed before, and something else 
     }
 }
 
-test "every step of the table brings rows that were not in the last two pictures" {
+test "every step of the table brings rows that were not drawn for almost a period" {
     provide { std.sys.Host, ichor.perf.Perf.Off } {
         let r = rig("scroll-table")?
         run(mut r, 0, r.workload.period)
-        let old: Vec<Vec<str>> = [[], []]
-        for i in r.workload.period..2 * r.workload.period {
+        let seen = std.Set.new<str>()
+        for n in names(r) { let _ = seen.insert(n.clone()) }
+        for i in r.workload.period..2 * r.workload.period - 1 {
             r.frame(i)
             let now = names(r)
-            // About 40 rows fit below the header. Those around the turning points were just there.
+            // About 40 rows fit below the header.
             assert now.len() >= 40 && now.len() <= 48
-            let turn = i % (r.workload.period / 2)
-            if turn >= 2 { assert [1u64 for n in now if !old[0].contains(n) && !old[1].contains(n)].len() >= 2 }
-            old = [old[1].clone(), move now]
+            let new: u64 = 0
+            for n in now { if seen.insert(n.clone()) { new += 1 } }
+            assert new >= 2
         }
+        assert seen.len() >= 1000
+        // Then it is back at the first row.
+        r.frame(2 * r.workload.period - 1)
+        assert names(r).contains("${r.model.words[0]}")
+    }
+}
+
+test "the file shows an error in every tenth line, and a letter goes to the middle of it" {
+    provide { std.sys.Host, ichor.perf.Perf.Off } {
+        let r = rig("type-file")?
+        let before = r.model.body.read()
+        run(mut r, 0, 3)
+        let after = r.model.body.read()
+        assert after.len() == before.len() + 3 && r.model.body.notes().len() == 1000
+        let line = r.model.body.text().place(r.model.body.selection().caret).line.to_u64()
+        assert line == 5003
+        // The caret is in view, and so are the errors around it.
+        let red: u64 = 0
+        for q in r.scene.quads { if q.fill == .Solid(ichor.NOTES_DARK.error) { red += 1 } }
+        assert red >= 9 && red <= 11
     }
 }
 
@@ -103,12 +124,13 @@ priv fn period(mut r: ichor.bench.Rig, from: u64) needs { ichor.perf.Perf } { ru
 
 test "a warm frame allocates nothing" {
     provide { std.sys.Host, ichor.perf.Perf.Off } {
-        // Deleting a letter copies the word, which is the application's doing.
+        // Deleting a letter copies the word, which is the application's doing, and a document remembers what to undo.
+        // The table always has new texts, which go into the buffers of old ones that can be shorter.
+        let growing: Vec<str> = ["type", "type-file", "scroll-table"]
         for w in ichor.bench.workloads() {
-            if w.name == "type" { continue }
+            if growing.contains(w.name) { continue }
             let r = rig(w.name)?
-            // The texts of the table and of the two panes keep moving into other buffers, which have grown to the
-            // longest one by then.
+            // The lines of the two panes keep moving into other buffers, which have grown to the longest one by then.
             run(mut r, 0, 8 * w.period)
             period(mut r, 8 * w.period)
         }
@@ -153,22 +175,24 @@ priv fn report(instructions: u64, allocs: u64) -> ichor.bench.Report {
     }] }
 }
 
-test "a regression is more than three percent and more than the slack, or one allocation" {
-    // The first workload has 40 frames, so its slack is 8,000 instructions.
+test "a regression is more than three percent and more than the slack, or an allocation in every fourth frame" {
+    // The first workload has 40 frames, so its slack is 8,000 instructions and 10 allocations.
     let base = report(1_000_000, 3)
     assert report(1_030_000, 3).regressions(base).is_empty()
     assert report(900_000, 2).regressions(base).is_empty()
     assert report(1_030_001, 3).regressions(base).len() == 6
     assert report(18_000, 3).regressions(report(10_000, 3)).is_empty()
     assert report(18_001, 3).regressions(report(10_000, 3)).len() == 6
-    let more = report(1_000_000, 4).regressions(base)
-    assert more.len() == 6 && more[0].what is .Allocations && more[0].was == 3 && more[0].now == 4
+    assert report(1_000_000, 16).regressions(base).is_empty()
+    let more = report(1_000_000, 17).regressions(base)
+    assert more.len() == 6 && more[0].what is .Allocations && more[0].was == 3 && more[0].now == 17
+    assert report(9, 11).regressions(report(9, 0)).len() == 6
 }
 
 test "a workload that was redefined is not compared, and a report survives being written" {
     let base = report(1_000_000, 3)
     base.outcomes[0].workload.period += 1
-    assert report(5_000_000, 9).regressions(base).is_empty()
+    assert report(5_000_000, 90).regressions(base).is_empty()
     let now = report(123, 4)
     assert std.json.decode<ichor.bench.Report>(std.json.encode(now))? == now
 }

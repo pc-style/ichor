@@ -77,10 +77,6 @@ change() { # FILE PATTERN REPLACEMENT
 #   vertices   everything lies outside of the picture, which leaves the pass and the vertices
 #   boxes      no glyphs
 #   glyphs     no boxes
-# Only in Ichor, to see what its boxes could cost:
-#   ink        the box shader has no general code
-#   opaque     boxes are not blended
-#   solid      both
 variant() { # NAME
     metal="$out/ichor/pkg/render/metal.blood"
     shader="$out/ichor/pkg/render/shader.blood"
@@ -111,19 +107,17 @@ variant() { # NAME
         change "$renderer" "$each_batch" 'for batch in scene.batches().filter(|b| !matches!(b, PrimitiveBatch::MonochromeSprites { .. })) {'
         ;;
     glyphs)
-        change "$metal" '        let batch = d\.batches\[i\]\n' "$batch        if batch.kind is .Quads { continue }
+        change "$metal" '        let batch = d\.batches\[i\]\n' "$batch        if batch.kind is .Plain | .Quads { continue }
 "
         change "$renderer" "$each_batch" 'for batch in scene.batches().filter(|b| matches!(b, PrimitiveBatch::MonochromeSprites { .. })) {'
         ;;
-    ink | solid) change "$shader" 'return in\.plain != 0 \? in\.ink : quad_at\([^)]*\);' 'return in.ink;' ;;
     esac
     case $1 in none | glyphs) change "$renderer" 'self\.draw_opaque_quads\(scene\.quads\.len\(\),' 'self.draw_opaque_quads(0,' ;; esac
-    case $1 in opaque | solid) change "$metal" 'set_blending\(color, true\)' 'set_blending(color, fragment != "quad_fragment")' ;; esac
     (
         cd "$out/ichor"
         blood --db "$out/db" build --release ${LTO+--lto "$LTO"} lab.perf_gpui_mac.main -o "$out/ichor-$1"
     )
-    [ ! -d "$out/gpui" ] || case $1 in ink | opaque | solid) cp "$out/gpui-gpu" "$out/gpui-$1" ;; *) gpui_bench "$out/gpui-$1" ;; esac
+    [ ! -d "$out/gpui" ] || gpui_bench "$out/gpui-$1"
     for f in $files; do cp "$f.whole" "$f"; done
 }
 
@@ -155,7 +149,7 @@ gpu)
     ;;
 split)
     export PROBE_WAIT=1
-    for v in none vertices boxes glyphs ink opaque solid; do
+    for v in none vertices boxes glyphs; do
         variant "$v"
         (each gpu "$2/$v" "$v")
     done
