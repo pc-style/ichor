@@ -1,25 +1,54 @@
 namespace lab.platform_leave
 
 struct Note { id: u64, name: str, text: str, saved: str = "", leaving: ichor.Leaving = .No }
-struct Notes { all: Vec<Note> }
+
+/// Whatever comes from outside goes into the first note, also when the second one asked for it.
+struct Notes {
+    all: Vec<Note>
+    late: ichor.work.Fetch<str> = .Idle
+    asks: ichor.work.Asks<str>
+    /// The second window shows a dialog about files.
+    picks: bool = false
+}
+
+fn Notes.add(mut me: Notes, more: str) { if !me.all.is_empty() { me.all[0].text.push(more) } }
+
+impl ichor.work.Program<str, str> for Notes {
+    fn take_asks(mut me: Notes) -> ichor.work.Asks<str> { me.asks.take() }
+    fn land(mut me: Notes, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: str) {
+        let words = answer.clone()
+        if me.late.land(ticket, move answer) { me.add(words) }
+    }
+}
 
 impl ichor.app.Windows<u64> for Notes {
     fn list_windows(me: Notes, mut out: Vec<ichor.app.OpenWindow<u64>>) {
-        for n in me.all { out.push(ichor.app.OpenWindow { at: n.id, options: ichor.platform.WindowOptions { title: n.name.clone(), size: ichor.Size { w: 380.0, h: 220.0 }, appearance: .Some(.Dark) } }) }
+        for n in me.all { out.push(ichor.app.OpenWindow { at: n.id, options: ichor.platform.WindowOptions { title: n.name.clone(), size: ichor.Size { w: 380.0, h: 240.0 }, appearance: .Some(.Dark) } }) }
     }
     fn view_window(mut me: Notes, mut ui: ichor.Ui, at: u64) {
-        for i in 0..me.all.len() { if me.all[i].id == at { return note(mut ui, mut me.all[i]) } }
+        for i in 0..me.all.len() { if me.all[i].id == at { return note(mut ui, mut me, i) } }
     }
     fn close_window(mut me: Notes, at: u64) { me.all.retain { n => n.id != at } }
 }
 
-fn note(mut ui: ichor.Ui, mut n: Note) {
+fn note(mut ui: ichor.Ui, mut me: Notes, i: u64) {
     try {
         ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(18.0), gap: 12.0, fill: ichor.Color.hex(0x18181b)) { ui =>
-            ui.field("Text", mut n.text, focus: true)?
-            ui.text("saved [${n.saved}]")
-            ui.before_close(mut n.leaving, n.text != n.saved, n.text)
-            if n.leaving is .Asks { ask(mut ui, mut n)? }
+            ui.field("Text", mut me.all[i].text, focus: true)?
+            ui.text("saved [${me.all[i].saved}]")
+            if me.all[i].id == 2 { ui.row(gap: 8.0) { ui =>
+                ui.button("Late Words", disabled: me.late is .Waiting(_)) { me.late.ask(mut me.asks, " and late words") }?
+                ui.button("Words From File") { me.picks = true }?
+                if me.picks {
+                    ui.open_files() { paths =>
+                        me.picks = false
+                        for p in paths { me.add(" and $p") }
+                    }?
+                }
+            } }
+            let text = me.all[i].text
+            ui.before_close(mut me.all[i].leaving, text != me.all[i].saved, text)
+            if me.all[i].leaving is .Asks { ask(mut ui, mut me.all[i])? }
         }
     } catch { ichor.Done {} => {} }
 }
@@ -36,12 +65,20 @@ fn ask(mut ui: ichor.Ui, mut n: Note) fails { ichor.Done } {
     }
 }
 
+/// How long the late words take, in nanoseconds: long enough to quit meanwhile.
+priv const LATE: u64 = 8_000_000_000
+
 /// Start it in the repository, where it finds the font.
 pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
-    let notes = Notes { all: [Note { id: 1, name: "Milk", text: "two bottles" }, Note { id: 2, name: "Eggs", text: "a dozen" }] }
-    provide { ichor.desktop.Mac } {
-        let end = ichor.desktop.run_windows<Notes, u64>(move notes, move setup)?
+    let notes = Notes { all: [Note { id: 1, name: "Milk", text: "two bottles" }, Note { id: 2, name: "Eggs", text: "a dozen" }], asks: ichor.work.Asks.new() }
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let end = ichor.work.staff<str, str, Notes>({ orders, done =>
+            ichor.work.serve(1, orders, done) { move words, stop =>
+                let _ = stop.token().wait_timeout(LATE)
+                words
+            }
+        }) { desk => ichor.desktop.run_windows_jobs<Notes, u64, str, str>(move notes, move setup, mut desk)? }
         for n in end.all { std.sys.Stdio.eprintln("${n.name}: text [${n.text}], saved [${n.saved}]") }
     }
 }
