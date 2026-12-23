@@ -35,13 +35,15 @@ priv fn ask_for(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, 
     all[k].reading.ask(mut asks, .Look(if k == 0 { root.clone() } else { "$root/${all[k].path}" }))
 }
 
-/// A folder that opens is read, unless that was done or a worker is at it.
 fn Files.pick(mut f: Files, mut asks: ichor.work.Asks<Job>, p: ichor.Pick) {
-    f.tree.pick(p) { folder, out =>
-        let k = folder ?? 0
-        if !(f.all[k].reading is .Waiting(_) | .Ready(.None)) { ask_for(mut f.all, mut asks, f.root, k) }
-        inside(f.all, folder, mut out)
-    }
+    f.tree.pick(p) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
+}
+
+/// Says what is in a folder that opens, and has it read, unless that was done or a worker is at it.
+priv fn look_in(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, folder: Option<u64>, mut out: Vec<ichor.Child>) {
+    let k = folder ?? 0
+    if !(all[k].reading is .Waiting(_) | .Ready(.None)) { ask_for(mut all, mut asks, root, k) }
+    inside(all, folder, mut out)
 }
 
 /// Reads every folder again that was read before. What is open stays open.
@@ -77,41 +79,23 @@ fn Files.put(mut f: Files, folder: u64, found: Vec<Found>) {
     f.tree.fill() { folder, out => inside(f.all, folder, mut out) }
 }
 
-/// Where a file or folder shows.
-priv fn Files.row_of(f: Files, k: u64) -> Option<u64> {
-    for i in 0..f.tree.len() { if f.tree.row(i).key == k { return .Some(i) } }
-    .None
-}
-
 /// Chooses a file, and opens the folders around it.
 fn Files.show(mut f: Files, mut asks: ichor.work.Asks<Job>, path: str) {
     f.wanted = .Some(path.clone())
     f.seek(mut asks)
 }
 
-/// Goes from folder to folder towards the file that is wanted. When it comes to one that a worker still reads, it
-/// goes on when the answer lands.
+/// Goes towards the file that is wanted, and on from there when a folder on the way was read.
 priv fn Files.seek(mut f: Files, mut asks: ichor.work.Asks<Job>) {
     let path = f.wanted.clone() ?? return
-    let at: u64 = 0
-    loop {
-        let next = f.all[at].inside.find({ k => f.all[k].path == path || f.all[k].folder && path.starts_with("${f.all[k].path}/") })
-        let .Some(k) = next else {
-            if f.all[at].reading.waiting() { return }
-            f.wanted = .None
-            f.pick(mut asks, .Nothing)
-            return
-        }
-        let row = f.row_of(k) ?? return
-        if !f.all[k].folder {
-            f.wanted = .None
-            f.pick(mut asks, .Only(row))
-            return
-        }
-        if f.tree.row(row).open == .Some(false) { f.pick(mut asks, .Fold { row: .Some(row), open: true }) }
-        at = k
-    }
+    let there = f.tree.show({ k => way(f.all[k].path, path) }) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
+    if !there && f.all.any({ e => e.reading.waiting() }) { return }
+    f.wanted = .None
+    // No folder has it, such as a file that Git ignores.
+    if !there { f.pick(mut asks, .Nothing) }
 }
+
+priv fn way(at: str, to: str) -> ichor.Where { if at == to { .Here } else if to.starts_with("$at/") { .Inside } else { .Elsewhere } }
 
 const ROW: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(24.0), pad: ichor.Edges.xy(4.0, 0.0), gap: 4.0, align_y: .Center, hover: ichor.Tint { fill: LIT } }
 const FRONT_ROW: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..ROW }
@@ -148,14 +132,11 @@ fn Studio.pick(mut me: Studio, p: ichor.Pick) {
     me.files.wanted = .None
     me.files.pick(mut me.asks, p)
     if !(p is .Only(_) | .Open) { return }
-    let k = me.files.tree.chosen.current() ?? return
-    // The current one can be gone since the folder was read again.
-    let row = me.files.row_of(k) ?? return
-    if !me.files.all[k].folder {
-        let i = me.open("${me.files.root}/${me.files.all[k].path}")
-        if p is .Open { me.tabs[i].to_text.focus() }
+    let row = me.files.tree.current() ?? return
+    if row.open is .Some(open) {
+        if p is .Open { me.files.pick(mut me.asks, .Fold { row: .None, open: !open }) }
         return
     }
-    if p is .Only(_) { return }
-    me.files.pick(mut me.asks, .Fold { row: .Some(row), open: me.files.tree.row(row).open == .Some(false) })
+    let i = me.open("${me.files.root}/${me.files.all[row.key].path}")
+    if p is .Open { me.tabs[i].to_text.focus() }
 }

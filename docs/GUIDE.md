@@ -1233,6 +1233,7 @@ Opening and closing are picks too. They come from the triangle and from the arro
 
 ```blood lab/guide_tree/main.blood
 fn Files.pick(mut me: Files, p: ichor.Pick) {
+    me.wanted = .None
     me.tree.pick(p) { folder, out =>
         read(mut me.all, mut me.asks, folder ?? 0)
         inside(me.all, folder, mut out)
@@ -1257,7 +1258,7 @@ fn land(mut me: Files, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket
         if !me.all[k].reading.land(ticket, problem.clone()) { continue }
         if answer is .Ok(found) { for f in found { me.add(k, f) } }
         me.tree.fill() { folder, out => inside(me.all, folder, mut out) }
-        return
+        return me.seek()
     }
 }
 ```
@@ -1276,6 +1277,35 @@ s.see(.Row, "dune.txt")
 If a folder could not be read, its row says why. Opening it once more reads it again.
 
 A folder that closes lets go of the chosen files in it, so nobody deletes a file that does not show. If the current file was one of them, the folder is chosen in its place. What is chosen elsewhere stays.
+
+### Go to a file
+
+The program has a field for a path. Enter in it calls `seek`, which chooses that file, scrolls to it and opens the folders around it:
+
+```blood lab/guide_tree/main.blood
+/// Goes on to the path that is wanted, as far as its folders have been read.
+fn Files.seek(mut me: Files) {
+    let path = me.wanted.clone() ?? return
+    let there = me.tree.show({ key => way(me.all[key].path, path) }) { folder, out =>
+        read(mut me.all, mut me.asks, folder ?? 0)
+        inside(me.all, folder, mut out)
+    }
+    if there || !me.all.any({ f => f.reading.waiting() }) { me.wanted = .None }
+}
+
+/// What a row with the path `at` is to the one with the path `to`.
+fn way(at: str, to: str) -> ichor.Where { if at == to { .Here } else if to.starts_with("$at/") { .Inside } else { .Elsewhere } }
+```
+
+The tree knows only the rows in open folders. So `show` asks about those from the top down, and goes into the one that says `.Inside`. The second block is the one that `pick` has.
+
+**`show` returns whether it came to the file.** If it did not, a worker may still be reading a folder on the way, and nothing is chosen yet. So keep the path, and call `show` again when a folder has landed, as `land` does above. Once no folder is on its way any more, there is no such file.
+
+**Give the path up when the user picks something else,** as `pick` does. Otherwise a folder that lands late would take them away from there. The focus stays where it is, here in the field.
+
+To know which row the keys go on from, ask `me.tree.current()`. It is `None` when that row is gone from the data.
+
+### Keys, long names and columns
 
 Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place, as this program does. If a folder still has itself in it, with the same key, its row shows in there with a triangle, and pressing that does nothing. So a mistake in the data, or a link that leads back up, does not open folders without end. Both rows are chosen together, because the tree takes them for one.
 

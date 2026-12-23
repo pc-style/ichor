@@ -458,6 +458,17 @@ What Blood refuses: a block cannot be handed on to a second function (`block_exp
 
 **A branch does not open inside itself.** Each key may show once, as in a list, but data can be wrong, and a link can lead back up. `fill` and `pick` leave a row closed when an open branch around it has the same key. They compare only with the branches around, so that costs by the depth. Both rows count as chosen then, and `check_keys` finds them in a test.
 
+**`Outline.show` goes to a row in branches that are closed.** The tree has no rows for those, so it cannot find the way alone. It asks the application about the rows that it has, from the top down, and opens the one that says `.Inside`:
+
+```blood
+let there = f.tree.show({ k => way(f.all[k].path, path) }) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
+```
+
+- **The other form names the key and says what is around each one:** `show(k, { k => f.all[k].around })`. It is shorter where every item knows its parent. But a file in a folder that nobody has read has no key yet, so `lab/studio` would still have to walk through the folders itself. With `way` its part went from 40 lines to 18.
+- **It returns whether it came to the row.** If not, the application calls it again when a folder was read. It should give up when the user picks something else.
+- **It chooses the row and scrolls to it, and leaves the focus alone.** The palette of the studio opens a file and puts the caret in its text, while the tree shows where the file is.
+- **`Outline.current()` is the current row only while it shows.** `chosen.current()` can name a row that is gone from the data, because `Chosen` has no rows. Asking costs a look at every row then, so it is not for every frame.
+
 Not there: dragging rows, and opening a branch together with all that is in it.
 
 ## Not verified
