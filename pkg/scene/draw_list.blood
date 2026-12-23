@@ -222,32 +222,101 @@ priv fn place(mut d: DrawList, s: Scene, from: u32, to: u32, reorder: bool, grou
         let pixels = bounds.pixels(d.scale)
         if it.kind is .Glyphs(_) || it.kind is .Open { pixels = room_to_snap(pixels, d.width, d.height) }
         if pixels.is_empty() { continue }
+        if it.kind is .Quad && pixel_count(pixels) >= LARGE && reorder && fade == 1.0 {
+            // Apart from the others, so that they do not pay for it.
+            let at = d.place_large(s, i - 1, highest, grouped)
+            if at.covers { covered = true }
+            last = at.key
+            bin = at.bin
+            highest = std.num.max(highest, last)
+            continue
+        }
         let sort = sort_of(it)
         let plain = reorder && it.kind is .Quad && fade == 1.0 && d.is_plain(s, it, pixels)
-        let below = if !reorder { last } else if highest == 0 || !grouped && highest < 2 * LEVEL && (highest & SORT_MASK) <= (if plain { PLAIN } else { sort }) {
-            // Whatever it covers, it comes last on the first level.
-            highest
-        } else {
-            grid_catch_up(mut d.grid, d.nodes)
-            grid_top(d.grid, pixels)
-        }
-        // Not where a plain quad would need a level of its own that the other quads do not.
-        if plain && !((below & SORT_MASK) > PLAIN && (below & SORT_MASK) <= sort) { sort = PLAIN }
-        // Level 1 for the first item, then the level below if this kind is drawn after it there.
-        let key = if below == 0 { LEVEL | sort }
-            else if (below & SORT_MASK) <= sort && (reorder || (below & SORT_MASK) == sort) { (below - (below & SORT_MASK)) | sort }
-            else { (below - (below & SORT_MASK) + LEVEL) | sort }
+        let below = if reorder { d.below(pixels, if plain { PLAIN } else { sort }, highest, grouped) } else { last }
+        if plain { sort = plain_sort(below, false) }
+        let key = key_above(below, sort, reorder)
         if below != 0 { covered = true }
         if key != last { bin = bin_at(mut d, key, it) }
         last = key
         highest = std.num.max(highest, key)
-        let node = d.nodes.len().to_u32()
-        d.nodes.push(Node { key, item: i_of(it, i), opacity: fade, pixels, next: NONE })
-        let tail = d.bins[bin].tail
-        if tail == NONE { d.bins[bin].head = node } else { d.nodes[tail].next = node }
-        d.bins[bin].tail = node
+        d.put(bin, Node { key, item: i_of(it, i), opacity: fade, pixels, next: NONE })
     }
     covered
+}
+
+/// The highest key below an item that touches `pixels` and wants to be drawn at `sort`.
+@inline(always)
+priv fn DrawList.below(mut d: DrawList, pixels: PixelBox, sort: u64, highest: u64, grouped: bool) -> u64 {
+    // Whatever it covers, it comes last on the first level.
+    if highest == 0 || !grouped && highest < 2 * LEVEL && (highest & SORT_MASK) <= sort { return highest }
+    grid_catch_up(mut d.grid, d.nodes)
+    grid_top(d.grid, pixels)
+}
+
+/// Level 1 for the first item, then the level below if this kind is drawn after it there.
+@inline(always)
+priv fn key_above(below: u64, sort: u64, reorder: bool) -> u64 {
+    if below == 0 { return LEVEL | sort }
+    let under = below & SORT_MASK
+    if under <= sort && (reorder || under == sort) { (below - under) | sort } else { (below - under + LEVEL) | sort }
+}
+
+/// Where a plain quad goes that has `below` under it: with the others where it would need a draw call that they
+/// do not. Over a shadow that call is worth it for a large one.
+@inline(always)
+priv fn plain_sort(below: u64, large: bool) -> u64 {
+    let under = below & SORT_MASK
+    if under == PLAIN || under > QUADS { return PLAIN }
+    if under == PLAIN_ON_SHADOW || (large && under == SHADOWS) { PLAIN_ON_SHADOW } else { QUADS }
+}
+
+@inline(always)
+priv fn DrawList.put(mut d: DrawList, bin: u32, node: Node) {
+    let n = d.nodes.len().to_u32()
+    d.nodes.push(node)
+    let tail = d.bins[bin].tail
+    if tail == NONE { d.bins[bin].head = n } else { d.nodes[tail].next = n }
+    d.bins[bin].tail = n
+}
+
+/// What `place` has to know about a quad that `place_large` has placed: the key and the bin of its last node, and
+/// whether it covers anything.
+priv struct Placed { key: u64, bin: u32, covers: bool }
+
+/// Places the quad `s.items[i]`, which is large and does not fade. If it has a border or round corners, its middle
+/// is drawn apart from its edge, as a plain quad, or left out if it is clear. No pixel is in two of the parts.
+@inline(never)
+priv fn DrawList.place_large(mut d: DrawList, s: Scene, i: u32, highest: u64, grouped: bool) -> Placed {
+    let it = s.items[i]
+    let pixels = it.bounds.pixels(d.scale)
+    let plain = d.is_plain(s, it, pixels)
+    let below = d.below(pixels, if plain { PLAIN } else { QUADS }, highest, grouped)
+    let key = key_above(below, if plain { plain_sort(below, true) } else { QUADS }, true)
+    let bin = bin_at(mut d, key, it)
+    let whole = Node { key, item: i, opacity: 1.0, pixels, next: NONE }
+    let middle = if plain { PixelBox {} } else { d.middle_of(s, it) }
+    let split = pixel_count(middle) >= LARGE
+    // Nothing shows in the middle of a box that is only a border, such as the ring around what has the focus.
+    if split && !(s.quads[it.first].fill is .Solid(c) && c.is_clear()) {
+        let under = d.below(middle, PLAIN, highest, grouped)
+        let sort = plain_sort(under, true)
+        if sort == QUADS { split = false } else {
+            let inner = key_above(under, sort, true)
+            let at = bin_at(mut d, inner, it)
+            d.put(at, Node { key: inner, pixels: middle, ..whole })
+        }
+    }
+    if !split {
+        d.put(bin, whole)
+    } else {
+        for part in [
+            PixelBox { y1: middle.y0, ..pixels }, PixelBox { y0: middle.y1, ..pixels }
+            PixelBox { x0: pixels.x0, y0: middle.y0, x1: middle.x0, y1: middle.y1 }
+            PixelBox { x0: middle.x1, y0: middle.y0, x1: pixels.x1, y1: middle.y1 }
+        ] { if !part.is_empty() { d.put(bin, Node { pixels: part, ..whole }) } }
+    }
+    Placed { key, bin, covers: below != 0 }
 }
 
 /// The item a node stands for: a group is named by its number, and others by their place in `items`.
@@ -269,8 +338,8 @@ priv fn room_to_snap(b: PixelBox, width: u16, height: u16) -> PixelBox {
 @inline(always)
 priv fn sort_of(it: Item) -> u64 {
     match it.kind {
-        .Shadow => 1 << 32
-        .Quad => 2 << 32
+        .Shadow => SHADOWS
+        .Quad => QUADS
         .Outline => 3 << 32
         .Image(t) => (4 << 32) | t.raw.to_u64()
         .Glyphs(t) => (5 << 32) | t.raw.to_u64()
@@ -282,7 +351,7 @@ priv fn sort_of(it: Item) -> u64 {
 priv fn call_of(it: Item, key: u64) -> BatchKind {
     match it.kind {
         .Shadow => .Shadows
-        .Quad => if (key & SORT_MASK) == PLAIN { .Plain } else { .Quads }
+        .Quad => if (key & SORT_MASK) < QUADS { .Plain } else { .Quads }
         .Outline => .Outlines
         .Image(t) => .Images(t)
         .Glyphs(t) => .Glyphs(t)
@@ -292,9 +361,20 @@ priv fn call_of(it: Item, key: u64) -> BatchKind {
 
 /// Where plain quads go in a level: under everything, because most of them are backgrounds.
 priv const PLAIN: u64 = 0
+priv const SHADOWS: u64 = 1 << 32
+/// Where they go when they lie on a shadow of that level.
+priv const PLAIN_ON_SHADOW: u64 = SHADOWS | 1
+priv const QUADS: u64 = 2 << 32
+
+/// From so many pixels on, the middle of a quad is drawn apart from its edge, as a plain one. A quad of 128 by 128
+/// then takes a virtual M6 0.5 us instead of 2.3 (`lab/render_wide`). Buttons and most rows stay below.
+priv const LARGE: u32 = 16384
+
+@inline(always) @overflow(wrap)
+priv fn pixel_count(b: PixelBox) -> u32 { (b.x1 - b.x0).to_u32() * (b.y1 - b.y0).to_u32() }
 
 /// Whether the quad `it` is one opaque color at each of `pixels`, which are those it touches.
-@inline
+@inline(always)
 priv fn DrawList.is_plain(d: DrawList, s: Scene, it: Item, pixels: PixelBox) -> bool {
     let q = s.quads[it.first]
     let .Solid(c) = q.fill else { return false }
@@ -307,6 +387,40 @@ priv fn DrawList.is_plain(d: DrawList, s: Scene, it: Item, pixels: PixelBox) -> 
     between_pixels(b.x0 * d.scale, pixels.x0) && between_pixels(b.y0 * d.scale, pixels.y0)
         && between_pixels(b.x1 * d.scale, pixels.x1) && between_pixels(b.y1 * d.scale, pixels.y1)
 }
+
+/// The pixels that show nothing but the fill of the quad `it`, or an empty box if that lets something through
+/// without being clear. The quad has round corners or a border: one that only ends between pixels is mostly a row, and lists have too many of those.
+priv fn DrawList.middle_of(d: DrawList, s: Scene, it: Item) -> PixelBox {
+    let q = s.quads[it.first]
+    let .Solid(c) = q.fill else { return PixelBox {} }
+    if (c.rgba < 0xff00_0000 && !c.is_clear()) || (q.radii.is_square() && q.border == (Edges {})) { return PixelBox {} }
+    let scope = s.scopes[q.scope.raw]
+    let t = scope.transform
+    if t.b != 0.0 || t.c != 0.0 || !(t.a > 0.0 && t.d > 0.0) || !d.square[scope.clip.raw] { return PixelBox {} }
+    let (r, edge) = (q.radii, q.border)
+    // What the corners take away goes off the longer side, where it is less.
+    if q.w > q.h {
+        edge.left = std.f32.max(edge.left, std.f32.max(r.tl, r.bl))
+        edge.right = std.f32.max(edge.right, std.f32.max(r.tr, r.br))
+    } else {
+        edge.top = std.f32.max(edge.top, std.f32.max(r.tl, r.tr))
+        edge.bottom = std.f32.max(edge.bottom, std.f32.max(r.bl, r.br))
+    }
+    let inside = Bounds {
+        x0: t.a * (q.x + edge.left) + t.tx, y0: t.d * (q.y + edge.top) + t.ty
+        x1: t.a * (q.x + q.w - edge.right) + t.tx, y1: t.d * (q.y + q.h - edge.bottom) + t.ty
+    }.intersect(s.clip_bounds[scope.clip.raw])
+    if inside.is_empty() { return PixelBox {} }
+    let middle = PixelBox {
+        x0: std.f32.ceil(inside.x0 * d.scale - NOISE).to_u16(), y0: std.f32.ceil(inside.y0 * d.scale - NOISE).to_u16()
+        x1: std.f32.floor(inside.x1 * d.scale + NOISE).to_u16(), y1: std.f32.floor(inside.y1 * d.scale + NOISE).to_u16()
+    }
+    if middle.is_empty() { PixelBox {} } else { middle }
+}
+
+/// How far an edge can be from a whole pixel and still count as on it. Two edges of a pixel that are off by
+/// as much change no 8-bit channel.
+priv const NOISE: f32 = 0.0005
 
 /// Whether an edge at `x` pixels is the one before pixel `at`, up to noise that no 8-bit channel shows.
 @inline(always)

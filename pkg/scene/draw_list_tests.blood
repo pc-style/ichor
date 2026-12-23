@@ -189,6 +189,92 @@ test "a plain quad takes no draw call of its own above a shadow or a rounded qua
     assert d.batches.len() == 5 && d.batches[4].kind == .Plain
 }
 
+/// The parts of one quad alone in a window at 2 pixels per point, each with whether it is plain.
+priv fn parts_of(under: (mut Scene) -> ScopeId, q: Quad) -> Vec<(bool, PixelBox)> {
+    let s = Scene.new(ichor.Size { w: 400.0, h: 300.0 })
+    let at = under(mut s)
+    s.quad(at, q)
+    let d = planned(s)
+    let parts: Vec<(bool, PixelBox)> = []
+    for b in d.batches { for i in b.first..b.first + b.count { parts.push((b.kind == .Plain, d.slots[i].pixels)) } }
+    parts
+}
+
+priv fn is_whole(parts: Vec<(bool, PixelBox)>) -> bool { parts.len() == 1 && !parts[0].0 }
+
+test "a large box with an edge is a plain middle and the parts around it" {
+    let card = Quad { radii: Corners { tl: 8.0, tr: 3.0, br: 10.0, bl: 2.0 }, border: Edges { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 }, ..box(10.0, 20.0, 200.0, 50.0) }
+    // The corners take their radius off the left and the right, and only the border goes off the top and the bottom.
+    assert parts_of({ _ => .window() }, card) == [
+        (true, PixelBox { x0: 36, y0: 42, x1: 400, y1: 134 }), (false, PixelBox { x0: 20, y0: 40, x1: 420, y1: 42 })
+        (false, PixelBox { x0: 20, y0: 134, x1: 420, y1: 140 }), (false, PixelBox { x0: 20, y0: 42, x1: 36, y1: 134 })
+        (false, PixelBox { x0: 400, y0: 42, x1: 420, y1: 134 })
+    ]
+    let tall = Quad { radii: card.radii, ..box(10.0, 20.0, 50.0, 200.0) }
+    assert parts_of({ _ => .window() }, tall)[0] == (true, PixelBox { x0: 20, y0: 56, x1: 120, y1: 420 })
+    // Mirrored, so that the other corner of each side is the larger one.
+    let other = Corners { tl: 3.0, tr: 8.0, br: 2.0, bl: 10.0 }
+    assert parts_of({ _ => .window() }, Quad { radii: other, ..tall })[0] == (true, PixelBox { x0: 20, y0: 56, x1: 120, y1: 420 })
+    assert parts_of({ _ => .window() }, Quad { radii: other, border: Edges {}, ..card })[0] == (true, PixelBox { x0: 40, y0: 40, x1: 404, y1: 140 })
+    // It ends between pixels, so the ones there belong to the edge.
+    let off = Quad { radii: Corners.all(4.0), ..box(10.25, 20.25, 200.0, 50.0) }
+    assert parts_of({ _ => .window() }, off)[0] == (true, PixelBox { x0: 29, y0: 41, x1: 412, y1: 140 })
+    // The middle of a ring shows nothing.
+    let ring = Quad { fill: .Solid(ichor.Color {}), ..card }
+    assert parts_of({ _ => .window() }, ring) == parts_of({ _ => .window() }, card)[1..]
+    // Under a clip that ends between pixels and hides the right side.
+    let pane = ichor.Rect { x: 0.0, y: 30.3, w: 150.3, h: 200.0 }
+    assert parts_of({ mut s => s.clipped(.window(), pane, Corners {}) }, card)[0] == (true, PixelBox { x0: 36, y0: 61, x1: 300, y1: 134 })
+}
+
+test "a box without such a middle stays whole" {
+    let card = Quad { radii: Corners.all(8.0), ..box(10.0, 20.0, 200.0, 50.0) }
+    let pane = ichor.Rect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }
+    for other in [
+        Quad { fill: .Solid(ichor.Color { rgba: 0xfe33_6699 }), ..card }, Quad { fill: .Gradient(GradientId { raw: 0 }), ..card }
+        // 16,384 pixels in all, but not in the middle.
+        Quad { w: 128.0, h: 32.0, ..card }, Quad { w: 90.0, h: 90.0, radii: Corners.all(45.0), ..card }
+        // Rows of a list often end between pixels, and a list has many.
+        Quad { radii: Corners {}, y: 20.25, ..card }
+    ] { assert is_whole(parts_of({ _ => .window() }, other)) }
+    assert is_whole(parts_of({ mut s => s.transformed(.window(), Transform.rotate(0.1)) }, card))
+    assert is_whole(parts_of({ mut s => s.clipped(.window(), pane, Corners.all(20.0)) }, card))
+    let s = Scene.new(ichor.Size { w: 400.0, h: 300.0 })
+    s.begin_group(0.5)
+    s.quad(.window(), card)
+    s.end_group()
+    let d = planned(s)
+    assert d.batches.len() == 1 && d.batches[0].kind == .Quads && d.slots.len() == 1 && d.slots[0].opacity == 0.5
+}
+
+test "a card with a shadow, a field and text takes one draw call more than without a plain middle" {
+    let s = Scene.new(ichor.Size { w: 400.0, h: 300.0 })
+    let root = ScopeId.window()
+    s.quad(root, box(0.0, 0.0, 400.0, 300.0))
+    s.shadow(root, blur(20.0, 20.0, 300.0, 200.0))
+    s.quad(root, Quad { radii: Corners.all(8.0), ..box(20.0, 20.0, 300.0, 200.0) })
+    s.quad(root, Quad { radii: Corners.all(4.0), border: Edges.all(1.0), ..box(40.0, 40.0, 250.0, 40.0) })
+    write(mut s, root, 50.0, 50.0, 0)
+    let d = planned(s)
+    assert [(b.kind, b.count) for b in d.batches]
+        == [(BatchKind.Plain, 1), (BatchKind.Shadows, 1), (BatchKind.Plain, 2), (BatchKind.Quads, 6), (BatchKind.Glyphs(TextureId.mask_page(0)), 1)]
+    // What lies between two boxes keeps the middle of the upper one behind a draw call of its own.
+    s.quad(root, Quad { radii: Corners.all(8.0), ..box(30.0, 30.0, 280.0, 100.0) })
+    d.build(s, 2.0)
+    assert [b.kind for b in d.batches[5..]] == [BatchKind.Plain, BatchKind.Quads]
+}
+
+test "a large box beside text does not bring what covers the text in front of it" {
+    let s = Scene.new(ichor.Size { w: 400.0, h: 300.0 })
+    let root = ScopeId.window()
+    write(mut s, root, 10.0, 10.0, 0)
+    s.quad(root, Quad { radii: Corners.all(8.0), ..box(100.0, 10.0, 200.0, 100.0) })
+    s.quad(root, chip(12.0, 12.0, 10.0, 10.0))
+    let d = planned(s)
+    assert [(b.kind, b.count) for b in d.batches]
+        == [(BatchKind.Plain, 1), (BatchKind.Quads, 2), (BatchKind.Glyphs(TextureId.mask_page(0)), 1), (BatchKind.Quads, 1)]
+}
+
 /// A small generator, so a failing scene can be built again from its seed.
 @derive(Copy)
 priv struct Dice { state: u32 }
