@@ -178,3 +178,221 @@ test "moving the focus allocates nothing once warm" {
     tab_warm(mut f, key)
     assert f.ui.scroll(f.list).y == 40.0
 }
+
+struct Tools { text: str = "", bold: u64 = 0, more: u64 = 0, clicked: bool = false, tabbed: bool = false }
+
+fn tools(mut ui: ichor.Ui, mut me: Tools) {
+    try {
+        ui.column() { ui =>
+            ui.field("Note", mut me.text)?
+            ui.button("Bold", focus_on_click: false) { me.bold += 1 }?
+            ui.button("More", focus_on_click: me.clicked, focus_on_tab: me.tabbed) { me.more += 1 }?
+            ui.button("Send") {}?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn tools_click(mut ui: ichor.Ui, mut me: Tools, role: ichor.access.Role, name: str) {
+    let box = ui.rect(ui.find(role, name) ?? ui.tree.root())
+    ui.handle(mut me, 0, push(box.x + 3.0, box.y + 3.0), tools)
+    ui.handle(mut me, 0, let_go(box.x + 3.0, box.y + 3.0), tools)
+}
+
+fn tools_tab(mut ui: ichor.Ui, mut me: Tools, back: bool = false) -> str {
+    ui.handle(mut me, 0, .Key(ichor.event.Key { mods: ichor.event.Mods { shift: back }, ..TAB }), tools)
+    holder(ui)
+}
+
+/// The name of what has the focus.
+fn holder(ui: ichor.Ui) -> str { match ui.focused() { .Some(id) => ui.label(id.slot).to_owned(), .None => "nothing" } }
+
+test "a button can leave the focus where it is when it is clicked, and can be passed over by Tab" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Tools {}
+    ui.build(mut me, tools)
+    tools_click(mut ui, mut me, .TextField, "Note")
+    tools_click(mut ui, mut me, .Button, "Bold")
+    tools_click(mut ui, mut me, .Button, "More")
+    assert me.bold == 1 && me.more == 1 && holder(ui) == "Note"
+    assert tools_tab(mut ui, mut me) == "Bold" && tools_tab(mut ui, mut me) == "Send" && tools_tab(mut ui, mut me, true) == "Bold"
+    tools_click(mut ui, mut me, .Button, "More")
+    assert me.more == 2 && holder(ui) == "Bold"
+    // An assistive tool still finds it and can go there, and Tab goes on from it.
+    let more = ui.find(.Button, "More") ?? ui.tree.root()
+    assert ui.entry(more.slot).can.focus
+    ui.handle(mut me, 0, .Access(.Act { node: more, action: .Focus }), tools)
+    assert holder(ui) == "More" && tools_tab(mut ui, mut me) == "Send"
+    // Both can change while the button is there.
+    me.tabbed = true
+    ui.build(mut me, tools)
+    assert tools_tab(mut ui, mut me, true) == "More"
+    me.clicked = true
+    ui.build(mut me, tools)
+    tools_click(mut ui, mut me, .TextField, "Note")
+    tools_click(mut ui, mut me, .Button, "More")
+    assert holder(ui) == "More"
+}
+
+/// A list with one button that Tab stops at, far down, between two that are around it.
+fn far(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.column() { ui =>
+            ui.button("More", focus_on_tab: false) {}?
+            ui.list(mut n, 300, { _, i => i }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(40.0) }) { ui, _, i =>
+                ui.row(height: .Fixed(10.0)) { ui => if i == 200 { ui.button("Far", style: ichor.Style {}) {}? } }
+            }
+            ui.button("After") {}?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "Tab finds a button in a row that is not drawn, also past one that it does not stop at" {
+    for (from, back) in [("nothing", false), ("More", false), ("After", true)] {
+        let ui = ichor.Ui.new(WINDOW)
+        let n: u64 = 0
+        ui.build(mut n, far)
+        if ui.find(.Button, from) is .Some(node) { ui.handle(mut n, 0, .Access(.Act { node, action: .Focus }), far) }
+        assert holder(ui) == from && ui.find(.Button, "Far") is .None
+        ui.handle(mut n, 0, .Key(ichor.event.Key { mods: ichor.event.Mods { shift: back }, ..TAB }), far)
+        assert holder(ui) == "Far"
+    }
+}
+
+struct Asks { naming: bool = false, finding: bool = false, saving: bool = false, locked: bool = false, text: str = "", other: str = "" }
+
+/// Fields that want the focus: in the window, in a popover that fades out, and in a modal behind a button.
+fn asks(mut ui: ichor.Ui, mut me: Asks) {
+    try {
+        ui.column() { ui =>
+            ui.button("Save") { me.saving = true }?
+            if me.naming { ui.field("Name", mut me.text, focus: true, disabled: me.locked)? }
+            if me.finding {
+                ui.popover() { ui =>
+                    ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                    ui.button("Case") {}?
+                    ui.field("Find", mut me.other, focus: true)?
+                }
+            }
+            if me.saving {
+                ui.modal("Save as") { ui =>
+                    ui.button("Cancel") { me.saving = false }?
+                    ui.field("File", mut me.text, focus: true)?
+                    ui.field("Folder", mut me.other, focus: true)?
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Asker { ui: ichor.Ui, me: Asks }
+
+fn asker(move me: Asks) -> Asker {
+    let a = Asker { ui: ichor.Ui.new(ichor.core.Size { w: 400.0, h: 300.0 }), me: move me }
+    a.ui.build(mut a.me, asks)
+    a
+}
+fn Asker.hit(mut a: Asker, k: ichor.event.Key) { a.ui.handle(mut a.me, 0, .Key(k.clone()), asks) }
+
+test "a field can take the focus when it appears, and only then" {
+    // Also in the first picture of a window. No key was used, so there is no outline.
+    let a = asker(Asks { naming: true })
+    assert holder(a.ui) == "Name" && a.ui.text_input() is .Some(_) && !a.ui.input.state.keyboard
+    a.hit(letter("x"))
+    assert a.me.text == "x"
+    a.hit(ichor.event.Key { mods: SHIFT, ..TAB })
+    a.ui.build(mut a.me, asks)
+    assert holder(a.ui) == "Save"
+    // One that is enabled later did not appear then.
+    a.me = Asks {}
+    a.ui.build(mut a.me, asks)
+    a.me = Asks { naming: true, locked: true }
+    a.ui.build(mut a.me, asks)
+    a.me.locked = false
+    a.ui.build(mut a.me, asks)
+    assert holder(a.ui) == "Save"
+}
+
+test "in a modal such a field goes before the first control, and gives the focus back" {
+    let a = asker(Asks {})
+    a.hit(TAB)
+    a.hit(ENTER)
+    // The first of two gets it.
+    assert a.me.saving && holder(a.ui) == "File"
+    a.hit(letter("q"))
+    // One that appears behind the modal gets nothing.
+    a.me.naming = true
+    a.ui.build(mut a.me, asks)
+    assert a.me.text == "q" && holder(a.ui) == "File"
+    a.me.saving = false
+    a.ui.build(mut a.me, asks)
+    assert holder(a.ui) == "Save"
+    // Both appear at once, and the window opens with them.
+    assert holder(asker(Asks { naming: true, saving: true }).ui) == "File"
+}
+
+test "a field that is on its way out takes the focus again when it is wanted again" {
+    let a = asker(Asks { finding: true })
+    let scene = ichor.scene.Scene.new(ichor.core.Size { w: 400.0, h: 300.0 })
+    let field = a.ui.focused()
+    assert holder(a.ui) == "Find"
+    a.ui.paint(mut scene, .Some(0))
+    a.me.finding = false
+    a.ui.build(mut a.me, asks)
+    a.ui.paint(mut scene, .Some(10_000_000))
+    assert holder(a.ui) != "Find"
+    a.me.finding = true
+    a.ui.build(mut a.me, asks)
+    assert a.ui.focused() == field && holder(a.ui) == "Find"
+}
+
+struct Presses { log: str = "", text: str = "", off: bool = false, own: bool = false }
+
+fn presses(mut ui: ichor.Ui, mut me: Presses) {
+    try {
+        ui.column() { ui =>
+            ui.on_key() { k => me.log.push(if k.down { "around " } else { "up " }); true }?
+            ui.on_action(Act.Save) { me.log.push("saved ") }?
+            ui.button("Go", disabled: me.off) { me.log.push("go ") }?
+            ui.row(width: .Fixed(20.0), height: .Fixed(20.0)) { ui =>
+                ui.role(.Checkbox, "Tick")
+                ui.on_key() { k => if me.own && k.base == " " { me.log.push("own "); true } else { false } }?
+                if !me.off { ui.on_click() { me.log.push("tick ") }? }
+            }
+            ui.field("Text", mut me.text)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// What the keys did, with the focus on the control called `on`.
+fn after_keys(on: str, keys: [ichor.event.Key], off: bool = false, own: bool = false, bound: bool = false) -> str {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Presses { own }
+    if bound { ui.bind([ichor.input.Stroke { key: .Name(.Enter) }], Act.Save) }
+    ui.build(mut me, presses)
+    let to = ui.find(.Button, on) ?? ui.find(.Checkbox, on) ?? ui.find(.TextField, on) ?? ui.tree.root()
+    ui.handle(mut me, 0, .Access(.Act { node: to, action: .Focus }), presses)
+    // It stays on a control that is disabled while it has it.
+    me.off = off
+    ui.build(mut me, presses)
+    for k in keys { ui.handle(mut me, 0, .Key(k.clone()), presses) }
+    "${me.log}${me.text}"
+}
+
+test "Enter and Space press the focused control before anything around it hears of them" {
+    let space = letter(" ")
+    let held = ichor.event.Key { repeat: true, ..ENTER }
+    let up = ichor.event.Key { down: false, ..ENTER }
+    for (name, did) in [("Go", "go "), ("Tick", "tick ")] {
+        assert after_keys(name, [ENTER, held.clone(), up.clone(), space.clone()]) == "$did$did"
+        // While it is disabled they do nothing, and that holds for what is around it as well.
+        assert after_keys(name, [ENTER, space.clone()], true) == ""
+        // Everything else goes on.
+        assert after_keys(name, [ichor.event.Key { mods: SHIFT, ..ENTER }, letter("j"), ichor.event.Key { down: true, name: .Down }]) == "around around around "
+        // A binding is for everywhere.
+        assert after_keys(name, [ENTER, space.clone()], false, false, true) == "saved $did"
+    }
+    // The control itself is asked first.
+    assert after_keys("Tick", [space.clone(), ENTER], false, true) == "own tick "
+    // A field types a space and leaves Enter to others.
+    assert after_keys("Text", [space, ENTER]) == "around  "
+}
