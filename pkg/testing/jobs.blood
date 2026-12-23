@@ -1,0 +1,127 @@
+/// Apps that have work done off the main thread. The test answers for the workers, so no thread runs and
+/// answers come in the order that the test picks.
+///
+/// ```text
+/// let s = ichor.testing.show_jobs(search, Search.new(), job_name, answer)
+/// s.press("a")
+/// s.wait(300)
+/// s.finish("find a", .Done("apple"))
+/// ```
+namespace ichor.testing
+
+/// An app, what a test calls its jobs, and how a test answers them. `job_app` makes one.
+pub struct JobApp<S, J, R> {
+    pub app: App<S>
+    pub name: fn(J) -> str
+    /// The answer a worker gives when the job ends as the test says.
+    pub answer: fn(move J, move Reply) -> R
+}
+
+/// An app and the jobs nobody has answered, those that wait for their delay among them.
+pub struct Busy<S, J> {
+    pub live: Live<S>
+    pub jobs: ichor.work.Outstanding<J>
+}
+
+impl<S: Eq, J: Eq> Eq for Busy<S, J> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.live != b.live || a.jobs.jobs.len() != b.jobs.jobs.len() { return false }
+        for i in 0..a.jobs.jobs.len() {
+            if a.jobs.jobs[i].ticket != b.jobs.jobs[i].ticket || a.left(i) != b.left(i) || a.jobs.jobs[i].job != b.jobs.jobs[i].job { return false }
+        }
+        true
+    }
+}
+
+impl<S: Hash, J> Hash for Busy<S, J> {
+    fn hash(a: Self) -> u64 {
+        let h = a.live.hash()
+        for i in 0..a.jobs.jobs.len() { h = std.rand.splitmix_mix(h ^ a.jobs.jobs[i].ticket.hash() ^ std.rand.splitmix_mix(a.left(i))) }
+        h
+    }
+}
+
+/// How long until job `i` may begin.
+priv fn Busy.left<S, J>(s: Busy<S, J>, i: u64) -> u64 { s.jobs.jobs[i].due.saturating_sub(s.live.base) }
+
+/// An app with jobs. Its state needs `@derive(Eq)`, and also `Hash` to be explored.
+pub fn job_app<S: Eq + Clone + Storable, J, R>(
+    view: fn(mut ichor.Ui, mut S) -> ()
+    name: fn(J) -> str
+    answer: fn(move J, move Reply) -> R
+    size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }
+    title: str = "App"
+    setup: fn(mut ichor.Ui) -> () = no_setup()
+) -> JobApp<S, J, R> { JobApp<S, J, R> { app: app(view, size, title, setup), name, answer } }
+
+/// The state of the app when it opens.
+pub fn JobApp.start<S: ichor.work.Program<J, R> + Storable, J: Storable, R>(p: JobApp<S, J, R>, move state: S) -> Busy<S, J> {
+    let s = Busy<S, J> { live: p.app.start(move state), jobs: ichor.work.Outstanding.new<J>() }
+    s.collect<S, J, R>()
+    s
+}
+
+/// Opens a view of `state` for a test that answers its jobs.
+pub fn show_jobs<S: ichor.work.Program<J, R> + Eq + Clone + Storable, J: Eq + Clone + Storable, R>(
+    view: fn(mut ichor.Ui, mut S) -> ()
+    move state: S
+    name: fn(J) -> str
+    answer: fn(move J, move Reply) -> R
+    size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }
+    setup: fn(mut ichor.Ui) -> () = no_setup()
+) -> Screen<JobApp<S, J, R>, Busy<S, J>> needs { std.test.Asserts } {
+    let shown = job_app(view, name, answer, size, "App", setup)
+    let busy = shown.start(move state)
+    open(move shown, move busy)
+}
+
+/// Takes what was asked since the last event, as `ichor.app` does after each.
+priv fn Busy.collect<S: ichor.work.Program<J, R> + Storable, J: Storable, R>(mut s: Busy<S, J>) {
+    s.jobs.collect(move ichor.work.Program.take_asks(mut s.live.app), mut s.live.ui.locals, s.live.at)
+}
+
+impl<S: ichor.work.Program<J, R> + Storable, J: Storable, R> Stage<Busy<S, J>> for JobApp<S, J, R> {
+    /// The answer to a job that was given up goes nowhere, like in a `Desk`.
+    fn send(p: Self, mut s: Busy<S, J>, input: Input) {
+        match input {
+            .Event(_) => p.app.send(mut s.live, input)
+            .Finish { id, at, reply } => {
+                s.live.at = s.live.base + at
+                let ticket = ichor.state.Ticket { id, what: 0 }
+                if move s.jobs.finish(ticket) is .Some(job) {
+                    let answer = p.answer
+                    ichor.work.Program.land(mut s.live.app, mut s.live.ui.locals, ticket, answer(move job, reply.clone()))
+                    s.live.ui.build(mut s.live.app, p.app.view)
+                    s.live.note_field(false)
+                }
+                s.live.ui.pass_time(s.live.at)
+            }
+        }
+        s.collect<S, J, R>()
+    }
+    fn tree(p: Self, s: Busy<S, J>, mut out: Vec<Node>) { p.app.tree(s.live, mut out) }
+    fn pending(p: Self, s: Busy<S, J>, mut out: Vec<Request>) {
+        let name = p.name
+        for w in s.jobs.jobs { if w.due <= s.live.at { out.push(Request { id: w.ticket.id, what: name(w.job).clone() }) } }
+    }
+    fn hands(p: Self, s: Busy<S, J>) -> Hands { p.app.hands(s.live) }
+    /// Also the end of the delay of a job.
+    fn next_timer(p: Self, s: Busy<S, J>) -> Option<u64> {
+        let next = std.num.min(p.app.next_timer(s.live) ?? std.u64.MAX, (s.jobs.next_due(s.live.at) ?? std.u64.MAX).saturating_sub(s.live.base))
+        if next >= std.u64.MAX - s.live.base { .None } else { .Some(next) }
+    }
+    fn rebase(p: Self, mut s: Busy<S, J>, now: u64) { p.app.rebase(mut s.live, now) }
+    fn loses_work(p: Self, s: Busy<S, J>, i: u32) -> bool { p.app.loses_work(s.live, i) }
+    /// Tickets that ask for the same thing are equal, so a state does not tell which of the two places
+    /// that wait for it gets its answer first.
+    fn has_double(_p: Self, s: Busy<S, J>) -> bool {
+        for i in 0..s.jobs.jobs.len() {
+            for j in 0..i { if s.jobs.jobs[i].ticket == s.jobs.jobs[j].ticket && s.left(i) != s.left(j) { return true } }
+        }
+        false
+    }
+    fn redraw(p: Self, mut s: Busy<S, J>) -> bool { p.app.redraw(mut s.live) }
+    fn shared_key(p: Self, s: Busy<S, J>) -> Option<str> { p.app.shared_key(s.live) }
+    fn wants_paint(p: Self, s: Busy<S, J>) -> bool { p.app.wants_paint(s.live) }
+    fn paint(p: Self, mut s: Busy<S, J>, mut out: ichor.scene.Scene) { p.app.paint(mut s.live, mut out) }
+}
