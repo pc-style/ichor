@@ -19,6 +19,7 @@ pub struct Line {
     /// The part of `composed` that the input method is working on. Equal ends are a caret.
     pub composed_from: u32
     pub composed_to: u32
+    priv history: History
 }
 
 /// The selected bytes, from the first to the one after the last.
@@ -43,6 +44,7 @@ pub fn Line.place(mut l: Line, text: str, at: u32, before: bool, extend: bool = 
     l.fit(text)
     l.caret = settle(text, at)
     l.before = before
+    l.history.group = .Closed
     if !extend { l.anchor = l.caret }
 }
 
@@ -55,6 +57,7 @@ pub fn Line.go(mut l: Line, text: str, by: Step, extend: bool = false) {
     let collapses = !extend && from != to && by is .Back | .Forward
     l.caret = if collapses { start } else { reach(text, start, by) }
     l.before = !backward
+    l.history.group = .Closed
     if !extend { l.anchor = l.caret }
 }
 
@@ -62,6 +65,7 @@ pub fn Line.select_all(mut l: Line, text: str) {
     l.anchor = 0
     l.caret = text.len().to_u32()
     l.before = true
+    l.history.group = .Closed
 }
 
 /// Selects the word, the spaces or the signs around a place, as a double click does.
@@ -70,6 +74,7 @@ pub fn Line.select_word(mut l: Line, text: str, at: u32, before: bool) {
     l.anchor = from
     l.caret = to
     l.before = true
+    l.history.group = .Closed
 }
 
 /// Extends a selection that `select_word` began up to the word at another place. The first word stays
@@ -91,17 +96,24 @@ pub fn Line.insert(mut l: Line, mut text: str, new: str) {
     l.composed = ""
     l.fit(text)
     let (from, to) = l.selected()
-    if is_plain(new) { l.replace(mut text, from, to, new) } else { l.replace(mut text, from, to, one_line(new)) }
+    if is_plain(new) { l.replace(mut text, from, to, new, group_of(new)) } else {
+        let kept = one_line(new)
+        l.replace(mut text, from, to, kept, group_of(kept))
+    }
 }
 
 /// Deletes the selection, or else everything up to where the step leads. Returns whether there was
 /// anything to delete.
 pub fn Line.delete(mut l: Line, mut text: str, by: Step) -> bool {
     l.fit(text)
-    if !l.has_selection() { l.anchor = reach(text, l.caret, by) }
     let (from, to) = l.selected()
+    if from == to {
+        let end = reach(text, l.caret, by)
+        from = std.num.min(l.caret, end)
+        to = std.num.max(l.caret, end)
+    }
     if from == to { return false }
-    l.replace(mut text, from, to, "")
+    l.replace(mut text, from, to, "", if by is .Back | .WordBack | .Start { .Back } else { .Forward })
     true
 }
 
@@ -113,7 +125,7 @@ pub fn Line.compose(mut l: Line, mut text: str, c: ichor.event.Composition) {
     }
     l.fit(text)
     let (from, to) = l.selected()
-    if from != to { l.replace(mut text, from, to, "") }
+    if from != to { l.replace(mut text, from, to, "", .Compose) }
     l.composed = c.text.clone()
     l.composed_from = settle(c.text, c.from)
     l.composed_to = settle(c.text, c.to)
@@ -128,7 +140,18 @@ pub fn Line.show(l: Line, text: str, mut out: str) {
     out.push(text[at..])
 }
 
-priv fn Line.replace(mut l: Line, mut text: str, from: u32, to: u32, new: str) {
+/// Typing is one cluster at a time. Everything longer was pasted or composed.
+priv fn group_of(new: str) -> Group { if !new.is_empty() && new.next_grapheme(0) == new.len() { .Type } else { .Closed } }
+
+/// An edit that can be undone.
+priv fn Line.replace(mut l: Line, mut text: str, from: u32, to: u32, new: str, group: Group) {
+    if from == to && new.is_empty() { return }
+    l.note(text, from, to, new, group)
+    l.write(mut text, from, to, new)
+    l.history.seen = Hash.hash(text)
+}
+
+fn Line.write(mut l: Line, mut text: str, from: u32, to: u32, new: str) {
     let out = ""
     out.reserve(text.len() - (to - from).to_u64() + new.len())
     out.push(text[..from.to_u64()])
