@@ -3,7 +3,16 @@ namespace ichor.list_motion_tests
 @derive(Copy, Eq, Hash)
 struct Slab { id: u64, tall: f32 }
 
-struct Rack { slabs: Vec<Slab>, moves: bool = true, follow: bool = false, target: ichor.ListTarget = ichor.ListTarget.new() }
+struct Rack {
+    slabs: Vec<Slab>
+    moves: bool = true
+    follow: bool = false
+    /// Slabs go down when they leave, and not to the side.
+    sinks: bool = false
+    /// A click on a slab makes all of them low.
+    folds: bool = false
+    target: ichor.ListTarget = ichor.ListTarget.new()
+}
 
 priv const VIEW: ichor.Size = ichor.Size { w: 200.0, h: 100.0 }
 /// What comes slides in from here, and what goes slides out to there.
@@ -15,11 +24,14 @@ fn named(id: u64) -> ichor.Color { ichor.Color { rgba: 0xff000000 | id.to_u32() 
 fn rack(mut ui: ichor.Ui, mut me: Rack) {
     try {
         ui.list(mut me, me.slabs.len(), { me, i => me.slabs[i].id }, show: me.target, follow: me.follow) { ui, me, i =>
-            ui.animate(enter: .Some(ASIDE), exit: .Some(ASIDE), moves: me.moves)
+            ui.animate(enter: .Some(ASIDE), exit: .Some(if me.sinks { ichor.motion.Look { offset: ichor.Point { x: 0.0, y: 60.0 } } } else { ASIDE }), moves: me.moves)
             let s = me.slabs[i]
             ui.column(width: .Fixed(50.0), height: .Fixed(s.tall), fill: named(s.id)) { ui =>
                 ui.column(width: .Fixed(5.0), height: .Fixed(1.0)) { ui => ui.animate(enter: .Some(ASIDE)) }
-                ui.on_click() { me.slabs[i].tall += 1.0 }?
+                ui.on_click() {
+                    me.slabs[i].tall += 1.0
+                    if me.folds { for x in mut me.slabs { x.tall = 6.0 } }
+                }?
             }
         }
     } catch { ichor.Done {} => {} }
@@ -136,7 +148,7 @@ test "a row that is added slides in, one that is removed slides out where it was
             let off: Option<f32> = .None
             for a in now { if find(before, a.id) is .Some(b) && holds(s.me.slabs, a.id) { off = .Some(a.y - b.y); break } }
             for a in now {
-                assert a.aside == (if holds(old, a.id) { 0.0 } else { 150.0 })
+                assert a.aside == (if holds(old, a.id) { 0.0 } else { 150.0 }) && (holds(old, a.id) || off_place(s, a.id) == .Some(0.0))
                 if find(before, a.id) is .Some(b) { assert a.y - b.y == (off ?? (a.y - b.y)) }
             }
             // A row that the others pushed out of view goes at once.
@@ -148,6 +160,27 @@ test "a row that is added slides in, one that is removed slides out where it was
             assert !s.ui.tree.has_leaving()
             for a in shown(s) { assert a.aside == 0.0 && holds(s.me.slabs, a.id) }
         }
+    }
+}
+
+test "a row that is added at an end slides in beside rows on their way, and does not travel with them" {
+    for at_end in [true, false] {
+        let s = show(0)
+        s.me.slabs = [Slab { id: i + 1, tall: 10.0 + i.to_f32() } for i in 0..5u64]
+        s.ui.build(mut s.me, rack)
+        rest(mut s)
+        s.me.slabs.swap(0, 1)
+        s.me.slabs.swap(3, 4)
+        s.ui.build(mut s.me, rack)
+        picture(mut s)
+        let by = s.me.slabs[if at_end { 4 } else { 0 }].id
+        s.me.slabs.insert(if at_end { 5 } else { 0 }, Slab { id: 1000, tall: 9.0 })?
+        s.ui.build(mut s.me, rack)
+        picture(mut s)
+        assert (off_place(s, by) ?? 0.0).abs() > 0.5 && off_place(s, 1000) == .Some(0.0)
+        let .Some(new) = find(shown(s), 1000) else { assert false; return }
+        assert new.aside == 150.0
+        rest(mut s)
     }
 }
 
@@ -224,7 +257,7 @@ test "rows on their way go on when the list scrolls, and it moves them all by th
         let scale = [1.0f32, 1.5, 2.0][start % 3]
         // Only one of the two scrolls.
         let (still, s) = (setting_out(start, scale), setting_out(start, scale))
-        // A row that scrolls into view rests, so only those count that have been in view all the time.
+        // `still` has no rows that scroll into view. What those do is tested below.
         let stay = [a.id for a in shown(s)]
         let exact: f32 = 0.0
         let on_the_way: u64 = 0
@@ -251,6 +284,243 @@ test "rows on their way go on when the list scrolls, and it moves them all by th
             if by is .Some(y) { assert (y - exact).abs() < 0.52 / scale }
         }
         assert on_the_way > 0
+    }
+}
+
+/// How far below its place the last picture had the slab `id`, or `.None` when it is not drawn or out of view.
+fn off_place(s: Show, id: u64) -> Option<f32> {
+    let .Some(a) = find(shown(s), id) else { return .None }
+    if !drawn(s, id) { return .None }
+    .Some(a.y - s.ui.rect(s.ui.tree.id_at(row_of(s, id))).y)
+}
+
+/// The rows of the list from top to bottom, without those that are drawn out of view.
+fn lined_up(s: Show) -> Vec<u64> { [r.key for r in s.ui.lists[0].rows if !r.apart] }
+
+/// A row that came into view, and the nearest one that was drawn before.
+@derive(Copy)
+struct Pair { new: u64, by: u64 }
+
+/// The pairs that a step has made of the rows that were lined up as `was`.
+fn pairs(s: Show, was: Vec<u64>) -> Vec<Pair> {
+    let now = lined_up(s)
+    let out: Vec<Pair> = []
+    for i in 0..now.len() {
+        if was.contains(now[i]) { continue }
+        for far in 1..now.len() {
+            if i >= far && was.contains(now[i - far]) { out.push(Pair { new: now[i], by: now[i - far] }); break }
+            if i + far < now.len() && was.contains(now[i + far]) { out.push(Pair { new: now[i], by: now[i + far] }); break }
+        }
+    }
+    out
+}
+
+/// Checks that both of each pair are as far from their places, and returns how many of them are on their way.
+fn together(s: Show, all: Vec<Pair>) -> u64 needs { std.test.Asserts } {
+    let n: u64 = 0
+    for p in all {
+        let .Some(a) = off_place(s, p.new) else { continue }
+        let .Some(b) = off_place(s, p.by) else { continue }
+        assert (a - b).abs() < 0.001
+        if a.abs() > 1.0 { n += 1 }
+    }
+    n
+}
+
+test "a row that scrolls into view travels with the nearest one that was there, up and down" {
+    let (from_above, from_below) = (0u64, 0u64)
+    for start in 0..80u64 {
+        let s = setting_out(start, [1.0f32, 1.5, 2.0][start % 3])
+        let down = start % 8 < 4
+        if !down {
+            // The list holds its first row in place, so for a journey there it trades places with the next one.
+            let top = shown(s)[0].id
+            for i in 0..s.me.slabs.len() - 1 { if s.me.slabs[i].id == top { s.me.slabs.swap(i, i + 1); break } }
+            s.ui.build(mut s.me, rack)
+            picture(mut s)
+        }
+        let all: Vec<Pair> = []
+        let on_the_way: u64 = 0
+        for step in 0..12u64 {
+            // Steps come between pictures, and now and then two before the next.
+            for _ in 0..step % 2 + 1 {
+                let was = lined_up(s)
+                s.ui.handle(mut s.me, 0, wheel(if down { -11.0 } else { 11.0 }), rack)
+                all.append_copy(pairs(s, was))
+            }
+            picture(mut s)
+            // Only the slab that was added and the one that was removed move to the side.
+            for a in shown(s) { assert a.aside == 0.0 || a.id == 1000 || !drawn(s, a.id) }
+            on_the_way += together(s, all)
+        }
+        if down { from_below += on_the_way } else { from_above += on_the_way }
+        rest(mut s)
+        for a in shown(s) { assert off_place(s, a.id) == .Some(0.0) }
+    }
+    assert from_above > 1000 && from_below > 200
+}
+
+fn at_row(s: Show, id: u64) -> ichor.Point {
+    let r = s.ui.rect(s.ui.tree.id_at(row_of(s, id)))
+    ichor.Point { x: 20.0, y: r.y + 1.5 }
+}
+
+test "a row does not travel with one that is on its way out, or that is pressed" {
+    let (leaving, pressed) = (0u64, 0u64)
+    for seed in 0..40u64 {
+        let s = show(200)
+        s.me.sinks = true
+        s.ui.handle(mut s.me, 0, wheel(-900.0 - seed.to_f32() * 7.0), rack)
+        rest(mut s)
+        // The last two in view trade places, so that one goes up and the other down.
+        let seen = shown(s)
+        let low = seen[seen.len() - 1].id
+        for i in 1..s.me.slabs.len() { if s.me.slabs[i].id == low { s.me.slabs.swap(i - 1, i); break } }
+        s.ui.build(mut s.me, rack)
+        picture(mut s)
+        let rows = lined_up(s)
+        let (above, last) = (rows[rows.len() - 2], rows[rows.len() - 1])
+        let apart = ((off_place(s, above) ?? 0.0) - (off_place(s, last) ?? 0.0)).abs() > 2.0
+        let at = at_row(s, last)
+        if !apart || at.y > VIEW.h - 3.0 { continue }
+        let was = [id for id in rows if id != last]
+        if seed % 2 == 0 {
+            s.ui.handle(mut s.me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), rack)
+        } else {
+            // Rows come from below as soon as it is gone.
+            s.me.slabs.retain({ x => x.id != last })
+            s.ui.build(mut s.me, rack)
+        }
+        s.ui.handle(mut s.me, 0, wheel(-25.0), rack)
+        let all = [p for p in pairs(s, was) if p.new != last]
+        let n: u64 = 0
+        for _ in 0..12 {
+            picture(mut s)
+            n += together(s, all)
+        }
+        if seed % 2 == 0 { pressed += n } else { leaving += n }
+    }
+    assert pressed > 20 && leaving > 20
+}
+
+test "rows that come into view at both ends at once travel with the row at their end" {
+    let (above, below) = (0u64, 0u64)
+    for seed in 0..30u64 {
+        let s = show(200)
+        s.me.folds = true
+        s.ui.handle(mut s.me, 0, wheel(-900.0 - seed.to_f32() * 7.0), rack)
+        rest(mut s)
+        let seen = shown(s)
+        let at = at_row(s, seen[seen.len() / 2].id)
+        let was = lined_up(s)
+        for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Up { button: .Left }] {
+            s.ui.handle(mut s.me, 0, .Pointer(ichor.event.Pointer { kind, at }), rack)
+        }
+        let rows = lined_up(s)
+        let all = pairs(s, was)
+        let up = [p for p in all if p.by == was[0]]
+        let down = [p for p in all if p.by == was[was.len() - 1]]
+        if up.is_empty() || down.is_empty() { continue }
+        assert up.len() + down.len() == all.len() && rows[0] == up[0].new
+        for _ in 0..20 {
+            picture(mut s)
+            above += together(s, up)
+            below += together(s, down)
+        }
+    }
+    assert above > 100 && below > 100
+}
+
+fn framed(mut ui: ichor.Ui, mut me: Rack) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+        ui.animate(moves: true)
+        ui.list(mut me, me.slabs.len(), { me, i => me.slabs[i].id }) { ui, me, i =>
+            // Every fifth row says for itself that it does not move.
+            if me.slabs[i].id % 5 == 0 { ui.animate(exit: .Some(ASIDE)) }
+            ui.column(width: .Fixed(50.0), height: .Fixed(me.slabs[i].tall), fill: named(me.slabs[i].id)) { _ => }
+        }
+    }
+}
+
+test "where the box around the list says that rows move, one that scrolls in does too, unless it says otherwise" {
+    let s = show(0)
+    s.me.slabs = [Slab { id: i + 1, tall: 8.0 + (i % 7).to_f32() } for i in 0..100u64]
+    s.ui.build(mut s.me, framed)
+    rest(mut s)
+    s.me.slabs[2].tall += 40.0
+    s.ui.build(mut s.me, framed)
+    picture(mut s)
+    let all: Vec<Pair> = []
+    let (on_the_way, left_behind) = (0u64, 0u64)
+    for step in 0..20u64 {
+        let was = lined_up(s)
+        if step < 10 { s.ui.handle(mut s.me, 0, wheel(-19.0), framed) }
+        all.append_copy(pairs(s, was))
+        picture(mut s)
+        on_the_way += together(s, [p for p in all if p.new % 5 != 0])
+        for p in all {
+            let .Some(off) = off_place(s, p.new) else { continue }
+            if p.new % 5 != 0 { continue }
+            assert off == 0.0
+            if (off_place(s, p.by) ?? 0.0).abs() > 1.0 { left_behind += 1 }
+        }
+    }
+    assert on_the_way > 50 && left_behind > 5
+}
+
+fn notch(mut s: Show, dy: f32) {
+    s.ui.handle(mut s.me, 0, wheel(dy), rack)
+    picture(mut s)
+}
+
+@budget(max_heap_allocs: 0)
+fn warm_notch(mut s: Show, dy: f32) { notch(mut s, dy) }
+
+test "a warm wheel notch that brings rows into a journey allocates nothing" {
+    let s = show(200)
+    s.ui.handle(mut s.me, 0, wheel(-900.0), rack)
+    rest(mut s)
+    let grows = shown(s)[1].id
+    let on_the_way: u64 = 0
+    for round in 0..24u64 {
+        // One of the first rows grows and shrinks in turn, so what is below it travels all the time.
+        for x in mut s.me.slabs { if x.id == grows { x.tall += if round % 2 == 0 { 40.0 } else { -40.0 } } }
+        s.ui.build(mut s.me, rack)
+        picture(mut s)
+        for dy in [-29.0f32, -29.0, 29.0, 29.0] {
+            let was = lined_up(s)
+            if round < 8 { notch(mut s, dy); continue }
+            warm_notch(mut s, dy)
+            on_the_way += together(s, pairs(s, was))
+        }
+    }
+    assert on_the_way > 10
+}
+
+test "a row that comes into view rests where the others do, after a jump, and when motion is reduced" {
+    for down in [true, false] {
+        let s = show(200)
+        s.ui.handle(mut s.me, 0, wheel(-1500.0), rack)
+        rest(mut s)
+        s.ui.handle(mut s.me, 0, wheel(if down { -60.0 } else { 60.0 }), rack)
+        picture(mut s)
+        for a in shown(s) { assert off_place(s, a.id) == .Some(0.0) && a.aside == 0.0 }
+        assert !s.ui.dirty
+    }
+    for seed in 0..8u64 {
+        let s = setting_out(seed, 1.0)
+        let was = lined_up(s)
+        s.ui.handle(mut s.me, 0, wheel(-700.0), rack)
+        picture(mut s)
+        for id in lined_up(s) { assert !was.contains(id) }
+        for a in shown(s) { assert off_place(s, a.id) == .Some(0.0) }
+        let calm = setting_out(seed, 1.0)
+        calm.ui.reduce_motion(true)
+        for _ in 0..6 {
+            calm.ui.handle(mut calm.me, 0, wheel(-9.0), rack)
+            picture(mut calm)
+            for a in shown(calm) { assert off_place(calm, a.id) == .Some(0.0) }
+        }
     }
 }
 

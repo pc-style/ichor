@@ -75,7 +75,7 @@ One box with a border and round corners takes this long, in us (verified, `lab/r
 
 So the GPU gains at any size, and the plan decides the limit: 16,384 pixels, the area of 128 by 128. With 4,096 the settings screens also split their buttons and take up to 1.9% more instructions a frame. With 16,384 no screen of the bench takes more than 0.7% more. Left whole: translucent boxes, gradients, boxes that fade or turn, and those under a rounded clip. So are boxes without a border or round corners that end between pixels, such as rows of 23.8 points. Splitting those too costs `scroll-list` 7.7% more instructions (verified).
 
-**A card hides most of its shadow.** A shadow of 800 by 600 pixels with a blur of 48 takes 104 us, and 66 us when four clips leave out what an opaque card on it hides (verified, `lab/render_wide`). Nothing does that yet.
+**A card hides most of its shadow.** A shadow of 800 by 600 pixels with a blur of 48 takes 104 us, and 66 us when four clips leave out what an opaque card on it hides (verified, `lab/render_wide`). We draw it whole all the same: usually one large card is open, and 38 us are less than 0.5% of a frame at 120 Hz.
 
 The pictures do not change: 200 random scenes, and 48 with large boxes, are equal with and without all this on the CPU (verified, `cpu_tests.blood`). On Metal a scene of large boxes is equal at three scales, and all pictures stay within the tolerance (verified, `lab/render_metal`).
 

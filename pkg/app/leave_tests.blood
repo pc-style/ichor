@@ -7,9 +7,17 @@ struct Paper {
     text: str = "new"
     saved: str = ""
     leaving: ichor.Leaving = .No
-    /// A worker saves it, and the last one could not.
+    /// A worker saves `sent`.
     saving: ichor.work.Fetch<bool> = .Idle
-    failed: bool = false
+    sent: str = ""
+}
+
+fn Paper.save_state(p: Paper) -> ichor.Saving { match p.saving { .Waiting(_) => .Running, .Ready(false) => .Failed, _ => .Idle } }
+
+/// The answer of the worker.
+fn Paper.end_save(mut p: Paper, ok: bool) {
+    if ok { p.saved = p.sent.clone() }
+    p.saving = .Ready(ok)
 }
 
 struct Papers {
@@ -27,27 +35,42 @@ fn paper(mut ui: ichor.Ui, mut d: Papers, i: u64) {
     let id = d.papers[i].id
     try {
         let text = d.papers[i].text
-        ui.before_close(mut d.papers[i].leaving, text != d.papers[i].saved, text)
+        ui.before_close(mut d.papers[i].leaving, text != d.papers[i].saved, text, d.papers[i].save_state())
         ui.column() { ui =>
             ui.on_key() { k =>
                 if k.down && k.name is .End { d.papers[i].text.push("er"); d.log.push("write$id ") }
                 if k.name is .Home { d.papers.retain { p => p.id == id } }
-                k.name is .End | .Home
+                if k.down && k.name is .PageUp { d.papers[i].send(); d.log.push("send$id ") }
+                if k.down && k.name is .PageDown { d.papers[i].text = d.papers[i].saved.clone(); d.log.push("undo$id ") }
+                if k.down && k.name is .Insert | .Delete { d.land_all(k.name is .Insert) }
+                k.name is .End | .Home | .PageUp | .PageDown | .Insert | .Delete
             }?
             ui.button("Hold") {}?
             ui.text(d.papers[i].text)
-            if d.papers[i].failed { ui.text("failed") }
+            if d.papers[i].saving is .Ready(false) { ui.text("failed") }
             if d.papers[i].leaving is .Asks {
                 ui.modal("Save changes?") { ui =>
                     ui.on_dismiss() { d.log.push("no$id "); d.papers[i].leaving = .No }?
                     ui.button("Save") { d.log.push("save$id "); d.papers[i].saved = d.papers[i].text.clone() }?
                     ui.button("Don't Save") { d.log.push("drop$id "); d.papers[i].leaving = .Yes }?
-                    ui.button("Save elsewhere") { d.papers[i].saving.ask(mut d.asks, Save { id }) }?
+                    ui.button("Save elsewhere") { d.papers[i].sent = d.papers[i].text.clone(); d.papers[i].saving.ask(mut d.asks, Save { id }) }?
                 }
             }
         }
     } catch { ichor.Done {} => {} }
 }
+/// Starts a save that lasts until `land_all`. No worker is asked, so it lands when the test says.
+fn Paper.send(mut p: Paper) {
+    p.sent = p.text.clone()
+    p.saving = .Waiting(ichor.state.Ticket { id: 0, what: 0 })
+}
+
+/// Every save that runs is done.
+fn Papers.land_all(mut d: Papers, ok: bool) {
+    for p in mut d.papers { if p.saving.waiting() { p.end_save(ok) } }
+    d.log.push(if ok { "saved " } else { "failed " })
+}
+
 fn first_paper(mut ui: ichor.Ui, mut d: Papers) { paper(mut ui, mut d, 0) }
 
 impl ichor.app.Windows<u64> for Papers {
@@ -66,7 +89,7 @@ impl ichor.app.Windows<u64> for Papers {
 const PAPER: ichor.platform.WindowOptions = ichor.platform.WindowOptions { title: "Paper", size: ichor.Size { w: 300.0, h: 200.0 } }
 
 @derive(Copy, Eq)
-enum Do { Quit, Close, Save, Drop, Cancel, Elsewhere, Write, OnlyThis }
+enum Do { Quit, Close, Save, Drop, Cancel, Elsewhere, Write, OnlyThis, Send, Undo, Land, Fail }
 
 /// Lets the user do something at `at` thousand in the window that opened as number `n`, from 1.
 priv fn then(at: u64, n: u32, what: Do) needs { ichor.platform.HeadlessControl } {
@@ -80,6 +103,10 @@ priv fn then(at: u64, n: u32, what: Do) needs { ichor.platform.HeadlessControl }
         .Elsewhere => [.Tab, .Tab, .Enter]
         .Write => [.Tab, .End]
         .OnlyThis => [.Tab, .Home]
+        .Send => [.Tab, .PageUp]
+        .Undo => [.Tab, .PageDown]
+        .Land => [.Tab, .Insert]
+        .Fail => [.Tab, .Delete]
         _ => [.Escape]
     }
     for name in keys { for down in [true, false] { ichor.platform.HeadlessControl.send(.Window { id, at: time, what: .Key(ichor.event.Key { down, name }) }) } }
@@ -275,6 +302,62 @@ test "a window that the program goes on listing stays, and asks again the next t
     }
 }
 
+/// Runs a program with these papers, in one window or in one for each. The user does one thing after the other.
+priv fn play_leave(windows: bool, unsaved: [bool], script: [(u32, Do)]) -> End fails { ichor.platform.Refused, ichor.text.FontError } {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        for i in 0..script.len() { then(i + 1, script[i].0, script[i].1) }
+        if windows { run_all(Papers.of(unsaved))? } else { run_one(Papers.of(unsaved))? }
+    }
+}
+
+test "a window does not close while a save runs, also after Don't Save" {
+    for how in [Do.Close, Do.Quit] {
+        for windows in [false, true] {
+            let close = if windows && how == .Close { "close1 " } else { "" }
+            // Had it closed before, nothing would land.
+            assert play_leave(windows, [true], [(1, .Send), (1, .Write), (1, how), (1, .Drop), (1, .Land)])?.log == "send1 write1 drop1 saved $close"
+            assert play_leave(windows, [true], [(1, .Send), (1, how), (1, .Save), (1, .Land)])?.log == "send1 save1 saved $close"
+        }
+    }
+}
+
+test "undoing while a save runs is asked about, because the file then says something else" {
+    for windows in [false, true] {
+        let end = play_leave(windows, [true], [(1, .Send), (1, .Undo), (1, .Quit), (1, .Land), (1, .Save)])?
+        assert end.log == "send1 undo1 saved save1 " && end.papers.papers[0].saved == "" && end.raised == "1"
+        // It comes to the front only for somebody who quits. A window is in front when its close button is clicked.
+        assert play_leave(windows, [true], [(1, .Send), (1, .Undo), (1, .Close), (1, .Land), (1, .Save)])?.raised == ""
+        // Nothing is asked when the save could not change the file.
+        assert play_leave(windows, [true], [(1, .Send), (1, .Undo), (1, .Quit), (1, .Fail)])?.log == "send1 undo1 failed "
+    }
+}
+
+test "a save that fails after Don't Save brings the question back, and the second Don't Save counts" {
+    for windows in [false, true] {
+        assert play_leave(windows, [true], [(1, .Send), (1, .Write), (1, .Quit), (1, .Drop), (1, .Fail), (1, .Drop)])?.log == "send1 write1 drop1 failed drop1 "
+        // The user had seen this failure before.
+        assert play_leave(windows, [true], [(1, .Send), (1, .Fail), (1, .Quit), (1, .Drop)])?.log == "send1 failed drop1 "
+        assert play_leave(windows, [true], [(1, .Send), (1, .Write), (1, .Quit), (1, .Drop), (1, .Fail), (1, .Cancel), (1, .Quit), (1, .Save)])?.log == "send1 write1 drop1 failed no1 save1 "
+    }
+}
+
+test "what the user writes while the window waits for a save is asked about at once" {
+    for windows in [false, true] {
+        assert play_leave(windows, [true], [(1, .Send), (1, .Quit), (1, .Drop), (1, .Write), (1, .Drop), (1, .Land)])?.log == "send1 drop1 write1 drop1 saved "
+        assert play_leave(windows, [true], [(1, .Send), (1, .Undo), (1, .Quit), (1, .Write), (1, .Cancel), (1, .Land), (1, .Quit), (1, .Drop)])?.log == "send1 undo1 write1 no1 saved drop1 "
+    }
+}
+
+test "quitting asks the other windows while a save runs in the first, and a no there keeps both open" {
+    // The save lands after the no, and the first window asks again about what the user had given up.
+    let end = play_leave(true, [true, true], [(1, .Send), (1, .Write), (1, .Quit), (1, .Drop), (2, .Cancel), (1, .Land), (1, .Quit), (1, .Save), (2, .Drop)])?
+    assert end.log == "send1 write1 drop1 no2 saved save1 drop2 " && end.papers.papers[0].saved == "newer"
+    // The program quits when the save lands, and not when the last window agrees.
+    assert play_leave(true, [true, true], [(1, .Send), (1, .Write), (1, .Quit), (1, .Drop), (2, .Drop), (1, .Land)])?.log == "send1 write1 drop1 drop2 saved "
+    // A save that lands while the second window asks answers nothing there.
+    assert play_leave(true, [true, true], [(1, .Send), (1, .Quit), (1, .Drop), (1, .Land), (2, .Drop)])?.log == "send1 drop1 saved drop2 "
+}
+
 // ---- A worker saves
 
 @derive(Eq, Hash)
@@ -287,8 +370,7 @@ impl ichor.work.Program<Save, Saved> for Papers {
         for i in 0..me.papers.len() {
             if !me.papers[i].saving.land(ticket, answer.ok) { continue }
             me.log.push(if answer.ok { "saved " } else { "failed " })
-            me.papers[i].failed = !answer.ok
-            if answer.ok { me.papers[i].saved = me.papers[i].text.clone() }
+            me.papers[i].end_save(answer.ok)
         }
     }
 }
