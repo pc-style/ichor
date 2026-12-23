@@ -1,0 +1,131 @@
+/// The application state of a workload, and how events change it. It is what a view reads.
+namespace ichor.bench
+
+pub struct Model {
+    pub content: Content
+    pub size: ichor.core.Size
+    /// The first row or line in the window.
+    pub first: u64 = 0
+    /// How many rows or lines the window shows.
+    pub shown: u64 = 0
+    /// Names of rows, spans of code in reading order, paragraphs of cards, or names of settings.
+    pub words: Vec<str> = []
+    /// Settings: what each one is about, its number, the title of each card, and which are on.
+    pub abouts: Vec<str> = []
+    pub numbers: Vec<str> = []
+    pub titles: Vec<str> = []
+    pub on: Vec<bool> = []
+    /// Whether a wake-up changes something, how many wake-ups or frames there were, and after how many
+    /// the rest undo what they changed.
+    pub changes: bool = false
+    pub turns: u64 = 0
+    pub half: u64
+    /// The span that typing changes.
+    pub caret: u64 = 0
+    pub typed: u64 = 0
+    pub flag: bool = false
+    /// Nanoseconds since the workload started.
+    pub now: u64 = 0
+}
+
+priv const LETTERS: str = "etaoinshrdlucmfwypvbgkjqxz"
+
+/// `n` letters, with a space after every sixth when `spaced`.
+priv fn word(mut rng: std.rand.Rng, n: u64, spaced: bool) -> str {
+    let s = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        if spaced && i % 7 == 6 { s.push_byte(' ') } else { s.push_byte(LETTERS.byte(rng.below(26))) }
+    }
+    s.to_str() ?? ""
+}
+
+/// The state before the first frame. It depends on the workload alone.
+pub fn Model.new(w: Workload) -> Model {
+    let rng = std.rand.seeded(1)
+    let m = Model { content: w.content, size: ichor.core.Size { w: w.width, h: w.height }, changes: w.script is .Change, half: w.period / 2 }
+    match w.content {
+        .Rows { rows, height } => {
+            m.shown = (m.size.h / height).ceil().to_u64()
+            for _ in 0..rows {
+                let n = 8 + rng.below(12)
+                m.words.push(word(mut rng, n, false))
+            }
+        }
+        .Code { lines, spans } => {
+            m.shown = (m.size.h / CODE_LINE).ceil().to_u64()
+            m.caret = m.shown / 2 * spans + spans / 2
+            for _ in 0..lines * spans {
+                let n = 1 + rng.below(8)
+                m.words.push(word(mut rng, n, false))
+            }
+        }
+        .Cards { cards } => for _ in 0..cards {
+            let n = 120 + rng.below(240)
+            m.words.push(word(mut rng, n, true))
+        }
+        .Settings { cards, rows, letters } => {
+            for i in 0..cards * rows {
+                m.words.push(if letters { "Channel sync setting number $i" } else { "" })
+                m.abouts.push(if letters { "Keep the workspace state aligned for group $i" } else { "" })
+                m.numbers.push(if letters { "$i" } else { "" })
+                m.on.push(false)
+            }
+            for c in 0..cards { m.titles.push(if letters { "Section $c" } else { "" }) }
+        }
+        .Nest { .. } | .Springs { .. } => {}
+    }
+    m
+}
+
+/// Takes in one event and says whether the view has to run again.
+pub fn Model.apply(mut m: Model, e: ichor.event.Event) -> bool {
+    match e {
+        .App { at, .. } => {
+            m.now = at
+            if m.changes {
+                m.flag = !m.flag
+                // Half a period flips a switch in one card after another, and the other half flips them back.
+                if !m.on.is_empty() {
+                    let k = m.turns % m.half * 37 % m.on.len()
+                    m.on[k] = !m.on[k]
+                    m.turns += 1
+                }
+            }
+            true
+        }
+        .Window { at, what, .. } => {
+            m.now = at
+            match what {
+                .Wheel(wheel) => {
+                    // A node that scrolls takes this one, without the application.
+                    if wheel.unit is .Points { return false }
+                    let lines = wheel.dy.abs().to_u64()
+                    if wheel.dy < 0.0 { m.first += lines } else { m.first -= lines }
+                    true
+                }
+                .Key(key) => {
+                    if key.name is .Backspace {
+                        let left = m.words[m.caret][0..m.words[m.caret].len() - 1].clone()
+                        m.words[m.caret] = left
+                        m.typed -= 1
+                    } else {
+                        m.words[m.caret].push(key.text)
+                        m.typed += 1
+                    }
+                    true
+                }
+                .Resized(metrics) => {
+                    m.size = metrics.size
+                    false
+                }
+                .Frame(_) => {
+                    // The boxes turn around before they are at rest.
+                    if m.turns % m.half == 0 { m.flag = !m.flag }
+                    m.turns += 1
+                    (m.turns - 1) % m.half == 0
+                }
+                _ => false
+            }
+        }
+    }
+}
