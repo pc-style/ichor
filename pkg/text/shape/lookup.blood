@@ -14,49 +14,123 @@ priv struct Lookup {
     priv mask: u32
     /// The lookup list it came from, for the lookups that a context calls.
     priv list: u64
+    /// Its subtables among those of the plan. A lookup that a context calls has none there.
+    priv first: u64 = 0
+    priv end: u64 = 0
+    /// Their columns in the first of the words that they are in.
+    priv columns: u64 = 0
 }
 
-/// A plan's lookups in the order they run, and for each glyph the ones that can start on it. A coding
-/// font has hundreds of lookups and a line of code can start only a few of them.
+/// A lookup's subtable, which has its own list of glyphs to start on.
+@derive(Copy)
+priv struct Subtable {
+    /// Its offset in the file.
+    priv at: u64
+    /// Its lookup's place in the plan.
+    priv lookup: u32 = 0
+    /// For ligatures, the column of `LookupSet.starts` for the glyphs that can come second. 0 when there
+    /// is none, because the subtable joins no glyphs or can work on one alone.
+    priv follow: u32 = 0
+    /// For pairs, the face's maps, with 0 for one that it does not have.
+    priv maps: PairMaps = PairMaps { at: 0, first: 0, second: 0 }
+}
+
+/// A plan's lookups in the order they run, and for each glyph the subtables that can start on it. A font
+/// has hundreds of subtables and a line of text can start only a few of them.
 priv struct LookupSet {
     priv lookups: Vec<Lookup>
+    priv subtables: Vec<Subtable>
     /// The row of `starts` for each glyph. Row 0 is empty.
     priv rows: Vec<u16>
-    /// `words` numbers to a row, one bit to a lookup.
+    /// `words` numbers to a row, one bit to a column. Each subtable has a column, and after them come
+    /// those that `Subtable.follow` names.
     priv starts: Vec<u64>
     priv words: u64
 }
 
-priv fn new_lookup_set() -> LookupSet { LookupSet { lookups: [], rows: [], starts: [], words: 0 } }
+priv fn new_lookup_set() -> LookupSet { LookupSet { lookups: [], subtables: [], rows: [], starts: [], words: 0 } }
 
-/// Fills in which glyphs each lookup can start on.
+/// More subtables than any sound font has. It keeps a damaged one from taking all memory.
+priv const MAX_SUBTABLES: u64 = 16384
+
+/// Fills in which glyphs each subtable can start on.
 priv fn index_starts(mut set: LookupSet, f: Face, gpos: bool) {
     let d: [u8] = f.data
-    set.words = (set.lookups.len() + 63) / 64
+    for n in 0..set.lookups.len() {
+        let l = set.lookups[n]
+        set.lookups[n].first = set.subtables.len()
+        for i in 0..u16_at(d, l.at + 4).to_u64() {
+            if set.subtables.len() < MAX_SUBTABLES { set.subtables.push(Subtable { lookup: n.to_u32(), ..read_subtable(f, l, i, gpos) }) }
+        }
+        let end = set.subtables.len()
+        set.lookups[n].end = end
+        set.lookups[n].columns = columns_in_word(set.lookups[n].first, end)
+    }
+    let columns = set.subtables.len().to_u32()
+    for t in mut set.subtables {
+        if gpos || set.lookups[t.lookup].kind != 4 || !needs_second(d, t.at) { continue }
+        t.follow = columns
+        columns += 1
+    }
+    set.words = (columns.to_u64() + 63) / 64
     for _ in 0..f.glyph_count { set.rows.push(0) }
     for _ in 0..set.words { set.starts.push(0) }
     let context: u32 = if gpos { 7 } else { 5 }
-    for n in 0..set.lookups.len() {
-        let l = set.lookups[n]
-        for i in 0..u16_at(d, l.at + 4).to_u64() {
-            let at = subtable(d, l.at, i, (l.flags & 0x1_0000) != 0)
-            let format = u16_at(d, at)
-            let where_at: u64 = if l.kind == context && format == 3 {
-                6
-            } else if l.kind == context + 1 && format == 3 {
-                // The first input coverage comes after the backtrack ones.
-                6 + u16_at(d, at + 2).to_u64() * 2
-            } else {
-                2
-            }
-            add_coverage(d, at + u16_at(d, at + where_at).to_u64(), mut set, n)
+    for k in 0..set.subtables.len() {
+        let t = set.subtables[k]
+        let kind = set.lookups[t.lookup].kind
+        let format = u16_at(d, t.at)
+        let where_at: u64 = if kind == context && format == 3 {
+            6
+        } else if kind == context + 1 && format == 3 {
+            // The first input coverage comes after the backtrack ones.
+            6 + u16_at(d, t.at + 2).to_u64() * 2
+        } else {
+            2
+        }
+        add_coverage(d, t.at + u16_at(d, t.at + where_at).to_u64(), mut set, k)
+        if t.follow != 0 { add_seconds(d, t.at, mut set, t.follow.to_u64()) }
+    }
+    share_rows(mut set)
+}
+
+/// Columns `first..end`, as far as they are in the same word as `first`.
+@overflow(wrap)
+priv fn columns_in_word(first: u64, end: u64) -> u64 {
+    if end <= first { return 0 }
+    let from = std.u64.MAX << (first & 63)
+    if (end - 1) >> 6 == first >> 6 { from & (std.u64.MAX >> (63 - ((end - 1) & 63))) } else { from }
+}
+
+/// Whether every ligature of a subtable has two parts or more.
+priv fn needs_second(d: [u8], at: u64) -> bool {
+    let seen: u32 = 0
+    for k in 0..u16_at(d, at + 4).to_u64() {
+        let ligatures = at + u16_at(d, at + 6 + k * 2).to_u64()
+        for n in 0..u16_at(d, ligatures).to_u64() {
+            seen += 1
+            // No sound font has so many. Then the subtable just runs.
+            if seen > 0xFFFF || u16_at(d, ligatures + u16_at(d, ligatures + 2 + n * 2).to_u64() + 2) == 1 { return false }
+        }
+    }
+    true
+}
+
+/// Records in column `n` the glyphs that can come second in a ligature of the subtable at `at`.
+priv fn add_seconds(d: [u8], at: u64, mut set: LookupSet, n: u64) {
+    for k in 0..u16_at(d, at + 4).to_u64() {
+        let ligatures = at + u16_at(d, at + 6 + k * 2).to_u64()
+        for i in 0..u16_at(d, ligatures).to_u64() {
+            let ligature = ligatures + u16_at(d, ligatures + 2 + i * 2).to_u64()
+            if u16_at(d, ligature + 2) < 2 { continue }
+            let g = u16_at(d, ligature + 4)
+            add_starts(mut set, g, g, n)
         }
     }
 }
 
-/// Records that lookup `n` can start on glyphs `lo..=hi`.
+/// Records glyphs `lo..=hi` in column `n`.
 priv fn add_starts(mut set: LookupSet, lo: u32, hi: u32, n: u64) {
-    if set.rows.len() == 0 { return }
     let end = std.num.min(hi.to_u64() + 1, set.rows.len())
     for g in lo.to_u64()..std.num.max(end, lo.to_u64()) {
         if set.rows[g] == 0 {
@@ -79,36 +153,86 @@ priv fn add_coverage(d: [u8], at: u64, mut set: LookupSet, n: u64) {
     }
 }
 
-/// Adds to `live` the lookups that can start on some glyph of the buffer.
+/// How far back `share_rows` looks for an equal row.
+priv const ROWS_COMPARED: u64 = 64
+
+/// Keeps rows that are equal once. Most letters can start the same few subtables.
+priv fn share_rows(mut set: LookupSet) {
+    if set.words == 0 { return }
+    let kept: Vec<u64> = []
+    let moved: Vec<u16> = []
+    for from in 0..set.starts.len() / set.words {
+        let row = set.starts.view_of()[from * set.words..(from + 1) * set.words]
+        let count = kept.len() / set.words
+        let to = count
+        for back in 1..std.num.min(count, ROWS_COMPARED) + 1 {
+            let k = count - back
+            if same_row(kept.view_of()[k * set.words..(k + 1) * set.words], row) {
+                to = k
+                break
+            }
+        }
+        if to == count { for w in row { kept.push(w) } }
+        moved.push(to.to_u16())
+    }
+    for row in mut set.rows { row = moved[row] }
+    set.starts = move kept
+}
+
+priv fn same_row(a: [u64], b: [u64]) -> bool {
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Lists the slots that some lookup can start on, and adds the columns they are in to `live`.
 @overflow(wrap)
-priv fn gather_live(set: LookupSet, slots: [Slot], mut live: Vec<u64>) {
+priv fn gather_live(set: LookupSet, mut b: ShapeBuffer) {
     let rows = set.rows.view_of()
     let starts = set.starts.view_of()
-    for s in slots {
-        let g = s.glyph.to_u64()
+    b.active.clear()
+    for i in 0..b.slots.len() {
+        let g = b.slots[i].glyph.to_u64()
         if g >= rows.len() || rows[g] == 0 { continue }
+        b.active.push(i.to_u32())
         let row = rows[g].to_u64() * set.words
-        for w in 0..set.words { live[w] |= starts[row + w] }
+        for w in 0..set.words { b.live[w] |= starts[row + w] }
     }
 }
 
-/// Runs the lookups of a set over the buffer, skipping those that have nothing to start on.
+/// The first column from `from` on that has its bit set in the row at `row`, or `end`.
+@inline
+@overflow(wrap)
+priv fn next_column(bits: [u64], row: u64, from: u64, end: u64) -> u64 {
+    if from >= end { return end }
+    let w = from >> 6
+    let left = bits[row + w] & (std.u64.MAX << (from & 63))
+    while left == 0 {
+        w += 1
+        if (w << 6) >= end { return end }
+        left = bits[row + w]
+    }
+    std.num.min((w << 6) + left.trailing_zeros(), end)
+}
+
+/// Runs the lookups of a set over the buffer, skipping those that have nothing to work on.
 priv fn run_lookups(f: Face, set: LookupSet, mut b: ShapeBuffer, gpos: bool) {
     b.live.clear()
     for _ in 0..set.words { b.live.push(0) }
-    gather_live(set, b.slots, mut b.live)
-    for w in 0..set.words {
-        let done: u64 = 0
-        while true {
-            let left = b.live[w] & ~done
-            if left == 0 { break }
-            let bit = left & (~left).wrapping_add(1)
-            // This lookup and all before it are behind us, whatever they bring in.
-            done |= bit | (bit - 1)
-            let n = w * 64 + bit.trailing_zeros()
-            // A substitution can bring in glyphs that later lookups start on.
-            if apply_lookup(f, mut b, set, n, gpos) && !gpos { gather_live(set, b.slots, mut b.live) }
+    gather_live(set, mut b)
+    let from: u64 = 0
+    while true {
+        let k = next_column(b.live, 0, from, set.subtables.len())
+        if k == set.subtables.len() { break }
+        let t = set.subtables[k]
+        if t.follow != 0 && ((b.live[t.follow >> 6] >> (t.follow & 63)) & 1) == 0 {
+            from = k + 1
+            continue
         }
+        let l = set.lookups[t.lookup]
+        // This lookup and all before it are behind us, whatever they bring in.
+        from = l.end
+        // A substitution can bring in glyphs that later lookups start on.
+        if apply_lookup(f, mut b, set, l, gpos) && !gpos { gather_live(set, mut b) }
     }
 }
 
@@ -438,46 +562,80 @@ priv fn follow_change(b: ShapeBuffer, mut m: Matched, index: u64, grown: u64) {
     m.count = to
 }
 
-/// Runs one lookup at one slot: the first subtable that applies wins.
+/// Reads subtable `i` of a lookup.
+priv fn read_subtable(f: Face, l: Lookup, i: u64, gpos: bool) -> Subtable {
+    let t = Subtable { at: subtable(f.data, l.at, i, (l.flags & 0x1_0000) != 0) }
+    if gpos && l.kind == 2 {
+        for maps in f.pairs { if maps.at == t.at { t.maps = maps } }
+    }
+    t
+}
+
+/// Runs a lookup that a context calls at one slot: the first subtable that applies wins.
 priv fn apply_lookup_at(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, gpos: bool, depth: u32) -> bool {
-    let d: [u8] = f.data
-    for s in 0..u16_at(d, l.at + 4).to_u64() {
-        let at = subtable(d, l.at, s, (l.flags & 0x1_0000) != 0)
-        b.next = i + 1
-        let applied = if gpos { position(f, mut b, l, at, i, depth) } else { substitute(f, mut b, l, at, i, depth) }
-        if applied { return true }
+    for s in 0..u16_at(f.data, l.at + 4).to_u64() {
+        if apply_subtable(f, mut b, l, read_subtable(f, l, s, gpos), i, gpos, depth) { return true }
     }
     false
 }
 
-/// Whether lookup `n` can start on a glyph.
 @inline
-@overflow(wrap)
-priv fn starts_on(set: LookupSet, n: u64, glyph: u32) -> bool {
-    let g = glyph.to_u64()
-    if g >= set.rows.len() { return false }
-    ((set.starts[set.rows[g].to_u64() * set.words + (n >> 6)] >> (n & 63)) & 1) != 0
+priv fn apply_subtable(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64, gpos: bool, depth: u32) -> bool {
+    b.next = i + 1
+    if gpos { position(f, mut b, l, t, i, depth) } else { substitute(f, mut b, l, t.at, i, depth) }
 }
 
-/// Runs lookup `n` over the whole buffer and returns whether it applied anywhere.
-priv fn apply_lookup(f: Face, mut b: ShapeBuffer, set: LookupSet, n: u64, gpos: bool) -> bool {
-    let d: [u8] = f.data
-    let l = set.lookups[n]
+/// Runs one of the plan's lookups at slot `i`, trying only the subtables that can start on its glyph.
+/// The caller has checked that there is one.
+priv fn apply_planned(f: Face, mut b: ShapeBuffer, set: LookupSet, l: Lookup, i: u64, gpos: bool) -> bool {
+    let s = b.slots[i]
+    if (s.mask & l.mask) == 0 || skips(l, f.data, s) { return false }
+    let row = set.rows[s.glyph].to_u64() * set.words
+    let k = next_column(set.starts, row, l.first, l.end)
+    while k < l.end {
+        if apply_subtable(f, mut b, l, set.subtables[k], i, gpos, 0) { return true }
+        k = next_column(set.starts, row, k + 1, l.end)
+    }
+    false
+}
+
+/// Whether one of a lookup's subtables can start on a glyph. A font can have a hundred lookups to run on
+/// a line, so this has to be quick, and nearly every lookup has all its columns in one word.
+@inline
+@overflow(wrap)
+priv fn can_start(set: LookupSet, l: Lookup, glyph: u32) -> bool {
+    let g = glyph.to_u64()
+    if g >= set.rows.len() { return false }
+    let row = set.rows[g].to_u64() * set.words
+    if (set.starts[row + (l.first >> 6)] & l.columns) != 0 { return true }
+    let next = ((l.first >> 6) + 1) << 6
+    next < l.end && next_column(set.starts, row, next, l.end) < l.end
+}
+
+/// Runs a lookup over the whole buffer and returns whether it applied anywhere.
+priv fn apply_lookup(f: Face, mut b: ShapeBuffer, set: LookupSet, l: Lookup, gpos: bool) -> bool {
     let applied = false
     if !gpos && l.kind == 8 {
         let i = b.slots.len()
         while i > 0 {
             i -= 1
-            let s = b.slots[i]
-            if !starts_on(set, n, s.glyph) || (s.mask & l.mask) == 0 || skips(l, d, s) { continue }
-            if apply_lookup_at(f, mut b, l, i, gpos, 0) { applied = true }
+            if can_start(set, l, b.slots[i].glyph) && apply_planned(f, mut b, set, l, i, gpos) { applied = true }
         }
         return applied
     }
     let i: u64 = 0
+    // Until the lookup changes something, only the listed slots matter. Code has few of them.
+    for k in 0..b.active.len() {
+        let at = b.active[k].to_u64()
+        if can_start(set, l, b.slots[at].glyph) && apply_planned(f, mut b, set, l, at, gpos) {
+            applied = true
+            i = b.next
+            break
+        }
+    }
+    if !applied { return false }
     while i < b.slots.len() {
-        let s = b.slots[i]
-        if starts_on(set, n, s.glyph) && (s.mask & l.mask) != 0 && !skips(l, d, s) && apply_lookup_at(f, mut b, l, i, gpos, 0) {
+        if can_start(set, l, b.slots[i].glyph) && apply_planned(f, mut b, set, l, i, gpos) {
             applied = true
             i = b.next
         } else {
