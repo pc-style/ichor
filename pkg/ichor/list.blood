@@ -134,7 +134,8 @@ priv enum Seek {
 priv struct Gap {
     /// The row it was in if that is still there, and otherwise the first row after it.
     index: u64
-    inside: bool
+    /// How many controls of that row come before it.
+    after: u64 = 0
 }
 
 struct List {
@@ -151,7 +152,7 @@ struct List {
     stride: f32 = GUESS
     /// A handler ran in this row, so it stays in place.
     clicked: Option<Drawn> = .None
-    /// The row that had the focus in the last run.
+    /// The row that has the focus, or had it last.
     had: Option<u64> = .None
     /// Where Tab goes on after the focus vanished together with its control.
     lost: Option<Gap> = .None
@@ -194,6 +195,8 @@ struct List {
     focused: Option<Drawn> = .None
     target: Option<Drawn> = .None
     pressed: Option<Drawn> = .None
+    /// Rows to draw in this run besides those of the plan, from the first to before the second.
+    aside: Option<(u64, u64)> = .None
     /// Those with an open popover, and those that get the focus back when a layer closes.
     stay: Vec<Drawn> = []
     focus_at: Option<u64> = .None
@@ -850,6 +853,7 @@ priv fn List.line_up(mut l: List) {
     for i in l.now.first..l.now.last { l.order.push(i) }
     for i in [l.focus_at, l.press_at, l.target_at] { if i is .Some(at) { l.draw_apart(at) } }
     for k in 0..l.stay_at.len() { l.draw_apart(l.stay_at[k]) }
+    if l.aside is .Some(rows) { for i in rows.0..std.num.min(rows.1, l.size) { l.draw_apart(i) } }
     l.order.sort_unstable()
 }
 
@@ -864,23 +868,37 @@ priv fn List.commit(mut l: List) {
     if l.show.calls != 0 { l.shown = l.show }
     l.clicked = .None
     std.mem.swap(mut l.rows, mut l.next)
+    l.aside = .None
     l.had = l.focus_at
-    if l.focused is .Some(r) && l.focus_at is .None { l.lost = .Some(Gap { index: r.index, inside: false }) }
-    if l.lost is .Some(g) { l.lost = .Some(l.follow_gap(g)) }
+    if l.focused is .Some(r) && l.focus_at is .None { l.lost = .Some(l.follow_gap(Gap { index: r.index }, true)) } else if l.lost is .Some(g) { l.lost = .Some(l.follow_gap(g, false)) }
 }
 
-/// Where a gap among the rows of the last run is among those of this one.
-priv fn List.follow_gap(l: List, g: Gap) -> Gap {
+/// Where a gap among the rows of the last run is among those of this one. `gone` says that its row was
+/// removed. Of the other rows, those are gone that were drawn next to one of these and are not any more,
+/// although something is drawn in their place.
+priv fn List.follow_gap(l: List, g: Gap, gone: bool) -> Gap {
     let at: Option<u64> = .None
     // `next` holds the rows of the last run now, from top to bottom.
     for was in l.next {
         for r in l.rows {
             if r.key != was.key { continue }
-            if g.inside && was.index == g.index { return Gap { index: r.index, inside: true } }
-            if was.index < g.index { at = .Some(r.index + 1) } else if at is .None { at = .Some(r.index) }
+            if was.index == g.index { return Gap { index: r.index, ..g } }
+            if was.index < g.index {
+                at = .Some(if has_row(l.next, was.index + 1) && has_row(l.rows, r.index + 1) { r.index + 1 } else { r.index + g.index - was.index })
+            } else if at is .None {
+                let between = if gone { was.index - g.index - 1 } else { was.index - g.index }
+                at = .Some(if r.index > 0 && has_row(l.next, was.index - 1) && has_row(l.rows, r.index - 1) { r.index } else { minus(r.index, between) })
+            }
         }
     }
-    Gap { index: at ?? moved_by(g.index, l.was, l.is_now), inside: false }
+    let index = std.num.min(at ?? moved_by(g.index, l.was, l.is_now), l.size)
+    let known = gone || has_row(l.next, g.index) && has_row(l.rows, index)
+    Gap { index, after: if known { 0 } else { g.after } }
+}
+
+priv fn has_row(rows: Vec<Drawn>, index: u64) -> bool {
+    for r in rows { if r.index == index { return true } }
+    false
 }
 
 fn List.kept(l: List, place: u32) -> KeptList {
@@ -889,7 +907,7 @@ fn List.kept(l: List, place: u32) -> KeptList {
         first: l.plan.first
         last: l.plan.last
         held: match l.plan.hold { .Top { index, y, .. } => .Some((index, y.to_bits())), _ => .None }
-        lost: match l.lost { .Some(g) => .Some((g.index, g.inside)), .None => .None }
+        lost: match l.lost { .Some(g) => .Some((g.index, g.after)), .None => .None }
         stride: l.stride.to_bits()
     }
 }
@@ -1123,33 +1141,47 @@ priv enum Way {
     Left(ichor.core.NodeId)
 }
 
-/// Goes on from the place of a control that vanished from a list with the focus on it. If that place is
-/// out of view, it goes on from the rows in view.
+/// Goes on from the place of a control that vanished from a list with the focus on it. If that place is out
+/// of view, the rows there are drawn besides those in view.
 priv fn Ui.tab_from_gap<S: std.Storable>(mut ui: Ui, mut state: S, back: bool, view: fn(mut Ui, mut S) -> ()) -> Way {
     let .Some(at) = ui.lost_list() else { return .Open }
+    let .Some(gap) = ui.lists[at].lost else { return .Open }
     let list = ui.lists[at].id
+    let l = ui.lists[at].plan
+    let page = std.num.min(l.last - l.first, BRIDGE)
+    // The rows to look through, side by side.
+    let lo = l.first
+    let hi = l.last
+    let end = if gap.after > 0 { gap.index + 1 } else { gap.index }
+    if gap.index < l.first || end > l.last {
+        lo = if back { minus(gap.index, page) } else { gap.index }
+        hi = if back { end } else { std.num.min(gap.index + page, ui.lists[at].count) }
+    }
     for _ in 0..PAGES {
         let .Some(k) = ui.list_at(list) else { return .Open }
-        let .Some(gap) = ui.lists[k].lost else { return .Open }
         let l = ui.lists[k].plan
-        let from = std.num.clamp(gap.index, l.first, l.last)
+        if lo < hi && (lo < l.first || hi > l.last) {
+            if hi < l.first || lo > l.last { ui.lists[k].aside = .Some((lo, hi)) } else {
+                lo = std.num.min(lo, l.first)
+                hi = std.num.max(hi, l.last)
+                ui.lists[k].plan.first = lo
+                ui.lists[k].plan.last = hi
+            }
+            ui.run_view(mut state, view)
+        }
+        let .Some(k) = ui.list_at(list) else { return .Open }
         let found: Option<ichor.core.NodeId> = .None
         for r in ui.lists[k].rows {
-            if r.apart { continue }
-            let control = ui.control_in(r.id, back)
-            if control is .None { continue }
-            // Input knows which controls of the same row come after the one that vanished.
-            if gap.inside && r.index == gap.index { return .Open }
-            if if back { r.index < from } else { r.index >= from && found is .None } { found = control }
+            if r.index < lo || r.index >= hi || (if back { r.index > gap.index } else { r.index < gap.index || found.is_some() }) { continue }
+            let next = ui.control_in(r.id, if r.index == gap.index { gap.after } else if back { ui.stops_in(r.id) } else { 0 }, back)
+            if next.is_some() { found = next }
         }
         if found is .Some(id) {
             ui.list_controls()
             return if ui.input.focus(ui.targets, found) { .Asked(id) } else { .Open }
         }
-        if if back { l.first == 0 } else { l.last == ui.lists[k].count } { break }
-        let page = std.num.min(l.last - l.first, BRIDGE)
-        if back { ui.lists[k].plan.first = minus(l.first, page) } else { ui.lists[k].plan.last = std.num.min(l.last + page, ui.lists[k].count) }
-        ui.run_view(mut state, view)
+        if if back { lo == 0 } else { hi == ui.lists[k].count } { break }
+        if back { lo = minus(lo, page) } else { hi = std.num.min(hi + page, ui.lists[k].count) }
     }
     if ui.list_at(list) is .Some(k) { ui.lists[k].lost = .None }
     .Left(list)
@@ -1166,14 +1198,11 @@ priv fn Ui.lost_list(ui: Ui) -> Option<u64> {
 /// there, or where it goes back to if nothing follows. Returns whether that is another control, and the
 /// focus is on its way to it.
 fn Ui.after_loss<S: std.Storable>(mut ui: Ui, mut state: S, to: Option<ichor.core.NodeId>, back: bool, view: fn(mut Ui, mut S) -> ()) -> bool {
-    ui.focus_went(.None)
+    // Input remembers the place of what it chose.
+    ui.note_loss(if back { ui.input.state.place + 1 } else { ui.input.state.place })
     let .Some(k) = ui.lost_list() else { return false }
     let list = ui.lists[k].id
     let gap = ui.lists[k].lost
-    if gap is .Some(g) && g.inside && (back || !(ui.drawn_around(k, to) is .Some(r) && r.index == g.index)) {
-        // Nothing follows it in its row, so what input chose may be past rows that are not drawn.
-        ui.lists[k].lost = .Some(Gap { index: g.index + 1, inside: false })
-    }
     let way = ui.tab_from_gap(mut state, false, view)
     let next = ui.way_from(list, false)
     if way is .Left(_) && next == ui.way_from(ui.tree.root(), false) {
@@ -1191,20 +1220,43 @@ fn Ui.after_loss<S: std.Storable>(mut ui: Ui, mut state: S, to: Option<ichor.cor
     false
 }
 
-/// The first control of a row, or the last.
-priv fn Ui.control_in(ui: Ui, row: ichor.core.NodeId, last: bool) -> Option<ichor.core.NodeId> {
-    let itself: Option<ichor.core.NodeId> = if ui.is_tab_stop(row) { .Some(row) } else { .None }
-    if !last && itself.is_some() { return itself }
-    let inside = if last { ui.last_control(row) } else { ui.first_control(row, .None) }
-    if inside.is_some() { inside } else { itself }
+/// The control of a row that has `n` others before it, or the last of those when `back`.
+priv fn Ui.control_in(ui: Ui, row: ichor.core.NodeId, n: u64, back: bool) -> Option<ichor.core.NodeId> {
+    if back && n == 0 { return .None }
+    let at = if ui.is_tab_stop(row) { .Some(row) } else { ui.first_control(row, .None) }
+    for _ in 0..(if back { n - 1 } else { n }) { at = match at { .Some(id) => ui.control_after(id.slot, row), .None => .None } }
+    at
 }
 
-/// Notes where the focus is lost, or forgets it once the focus is somewhere.
+priv fn Ui.stops_in(ui: Ui, row: ichor.core.NodeId) -> u64 {
+    let n: u64 = 0
+    while ui.control_in(row, n, false) is .Some(_) { n += 1 }
+    n
+}
+
+/// Forgets where the focus was lost once it is somewhere, and notes it when nothing has it.
 fn Ui.focus_went(mut ui: Ui, to: Option<ichor.core.NodeId>) {
+    if to is .None { return ui.note_loss(ui.input.state.place) }
     for k in 0..ui.lists.len() {
-        if to is .Some(_) { ui.lists[k].lost = .None } else if ui.lists[k].lost is .None && ui.lists[k].had is .Some(i) {
-            ui.lists[k].lost = .Some(Gap { index: i, inside: true })
+        ui.lists[k].lost = .None
+        ui.lists[k].had = match ui.drawn_around(k, to) { .Some(r) => .Some(r.index), .None => .None }
+    }
+}
+
+/// Notes in which list and row the focus was lost. `place` counts what input had listed before it.
+priv fn Ui.note_loss(mut ui: Ui, place: u64) {
+    for k in 0..ui.lists.len() {
+        if ui.lists[k].lost is .Some(_) { continue }
+        let .Some(index) = ui.lists[k].had else { continue }
+        let gap = Gap { index }
+        for r in ui.lists[k].rows {
+            if r.index != index { continue }
+            for i in 0..std.num.min(place, ui.input.order.len()) {
+                let id = ui.input.order[i]
+                if ui.targets.contains(id) && ui.holds(r.id.slot, id.slot) && ui.is_tab_stop(id) { gap.after += 1 }
+            }
         }
+        ui.lists[k].lost = .Some(gap)
     }
 }
 
