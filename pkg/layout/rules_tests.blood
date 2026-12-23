@@ -135,43 +135,71 @@ test "a window with room for everything cuts nothing" (seed: u64) {
     }
 }
 
-/// How far down a box its first baseline is on the screen, or its bottom edge when it has none.
+/// How far down a box its first baseline is on the screen, or its bottom edge when it has none. A box
+/// that scrolls has it no lower than its own bottom edge.
 priv fn seen_baseline(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, n: u64) -> f32 {
     let at = n
     let y: f32 = 0.0
+    let end = std.f32.INFINITY
     loop {
-        if plans[at].style.flow is .Measured { return y + plans[at].style.padding.top + 12.0 }
+        let h = s.layout.rect(ids[at]).h
+        if plans[at].style.scroll_y { end = std.f32.min(end, y + h) }
+        if plans[at].style.flow is .Measured { return std.f32.min(end, y + std.f32.min(plans[at].style.padding.top, h) + 12.0) }
         let first = plans.len()
         for c in plans[at].children { if first == plans.len() && plans[c].style.pin.is_none() { first = c } }
-        if first == plans.len() { return y + s.layout.rect(ids[at]).h }
+        if first == plans.len() { return std.f32.min(end, y + h) }
         at = first
         y += s.layout.rect(ids[at]).y
     }
 }
 
-// Boxes that fill a height, scroll down or are cut are left out, because their baselines do not line up
-// today. A box works out its baseline from the height its first child asks for, not from the one it gets.
+/// Whether each box on a baseline in the row `n` is where it belongs: the one with the lowest baseline at
+/// the top, and the others down from there to the same line, or as far as the row has room.
+priv fn lined_up(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, n: u64) -> bool {
+    let style = plans[n].style
+    let h = s.layout.rect(ids[n]).h
+    let top = std.f32.min(style.padding.top, h)
+    let bottom = s.layout.content_size(ids[n]).h - std.f32.min(style.padding.bottom, h - top)
+    let on = [c for c in plans[n].children if plans[c].style.pin.is_none() && !(plans[c].style.height is .Fill(_)) && (plans[c].style.self_y ?? style.align_y) is .Baseline]
+    let line: f32 = 0.0
+    for c in on { line = std.f32.max(line, top + seen_baseline(s, plans, ids, c)) }
+    for c in on {
+        let r = s.layout.rect(ids[c])
+        let y = std.f32.max(top, std.f32.min(line - seen_baseline(s, plans, ids, c), bottom - r.h))
+        if std.f32.abs(r.y - y) > NEAR { return false }
+    }
+    true
+}
+
+/// A style that often gives a box another height than it asks for, and baselines that depend on it.
+priv fn uneven(mut t: std.Tape, style: ichor.layout.Style) -> ichor.layout.Style {
+    let aligns: Vec<ichor.layout.Align> = [.Baseline, .Baseline, .Center, .End, .Evenly, .Start]
+    ichor.layout.Style {
+        flow: if t.pick(2) == 0 && !(style.flow is .Measured) { .Row } else { style.flow }
+        height: match t.pick(6) { 0 | 1 => .Fill(1.0), 2 | 3 => .Fixed(t.pick(60).to_f32()), _ => .Hug }
+        max_height: if t.pick(6) == 0 { t.pick(60).to_f32() } else { std.f32.INFINITY }
+        align_y: aligns[t.pick(6)]
+        self_y: if t.pick(5) == 0 { .Some(aligns[t.pick(6)]) } else { .None }
+        ..style
+    }
+}
+
 test "first baselines line up in a row, however deep they are" (seed: u64) {
-    verify.property(seed: seed, trials: 100) { mut t =>
-        let plans = random_plans(mut t, 8) { mut _, style =>
-            ichor.layout.Style {
-                width: .Hug, height: .Hug, max_width: std.f32.INFINITY, max_height: std.f32.INFINITY, aspect: 0.0, scroll_y: false, ..style
-            }
-        }
-        for p in mut plans {
-            if p.children.is_empty() && !(p.style.flow is .Measured) { p.style.height = .Fixed(t.pick(90).to_f32()) }
-            for k in mut p.columns { k = ichor.layout.Track {} }
-            for k in mut p.rows { k = ichor.layout.Track {} }
-        }
-        plans[0].style = ichor.layout.Style { flow: if t.pick(2) == 0 { .Row } else { .Wrap }, align_y: .Baseline }
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let plans = random_plans(mut t, 12) { mut t, style => uneven(mut t, style) }
+        plans[0].style = ichor.layout.Style { flow: if t.pick(2) == 0 { .Row } else { .Wrap }, width: .Fixed(50_000.0), align_y: .Baseline }
         tell(mut t, plans)
         let (s, ids) = laid_out(mut plans, 100_000.0, 100_000.0)
+        for n in 0..plans.len() {
+            if (n == 0 || plans[n].style.flow is .Row) && !lined_up(s, plans, ids, n) { t.show("not lined up", n); return false }
+        }
+        // The outermost row has all the room it asks for, so nothing in it may be off the line.
         let line: Option<f32> = .None
         for c in plans[0].children {
-            if plans[c].style.pin.is_some() || !((plans[c].style.self_y ?? .Baseline) is .Baseline) { continue }
+            let style = plans[c].style
+            if style.pin.is_some() || style.height is .Fill(_) || !((style.self_y ?? .Baseline) is .Baseline) { continue }
             let y = s.layout.rect(ids[c]).y + seen_baseline(s, plans, ids, c)
-            t.show("baseline", y)
-            if line is .Some(at) && std.f32.abs(at - y) > NEAR { return false }
+            if line is .Some(at) && std.f32.abs(at - y) > NEAR { t.show("off the line", c); return false }
             line = .Some(y)
         }
         true

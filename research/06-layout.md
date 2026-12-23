@@ -2,7 +2,7 @@
 
 Reader: anyone who writes against `ichor.layout`, or wants to change how it works.
 
-**Ichor sizes widths first, then heights. Each axis takes one pass up the tree, where content says how long it wants to be, and one pass down, where each parent shares out the room it has.** Four passes, each visiting a node at most once, whatever the nesting. Nothing is measured twice at the same width.
+**Ichor sizes widths first, then heights. Each axis takes one pass up the tree, where content says how long it wants to be, and one pass down, where each parent shares out the room it has.** Four passes, each visiting a node at most once, whatever the nesting, with one exception for baselines (see below). Nothing is measured twice at the same width.
 
 ## The model
 
@@ -46,7 +46,9 @@ Separating the axes also gives the cheapest incremental update. Each box has fou
 - **Grid** fills the columns from left to right. A `Hug` column is as wide as its widest cell. A child across several columns adds what is missing to those that hug, or to those that fill when none hugs. Rows past the ones `set_tracks` names hug.
 - **Aspect ratio** sets the height of a box that hugs its height, and the width of a box that hugs its width at a fixed height. It has no effect when both are given.
 - **Pins** hold a child at distances from its parent's edges. It takes no room, never changes its parent, and may stick out.
-- **Baselines** line up in a `Row`, a line of a `Wrap` and a row of a `Grid`. The baseline of a box is that of its first line or first child, and its bottom edge when it has neither.
+- **Baselines** line up in a `Row`, a line of a `Wrap` and a row of a `Grid`, at the heights that boxes really get. The baseline of a box is that of its first line or first child, and its bottom edge when it has neither. A box that fills the height takes no part, as in CSS.
+- **The baseline of a box that scrolls** is the one it shows before any scrolling, but no lower than its bottom edge. That is the rule of CSS Box Alignment 3, section 9.1, so scrolling a box never moves its neighbors.
+- **In a line that is too short**, boxes are cut to the line first and then line up at the heights they got. A box that already reaches the end of the line stays there, off the baseline. CSS keeps such boxes lined up and lets them stick out at the bottom. Rule 2 forbids that here.
 - **Padding** gives way when a box is shorter than its padding.
 
 ## How a change stops
@@ -60,7 +62,15 @@ Separating the axes also gives the cheapest incremental update. Each box has fou
 
 A child that fills, in a parent that does not scroll along that axis, cannot change how its parent shares out room. A pinned child cannot change its parent's size. Neither has its siblings placed again.
 
+A baseline can also be a new one only at a height that a box did not ask for, for example when a stretched box deep down centers its text instead. The way up therefore tells a parent about every box it worked out again, for as long as that box is the first child or sits on a baseline.
+
 Text keeps its last height together with the range of widths it holds for, so a resize inside that range asks nothing.
+
+### The exception: baselines of stretched and cut boxes
+
+The way up needs the baseline of each box at the height it asks for. When its first child gets the height that child asks for, the answer is one addition. When the child is stretched or cut, the engine follows first children down until one gets what it asks for, and in a line that is too short it looks into every box that is cut. Nothing is measured again.
+
+**This costs time in proportion to the depth of the boxes that are stretched or cut one inside another**, once for each of them. In a chain where every level stretches its first child, a first layout goes from 0.3 to 1.3 million instructions at 100 levels, to 98 million at 1,000 (10 ms) and to 9,500 million at 10,000 (0.6 s). It needs no stack. Nested panes seldom do this, because the walk ends at the first child that gets the height it asks for, such as a header.
 
 ## Units, limits and pixels
 
@@ -89,18 +99,18 @@ Release build, Intel Xeon at 2.6 GHz, one thread, in microseconds. Each number i
 
 | | Sections, 10,606 nodes | Sections, 101,815 nodes | List, 10,002 nodes | List, 100,002 nodes |
 |---|---:|---:|---:|---:|
-| First layout | 1204 | 13,077 | 1166 | 12,531 |
-| Resize the window | 272 | 2740 | 248 | 2745 |
-| A leaf changes, same size | 0.1 | 0.1 | 0.1 | 0.4 |
-| A leaf grows taller | 0.8 | 1.0 | 42 | 675 |
-| Insert a row | 2.3 | 4.9 | 60 | 868 |
-| Remove a row | 1.0 | 2.8 | 59 | 864 |
-| Move a row | 0.8 | 1.8 | 59 | 862 |
-| Insert the last row but one | 2.4 | 4.9 | 57 | 865 |
+| First layout | 1308 | 13,852 | 1241 | 13,410 |
+| Resize the window | 264 | 2859 | 248 | 2769 |
+| A leaf changes, same size | 0.1 | 0.2 | 0.1 | 0.5 |
+| A leaf grows taller | 0.9 | 1.1 | 67 | 837 |
+| Insert a row | 2.4 | 5.2 | 85 | 1049 |
+| Remove a row | 1.2 | 3.2 | 84 | 1042 |
+| Move a row | 0.9 | 1.9 | 84 | 1053 |
+| Insert the last row but one | 2.4 | 4.8 | 83 | 1020 |
 
 `Sections` nests scrolling panes, sections, rows and texts, with at most eight children to a section. `List` is one scrolling column that holds every row directly, 2,500 or 25,000 of them. The changes are in the middle, except in the last line.
 
-**A change costs about 30 ns for each direct child of the edited parent, moved or not.** The parent adds up all its children again. The last line shows it: five boxes change, and the list of 25,000 rows still takes 865 µs. In the sections the same change takes 5 µs. A list that long should be virtual. If it cannot be, the fix is a running sum per block of children, which is not built.
+**A change costs about 40 ns for each direct child of the edited parent, moved or not.** The parent adds up all its children again. The last line shows it: five boxes change, and the list of 25,000 rows still takes 1020 µs. In the sections the same change takes 5 µs. A list that long should be virtual. If it cannot be, the fix is a running sum per block of children, which is not built.
 
 ## What was checked
 
@@ -112,9 +122,13 @@ Verified, by tests in `pkg/layout`:
 - 10,000 nested levels of all five flows lay out on the default stack of 8 MiB.
 - Boxes of rows, columns, wraps, grids, overlays, aspect ratios, pins and baselines match numbers worked out by hand.
 - Neighbors share a device pixel edge at six scales, scrolled and not.
-- 18 bugs planted one at a time in the engine each make a test fail.
+- First baselines line up in random rows with boxes that fill, scroll, have a maximum, a ratio or grid tracks: 160,000 release trees, each box compared with its place by the rule.
+- 18 bugs planted one at a time in the engine, and 26 in the code for baselines, each make a test fail.
 
-Verified once in a scratch copy, not by a committed test: the four conditions for nodes that leave, over 400 release seeds. Breaking either of the first two makes that test fail. Breaking the third does not, so `pkg/tree` has to test it. The fourth comes from reading `sync`.
+Verified once in a scratch copy, not by a committed test:
+
+- 320,000 random edits to trees full of stretched, cut and scrolling boxes on baselines leave the same layout as one built from nothing.
+- The four conditions for nodes that leave, over 400 release seeds. Breaking either of the first two makes that test fail. Breaking the third does not, so `pkg/tree` has to test it. The fourth comes from reading `sync`.
 
 Not verified:
 
