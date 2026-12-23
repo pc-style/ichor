@@ -350,7 +350,7 @@ s.click(.Button, "Down")
 
 Each row remembers for itself whether its menu is open. `Books` does not have to know, because only the screen cares. For such a value of your own there is `ui.local<bool>() { ui, open => .. }`. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
 
-A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`.
+A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`. Both keep to the same rule: after a click Enter presses none of their buttons, until Tab goes to one. A text field at the top has the focus at once.
 
 The program for this section leaves out the text field, and is then small enough to check completely:
 
@@ -802,7 +802,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 }
 ```
 
-**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again. If the question opens after a click, Enter saves nothing until Tab goes to "Save", as in every modal.
 
 **An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
@@ -941,7 +941,7 @@ ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
 
 **The size of the pane is a number in your state**, here `side: f32`. The divider changes that number, and the pane is drawn with it. So you can save it, and a pane that you hide with an `if` comes back as wide as it was.
 
-A drag stops at the `min_width` of each pane. In a column that is `min_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
+A drag stops at the `min_width` of each pane, and at the `max_width` of the one that it sizes. In a column those are `min_height` and `max_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
 
 For a pane on the right or at the bottom, write `ui.divider("Terminal", mut me.terminal, after: true)?`. The divider then sizes the pane after it. Two panes that share their room draw with `.Fill(me.left)` and `.Fill(1.0 - me.left)`, and their divider takes `mut me.left`. Panes can hold other panes.
 
@@ -1147,7 +1147,7 @@ If a folder could not be read, its row says why. Opening it once more reads it a
 
 A folder that closes lets go of the chosen files in it, so nobody deletes a file that does not show. If the current file was one of them, the folder is chosen in its place. What is chosen elsewhere stays.
 
-Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place. A folder that has itself in it, with the same key, would never stop opening.
+Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place, as this program does. If a folder still has itself in it, with the same key, its row shows in there with a triangle, and pressing that does nothing. So a mistake in the data, or a link that leads back up, does not open folders without end. Both rows are chosen together, because the tree takes them for one.
 
 With `ui.heads` a tree has columns, as in [section 9](#9-show-a-table). `ui.branch` and the name then go into a `ui.cell_box` for the first one. For `prove` the tree needs the same line as a table. An app with jobs has one more `app` in it:
 
