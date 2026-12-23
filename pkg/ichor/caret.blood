@@ -1,5 +1,5 @@
-/// The caret, the selection and the input method's unfinished text. Only the field that has the focus
-/// shows them, so a window has at most one set of them.
+/// The caret, the selection and the input method's unfinished text. Only the field or the editor that has
+/// the focus shows them, so a window has at most one set of them.
 namespace ichor
 
 /// How wide the caret is, in points. The text of a field leaves as much room at its end.
@@ -19,6 +19,8 @@ struct Marks {
     /// The selection, or the part of the unfinished text that the input method works on.
     from: u32 = 0
     to: u32 = 0
+    /// The selection is in `Ui.spans`, because it can take in many lines.
+    spans: bool = false
     /// The unfinished text, which is underlined.
     under_from: u32 = 0
     under_to: u32 = 0
@@ -27,6 +29,53 @@ struct Marks {
     secret: bool = false
 }
 
+/// What is selected in one row of an editor.
+@derive(Copy, Eq)
+struct Span {
+    node: ichor.core.NodeId
+    from: u32
+    to: u32
+    /// The line break after it is selected too.
+    breaks: bool
+    color: ichor.Color
+}
+
+/// How wide a selected line break is drawn, as a multiple of the text size.
+priv const BREAK: f32 = 0.3
+
+/// How a text is laid out.
+@derive(Copy)
+struct Look { style: TextStyle, width: f32 }
+
+/// The place in a text that is nearest to a point in it. Beyond either end of a line it is that end.
+fn Typesetter.hit(mut t: Typesetter, text: str, look: Look, at: ichor.Point) -> ichor.text.Position {
+    if t.faces.is_empty() { return block_hit(text, look.style.size, look.width, at) }
+    let lines = t.lay(text, look.style, look.width)
+    t.cache.paragraph(lines).hit(at)
+}
+
+fn Typesetter.caret(mut t: Typesetter, text: str, look: Look, at: ichor.text.Position) -> ichor.text.Caret {
+    if t.faces.is_empty() { return block_caret(text, look.style.size, look.width, at) }
+    let lines = t.lay(text, look.style, look.width)
+    t.cache.paragraph(lines).caret(at)
+}
+
+fn Typesetter.height(mut t: Typesetter, text: str, look: Look) -> f32 {
+    if t.faces.is_empty() { return block_height(text, look.style.size, look.width).height }
+    let lines = t.lay(text, look.style, look.width)
+    t.cache.paragraph(lines).lines.size.h
+}
+
+/// Whether the text runs from right to left.
+fn Typesetter.is_rtl(mut t: Typesetter, text: str, look: Look) -> bool {
+    if t.faces.is_empty() { return false }
+    let lines = t.lay(text, look.style, look.width)
+    (t.cache.paragraph(lines).shaped.level & 1) == 1
+}
+
+/// How the label of a node is laid out.
+fn Ui.look_of(ui: Ui, slot: u64) -> Look { Look { style: ui.letters.styles[slot], width: inside(ui.boxes[slot], ui.nodes[slot].style.pad).w } }
+
 /// Marks the text of a node until the next build.
 fn Ui.mark(mut ui: Ui, marks: Marks) requires ui.pass is .Build { ui.marks = .Some(marks) }
 
@@ -34,21 +83,14 @@ fn Ui.mark(mut ui: Ui, marks: Marks) requires ui.pass is .Build { ui.marks = .So
 fn Ui.position_at(mut ui: Ui, id: ichor.core.NodeId, x: f32) -> ichor.text.Position requires ui.tree.contains(id) {
     let slot = id.slot.to_u64()
     let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
-    if ui.letters.faces.is_empty() { return ichor.text.Position { byte: block_at(ui.labels[slot], ui.letters.styles[slot].size, x - box.x) } }
-    let lines = ui.lines_of(slot, box.w)
-    ui.letters.cache.paragraph(lines).hit_line(0, x - box.x)
+    ui.letters.hit(ui.labels[slot], ui.look_of(slot), ichor.Point { x: x - box.x, y: 0.0 })
 }
 
-/// Where the caret is drawn in the window.
-fn Ui.caret_box(mut ui: Ui, m: Marks) -> ichor.Rect requires ui.tree.contains(m.node) {
-    let slot = m.node.slot.to_u64()
+/// Where a caret in the label of a node is drawn in the window.
+fn Ui.caret_box(mut ui: Ui, id: ichor.core.NodeId, at: ichor.text.Position) -> ichor.Rect requires ui.tree.contains(id) {
+    let slot = id.slot.to_u64()
     let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
-    let style = ui.letters.styles[slot]
-    if ui.letters.faces.is_empty() {
-        return ichor.Rect { x: box.x + block_width(ui.labels[slot][..m.caret.byte.to_u64()], style.size), y: box.y, w: CARET, h: box.h }
-    }
-    let lines = ui.lines_of(slot, box.w)
-    let c = ui.letters.cache.paragraph(lines).caret(m.caret)
+    let c = ui.letters.caret(ui.labels[slot], ui.look_of(slot), at)
     ichor.Rect { x: box.x + c.x, y: box.y + c.top, w: CARET, h: c.height }
 }
 
@@ -60,7 +102,7 @@ fn Ui.follow_caret(mut ui: Ui, old: Option<Marks>) {
     let .Some(field) = ui.marked_field() else { return }
     let had = old is .Some(o) && o.node == m.node
     if !had && ui.input.state.press.contains(field) { return }
-    let caret = ui.caret_box(m)
+    let caret = ui.caret_box(m.node, m.caret)
     let up = ui.tree.id_at(ui.tree.parent_of(m.node.slot))
     let frame = ui.boxes[up.slot.to_u64()]
     let at = ui.scrolls[up.slot.to_u64()]
@@ -72,16 +114,22 @@ fn Ui.follow_caret(mut ui: Ui, old: Option<Marks>) {
     ui.place()
 }
 
-/// The field that shows the caret or the selection. Its text is in a row, and that is in the field.
+/// The field or the editor that shows the caret or the selection.
 priv fn Ui.marked_field(ui: Ui) -> Option<ichor.core.NodeId> {
     let .Some(m) = ui.marks else { return .None }
     if !ui.tree.contains(m.node) { return .None }
-    .Some(ui.tree.id_at(ui.tree.parent_of(ui.tree.parent_of(m.node.slot))))
+    let at = m.node.slot
+    while at != ichor.tree.NONE && !(ui.role_of(at) is .TextField) { at = ui.tree.parent_of(at) }
+    if at == ichor.tree.NONE { .None } else { .Some(ui.tree.id_at(at)) }
 }
 
 /// Scrolls back to the field after the user typed into it, because he may have scrolled it out of sight.
 /// `node` is what took the input.
 fn Ui.show_field<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) {
+    if ui.editor_at(node).is_some() {
+        ui.fetch_row(mut state, node, view)
+        return ui.show_caret(node)
+    }
     if ui.marked_field() != .Some(node) { return }
     ui.fetch_row(mut state, node, view)
     if ui.tree.contains(node) { ui.reveal(node) }
@@ -92,7 +140,7 @@ fn Ui.place_caret(mut ui: Ui) {
     let .Some(m) = ui.marks else { return }
     let .Some(field) = ui.marked_field() else { return }
     let box = ui.boxes[field.slot.to_u64()]
-    let caret = ui.caret_box(m)
+    let caret = ui.caret_box(m.node, m.caret)
     ui.set_caret(field, ichor.Rect { x: caret.x - box.x, y: caret.y - box.y, w: caret.w, h: caret.h })
 }
 
@@ -100,7 +148,7 @@ fn Ui.place_caret(mut ui: Ui) {
 /// solid for a user who asked for less motion.
 fn Ui.blinks(ui: Ui) -> bool {
     let .Some(m) = ui.marks else { return false }
-    m.from == m.to && ui.input.state.active && !ui.still
+    m.from == m.to && !m.spans && ui.input.state.active && !ui.still
 }
 
 /// Shows the caret for the next half of a blink.
@@ -133,10 +181,32 @@ fn holds_caret(what: ichor.event.WindowEvent) -> bool {
 
 /// Draws what lies behind the letters of a marked text.
 fn Ui.paint_selection(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32) {
-    let .Some(m) = ui.marks else { return }
-    if m.node != ui.tree.id_at(slot) || m.from == m.to { return }
-    ui.find_marked(m, m.from, m.to)
-    for r in ui.letters.marked { scene.quad(scope, ichor.scene.Quad { fill: .Solid(m.selection), ..ichor.scene.Quad.at(r) }) }
+    let id = ui.tree.id_at(slot)
+    if ui.marks is .Some(m) && m.node == id && m.from != m.to { ui.paint_span(mut scene, scope, Span { node: id, from: m.from, to: m.to, breaks: false, color: m.selection }) }
+    for k in 0..ui.spans.len() { if ui.spans[k].node == id { ui.paint_span(mut scene, scope, ui.spans[k]) } }
+}
+
+priv fn Ui.paint_span(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, s: Span) {
+    ui.find_marked(s.node, s.from, s.to)
+    if s.breaks { ui.mark_break(s.node) }
+    for r in ui.letters.marked { scene.quad(scope, ichor.scene.Quad { fill: .Solid(s.color), ..ichor.scene.Quad.at(r) }) }
+}
+
+/// Adds the line break of a node's label to `letters.marked`. It is one box with the letters before it, or
+/// the edge between the two would show.
+priv fn Ui.mark_break(mut ui: Ui, id: ichor.core.NodeId) {
+    let slot = id.slot.to_u64()
+    let at = ui.caret_box(id, ichor.text.Position { byte: ui.labels[slot].len().to_u32(), side: .Before })
+    let w = ui.letters.styles[slot].size * BREAK
+    let rtl = ui.letters.is_rtl(ui.labels[slot], ui.look_of(slot))
+    if rtl { at.x -= w }
+    for r in mut ui.letters.marked {
+        if r.y != at.y || std.f32.abs((if rtl { r.x - w } else { r.x + r.w }) - at.x) > 0.01 { continue }
+        if rtl { r.x -= w }
+        r.w += w
+        return
+    }
+    ui.letters.marked.push(ichor.Rect { w, ..at })
 }
 
 /// Draws what lies in front of the letters of a marked text.
@@ -144,7 +214,7 @@ fn Ui.paint_caret(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
     let .Some(m) = ui.marks else { return }
     if m.node != ui.tree.id_at(slot) { return }
     if m.under_from != m.under_to {
-        ui.find_marked(m, m.under_from, m.under_to)
+        ui.find_marked(m.node, m.under_from, m.under_to)
         let base = ui.baseline_of(slot.to_u64())
         for r in ui.letters.marked {
             let line = ichor.Rect { x: r.x, y: r.y + base + DROP, w: r.w, h: UNDERLINE }
@@ -152,8 +222,8 @@ fn Ui.paint_caret(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
         }
     }
     // A selection shows where the next letter goes, as in every other text field.
-    if m.from != m.to || !ui.input.state.active || (ui.dark && !ui.still) { return }
-    scene.quad(scope, ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(ui.caret_box(m)) })
+    if m.from != m.to || m.spans || !ui.input.state.active || (ui.dark && !ui.still) { return }
+    scene.quad(scope, ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(ui.caret_box(m.node, m.caret)) })
 }
 
 /// How far below the top of its first line the letters of a text stand.
@@ -163,20 +233,15 @@ priv fn Ui.baseline_of(mut ui: Ui, slot: u64) -> f32 {
     ui.letters.cache.paragraph(lines).lines.lines[0].baseline
 }
 
-/// Fills `letters.marked` with the boxes in the window that cover some bytes of the marked text.
-priv fn Ui.find_marked(mut ui: Ui, m: Marks, from: u32, to: u32) {
-    let slot = m.node.slot.to_u64()
+/// Fills `letters.marked` with the boxes in the window that cover some bytes of a node's label.
+priv fn Ui.find_marked(mut ui: Ui, id: ichor.core.NodeId, from: u32, to: u32) {
+    let slot = id.slot.to_u64()
     let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
-    let size = ui.letters.styles[slot].size
     ui.letters.marked.clear()
-    if ui.letters.faces.is_empty() {
-        let left = block_width(ui.labels[slot][..from.to_u64()], size)
-        let right = block_width(ui.labels[slot][..to.to_u64()], size)
-        ui.letters.marked.push(ichor.Rect { x: box.x + left, y: box.y, w: right - left, h: box.h })
-        return
+    if ui.letters.faces.is_empty() { block_boxes(ui.labels[slot], ui.letters.styles[slot].size, box.w, from, to, mut ui.letters.marked) } else {
+        let lines = ui.lines_of(slot, box.w)
+        ui.letters.cache.paragraph(lines).selection(from, to, mut ui.letters.marked)
     }
-    let lines = ui.lines_of(slot, box.w)
-    ui.letters.cache.paragraph(lines).selection(from, to, mut ui.letters.marked)
     for r in mut ui.letters.marked {
         r.x += box.x
         r.y += box.y
