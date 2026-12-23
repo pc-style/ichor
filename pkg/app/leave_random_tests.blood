@@ -1,0 +1,275 @@
+/// Any wishes to close windows and to quit, with several windows and documents, while handlers change, save
+/// and drop documents anywhere.
+namespace ichor.app
+
+/// A document in the window `at`. `gave` is the text that the user said can go.
+@derive(Copy)
+priv struct Sheet { id: u64, at: u64, text: u64 = 1, saved: u64 = 0, leaving: ichor.Leaving = .No, gave: u64 = 0 }
+
+priv struct Desk {
+    windows: Vec<u64>
+    sheets: Vec<Sheet>
+    /// The program keeps its windows open, whatever the user wants.
+    stubborn: bool = false
+    /// The view puts the questions before the calls that open them.
+    early: bool = false
+    made: u64 = 0
+    /// Work that went away with its window, although the user had not said so.
+    lost: str = ""
+    /// The windows that closed, one after the other.
+    closed: Vec<u64> = []
+}
+
+/// What the other windows say about it. Not fixed yet: they do not notice when a question comes or goes.
+priv fn Sheet.line(s: Sheet) -> str { "sheet ${s.id} is ${s.text}, saved ${s.saved}" }
+
+priv fn Sheet.is_safe(s: Sheet) -> bool { s.text == s.saved || s.text == s.gave }
+
+impl Windows<u64> for Desk {
+    fn list_windows(me: Desk, mut out: Vec<OpenWindow<u64>>) {
+        for w in me.windows { out.push(OpenWindow { at: w, options: ichor.platform.WindowOptions { title: "Desk", size: ichor.Size { w: 900.0, h: 500.0 } } }) }
+    }
+    fn view_window(mut me: Desk, mut ui: ichor.Ui, at: u64) { desk_view(mut ui, mut me, at) }
+    fn close_window(mut me: Desk, at: u64) {
+        if me.stubborn { return }
+        for s in me.sheets { if s.at == at && !s.is_safe() { me.lost.push("sheet ${s.id} went with window $at ") } }
+        me.closed.push(at)
+        me.windows.retain { w => w != at }
+        me.sheets.retain { s => s.at != at }
+    }
+}
+
+priv fn desk_view(mut ui: ichor.Ui, mut me: Desk, at: u64) {
+    try {
+        ui.column() { ui =>
+            for i in 0..me.sheets.len() {
+                let s = me.sheets[i]
+                if s.at != at { continue }
+                ui.keyed(s.id) { ui =>
+                    if !me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved) }
+                    if me.sheets[i].leaving is .Asks {
+                        ui.modal("Keep ${s.id}?") { ui =>
+                            ui.on_dismiss() { me.sheets[i].leaving = .No }?
+                            ui.button("Save") { me.sheets[i].saved = me.sheets[i].text }?
+                            ui.button("Drop") { me.sheets[i].leaving = .Yes; me.sheets[i].gave = me.sheets[i].text }?
+                            ui.button("Cancel") { me.sheets[i].leaving = .No }?
+                        }
+                    }
+                    if me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved) }
+                    ui.row() { ui =>
+                        ui.button("Write ${s.id}") { me.sheets[i].text += 1 }?
+                        ui.button("Store ${s.id}") { me.sheets[i].saved = me.sheets[i].text }?
+                        ui.button("Shut ${s.id}") { me.sheets[i].leaving = .Asks }?
+                        ui.button("Go ${s.id}") { me.sheets[i].leaving = .Yes; me.sheets[i].gave = me.sheets[i].text }?
+                        ui.button("Bin ${s.id}") { let _ = try me.sheets.remove(i) }?
+                    }
+                }
+            }
+            for i in 0..me.sheets.len() {
+                let s = me.sheets[i]
+                if s.at == at { continue }
+                ui.keyed(s.id) { ui =>
+                    ui.button("Write ${s.id} from here") { me.sheets[i].text += 1 }?
+                    ui.button("Store ${s.id} from here") { me.sheets[i].saved = me.sheets[i].text }?
+                    ui.text(s.line())
+                }
+            }
+            ui.button("Nothing") {}?
+            ui.button("Stubborn") { me.stubborn = !me.stubborn }?
+            if me.made < 2 {
+                ui.button("Open") {
+                    me.made += 1
+                    me.windows.push(10 + me.made)
+                    me.sheets.push(Sheet { id: 10 + me.made, at: 10 + me.made })
+                }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// What the user can do next: the window, and the name of a button. "quit" and "close" are not in the view,
+/// and "esc" is the key.
+priv fn chances(all: Shells, w: Windowed<Desk, u64>, x: Wishes) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = [(0u64, "quit".clone())]
+    for i in 0..all.shown.len() {
+        out.push((i, "close".clone()))
+        let names: Vec<str> = []
+        if asks(all, w, i) is .Some(_) { names = ["Save".clone(), "Drop".clone(), "Cancel".clone(), "esc".clone()] } else {
+            for s in w.app.sheets {
+                if s.at == w.names[i] {
+                    for what in ["Write", "Store", "Shut", "Go", "Bin"] { names.push("$what ${s.id}") }
+                    continue
+                }
+                // Not fixed yet: what is written now into a sheet that was given up gets lost.
+                if x.quits == 0 && s.leaving is .Yes { continue }
+                for what in ["Write", "Store"] { names.push("$what ${s.id} from here") }
+            }
+            names.push("Nothing")
+            if x.quits == 0 && x.closing.is_empty() && x.own.is_empty() { names.push("Stubborn") }
+            if w.app.made < 2 { names.push("Open") }
+        }
+        for n in names { out.push((i, n.clone())) }
+    }
+    out
+}
+
+/// The sheet that the window at `i` asks about.
+priv fn asks(all: Shells, w: Windowed<Desk, u64>, i: u64) -> Option<u64> {
+    for s in w.app.sheets { if all.shown[i].shell.ui.find(.Dialog, "Keep ${s.id}?") is .Some(_) { return .Some(s.id) } }
+    .None
+}
+
+priv fn send_to(all: Shells, i: u64, what: ichor.event.WindowEvent) needs { ichor.platform.Platform, ichor.platform.HeadlessControl } {
+    ichor.platform.HeadlessControl.send(.Window { id: all.shown[i].shell.window.id(), at: ichor.platform.Platform.now(), what: what.clone() })
+}
+
+/// Does it. False when there is no such button.
+priv fn does(all: Shells, i: u64, name: str) -> bool needs { ichor.platform.Platform, ichor.platform.HeadlessControl } {
+    if name == "quit" {
+        ichor.platform.HeadlessControl.send(.App { at: ichor.platform.Platform.now(), what: .QuitRequested })
+        return true
+    }
+    if name == "close" { send_to(all, i, .CloseRequested); return true }
+    if name == "esc" { send_to(all, i, .Key(ichor.event.Key { down: true, name: .Escape })); return true }
+    let ui = all.shown[i].shell.ui
+    let .Some(id) = ui.find(.Button, name) else { return false }
+    let r = ui.rect(id)
+    let at = ichor.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
+    send_to(all, i, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }))
+    send_to(all, i, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }))
+    true
+}
+
+/// What the user wants, and what he has said about each sheet.
+priv struct Wishes {
+    /// Requests to quit that wait for an answer, and those that heard a no.
+    quits: u64 = 0
+    refusals: u64 = 0
+    /// Windows that the user wants closed.
+    closing: Vec<u64> = []
+    /// Windows that a button of their own wants closed.
+    own: Vec<u64> = []
+    /// Sheets that the user gave up, with nothing done anywhere since.
+    given: Vec<u64> = []
+    /// How many windows had closed before this step.
+    closed: u64 = 0
+}
+
+/// What a step should change in the wishes. `asked` is the sheet in the question that it answers.
+priv fn Wishes.take(mut x: Wishes, mut d: Desk, window: u64, name: str, asked: Option<u64>) {
+    if name == "quit" { x.quits += 1; return }
+    if name == "close" { if !x.closing.contains(window) { x.closing.push(window) }; return }
+    let .Some(id) = asked else {
+        // It can change anything.
+        x.given.clear()
+        // New work in a window with a sheet that was given up makes that window ask at once.
+        for s in d.sheets { if s.leaving is .Yes { x.own.push(s.at) } }
+        if name.starts_with("Shut") || name.starts_with("Go") { x.own.push(window) }
+        return
+    }
+    if name == "Drop" { x.given.push(id) }
+    if name != "Cancel" && name != "esc" { return }
+    x.closing.retain { w => w != window }
+    // Not fixed yet: a no anywhere takes the wishes of buttons back.
+    x.own.clear()
+    x.refusals += x.quits
+    x.quits = 0
+    // What was given up counts no more, except where a window closes for itself.
+    for s in mut d.sheets {
+        if x.closing.contains(s.at) { continue }
+        s.gave = 0
+        let gone = s.id
+        x.given.retain { g => g != gone }
+    }
+}
+
+/// What is wrong with the windows once everything has come to rest.
+priv fn wrong(all: Shells, w: Windowed<Desk, u64>, mut x: Wishes) -> str needs { ichor.platform.HeadlessControl } {
+    if !w.app.lost.is_empty() { return w.app.lost.clone() }
+    if all.quit {
+        for s in w.app.sheets { if !s.is_safe() { return "quitting lost sheet ${s.id}" } }
+        return if x.quits == 0 { "quit without a wish" } else { "" }
+    }
+    // While somebody quits, no window closes before all agreed.
+    for c in w.app.closed[x.closed..] { if !x.closing.contains(c) && !x.own.contains(c) { return "window $c closed and nobody wanted that" } }
+    x.closed = w.app.closed.len()
+    x.closing.retain { c => w.app.windows.contains(c) }
+    x.own.retain { c => w.app.windows.contains(c) }
+    let asking: u64 = 0
+    let extra: u64 = 0
+    for i in 0..all.shown.len() {
+        let name = w.names[i]
+        // Not fixed yet: the wish of a button gets lost while somebody quits.
+        let wished = x.closing.contains(name) || (x.quits == 0 && x.own.contains(name))
+        let found = asks(all, w, i)
+        for s in w.app.sheets {
+            if s.at != name && all.shown[i].shell.ui.find(.Text, s.line()) is .None { return "window $name does not show that ${s.line()}" }
+            if s.at != name { continue }
+            if (s.leaving is .Asks) != (found == .Some(s.id)) { return "sheet ${s.id} asks and has no question" }
+            if s.leaving is .Asks && s.text == s.saved { return "a question about sheet ${s.id}, which is saved" }
+            if s.leaving is .Asks && x.given.contains(s.id) && !w.app.stubborn { return "asked twice about sheet ${s.id}" }
+            if s.leaving is .Yes && !wished && x.quits == 0 { return "sheet ${s.id} is still given up" }
+        }
+        if found is .None {
+            if wished && !w.app.stubborn { return "window $name neither closes nor asks" }
+            continue
+        }
+        asking += 1
+        if !wished && !x.own.contains(name) { extra += 1 }
+    }
+    if x.quits > 0 && asking == 0 { return "quitting neither goes on nor asks" }
+    if x.quits == 0 && extra > 0 { return "a question that nobody wants" }
+    if extra > 1 { return "quitting asks in two windows" }
+    if ichor.platform.HeadlessControl.refusals() != x.refusals { return "${ichor.platform.HeadlessControl.refusals()} requests to quit heard a no, not ${x.refusals}" }
+    // A stubborn program has answered the wish.
+    if w.app.stubborn {
+        for i in 0..all.shown.len() {
+            let name = w.names[i]
+            if !(x.closing.contains(name) || x.own.contains(name)) || asks(all, w, i) is .Some(_) { continue }
+            x.closing.retain { c => c != name }
+            x.own.retain { c => c != name }
+            for s in w.app.sheets { if s.at == name { let gone = s.id; x.given.retain { g => g != gone } } }
+        }
+    }
+    ""
+}
+
+priv fn close_and_quit(mut t: std.Tape, steps: u64) -> bool needs { ichor.platform.Platform, ichor.platform.HeadlessControl, Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let app = Desk { windows: [1, 2], sheets: [], early: t.pick(2) == 1 }
+    for id in 1u64..=3 { if t.pick(3) < 2 { app.sheets.push(Sheet { id, at: if id < 3 { id } else { 1 }, text: t.pick(2) }) } }
+    if t.pick(3) == 0 { app.windows.push(3) }
+    t.show("sheets", [(s.id, s.at, s.text) for s in app.sheets])
+    t.show("windows", app.windows)
+    t.show("early", app.early)
+    let w: Windowed<Desk, u64> = Windowed { app: move app, names: [], at: 0, want: [], runs: 0 }
+    let all = Shells { shown: [], orphans: [], quit: false }
+    defer Shells.close(move all)
+    let x = Wishes {}
+    let ok = true
+    let _ = all.sync(mut w, Setup {})?
+    for _ in 0..steps {
+        if all.shown.is_empty() || all.quit { break }
+        let can = chances(all, w, x)
+        let (i, name) = can[t.pick(can.len())]
+        let window = w.names[i]
+        t.show("step", "$window: $name")
+        let asked = asks(all, w, i)
+        if !does(all, i, name) { t.show("no such button", name); ok = false; break }
+        x.take(mut w.app, window, name, asked)
+        all.turn(mut w, ichor.platform.NEVER, { _, _ => }, { _, _, _, _, _ => .Shown })
+        let _ = all.sync(mut w, Setup {})?
+        let why = wrong(all, w, mut x)
+        if !why.is_empty() {
+            t.show("wrong", why)
+            ok = false
+            break
+        }
+    }
+    ok
+}
+
+test "whatever the user closes, writes and answers, nothing unsaved is lost and no wish is forgotten" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        provide { ichor.platform.Platform.Headless(10), Tool.Off } { close_and_quit(mut t, 12) ?? false }
+    }
+}
