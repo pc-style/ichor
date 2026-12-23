@@ -3,7 +3,8 @@
 # patched GPUI on Linux with `run.sh pack` and bring the file over. Then, on the Mac, from the repository:
 #
 #   lab/perf-gpui/mac.sh build GPUI.tgz    builds both and the probe into ~/ichor-gpui. LTO=full in front
-#                                          builds Ichor with full link-time optimization
+#                                          builds Ichor with full link-time optimization. Without GPUI.tgz it
+#                                          builds Ichor alone, and all below then measures only that
 #   lab/perf-gpui/mac.sh offscreen DIR     every step as fast as it goes, into a texture, waiting for the GPU
 #   lab/perf-gpui/mac.sh gpu DIR           as offscreen, with each picture drawn 64 times in one go. A GPU with little
 #                                          to do lowers its clock, so only this compares the work it gets
@@ -23,7 +24,7 @@ build() {
     mkdir -p "$out/ichor"
     # In a copy, because drawing offscreen normally clears a picture first and reads it back afterwards.
     tar cf - --exclude ./.git --exclude ./.blood --exclude ./.amp . | tar xf - -C "$out/ichor"
-    tar xzf "$1" -C "$out"
+    [ -z "${1-}" ] || tar xzf "$1" -C "$out"
     clang -dynamiclib -fobjc-arc -O2 -framework Foundation -framework Metal -framework QuartzCore \
         "$out/ichor/lab/perf-gpui/probe.m" -o "$out/probe.dylib"
     (
@@ -38,6 +39,7 @@ build() {
         grep -q 'for _ in 0..64' pkg/render/metal.blood
         blood --db "$out/db" build --release ${LTO+--lto "$LTO"} lab.perf_gpui_mac.main -o "$out/ichor-gpu"
     )
+    [ -d "$out/gpui" ] || return 0
     gpui_bench "$out/gpui-bench"
     perl -0pi -e 's/(\n        let command_encoder = new_command_encoder_for_texture\(\n            &command_buffer,\n            texture,\n            &depth_texture.*?command_encoder\.endEncoding\(\);\n)(\n        Ok\(command_buffer\))/\n        for _ in 0..64 {$1        }\n$2/s' \
         "$out/gpui/crates/gpui_renderer_metal/src/metal_renderer.rs"
@@ -66,6 +68,7 @@ run() { # FILE COMMAND...
 
 # Replaces what the pattern finds in FILE, and stops when that is nothing.
 change() { # FILE PATTERN REPLACEMENT
+    [ -e "$1" ] || return 0
     FROM="$2" TO="$3" perl -0pi -e '$n += s/$ENV{FROM}/$ENV{TO}/g; END { $n or die "nothing to change in $ARGV\n" }' "$1"
 }
 
@@ -83,7 +86,9 @@ variant() { # NAME
     shader="$out/ichor/pkg/render/shader.blood"
     renderer="$out/gpui/crates/gpui_renderer_metal/src/metal_renderer.rs"
     shaders="$out/gpui/crates/gpui_renderer_metal/src/shaders.metal"
-    for f in "$metal" "$shader" "$renderer" "$shaders"; do
+    files="$metal $shader"
+    [ ! -d "$out/gpui" ] || files="$files $renderer $shaders"
+    for f in $files; do
         [ -e "$f.whole" ] || cp "$f" "$f.whole"
         cp "$f.whole" "$f"
     done
@@ -118,8 +123,8 @@ variant() { # NAME
         cd "$out/ichor"
         blood --db "$out/db" build --release ${LTO+--lto "$LTO"} lab.perf_gpui_mac.main -o "$out/ichor-$1"
     )
-    case $1 in ink | opaque | solid) cp "$out/gpui-gpu" "$out/gpui-$1" ;; *) gpui_bench "$out/gpui-$1" ;; esac
-    for f in "$metal" "$shader" "$renderer" "$shaders"; do cp "$f.whole" "$f"; done
+    [ ! -d "$out/gpui" ] || case $1 in ink | opaque | solid) cp "$out/gpui-gpu" "$out/gpui-$1" ;; *) gpui_bench "$out/gpui-$1" ;; esac
+    for f in $files; do cp "$f.whole" "$f"; done
 }
 
 # Every case in both programs, one right after the other.
@@ -133,12 +138,13 @@ each() { # MODE DIR [BUILD]
     for c in ${CASES-wheel back jump type hover cells tints one}; do
         run "$dir/$1-$c-ichor" "$out/ichor-$build" "$mode" "$c"
         case $c in cells | tints | one) ways="uniform cached" ;; *) ways="uniform any" ;; esac
+        [ -x "$out/gpui-$build" ] || continue
         for way in $ways; do run "$dir/$1-$c-$way" "$out/gpui-$build" "$mode" "$way" "$c"; done
     done
 }
 
 case "${1-}" in
-build) build "$2" ;;
+build) build "${2-}" ;;
 offscreen)
     export PROBE_WAIT=1
     each offscreen "$2"
@@ -159,5 +165,5 @@ pictures)
     PICTURES=1
     each window "$2"
     ;;
-*) sed -n '2,19p' "$0" ;;
+*) sed -n '2,20p' "$0" ;;
 esac
