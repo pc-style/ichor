@@ -51,7 +51,7 @@ pub fn run<S: std.Storable>(
     view: fn(mut ichor.Ui, mut S) -> ()
     move setup: Setup
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
-) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> S needs { ichor.platform.Platform, Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     let state = move state
     let shell = open(options, mut state, view, move setup)?
     while shell.open { shell.turn(mut state, view, ichor.platform.NEVER, { _, _ => }, draw) }
@@ -94,7 +94,7 @@ fn open<S: std.Storable>(
     mut state: S
     view: fn(mut ichor.Ui, mut S) -> ()
     move setup: Setup
-) -> Shell needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> Shell needs { ichor.platform.Platform, Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     // Before the window opens, so that a bad font leaves no window behind.
     let ui = ichor.Ui.new(options.size, 1.0, ichor.platform.Platform.mac_keys())
     let Setup { fonts, start } = move setup
@@ -105,6 +105,7 @@ fn open<S: std.Storable>(
     ui.reduce_motion(ichor.platform.Platform.reduce_motion())
     start(mut ui)
     let (window, surface) = ichor.platform.Platform.open(options)?
+    Tool.opens(window.id(), mut ui)
     let metrics = ichor.platform.Platform.metrics(window)
     let at = ichor.platform.Platform.now()
     ui.handle(mut state, at, .Resized(metrics), view)
@@ -126,7 +127,7 @@ fn Shell.turn<S: std.Storable>(
     until: u64
     woken: (mut Shell, mut S) -> ()
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
-) needs { ichor.platform.Platform } {
+) needs { ichor.platform.Platform, Tool } {
     sh.ask_frame()
     ichor.platform.Platform.pump(sh.due(until), { e =>
         // The view has agreed to close, and what comes now would be lost with it.
@@ -173,8 +174,8 @@ fn Shell.due(sh: Shell, until: u64) -> u64 {
 }
 
 /// Asks for a frame when the picture is out of date.
-fn Shell.ask_frame(mut sh: Shell) needs { ichor.platform.Platform } {
-    if !sh.ui.dirty || sh.asked || !sh.has_pixels() { return }
+fn Shell.ask_frame(mut sh: Shell) needs { ichor.platform.Platform, Tool } {
+    if !(sh.ui.dirty || Tool.is_dirty(sh.window.id())) || sh.asked || !sh.has_pixels() { return }
     if sh.again is .Some(at) && ichor.platform.Platform.now() < at { return }
     sh.again = .None
     ichor.platform.Platform.request_frame(sh.window)
@@ -192,7 +193,7 @@ fn Shell.take<S: std.Storable>(
     what: ichor.event.WindowEvent
     view: fn(mut ichor.Ui, mut S) -> ()
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
-) needs { ichor.platform.Platform } {
+) needs { ichor.platform.Platform, Tool } {
     if what is .Resized(m) {
         sh.metrics = m
         // The new size may be what was missing.
@@ -209,8 +210,13 @@ fn Shell.take<S: std.Storable>(
             sh.ui.dirty = true
             return
         }
-        sh.ui.paint(mut sh.scene, .Some(frame.target))
-        let drawn = draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame)
+        let cost: Option<ichor.perf.Frame> = .None
+        // A picture that only the tool asked for shows the program as it was.
+        if sh.ui.dirty || !Tool.is_dirty(sh.window.id()) {
+            sh.ui.paint(mut sh.scene, .Some(frame.target))
+            cost = sh.ui.end_frame()
+        }
+        let drawn = Tool.show(sh.window.id(), sh.ui, cost, sh.scene, sh.metrics, { scene, textures => draw(sh.surface, scene, textures, sh.metrics, frame) })
         if drawn is .Failed {
             sh.ui.dirty = true
             sh.pause = std.num.clamp(sh.pause * 2, SHORT_PAUSE, LONG_PAUSE)
@@ -223,11 +229,15 @@ fn Shell.take<S: std.Storable>(
             // Between the next refresh and the one after it. Nothing is left out if nobody asks until then.
             if drawn is .Waited { sh.rest_until = frame.target + frame.period + frame.period / 2 }
         }
-    } else {
-        sh.ui.handle(mut state, at, what, view)
+        return
+    }
+    let heard = Tool.hears(sh.window.id(), sh.ui, at, what)
+    if !(heard is .Kept) {
+        if heard is .Left { sh.ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }), view) } else { sh.ui.handle(mut state, at, what, view) }
         sh.serve(mut state, at, view)
         sh.publish()
     }
+    if !(heard is .Passed) { sh.point(Tool.cursor(sh.window.id())) }
 }
 
 /// Carries out what handlers asked of the system, because a view cannot call it.
@@ -239,11 +249,7 @@ fn Shell.serve<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(m
         let held = ichor.platform.Platform.clipboard()
         if held is .Some(text) { sh.ui.handle(mut state, at, .Paste(text.clone()), view) }
     }
-    let cursor = sh.ui.cursor()
-    if cursor != sh.cursor {
-        ichor.platform.Platform.set_cursor(sh.window, cursor)
-        sh.cursor = cursor
-    }
+    sh.point(sh.ui.cursor())
     let secret = sh.ui.secret_input()
     if secret != sh.secret {
         ichor.platform.Platform.set_secret_input(sh.window, secret)
@@ -258,13 +264,20 @@ fn Shell.serve<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(m
     sh.typing = place
 }
 
+fn Shell.point(mut sh: Shell, cursor: ichor.event.Cursor) needs { ichor.platform.Platform } {
+    if cursor == sh.cursor { return }
+    ichor.platform.Platform.set_cursor(sh.window, cursor)
+    sh.cursor = cursor
+}
+
 /// Tells the platform what assistive tools should hear about.
 fn Shell.publish(mut sh: Shell) needs { ichor.platform.Platform } {
     sh.ui.report(mut sh.news)
     if !sh.news.is_empty() { ichor.platform.Platform.publish(sh.window, sh.news) }
 }
 
-fn Shell.close(move sh: Shell) needs { ichor.platform.Platform } {
+fn Shell.close(move sh: Shell) needs { ichor.platform.Platform, Tool } {
     let Shell { window, surface, .. } = move sh
+    Tool.closes(window.id())
     ichor.platform.Platform.close(move window, move surface)
 }
