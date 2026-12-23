@@ -16,7 +16,7 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
-- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
@@ -827,7 +827,43 @@ s.see(.Text, "The disk is full.")
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
 
-## 15. Let a test look for trouble
+## 15. Split the window into panes
+
+[`lab/guide_panes`](../lab/guide_panes) shows the titles on the left, and what the chosen book is about on the right. `blood run guide.panes.main` opens it on a Mac. A pane is an ordinary container in a row or a column, and `ui.divider` between two of them is the line that the user drags:
+
+```blood lab/guide_panes/main.blood
+ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+    ui.column(ichor.Style { width: .Fixed(me.side), min_width: 120.0, ..PANE }) { ui => titles(mut ui, mut me)? }
+    ui.divider("Titles", mut me.side)?
+    ui.column(ichor.Style { width: .Fill(1.0), min_width: 200.0, ..PANE }) { ui => about(mut ui, me) }
+}
+```
+
+**The size of the pane is a number in your state**, here `side: f32`. The divider changes that number, and the pane is drawn with it. So you can save it, and a pane that you hide with an `if` comes back as wide as it was.
+
+A drag stops at the `min_width` of each pane. In a column that is `min_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
+
+For a pane on the right or at the bottom, write `ui.divider("Terminal", mut me.terminal, after: true)?`. The divider then sizes the pane after it. Two panes that share their room draw with `.Fill(me.left)` and `.Fill(1.0 - me.left)`, and their divider takes `mut me.left`. Panes can hold other panes.
+
+**Give the window a `min_size`.** When the window gets narrower, the pane with `.Fill` gives way first and then the others, down to their minimums. `me.side` stays as it is, and in a wider window the pane has that width again. Below the sum of the minimums the last pane is cut off:
+
+```blood lab/guide_panes/main.blood
+/// Both panes at their smallest, and the line between them.
+const SMALLEST: ichor.Size = ichor.Size { w: 120.0 + 1.0 + 200.0, h: 200.0 }
+```
+
+```blood lab/guide_panes/main.blood
+let options = ichor.platform.WindowOptions { title: "Books", appearance: .Some(.Dark), size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
+```
+
+A test drags the divider by its name:
+
+```blood lab/guide_panes/main.blood
+s.drag(.Splitter, "Titles", 40, 0)
+assert s.state().app.side == 200.0
+```
+
+## 16. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -840,7 +876,7 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 16. Build it for others
+## 17. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 

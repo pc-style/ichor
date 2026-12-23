@@ -327,9 +327,91 @@ The short names, such as `ichor.Color`, need one more step. A fetched package ma
 
 With only the first change, all 821 tests passed and a build of 1,000 rows took 0.7% fewer instructions. No call in a view changed. A component that hands on its own call site has to pass it by hand, and `std.dbg_site` is public but undocumented. I did not run all tests with the four changes together, and did not try the 68 callback names that an app with a window would have to list.
 
+## Panes are containers with a divider between them
+
+`pkg/ichor/divider.blood` has it, and `lab/guide_panes` an application with one.
+
+```text
+ui.row(ROOM) { ui =>
+    ui.column(width: .Fixed(me.side), min_width: 160.0, height: .Fill(1.0)) { ui => files(mut ui, mut me)? }
+    ui.divider("Side bar", mut me.side)?
+    ui.column(width: .Fill(1.0), min_width: 300.0, height: .Fill(1.0)) { ui => editor(mut ui, mut me)? }
+}
+```
+
+**The application owns the size, as a plain `f32`.** It is the number that the pane is drawn with: points for `.Fixed(me.side)`, a share for `.Fill(me.left)`. So it can be saved, and a pane that is hidden with `if` comes back as wide as it was. `after: true` sizes the pane behind the divider, for a panel on the right or at the bottom. Panes nest without anything more.
+
+**The smallest sizes are those of the panes,** `min_width` and `min_height`. The divider reads them and stops there, and also where the other panes have no more to give.
+
+**In a narrow window layout takes from the panes, and the number stays.** With 240, 300 and 200 points as above and an outline on the right:
+
+| Window | Files, 240, at least 160 | Middle, at least 300 | Outline, 200, at least 120 |
+|---:|---:|---:|---:|
+| 1,200 | 240 | 758 | 200 |
+| 742 | 240 | 300 | 200 |
+| 662 | 180 | 300 | 180 |
+| 500 | 160 | 300 | 120, and its right edge is outside the window |
+
+A wider window gives it all back. A drag goes on from what shows and not from the number. Below the sum of the minimums the last pane is cut off. A view cannot hide one then, because it does not know the size of the window and does not run for a new one. The application should set the smallest size of its window (`min_size`).
+
+**Keys:** the two arrows across the divider move it by 10 points, Home and End as far as it goes, and it is one Tab stop. A press leaves the focus where it was. A drag that is cancelled puts the size back. W3C also has Enter close and reopen the pane. That stays with the application, which knows how else the pane is shown.
+
+**The pointer finds a thin line three points to each side.** `Ui.place` lists that strip after the last pane, so it lies over the panes and under popovers, menus and modals. It is cut off at the container around the panes. A scroll bar at the edge of the pane before it can be grabbed in 10 of its 13 points. The thumb is drawn from 2 to 8 points from the edge, or to 11 under the pointer, so the divider takes the nearest one of its 6 points. A line of 7 points or more has no strip.
+
+**A tool hears a `Splitter`** with the size of its pane in points, and moves it with `Action.Step`. Up always makes the pane larger, also when it is the one after the divider.
+
+One call that holds both panes does not work: a block that uses `me` beside `mut me.side` is refused with `call_aliases`, and two blocks after one call are a syntax error.
+
+## Planned: a tree is a list of the rows that show
+
+`lab/api_tree` has it on today's `ichor`, with five tests and a benchmark. In `pkg` an application would write:
+
+```text
+fn Project.pick(mut me: Project, p: ichor.Pick) { me.tree.pick(p) { of, out => children(me.all, of, mut out) } }
+
+ui.tree("Files") { ui =>
+    ui.on_pick() { p => me.pick(p) }?
+    ui.list(mut me, me.tree.len(), { me, i => me.tree.row(i).key }, show: me.tree.chosen.show) { ui, me, i =>
+        let row = me.tree.row(i)
+        let on = me.tree.chosen.has(row.key)
+        ui.row(if on { CHOSEN } else { LINE }) { ui =>
+            ui.role(.Row, me.all[row.key].name, selected: .Some(on))
+            ui.branch(row)
+            ui.text(me.all[row.key].name)
+        }
+    }
+}
+```
+
+**The application keeps an `ichor.Outline` beside its data.** It holds the rows that show, the keys of the open branches, and the `Chosen` rows. The block adds the children of one branch, as keys. It is asked only when a branch opens, or for every open one in `me.tree.fill() { .. }` after the data changed. So a folder can be read from disk when it opens, with another `fill` when its files are there. A branch that closes and opens again shows what was open in it.
+
+**One handler hears everything,** as in a table. `Pick` gets a variant `Fold { row: Option<u64>, open: bool }`. The triangle and tools name a row. Right and Left send `None`, the current row, and `Outline.pick` knows the rest: Right opens a branch, or goes to its first child, and Left closes it, or goes to its parent. `ui.branch(row)` draws the indent and the triangle in one node, so in a tree with columns it goes in the first cell.
+
+**Closing a branch lets go of the rows in it.** AppKit does so too ("a collapsed item's children lose their status as being selected"). Otherwise a user could delete a row that does not show. If the current row was in it, the branch is chosen instead, or the next arrow key would start at the top. The prototype does the second part. The first needs a function in `Chosen`.
+
+**A tree of 202,020 rows costs what a list of them costs.** Built with `--release --lto full`, 1,200 × 1,000 points at scale 2, with a picture each step, in microseconds:
+
+| | 10,101 rows | 202,020 rows |
+|---|---:|---:|
+| A wheel notch in a plain `ui.list` | 25 | 25 |
+| A wheel notch in the tree | 31 | 31 |
+| An arrow key | 46 | 47 |
+| Open or close a branch of 100 near the top | 217 | 372 |
+| Open or close a branch of 10,100 at the top | 195 | 399 |
+| `fill` with every branch open, without a picture | 88 | 3,553 |
+
+A row that shows takes 24 bytes. Opening and closing move those after it, and a key looks for the current row among them, which is what grows. One branch of 200,000 rows opens in 3.4 ms and closes in 0.2 ms. Scrolling allocates 7 times in 120 notches, a list once. Opening and closing allocate 11 to 13 times a step.
+
+**What a tool needs:** one new role `Tree` that holds the `Row`s, `Entry.branch` with the level, the place and the number of children in the branch (W3C asks for all three when rows are missing), `Can.expand`, and `Action.Expand(bool)`, which arrives as a `Pick.Fold`. `Entry.grid` stays as in a table. Thread 07 agrees with this list.
+
+What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. The block can use other fields, such as `me.all`, but no method of all of `me` (`call_aliases`).
+
+Not planned: dragging rows, and letters that go to a row. The letters need the names of rows that are not drawn, so the application would have to give them.
+
 ## Not verified
 
 - Command palette, text editor and multi-window app are not written in any of the forms. `lab/api_examples` has a cart, a searchable list with a menu, and a login form that waits for a server.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
+- Of the plan for the tree: `ui.tree`, `ui.branch`, `Pick.Fold` from a press on the triangle, and everything about tools. The prototype has a button for the triangle and an `on_key` of its own. Nothing of either plan ran on a Mac.
