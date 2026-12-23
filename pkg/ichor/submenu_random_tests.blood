@@ -69,6 +69,10 @@ priv struct Table {
     held: bool = false
     pressed: Option<u64> = .None
     on_bar: bool = false
+    /// The last press was one of a key, so what has the focus shows it.
+    keys: bool = false
+    /// For each open menu: it opened for the pointer, or the pointer was in use since.
+    free: Vec<bool> = []
 }
 
 priv fn Table.send(mut s: Table, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, s.now, what, card) }
@@ -163,7 +167,15 @@ priv fn Table.stops(s: Table) -> (u64, Vec<u64>) {
     (menu, [it.id for it in s.me.items if it.within == menu && !it.locked])
 }
 
-priv fn Table.focus(s: Table) -> u64 { if s.ui.focused() is .Some(id) { number(s.ui.label(id.slot)) } else { 0 } }
+/// The entry with the focus, or 0 while a menu has it itself.
+priv fn Table.focus(s: Table) -> u64 { if s.ui.focused() is .Some(id) && !s.ui.nodes[id.slot.to_u64()].layer.starts() { number(s.ui.label(id.slot)) } else { 0 } }
+
+/// The entry that is lit because the pointer is on it, in the innermost menu.
+priv fn Table.lit(s: Table) -> Option<u64> {
+    let (_, stops) = s.stops()
+    for id in stops { if s.ui.input.hovers(s.node(id)) { return .Some(id) } }
+    .None
+}
 
 priv fn tangled(mut t: std.Tape) -> bool {
     let me = Card { most: [1000.0f32, 60.0][t.pick(2)] }
@@ -214,6 +226,7 @@ priv fn tangled(mut t: std.Tape) -> bool {
                     if s.open.is_empty() && edit { continue }
                     s.at = .Some(p)
                     t.show("down", (p.x.to_i64(), p.y.to_i64(), s.entry_at(s.at) ?? 0))
+                    s.keys = false
                     s.on_bar = s.ui.bar_at(p).is_some()
                     s.held = !s.on_bar && (s.open.is_empty() || s.under(p).is_some())
                     if s.under(p) is .Some((menu, on)) {
@@ -252,7 +265,11 @@ priv fn tangled(mut t: std.Tape) -> bool {
             }
             7 | 8 => {
                 let name = [ichor.event.KeyName.Right, .Left, .Down, .Up, .Enter, .Escape, .End, .Home][t.pick(8)]
-                t.show("key", ("$name", first))
+                let had = first
+                // While the menu has the focus itself, the keys go on from the entry that looks chosen.
+                if first == 0 && !s.open.is_empty() && !(name is .Left | .Escape) { first = s.lit() ?? 0 }
+                t.show("key", ("$name", had, first))
+                s.keys = true
                 let it = s.me.find(first)
                 match name {
                     .Right => if it is .Some(i) && i.kind is .Menu && !i.locked && s.depth(first) == s.open.len() { s.pick(i) }
@@ -263,7 +280,7 @@ priv fn tangled(mut t: std.Tape) -> bool {
                 }
                 s.send(.Key(ichor.event.Key { down: true, name }))
                 settled = !(name is .Enter)
-                if s.focus() != first || s.open != was { s.rest = .None }
+                if s.focus() != had || s.open != was { s.rest = .None }
                 if name is .Down | .Up | .Home | .End && !s.open.is_empty() {
                     let to = goal(s, first, name)
                     if s.focus() != to { t.show("wrong", "the focus went to ${s.focus()} and not to $to"); return false }
@@ -305,14 +322,18 @@ priv fn tangled(mut t: std.Tape) -> bool {
         let wrong = amiss(mut s)
         let n = s.open.len()
         if wrong.is_empty() && settled && n > 0 && n < was.len() && s.me.find(s.back[n]) is .Some(it) && !it.locked && s.focus() != it.id { wrong = "the focus is at ${s.focus()} and does not go back to ${it.id}" }
+        let fresh = n > 0 && (n > was.len() || was[n - 1] != s.open[n - 1])
+        if wrong.is_empty() && fresh { wrong = s.begins_badly() }
         let closed: Option<(u64, u64)> = .None
-        for k in 0..n { if k >= was.len() || was[k] != s.open[k] { if k < was.len() { closed = .Some((k, s.back[k])) }; s.back.truncate(k); break } }
+        for k in 0..n { if k >= was.len() || was[k] != s.open[k] { if k < was.len() { closed = .Some((k, s.back[k])) }; s.back.truncate(k); s.free.truncate(k); break } }
         // A pointer that rests moves the focus to the entry first. What else opens one leaves it where it is, or where
         // it goes when another submenu closes for this one.
         while s.back.len() < n {
             let k = s.back.len()
             s.back.push(if rested { s.open[k] } else if closed is .Some((at, to)) && at == k { to } else { first })
+            s.free.push(false)
         }
+        if !s.keys { for f in mut s.free { f = true } }
         if !wrong.is_empty() {
             t.show("wrong", wrong)
             return false
@@ -337,6 +358,16 @@ priv fn some_point(s: Table, mut t: std.Tape) -> ichor.Point {
         return ichor.Point { x: r.x + 3.0 + t.pick(3).to_f32() * 30.0, y: r.y + 3.0 + t.pick(2).to_f32() * 10.0 }
     }
     ichor.Point { x: t.pick(s.ui.size.w.to_u64()).to_f32(), y: t.pick(s.ui.size.h.to_u64()).to_f32() }
+}
+
+/// What is wrong with the focus when the innermost menu has just opened. For a key it is at the first stop, and
+/// otherwise the menu has it, unless it is only a box with buttons.
+priv fn Table.begins_badly(s: Table) -> str {
+    let (menu, stops) = s.stops()
+    if stops.is_empty() || menu != s.open[s.open.len() - 1] { return "" }
+    let entries = [it.id for it in s.me.items if it.within == menu && !(it.kind is .Stays)]
+    let to = if s.keys || entries.is_empty() { stops[0] } else { 0 }
+    if s.focus() == to { "" } else { "the menu of $menu opens with the focus at ${s.focus()} and not at $to" }
 }
 
 /// Where a key takes the focus in the innermost menu.
@@ -370,7 +401,8 @@ priv fn amiss(mut s: Table) -> str {
         let slot: u32 = 0
         for (id, layer) in menus { if id == menu { slot = layer } }
         if s.ui.layer_of(at.slot) != slot { return "the focus is not in the menu of $menu" }
-        if at.slot == slot && !stops.is_empty() { return "the menu of $menu has the focus itself" }
+        let k = s.depth(menu)
+        if at.slot == slot && !stops.is_empty() && s.keys && !(k < s.free.len() && s.free[k]) { return "the menu of $menu has the focus itself" }
     }
     let picture = ichor.scene.Scene.new(s.ui.size)
     s.ui.paint(mut picture)
