@@ -10,7 +10,14 @@ pub struct FieldOptions {
     pub selection: ichor.scene.Color = ichor.scene.Color.hex(0x2f4f8f)
     /// Shown, but takes no input and no focus.
     pub disabled: bool = false
+    /// For a password. The field shows a dot for each letter, and assistive tools hear the dots. Copying,
+    /// cutting and undoing do nothing, a step by a word goes all the way, and no input method sees what
+    /// is typed.
+    pub secret: bool = false
 }
+
+/// Stands for a letter of a secret text.
+priv const DOT: str = "\u{2022}"
 
 pub const FIELD: Style = Style {
     width: .Fill(1.0)
@@ -39,10 +46,45 @@ pub fn Ui.field(mut ui: Ui, name: str, mut value: str, options: FieldOptions = F
         line.fit(value)
         // Nobody can finish it any more, and the program may have changed the text since.
         if options.disabled || ui.composing != .Some(ui.here()) { line.composed.clear() }
-        if ui.pass is .Build { ui.say_text(ui.here(), value, ichor.access.Selection { anchor: line.anchor, caret: line.caret }) }
+        if options.secret { line.forget() }
+        if ui.pass is .Build { ui.say_line(value, line, options.secret) }
         let text = ui.field_text(site, name, value, line, options)
-        if !options.disabled { ui.field_input(text, mut value, mut line)? }
+        if !options.disabled { ui.field_input(text, mut value, mut line, options.secret)? }
     }
+}
+
+/// Tells assistive tools the text and what is selected in it.
+priv fn Ui.say_line(mut ui: Ui, value: str, line: ichor.edit.Line, secret: bool) {
+    let selection = ichor.access.Selection { anchor: drawn_at(value, line.anchor, secret), caret: drawn_at(value, line.caret, secret) }
+    if !secret { return ui.say_text(ui.here(), value, selection) }
+    let dots = std.mem.take(mut ui.scratch)
+    dots.clear()
+    push_dots(mut dots, value)
+    ui.say_text(ui.here(), dots, selection)
+    ui.scratch = move dots
+}
+
+priv fn push_dots(mut out: str, text: str) { for _ in 0..count_letters(text, text.len()) { out.push(DOT) } }
+
+/// How many letters begin before `end`, an accent or an emoji being part of one.
+priv fn count_letters(text: str, end: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        at = text.next_grapheme(at)
+        n += 1
+    }
+    n
+}
+
+/// Where a place in the text is in what is drawn.
+priv fn drawn_at(text: str, at: u32, secret: bool) -> u32 { if secret { (count_letters(text, at.to_u64()) * DOT.len()).to_u32() } else { at } }
+
+/// Which place in the text a place in the dots is.
+priv fn behind_dots(text: str, at: u32) -> u32 {
+    let p: u64 = 0
+    for _ in 0..at.to_u64() / DOT.len() { if p < text.len() { p = text.next_grapheme(p) } }
+    p.to_u32()
 }
 
 /// Describes what the field shows, and returns the node of its text.
@@ -56,37 +98,45 @@ priv fn Ui.field_text(mut ui: Ui, site: std.Site, name: str, value: str, line: i
     if empty {
         shown.clear()
         if options.placeholder is .Some(p) { shown.push(p) } else { shown.push(name) }
+    } else if options.secret {
+        shown.clear()
+        push_dots(mut shown, value)
+        push_dots(mut shown, line.composed)
     } else { line.show(value, mut shown) }
     let color = if empty { options.placeholder_color } else { ichor.scene.Color {} }
     let style = Style { color, pad: ichor.layout.Edges { right: CARET } }
     let text = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, shown)
     ui.scratch = move shown
-    if ui.pass is .Build && !options.disabled && ui.has_focus(field) { ui.mark(marks_of(line, text, options.selection)) }
+    if ui.pass is .Build && !options.disabled && ui.has_focus(field) { ui.mark(marks_of(value, line, text, options)) }
     text
 }
 
-priv fn marks_of(line: ichor.edit.Line, node: ichor.core.NodeId, selection: ichor.scene.Color) -> Marks {
+priv fn marks_of(value: str, line: ichor.edit.Line, node: ichor.core.NodeId, options: FieldOptions) -> Marks {
+    let secret = options.secret
+    let selection = options.selection
+    let at = drawn_at(value, line.caret, secret)
     if line.composed.is_empty() {
         let (from, to) = line.selected()
         let side: ichor.text.Side = if line.before { .Before } else { .After }
-        return Marks { node, caret: ichor.text.Position { byte: line.caret, side }, from, to, selection }
+        return Marks { node, caret: ichor.text.Position { byte: at, side }, from: drawn_at(value, from, secret), to: drawn_at(value, to, secret), selection, secret }
     }
-    let at = line.caret
+    let to = at + drawn_at(line.composed, line.composed_to, secret)
     Marks {
         node
-        caret: ichor.text.Position { byte: at + line.composed_to, side: .Before }
-        from: at + line.composed_from
-        to: at + line.composed_to
+        caret: ichor.text.Position { byte: to, side: .Before }
+        from: at + drawn_at(line.composed, line.composed_from, secret)
+        to
         under_from: at
-        under_to: at + line.composed.len().to_u32()
+        under_to: at + drawn_at(line.composed, line.composed.len().to_u32(), secret)
         selection
+        secret
     }
 }
 
 /// Takes the input that is for the field, which is the container around this call.
-priv fn Ui.field_input(mut ui: Ui, text: ichor.core.NodeId, mut value: str, mut line: ichor.edit.Line) fails { Done } {
+priv fn Ui.field_input(mut ui: Ui, text: ichor.core.NodeId, mut value: str, mut line: ichor.edit.Line, secret: bool) fails { Done } {
     let field = ui.here()
-    if ui.takes(field, .Key) && line.key(mut value, ui.key, ichor.edit.Keys { rtl: ui.is_rtl(text) }) { ui.done()? }
+    if ui.takes(field, .Key) && line.key(mut value, ui.key, ichor.edit.Keys { rtl: ui.is_rtl(text), secret }) { ui.done()? }
     // `place_caret` says where the caret is, once that is known.
     ui.on_text(ichor.core.Rect {}) { t =>
         match t {
@@ -94,8 +144,12 @@ priv fn Ui.field_input(mut ui: Ui, text: ichor.core.NodeId, mut value: str, mut 
             .Compose(c) => line.compose(mut value, c)
         }
     }?
-    if ui.takes(field, .Pointer) && ui.point_at(field, text, value, mut line) { ui.done()? }
-    if line.has_selection() {
+    if ui.takes(field, .Pointer) && ui.point_at(field, text, value, mut line, secret) { ui.done()? }
+    if line.has_selection() && secret {
+        // Taken, so that a container around the field does not copy or cut something else instead.
+        ui.on_action(Edit.Copy) {}?
+        ui.on_action(Edit.Cut) {}?
+    } else if line.has_selection() {
         ui.on_copy(.Copy) { line.selected_text(value) }?
         ui.on_copy(.Cut) {
             let cut = line.selected_text(value)
@@ -110,14 +164,15 @@ priv fn Ui.field_input(mut ui: Ui, text: ichor.core.NodeId, mut value: str, mut 
 }
 
 /// Moves the caret to the pointer. Returns whether the press is for the field.
-priv fn Ui.point_at(mut ui: Ui, field: ichor.core.NodeId, text: ichor.core.NodeId, value: str, mut line: ichor.edit.Line) -> bool {
+priv fn Ui.point_at(mut ui: Ui, field: ichor.core.NodeId, text: ichor.core.NodeId, value: str, mut line: ichor.edit.Line, secret: bool) -> bool {
     let p = ui.press
     if !(p.button is .Left) { return false }
     if p.kind is .Up | .Cancel { return true }
     let at = ui.position_at(text, ui.rect(field).x + p.at.x)
+    if secret { at.byte = behind_dots(value, at.byte) }
     let before = at.side is .Before
     let down = p.kind is .Down
-    if p.clicks >= 3 { line.select_all(value) } else if p.clicks == 2 {
+    if p.clicks >= 3 || (secret && p.clicks == 2) { line.select_all(value) } else if p.clicks == 2 {
         if down { line.select_word(value, at.byte, before) } else { line.drag_word(value, at.byte, before) }
     } else { line.place(value, at.byte, before, !down || p.mods.shift) }
     true
