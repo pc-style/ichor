@@ -18,19 +18,67 @@ pub fn run<S: std.Storable>(
     view: fn(mut ichor.Ui, mut S) -> ()
     move setup: ichor.app.Setup
 ) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls } fails { ichor.platform.Refused, ichor.text.FontError } {
-    let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail ichor.platform.Refused { reason } }
-    defer ichor.render.MetalRenderer.release(move gpu)
-    let list = ichor.scene.DrawList.new()
-    let attached = false
+    let screen = Screen.new()?
+    defer Screen.release(move screen)
     ichor.app.run(options, move state, view, move setup) { surface, scene, textures, metrics, frame =>
-        match surface.native() {
-            .Metal { layer } => {
-                if !attached { gpu.attach(layer) }
-                attached = true
-                list.build(scene, metrics.scale)
-                gpu.present(layer, scene, list, textures, frame.live)
-            }
-            .None => true
-        }
+        screen.draw(surface, scene, textures, metrics, frame)
     }?
+}
+
+/// Like `run`, for a program that also has work done off the main thread. `ichor.app.run_jobs` says how
+/// a view asks for it.
+///
+/// ```text
+/// provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+///     let end = ichor.work.staff<Job, Reply, App>({ orders, done =>
+///         ichor.work.serve(4, orders, done) { move job, stop => work(move job, stop) }
+///     }) { desk => ichor.desktop.run_jobs(options, App.new(), view, setup, mut desk)? }
+/// }
+/// ```
+pub fn run_jobs<S: ichor.work.Program<J, R> + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    options: ichor.platform.WindowOptions
+    move state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
+    move setup: ichor.app.Setup
+    mut desk: ichor.work.Desk<J, R>
+) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let screen = Screen.new()?
+    defer Screen.release(move screen)
+    ichor.app.run_jobs(options, move state, view, move setup, mut desk) { surface, scene, textures, metrics, frame =>
+        screen.draw(surface, scene, textures, metrics, frame)
+    }?
+}
+
+/// What draws in one window.
+linear struct Screen {
+    gpu: ichor.render.MetalRenderer
+    list: ichor.scene.DrawList
+    /// The renderer knows the window's layer.
+    attached: bool
+}
+
+fn Screen.new() -> Screen needs { ichor.render.MetalCalls } fails { ichor.platform.Refused } {
+    let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail ichor.platform.Refused { reason } }
+    Screen { gpu: move gpu, list: ichor.scene.DrawList.new(), attached: false }
+}
+
+/// False when the surface had no room for the picture.
+fn Screen.draw(
+    mut s: Screen
+    surface: ichor.platform.Surface
+    scene: ichor.scene.Scene
+    textures: ichor.scene.TextureUpdates
+    metrics: ichor.event.Metrics
+    frame: ichor.event.Frame
+) -> bool needs { ichor.render.MetalCalls } {
+    let .Metal { layer } = surface.native() else { return true }
+    if !s.attached { s.gpu.attach(layer) }
+    s.attached = true
+    s.list.build(scene, metrics.scale)
+    s.gpu.present(layer, scene, s.list, textures, frame.live)
+}
+
+fn Screen.release(move s: Screen) needs { ichor.render.MetalCalls } {
+    let Screen { gpu, .. } = move s
+    ichor.render.MetalRenderer.release(move gpu)
 }

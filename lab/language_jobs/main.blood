@@ -1,0 +1,73 @@
+/// Three jobs start with the window, without a click: one of 500 ms, the same with a delay of 1 s, and
+/// one that only ends when it is cancelled. The window shows each answer, and every job prints a line
+/// when it ends. Closing the window has to end the last job at once.
+namespace lab.language_jobs
+
+@derive(Copy, Eq, Hash)
+enum Job { Nap(u64) }
+@derive(Copy)
+enum Reply { Slept(u64) }
+
+/// Ten minutes.
+const HANG: u64 = 600_000
+
+struct App {
+    asks: ichor.work.Asks<Job>
+    soon: ichor.work.Fetch<u64> = .Idle
+    later: ichor.work.Fetch<u64> = .Idle
+    asked: ichor.work.Fetch<u64> = .Idle
+    hang: ichor.work.Fetch<u64> = .Idle
+    clicks: u64 = 0
+}
+
+impl ichor.work.Program<Job, Reply> for App {
+    fn take_asks(mut me: App) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: App, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Reply) {
+        let .Slept(ms) = answer
+        let _ = me.soon.land(ticket, ms) || me.later.land(ticket, ms) || me.asked.land(ticket, ms) || me.hang.land(ticket, ms)
+    }
+}
+
+fn line(mut ui: ichor.Ui, name: str, f: ichor.work.Fetch<u64>) {
+    ui.text(match f { .Idle => "$name: not asked", .Waiting(_) => "$name: waiting", .Ready(ms) => "$name: slept $ms ms" })
+}
+
+fn view(mut ui: ichor.Ui, mut me: App) {
+    try {
+        ui.column(gap: 8.0) { ui =>
+            line(mut ui, "Soon", me.soon)
+            line(mut ui, "Later", me.later)
+            line(mut ui, "Asked", me.asked)
+            line(mut ui, "Never", me.hang)
+            ui.button("Ask for 3 s") { me.asked.ask(mut me.asks, .Nap(3000)) }?
+            ui.button("Clicked ${me.clicks} times") { me.clicks += 1 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn say(s: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$s\n") }
+
+fn work(job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let .Nap(ms) = job
+    let begun = std.sys.Clock.now()
+    let cut = stop.token().wait_timeout(ms * 1_000_000)
+    say("job of $ms ms ${if cut { "was cancelled" } else { "ended" }} after ${(std.sys.Clock.now() - begun) / 1_000_000} ms")
+    .Slept(ms)
+}
+
+/// Start it in the repository, where it finds the font.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    let options = ichor.platform.WindowOptions { title: "Jobs", size: ichor.core.Size { w: 320.0, h: 240.0 } }
+    let me = App { asks: ichor.work.Asks.new() }
+    me.soon.ask(mut me.asks, .Nap(500))
+    me.later.ask(mut me.asks, .Nap(500), after: 1000)
+    me.hang.ask(mut me.asks, .Nap(HANG))
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        say("pool of ${std.tasks.Tasks.width()}")
+        let end = ichor.work.staff<Job, Reply, App>({ orders, done =>
+            ichor.work.serve(4, orders, done) { move job, stop => work(job, stop) }
+        }) { desk => ichor.desktop.run_jobs(options, move me, view, move setup, mut desk)? }
+        say("left with soon ${end.soon is .Ready(_)}, later ${end.later is .Ready(_)}, asked ${end.asked is .Ready(_)}, never ${end.hang is .Ready(_)}, ${end.clicks} clicks")
+    }
+}
