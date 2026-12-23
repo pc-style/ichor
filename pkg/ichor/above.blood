@@ -112,6 +112,7 @@ priv struct Raised {
     /// does nothing else.
     leaving: bool = false
     claim: Claim = .Keeps
+    trace: Trace = .None
 }
 
 /// Whether a layer that wants the focus gets it.
@@ -122,6 +123,17 @@ priv enum Claim {
     Waits
     /// It is back in sight, but the user went on somewhere else in the meantime, and stays there.
     Yields
+}
+
+/// What a layer knows of the focus that it had.
+@derive(Copy, Eq)
+priv enum Trace {
+    /// It did not have it when the last event ended, or the view has been asked to close it since.
+    None
+    /// The focus is in it, or in a layer that it opened.
+    Held
+    /// It is out of sight and cannot have the focus, which went to this control, or to nothing.
+    Left(Option<ichor.core.NodeId>)
 }
 
 /// The layers.
@@ -181,8 +193,10 @@ pub fn Ui.tooltip(mut ui: Ui, text: str, options: TooltipOptions = TooltipOption
 }
 
 /// Runs `act` when the user wants the layer around this call gone: with Escape, with a press outside it, or
-/// by scrolling a popover that has the focus out of sight. The layer goes when the view stops opening it.
-/// One without this call stays, and takes the focus again when it is back in sight.
+/// by scrolling a popover that has the focus out of sight. If the program scrolls it there, or moves what it
+/// belongs to, `act` runs once the focus goes on from the container that the popover was opened in, which it does
+/// at once if nothing in there can have it. The layer goes when the view stops opening it. One without this call
+/// stays, and takes the focus again when it is back in sight and the focus has not gone on.
 @inline
 pub fn Ui.on_dismiss(mut ui: Ui, act: () -> ()) fails { Done } {
     let id = ui.tree.id_at(ui.layer_of(ui.tree.current().slot))
@@ -468,10 +482,31 @@ fn Ui.note_dark_layers(mut ui: Ui) {
         let layer = ui.above.layers[k]
         let dark = ui.is_dark(layer.id.slot)
         if layer.leaving || dark == (layer.claim is .Waits) { continue }
-        let gone_on = ui.focused() is .Some(id) && !ui.holds(ui.tree.parent_of(layer.id.slot), id.slot)
-        ui.above.layers[k].claim = if dark { .Waits } else if gone_on { .Yields } else { .Keeps }
+        ui.above.layers[k].claim = if dark { .Waits } else if ui.has_gone_on(layer) { .Yields } else { .Keeps }
         ui.relist = true
     }
+}
+
+/// Whether the focus is elsewhere than where the popover would take it back from: outside the container that it
+/// was opened in, or no longer where it went when the popover lost it.
+fn Ui.has_gone_on(ui: Ui, layer: Raised) -> bool {
+    let around = ui.tree.id_at(ui.tree.parent_of(layer.id.slot))
+    ui.focused().is_some() && !ui.input.state.focus.contains(around) || layer.trace is .Left(to) && ui.focused() != to
+}
+
+/// Notes where the focus goes from a layer that had it, if it cannot stay because the layer is out of sight.
+fn Ui.trace_focus(mut ui: Ui) {
+    for k in 0..ui.above.layers.len() {
+        let l = ui.above.layers[k]
+        if !(l.trace is .Held) || ui.input.state.focus.contains(l.id) { continue }
+        ui.above.layers[k].trace = if ui.is_dark(l.id.slot) { .Left(ui.focused()) } else { .None }
+    }
+}
+
+/// Notes at the end of an event which layers have the focus. During one, while a list looks for its rows, a menu
+/// in a row can come into sight for a moment and take it.
+fn Ui.trace_holders(mut ui: Ui) {
+    for l in mut ui.above.layers { if ui.input.state.focus.contains(l.id) { l.trace = .Held } }
 }
 
 /// The next step of an event. Scrolling changes which controls there are when it takes a menu out of
@@ -672,6 +707,7 @@ fn Ui.dismiss_hidden<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.N
     while ui.tree.contains(layer) && ui.is_dark(layer.slot) {
         // The view may close more than it is asked to, so look for the next one first.
         let next = ui.tree.id_at(ui.layer_of(ui.tree.parent_of(layer.slot)))
+        for l in mut ui.above.layers { if l.id == layer { l.trace = .None } }
         let _ = ui.dismiss(mut state, layer, view)
         layer = next
     }
