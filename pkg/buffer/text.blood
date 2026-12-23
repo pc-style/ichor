@@ -1,10 +1,13 @@
 /// Text kept in pages of 2 KB, so that an edit moves only the bytes of one page. An offset is a count of
-/// bytes from the start, and a line ends with a line feed.
+/// bytes from the start. A line ends with `\n` or `\r\n`, and the text keeps each as it was, so a file with
+/// both is saved as it was read.
 namespace ichor.buffer
 
 /// The room in a page, and how much of it a new page uses.
 const PAGE: u64 = 2048
 priv const FRESH: u64 = 1536
+/// How many empty pages keep their memory for the text that comes next.
+priv const SPARE: u64 = 1024
 
 /// A place as a line and the bytes before it in that line, both counted from 0.
 @derive(Copy, Eq, Ord, Show)
@@ -46,12 +49,14 @@ pub fn Text.reaches(t: Text, at: u32) -> bool { at.to_u64() <= t.order.len }
 
 pub fn Text.has_line(t: Text, line: u32) -> bool { line.to_u64() <= t.order.breaks }
 
-/// The place of an offset.
+/// The place of an offset. Between the two characters of a `\r\n` it is the end of the line.
 pub fn Text.place(t: Text, at: u32) -> Place requires t.reaches(at) {
     let s = t.order.find_byte(at.to_u64())
+    let page: [u8] = t.pages[t.order.at(s).page]
     let within = at.to_u64() - s.len
-    let line = (s.breaks + breaks(t.pages[t.order.at(s).page], 0, within)).to_u32()
-    Place { line, column: at - t.line_start(line) }
+    let line = (s.breaks + breaks(page, 0, within)).to_u32()
+    let splits = within > 0 && page[within - 1] == '\r' && at < t.len() && t.part(at)[0] == '\n'
+    Place { line, column: at - t.line_start(line) - if splits { 1 } else { 0 } }
 }
 
 /// The offset of a place. A line past the last one counts as the last, and a column past the end of its
@@ -70,9 +75,23 @@ pub fn Text.line_start(t: Text, line: u32) -> u32 requires t.has_line(line) {
     (s.len + find_break(t.pages[t.order.at(s).page], line.to_u64() - s.breaks) + 1).to_u32()
 }
 
-/// Where a line ends, before its line break.
+/// Where a line ends, before its line break. To join it with the next line, cut from here to where that
+/// one starts.
 pub fn Text.line_end(t: Text, line: u32) -> u32 requires t.has_line(line) {
-    if line + 1 == t.lines() { t.len() } else { t.line_start(line + 1) - 1 }
+    if line + 1 == t.lines() { return t.len() }
+    let s = t.order.find_break(line.to_u64() + 1)
+    let page: [u8] = t.pages[t.order.at(s).page]
+    let within = find_break(page, line.to_u64() + 1 - s.breaks)
+    let at = (s.len + within).to_u32()
+    // A page can begin with the second half of a `\r\n`.
+    let before = if within > 0 { page[within - 1] } else if at > 0 { t.part(at - 1)[0] } else { 0 }
+    if before == '\r' { at - 1 } else { at }
+}
+
+/// What the text ends its first line with, or `\n` when it has only one. An editor adds this for Enter, and
+/// puts it into what is pasted.
+pub fn Text.line_break(t: Text) -> str {
+    if t.lines() > 1 && t.line_start(1) - t.line_end(0) == 2 { "\r\n" } else { "\n" }
 }
 
 /// Puts a line without its line break into `out`, in place of what is there.
@@ -197,13 +216,16 @@ priv fn Text.add(mut t: Text, at: u64, add: [u8]) {
 }
 
 priv fn Text.take_page(mut t: Text) -> u32 {
-    if (try t.spare.pop()) is .Ok(page) { return page }
+    if (try t.spare.pop()) is .Ok(page) {
+        t.pages[page].reserve(PAGE)
+        return page
+    }
     t.pages.push(Vec.with_capacity(PAGE))
     t.pages.len().to_u32() - 1
 }
 
 priv fn Text.free_page(mut t: Text, page: u32) {
-    t.pages[page].clear()
+    if t.spare.len() < SPARE { t.pages[page].clear() } else { t.pages[page] = [] }
     t.spare.push(page)
 }
 

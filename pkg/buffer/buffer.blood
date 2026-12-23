@@ -31,11 +31,25 @@ pub enum Fault {
     TooLong
 }
 
-/// What is undone at once.
+/// What is undone at once: the changes since the group before it.
+@derive(Copy)
 priv struct Group {
+    /// The end of its changes in `History.run`.
+    changes: u64
+    /// Where `History.carets` has the carets from before it, those from after it, and where they end.
+    before: u64
+    after: u64
+    end: u64
+}
+
+/// Everything that can be undone or done again. The groups share three lists, so that a new one takes no
+/// memory of its own.
+priv struct History {
     run: Run = Run {}
-    before: Vec<Selection> = []
-    after: Vec<Selection> = []
+    groups: Vec<Group> = []
+    carets: Vec<Selection> = []
+    /// How many groups are done. The ones after them are undone.
+    done: u64 = 0
 }
 
 /// What the last change was, for the next one to go on with.
@@ -48,14 +62,12 @@ pub struct Buffer {
     log: Run
     /// The revision before the first change in `log`.
     log_from: u32
-    priv done: Vec<Group>
-    priv undone: Vec<Group>
-    priv done_size: u64
+    priv past: History
     priv last: Last
 }
 
 pub fn Buffer.new(text: str) -> Buffer requires text.len() <= std.u32.MAX.to_u64() {
-    Buffer { text: Text.new(text), log: Run {}, log_from: 0, done: [], undone: [], done_size: 0, last: .Nothing }
+    Buffer { text: Text.new(text), log: Run {}, log_from: 0, past: History {}, last: .Nothing }
 }
 
 /// The text as it is now. `text().to_owned()` is a snapshot, which `Text.follow` brings up to date.
@@ -70,7 +82,7 @@ pub fn Buffer.fault(b: Buffer, edits: [Edit]) -> Option<Fault> {
         if from < end { return .Some(.OutOfOrder) }
         end = from + e.cut.to_u64()
         if end > b.text.len().to_u64() { return .Some(.PastEnd) }
-        if !b.text.is_boundary(e.at) || !b.text.is_boundary(end.to_u32()) { return .Some(.SplitsCharacter) }
+        if !b.text.is_boundary(e.at) || (e.cut > 0 && !b.text.is_boundary(end.to_u32())) { return .Some(.SplitsCharacter) }
         len = len + e.add.len() - e.cut.to_u64()
     }
     if len > std.u32.MAX.to_u64() { .Some(.TooLong) } else { .None }
@@ -93,58 +105,48 @@ pub fn Buffer.apply(mut b: Buffer, edits: [Edit], how: Kind, mut carets: Vec<Sel
     }
     if edits.len == 0 { return }
     let now = kind_of(how, edits[0].add, b.last)
-    let joins = goes_on(b.last, now, edits[0].add) && b.done[b.done.len() - 1].after == carets
+    let joins = goes_on(b.last, now, edits[0].add) && b.past.left_at(carets)
     b.last = now
-    b.undone.clear()
-    if !joins { b.done.push(Group { before: carets.clone() }) }
-    let g = b.done.len() - 1
-    let was = b.done[g].run.size()
-    note(b.text, mut b.done[g].run, edits)
-    b.done_size += b.done[g].run.size() - was
-    b.play(g, b.done[g].run.changes() - 1)
+    b.past.forget_undone()
+    if !joins { b.past.begin(carets) }
+    note(b.text, mut b.past.run, edits)
+    b.play(b.past.run.changes() - 1, false)
     let (first, last) = b.log.steps_of(b.log.changes() - 1)
     for c in mut carets {
         c.anchor = b.log.moved(first, last, c.anchor, .After)
         c.caret = b.log.moved(first, last, c.caret, .After)
     }
-    b.done[g].after = carets.clone()
-    b.trim_history()
+    b.past.end_with(carets)
+    b.past.trim()
 }
 
 /// Tells where the last change left the carets when that is not after the added text, as between two
 /// brackets. Typing there then goes on in the same group.
 pub fn Buffer.put_carets(mut b: Buffer, carets: Vec<Selection>) {
-    if !b.done.is_empty() && !(b.last is .Nothing) { b.done[b.done.len() - 1].after = carets.clone() }
+    if !(b.last is .Nothing) { b.past.end_with(carets) }
 }
 
 /// Undoes the last group and returns where the carets were before it, or `.None` when there is none.
 pub fn Buffer.undo(mut b: Buffer) -> Option<Vec<Selection>> {
-    let .Ok(g) = try b.done.pop() else { return .None }
+    if b.past.done == 0 { return .None }
     b.last = .Nothing
-    b.done_size -= g.run.size()
-    let k = g.run.changes()
-    while k > 0 {
+    let g = b.past.groups[b.past.done - 1]
+    b.past.done -= 1
+    let k = g.changes
+    while k > b.past.changes_done() {
         k -= 1
-        b.text.play(g.run, k, true)
-        b.note_change(g.run, k, true)
+        b.play(k, true)
     }
-    let carets = g.before.clone()
-    b.undone.push(move g)
-    .Some(move carets)
+    .Some(b.past.carets.slice(g.before, g.after))
 }
 
 /// Does again what was undone last, and returns where the carets were after it.
 pub fn Buffer.redo(mut b: Buffer) -> Option<Vec<Selection>> {
-    let .Ok(g) = try b.undone.pop() else { return .None }
-    b.last = .Nothing
-    b.done_size += g.run.size()
-    for k in 0..g.run.changes() {
-        b.text.play(g.run, k, false)
-        b.note_change(g.run, k, false)
-    }
-    let carets = g.after.clone()
-    b.done.push(move g)
-    .Some(move carets)
+    if b.past.done == b.past.groups.len() { return .None }
+    let g = b.past.groups[b.past.done]
+    for k in b.past.changes_done()..g.changes { b.play(k, false) }
+    b.past.done += 1
+    .Some(b.past.carets.slice(g.after, g.end))
 }
 
 /// What happened since a revision, for `Text.follow`. When that is longer ago than the buffer remembers, it
@@ -156,56 +158,80 @@ pub fn Buffer.since(b: Buffer, revision: u32) -> Changes requires revision <= b.
     Changes { from: revision, run: move run, whole: .None }
 }
 
-/// Makes change number `k` of group `g`.
-priv fn Buffer.play(mut b: Buffer, g: u64, k: u64) {
-    b.text.play(b.done[g].run, k, false)
-    b.log.copy_change(b.done[g].run, k, false)
-    b.trim_log()
+/// Makes change number `k` of the history, or undoes it.
+priv fn Buffer.play(mut b: Buffer, k: u64, back: bool) {
+    b.text.play(b.past.run, k, back)
+    b.log.copy_change(b.past.run, k, back)
+    if b.log.size_from(0) <= LOG { return }
+    // Half of the room is then free, so that this does not happen at every change.
+    let drop: u64 = 0
+    while drop + 1 < b.log.changes() && b.log.size_from(drop) > LOG / 2 { drop += 1 }
+    b.log.drop_first(drop)
+    b.log_from += drop.to_u32()
 }
 
-priv fn Buffer.note_change(mut b: Buffer, run: Run, k: u64, back: bool) {
-    b.log.copy_change(run, k, back)
-    b.trim_log()
+/// How many changes are done and not undone.
+priv fn History.changes_done(h: History) -> u64 { if h.done == 0 { 0 } else { h.groups[h.done - 1].changes } }
+
+/// Whether the last group left the carets there.
+priv fn History.left_at(h: History, carets: Vec<Selection>) -> bool {
+    let g = h.groups[h.done - 1]
+    h.carets[g.after..g.end] == carets[..]
 }
 
-/// Drops the oldest changes once there are too many. Half of the room is then free, so that this does not
-/// happen at every change.
-priv fn Buffer.trim_log(mut b: Buffer) {
-    if b.log.size() <= LOG { return }
-    let n = b.log.changes()
-    let keep = n - 1
-    let size = b.change_size(keep)
-    while keep > 0 && size + b.change_size(keep - 1) <= LOG / 2 {
-        keep -= 1
-        size += b.change_size(keep)
-    }
-    let run = Run {}
-    for k in keep..n { run.copy_change(b.log, k, false) }
-    b.log = move run
-    b.log_from += keep.to_u32()
+/// Drops what is undone.
+priv fn History.forget_undone(mut h: History) {
+    if h.done == h.groups.len() { return }
+    let k = h.changes_done()
+    let (first, _) = h.run.steps_of(k)
+    h.run.kept.truncate(h.run.steps[first].cut_from)
+    drop_items(mut h.run.kept, 0)
+    h.run.steps.truncate(first)
+    h.run.ends.truncate(k)
+    h.carets.truncate(h.groups[h.done].before)
+    h.groups.truncate(h.done)
 }
 
-priv fn Buffer.change_size(b: Buffer, k: u64) -> u64 {
-    let (first, last) = b.log.steps_of(k)
-    let n = (last - first) * 32 + 8
-    for i in first..last { n += b.log.steps[i].add.to_u64() }
-    n
+priv fn History.begin(mut h: History, carets: Vec<Selection>) {
+    let before = h.carets.len()
+    h.carets.append_copy(carets)
+    h.groups.push(Group { changes: 0, before, after: h.carets.len(), end: h.carets.len() })
+    h.done += 1
+}
+
+/// Ends the last group for now, with the carets there.
+priv fn History.end_with(mut h: History, carets: Vec<Selection>) {
+    let g = h.done - 1
+    h.carets.truncate(h.groups[g].after)
+    h.carets.append_copy(carets)
+    h.groups[g].end = h.carets.len()
+    h.groups[g].changes = h.run.changes()
+}
+
+/// About how many bytes the groups from number `g` on take.
+priv fn History.size_from(h: History, g: u64) -> u64 {
+    let k = if g == 0 { 0 } else { h.groups[g - 1].changes }
+    h.run.size_from(k) + (h.carets.len() - h.groups[g].before) * 8 + (h.groups.len() - g) * 32
 }
 
 /// Drops the oldest groups once they take too much room, down to three quarters of it.
-priv fn Buffer.trim_history(mut b: Buffer) {
-    if b.done_size <= HISTORY { return }
+priv fn History.trim(mut h: History) {
+    if h.size_from(0) <= HISTORY { return }
     let drop: u64 = 0
-    while drop + 1 < b.done.len() && b.done_size > HISTORY / 4 * 3 {
-        b.done_size -= b.done[drop].run.size()
-        drop += 1
+    while drop + 1 < h.groups.len() && h.size_from(drop) > HISTORY / 4 * 3 { drop += 1 }
+    if drop == 0 { return }
+    let changes = h.groups[drop - 1].changes
+    let carets = h.groups[drop].before
+    h.run.drop_first(changes)
+    drop_items(mut h.carets, carets)
+    drop_items(mut h.groups, drop)
+    for g in mut h.groups {
+        g.changes -= changes
+        g.before -= carets
+        g.after -= carets
+        g.end -= carets
     }
-    let old = std.mem.take(mut b.done)
-    let i: u64 = 0
-    for g in move old {
-        if i >= drop { b.done.push(move g) }
-        i += 1
-    }
+    h.done -= drop
 }
 
 /// Adds a change made of `edits` to `run`. The text is still the one before it.
@@ -244,7 +270,7 @@ priv fn kind_of(how: Kind, add: str, last: Last) -> Last {
 priv fn goes_on(last: Last, now: Last, add: str) -> bool {
     match now {
         .Nothing => false
-        .Word => (last is .Word | .Space) && !add.starts_with("\n")
+        .Word => (last is .Word | .Space) && !add.starts_with("\n") && !add.starts_with("\r")
         .Space => false
         .Spaces => true
         _ => last == now
