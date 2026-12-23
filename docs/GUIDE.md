@@ -15,10 +15,11 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text and cannot mark errors.
-- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
-- VoiceOver has read one small program aloud, and no more than that. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -81,7 +82,7 @@ Package {
 }
 ```
 
-`main` stays the same until section 10, so the next sections leave it out.
+`main` stays the same until section 11, so the next sections leave it out.
 
 ## 2. Change the state in a handler
 
@@ -223,7 +224,7 @@ Code gets colors when the document knows its language: `ichor.edit.Document.new(
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
-`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 10. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 12 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
+`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -382,7 +383,123 @@ s.click(.Radio, "By title")
 assert s.find(.Select, "Order").value == "By title"
 ```
 
-## 9. Give it a look
+## 9. Show a table
+
+A table shows several facts about each book, one in each column. This program is one of its own, whose books have an author and a number of pages. An enum says which columns there are, and a constant what they look like:
+
+```blood lab/guide/sorting.blood
+/// What a column is known by.
+@derive(Copy, Eq, Hash)
+enum By { Title, Author, Pages }
+
+const COLUMNS: [ichor.Column<By>; 3] = [
+    ichor.Column { id: .Title, name: "Title", least: 120.0 }
+    ichor.Column { id: .Author, name: "Author", width: 140.0 }
+    ichor.Column { id: .Pages, name: "Pages", width: 80.0, align: .End }
+]
+```
+
+"Title" has no `width`, so it takes the room that the others leave, but never less than `least`. The user can drag the edge of a column, click its name to sort by it, and choose rows. The app owns what comes of that, in two values:
+
+```blood lab/guide/sorting.blood
+@derive(Eq, Hash)
+struct Books {
+    all: Vec<Book> = []
+    columns: ichor.Columns<By> = ichor.Columns.by(.Title)
+    chosen: ichor.Chosen = ichor.Chosen.new()
+}
+```
+
+The table is a header above a `ui.list`. The header stays while the rows scroll:
+
+```blood lab/guide/sorting.blood
+ui.table("Books") { ui =>
+    ui.heads(mut me.columns, COLUMNS, cells) catch { done => {
+        me.sort()
+        fail done
+    } }
+    ui.on_pick() { p => me.pick(p) }?
+    ui.on_letters() { word => me.find(word) }?
+    ui.list(mut me, me.all.len(), { me, i => me.all[i].id }, style: cells.rows(), show: me.chosen.show) { ui, me, i => book(mut ui, me, i, cells) }
+}
+```
+
+`cells` says how wide each column is. The view gets it above the table with `let cells = ui.cells(me.columns, COLUMNS)`. Each cell of a row names its column by its place in `COLUMNS`:
+
+```blood lab/guide/sorting.blood
+/// The row of one book, with a cell for each column.
+fn book(mut ui: ichor.Ui, me: Books, i: u64, cells: ichor.Cells) {
+    let on = me.chosen.has(me.all[i].id)
+    ui.row(if on { CHOSEN } else { ROW }) { ui =>
+        ui.role(.Row, me.all[i].title, selected: .Some(on))
+        ui.cell(cells, 0, me.all[i].title)
+        ui.cell(cells, 1, me.all[i].author)
+        ui.write_cell(cells, 2) { out => out.push("${me.all[i].pages}") }
+    }
+}
+```
+
+`ui.write_cell` is for a text that is put together, such as a number. `ui.cell_box(cells, 0) { ui => .. }` takes anything else, such as a checkbox. The style `ROW` has `width: .Fill(1.0)`, so the cells line up with the header.
+
+**Ichor does not sort your books.** A click on a name only changes `me.columns`, and the `catch` sorts, as with the select in section 8. A second click on the same name turns the order around:
+
+```blood lab/guide/sorting.blood
+fn Books.sort(mut me: Books) {
+    match me.columns.sort ?? .Title {
+        .Title => me.all.sort_by({ a, b => Ord.cmp(a.title, b.title) })
+        .Author => me.all.sort_by({ a, b => Ord.cmp(a.author, b.author) })
+        .Pages => me.all.sort_by({ a, b => Ord.cmp(a.pages, b.pages) })
+    }
+    if me.columns.down { me.all.reverse() }
+}
+```
+
+`ui.on_pick` hears of everything that chooses rows: a click, also with Cmd or Shift, the arrow keys, "Select All" in the Edit menu, and a screen reader. `Chosen` knows what each of them means, and only asks for the key of a row, the same as in the list:
+
+```blood lab/guide/sorting.blood
+fn Books.pick(mut me: Books, p: ichor.Pick) {
+    me.chosen.pick(p, me.all.len()) { i => me.all[i].id }
+}
+
+/// Goes to the book that begins with what was typed.
+fn Books.find(mut me: Books, word: str) -> bool {
+    me.chosen.find(word, me.all.len(), { i => me.all[i].title }) { i => me.all[i].id }
+}
+```
+
+`ui.on_letters` hears of letters that are typed while the rows have the focus. `find` goes to the next title that begins with them, as in the Finder. It looks at the titles one by one, which takes about a millisecond for 100,000 of them.
+
+Because `Chosen` holds keys, the same books stay chosen in another order. A key also stays when its book goes away, so whatever removes books lets go of them:
+
+```blood lab/guide/sorting.blood
+fn Books.remove(mut me: Books) {
+    me.all.retain({ b => !me.chosen.has(b.id) })
+    me.pick(.Nothing)
+}
+```
+
+`me.chosen.len()` says how many are chosen, and `me.chosen.keys()` which. For a table in which only one row can be chosen, write `ui.on_pick(one: true)`. A double click or Enter arrives as the pick `.Open`. `Chosen` does nothing with it, so open the book yourself if `p is .Open`: `me.chosen.current()` is its key.
+
+The right button chooses the book under the pointer before a menu opens there. If that book is one of several chosen ones, they all stay chosen. `ui.menu` opens beside its button, so a menu at the pointer is a `ui.popover(at: ..)`. [`search.blood`](../lab/state_table/search.blood) has one that removes the chosen files.
+
+A test finds the header and the rows by their names:
+
+```blood lab/guide/sorting.blood
+s.click(.ColumnHeader, "Pages")
+s.click(.Row, "Persuasion")
+s.press("Shift+Down")
+s.click(.Button, "Remove")
+s.gone(.Row, "Dune")
+s.see(.Row, "Emma")
+```
+
+`prove` needs to know about `me.chosen.show`, with which a pick asks the list to bring a row into view. It counts how often that happened, so without this line hardly any screen would come back, and the test would give up:
+
+```blood lab/guide/sorting.blood
+app.targets = { me, calls => calls.list(mut me.chosen.show) }
+```
+
+## 10. Give it a look
 
 A style is a value. Colors and styles are constants with names, and other styles build on them:
 
@@ -416,7 +533,7 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 A window has no background color of its own, so give the outermost container a `fill`.
 
-## 10. Work in the background
+## 11. Work in the background
 
 A view cannot read a file, use the network or look at the clock. It asks for a job, a worker does the job on another thread, and the answer comes back into the state.
 
@@ -519,7 +636,7 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 11. Show a photo
+## 12. Show a photo
 
 `ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
 
@@ -569,16 +686,16 @@ Know three things about photos:
 
 A clone of a picture copies its pixels, which takes about 2.6 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 
-## 12. Ask before unsaved work is lost
+## 13. Ask before unsaved work is lost
 
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
 ```blood lab/guide/unsaved.blood
-ui.before_close(mut me.leaving, me.text != me.saved)
+ui.before_close(mut me.leaving, me.text != me.saved, me.text)
 if me.leaving is .Asks { ask(mut ui, mut me)? }
 ```
 
-`ui.before_close` says whether there is unsaved work. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+`ui.before_close` says whether there is unsaved work, and what it is. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
 
 ```blood lab/guide/unsaved.blood
 fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
@@ -596,6 +713,8 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 
 **"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
 
+**"Don't Save" gives up what the last argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
+
 The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
 
 A test closes the window like this:
@@ -606,7 +725,7 @@ s.click(.Button, "Cancel")
 assert !s.closed()
 ```
 
-## 13. Fill the menu bar and ask for a file
+## 14. Fill the menu bar and ask for a file
 
 The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it on a Mac. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
@@ -658,7 +777,7 @@ if me.naming {
 
 The path is `.None` when the user cancels. **Set `me.naming = false` in both cases**, or the dialog opens again at once. A test tells you when you forget it. `ui.open_files` is the dialog for opening, and gives a list of paths.
 
-The dialog only chooses. A job writes the file, as in section 10, and answers with what it wrote:
+The dialog only chooses. A job writes the file, as in section 11, and answers with what it wrote:
 
 ```blood lab/guide_files/main.blood
 match answer {
@@ -670,7 +789,7 @@ match answer {
 
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
 
-On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 12 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
+On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
 
 A test chooses entries and answers the dialog:
 
@@ -684,7 +803,7 @@ s.see(.Text, "The disk is full.")
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
 
-## 14. Let a test look for trouble
+## 15. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -697,7 +816,7 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 13. Build it for others
+## 16. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 
@@ -813,6 +932,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | For | See |
 |---|---|
 | A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
+| A table with a search field and a menu for the right button | [`search.blood`](../lab/state_table/search.blood) |
 | A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
 | Settings with every control of section 8 | [`prefs.blood`](../lab/api_examples/prefs.blood) |
 | A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |

@@ -138,16 +138,6 @@ It works the same on the real `Ui`:
 
 Each has a test in `lab/testing_ui/found_tests.blood`.
 
-**Not fixed yet**, on `6eb8f1b`. The random test of submenus (`pkg/ichor`) finds these. It steps around each one, with a comment at the place. Take that out together with the fix.
-
-| What a person sees | Shortest way there |
-|---|---|
-| A click in the outer menu picks another entry | Open a submenu by key, turn the wheel until its entry is cut off, click an entry further down |
-| The pointer opens the submenu of an entry that it is no longer on, and the focus jumps back there | Point at the entry, press End, wait 150 ms. Or the program removes the entry above |
-| A submenu is open out of sight, and Escape closes that first | Turn the wheel until the entry with the focus is gone, press Right |
-| Two submenus of one menu are open | A screen reader presses one and then the other |
-| A submenu closes under the pointer | Press on the entry of the open submenu, drag into the submenu, hold still for 150 ms |
-
 **Comparing with something simpler finds more than rules do.** These ran on current `main`:
 
 - A text field against a 40-line editor: every key in every state with up to 4 letters, 17,764 states and 249,020 steps, no difference (`lab.testing_hunt.main 4 96 30000 0`). The first version of this check missed a wrong editor on purpose. It needed probes that type after each step, because a wrong caret does not show.
@@ -158,6 +148,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
 - Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
+- Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 6,000 to 8,000 walks for each of several seeds. It found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
 
 ## What the runtime has to guarantee
 
