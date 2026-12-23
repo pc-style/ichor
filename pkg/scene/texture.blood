@@ -64,10 +64,37 @@ pub struct TextureUpdates {
 
 pub fn TextureUpdates.new() -> TextureUpdates { TextureUpdates {} }
 
-/// Forgets every change and keeps the memory. Call it once a backend has taken the frame.
+/// So many bytes of texels are worth keeping memory for. Letters need far less in a frame, and a large
+/// picture comes once.
+pub const LARGE_UPLOAD: u64 = 4_194_304
+
+/// Forgets every change. It keeps the memory for the next frame, unless that is more than `LARGE_UPLOAD`.
+/// Call it once a backend has taken the frame.
 pub fn TextureUpdates.clear(mut u: TextureUpdates) {
     u.changes.clear()
-    u.bytes.clear()
+    if u.bytes.cap() > LARGE_UPLOAD { u.bytes = [] } else { u.bytes.clear() }
+}
+
+/// Drops the changes that `keep` is false for, and their bytes. No frame has to come for that: the view of
+/// a hidden window goes on, and may replace a picture again and again.
+pub fn TextureUpdates.retain(mut u: TextureUpdates, keep: (TextureChange) -> bool) {
+    let count = u.changes.len()
+    u.changes.retain(keep)
+    if u.changes.len() == count { return }
+    let old = std.mem.take(mut u.bytes)
+    for c in mut u.changes {
+        let .Write { id, tile, first_byte } = c else { continue }
+        c = .Write { id, tile, first_byte: add_texels(mut u.bytes, old[first_byte..first_byte + tile.w.to_u64() * tile.h.to_u64() * id.kind().texel_bytes()]) }
+    }
+}
+
+/// Returns where `new` begins in `bytes`.
+priv fn add_texels(mut bytes: Vec<u8>, new: [u8]) -> u64 {
+    // Metal copies only from an offset that is a multiple of the texel size.
+    while bytes.len() % 4 != 0 { bytes.push(0) }
+    let first = bytes.len()
+    bytes.push_bytes(new)
+    first
 }
 
 /// Makes a texture of zeros. One with a side of 0 or of more than `LONGEST_SIDE` texels is left out: what
@@ -75,6 +102,7 @@ pub fn TextureUpdates.clear(mut u: TextureUpdates) {
 pub fn TextureUpdates.create(mut u: TextureUpdates, id: TextureId, width: u32, height: u32) {
     if width > 0 && height > 0 && width <= LONGEST_SIDE && height <= LONGEST_SIDE {
         u.left_out.retain({ it => it != id })
+        u.retain({ c => c.id() != id })
         u.changes.push(.Create { id, width, height })
     } else {
         u.remove(id)
@@ -87,13 +115,14 @@ pub fn TextureUpdates.write(mut u: TextureUpdates, id: TextureId, tile: Tile, by
     requires bytes.len() == tile.w.to_u64() * tile.h.to_u64() * id.kind().texel_bytes()
 {
     if u.left_out.contains(id) { return }
-    // Metal copies only from an offset that is a multiple of the texel size.
-    while u.bytes.len() % 4 != 0 { u.bytes.push(0) }
-    u.changes.push(.Write { id, tile, first_byte: u.bytes.len() })
-    u.bytes.push_bytes(bytes)
+    let first_byte = add_texels(mut u.bytes, bytes)
+    u.changes.push(.Write { id, tile, first_byte })
 }
 
+/// Frees a texture. What was to be done with it before goes away, but the backend still hears of this,
+/// because it may have an older texture with that id.
 pub fn TextureUpdates.remove(mut u: TextureUpdates, id: TextureId) {
     u.left_out.retain({ it => it != id })
+    u.retain({ c => c.id() != id })
     u.changes.push(.Remove { id })
 }
