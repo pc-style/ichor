@@ -20,6 +20,10 @@ priv struct Value {
     start: u64 = 0
     /// The distance from the target that nobody can see.
     near: f64
+    /// It is at rest, but no frame has freed its track, which may even go on for a moment that nothing shows.
+    held: bool = false
+    /// What it does instead if its last turn came in that moment: mostly a spring from here, at once.
+    early: Option<([f64; 4], Way, u64)> = .None
 }
 
 priv const STEP: f64 = 0.001
@@ -85,12 +89,13 @@ priv fn Value.send(mut p: Value, to: [f64; 4], how: ichor.motion.Transition, at:
         p.way = .Still
         return
     }
+    let soon = match how.curve { .Spring(s) => spring(s), .Ease { seconds, .. } => spring(motion.Spring { duration: seconds, bounce: 0.0 }) }
+    p.early = if p.held { .Some((p.x, soon, at)) } else { .None }
+    p.held = false
     p.start = if moving { at } else { at + (how.delay.to_f64() * 1.0e9).ceil().to_u64() }
     p.way = match how.curve {
-        .Spring(s) => spring(s)
-        .Ease { curve, seconds } => {
-            if moving { spring(motion.Spring { duration: seconds, bounce: 0.0 }) } else { .Ease { curve: curve, seconds: seconds.to_f64(), x0: p.x } }
-        }
+        .Ease { curve, seconds } if !moving => .Ease { curve: curve, seconds: seconds.to_f64(), x0: p.x }
+        _ => soon
     }
 }
 
@@ -148,12 +153,27 @@ priv fn far(a: [f64; 4], b: [f64; 4]) -> f64 {
     most
 }
 
-/// Compares a value with its track and returns what is wrong. A track that has landed stops the model too.
+/// Compares a value with its track and returns what is wrong.
 priv fn Value.agree(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> str {
+    let wrong = p.compare(t, id, kind, at)
+    if wrong == "" { return "" }
+    let .Some((x, way, start)) = p.early else { return wrong }
+    p.x = x
+    p.v = [0.0; 4]
+    p.way = way
+    p.start = start
+    p.early = .None
+    p.go(start, at)
+    p.compare(t, id, kind, at)
+}
+
+/// A track that has landed stops the model too.
+priv fn Value.compare(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> str {
     let got = told(t, id, kind, at)
     // This close to its target, the quickest spring here, of 0.1 s, still does 2 pi / 0.1 s of that a second.
     let there = far(p.x, p.to) <= p.near * 1.2 && far(p.v, [0.0; 4]) <= p.near * 70.0
     let .Some(now) = got else {
+        p.held = false
         if !(p.way is .Still) {
             if !there { return "is freed on its way" }
             p.stop()
@@ -167,6 +187,7 @@ priv fn Value.agree(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId,
     // It can pass its target at speed, so look a little later too.
     let landed = now == p.to && told(t, id, kind, at + 3 * MS) == got && told(t, id, kind, at + 11 * MS) == got
     if !(p.way is .Still) && landed && there { p.stop() }
+    p.held = p.way is .Still
     ""
 }
 
@@ -190,8 +211,11 @@ priv fn Body.look(mut b: Body, from: ichor.motion.Look, to: ichor.motion.Look, h
     ]
     for (kind, start, goal) in goals {
         if reduced && kind != FADE { continue }
+        let (held, was) = (b.values[kind].held && !b.leaving, b.values[kind].x)
         if b.values[kind].way is .Still && !b.leaving { b.values[kind].x = start }
         b.values[kind].send(goal, if kind == FADE { faded(how, reduced) } else { how }, at)
+        // A node that is already there stays if its track is not over yet.
+        if held && was == goal { b.values[kind].early = .Some((was, .Still, at)) }
     }
 }
 
@@ -241,7 +265,7 @@ priv fn named(how: ichor.motion.Transition) -> str {
 }
 
 test "whatever turns around whenever, everything moves as its spring does and comes to rest" (seed: u64) {
-    verify.property(seed: seed, trials: 60) { mut t =>
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 60) { mut t =>
         let tracks = ichor.motion.Tracks.new()
         let out = ichor.motion.Snapshot {}
         let bodies: Vec<Body> = []
