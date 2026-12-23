@@ -28,19 +28,28 @@ pub struct Mirror {
     priv parents: Vec<u32>
     priv first: Vec<u32>
     priv next: Vec<u32>
+    /// By slot: the place in `layers` of the layer that starts there, or 0. The root starts the first.
+    priv starts: Vec<u32>
+    priv layers: Vec<Layer>
+    /// The topmost modal that shows, or 0. A tool finds nothing in the layers before it.
+    priv floor: u32
 }
 
 priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
 
 /// A copy that holds nothing. It has a root after the first `apply`.
 pub fn Mirror.new() -> Mirror {
-    Mirror { notices: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: [] }
+    Mirror {
+        notices: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
+        starts: [], layers: [Layer { id: ROOT }], floor: 0
+    }
 }
 
 /// Brings the copy up to date and lists in `notices` what differs.
 pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     m.notices.clear()
     let arranged = false
+    let focused = m.focused()
     for id in c.gone {
         if m.contains(id) {
             m.live[id.slot] = false
@@ -74,11 +83,13 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
         from += l.count.to_u64()
         arranged = true
     }
-    if arranged { m.notices.push(.Arranged) }
-    if c.focus is .Some(id) && id != m.focus {
-        m.focus = id
-        m.notices.push(.Focused(id))
+    if !c.layers.is_empty() {
+        m.stack(c.layers)
+        arranged = true
     }
+    if arranged { m.notices.push(.Arranged) }
+    if c.focus is .Some(id) { m.focus = id }
+    if m.focused() != focused { m.notices.push(.Focused(m.focused())) }
 }
 
 /// Whether `id` still names a node.
@@ -91,8 +102,10 @@ pub fn Mirror.root(m: Mirror) -> ichor.core.NodeId { ROOT }
 
 pub fn Mirror.entry(m: Mirror, id: ichor.core.NodeId) -> view Entry requires m.contains(id) { m.entries[id.slot] }
 
-/// The node that has the focus, or the root.
-pub fn Mirror.focused(m: Mirror) -> ichor.core.NodeId { if m.contains(m.focus) { m.focus } else { ROOT } }
+/// The node that has the focus, or the root when a tool cannot find that node.
+pub fn Mirror.focused(m: Mirror) -> ichor.core.NodeId {
+    if m.contains(m.focus) && m.is_reachable(m.focus.slot) { m.focus } else { ROOT }
+}
 
 /// The node that a tool finds `id` in. The root is its own parent.
 pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requires m.contains(id) {
@@ -103,7 +116,8 @@ pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requ
 
 /// Fills `out` with what a tool finds in `id`, in reading order. What is in a group that only serves
 /// layout counts as being in `id`. Text in a button, checkbox, switch or slider is left out when that has
-/// a name, or a tool would say both. Text in a text field is always left out.
+/// a name, or a tool would say both. Text in a text field is always left out. So is a layer that does
+/// not show, and everything below a modal, but not a layer that was opened in there and shows.
 pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
     out.clear()
     let at = m.first[id.slot]
@@ -127,30 +141,41 @@ pub fn Mirror.frame(m: Mirror, id: ichor.core.NodeId) -> ichor.core.Rect require
     box
 }
 
-/// The topmost node that shows at a point of the window, or the root.
+/// The topmost node that shows at a point of the window, or the root. A layer covers what is below it,
+/// also where a tool finds nothing in it.
 pub fn Mirror.hit(m: Mirror, at: ichor.core.Point) -> ichor.core.NodeId requires m.contains(ROOT) {
-    let found: u32 = 0
-    // Where the content of each node around the current one starts.
-    let origins: Vec<ichor.core.Point> = [ichor.core.Point {}]
-    let slot: u32 = 0
-    while slot != ichor.tree.NONE {
-        let from = origins[origins.len() - 1]
-        let p = m.places[slot]
-        let box = ichor.core.Rect { x: from.x + p.box.x, y: from.y + p.box.y, w: p.box.w, h: p.box.h }
-        let inside = box.contains(at)
-        if inside && m.is_shown(slot) { found = slot }
-        if m.first[slot] != ichor.tree.NONE && (inside || !m.entries[slot].clips) {
-            origins.push(ichor.core.Point { x: box.x - p.scroll.x, y: box.y - p.scroll.y })
-            slot = m.first[slot]
-            continue
-        }
-        while slot != ichor.tree.NONE && m.next[slot] == ichor.tree.NONE {
-            origins.truncate(origins.len() - 1)
-            slot = m.parents[slot]
-        }
-        if slot != ichor.tree.NONE { slot = m.next[slot] }
+    let k = m.layers.len()
+    while k > m.floor.to_u64() {
+        k -= 1
+        if m.layers[k].hidden { continue }
+        let id = m.layers[k].id
+        // Only the window cuts a layer off, and not what it was opened in.
+        let box = m.frame(id)
+        let place = m.places[id.slot].box
+        let found = m.topmost(id.slot, ichor.core.Point { x: box.x - place.x, y: box.y - place.y }, at)
+        if found != ichor.tree.NONE { return m.id_at(found) }
+        if box.contains(at) { return ROOT }
     }
-    m.id_at(found)
+    ROOT
+}
+
+/// The last node in reading order that shows at `at`, of the one in `slot` and those inside it in the same
+/// layer. `from` is where the content around it starts.
+priv fn Mirror.topmost(m: Mirror, slot: u32, from: ichor.core.Point, at: ichor.core.Point) -> u32 {
+    let p = m.places[slot]
+    let box = ichor.core.Rect { x: from.x + p.box.x, y: from.y + p.box.y, w: p.box.w, h: p.box.h }
+    let inside = box.contains(at)
+    let found = if inside && m.is_shown(slot) { slot } else { ichor.tree.NONE }
+    if !inside && m.entries[slot].clips { return found }
+    let next = m.first[slot]
+    while next != ichor.tree.NONE {
+        if m.starts[next] == 0 {
+            let inner = m.topmost(next, ichor.core.Point { x: box.x - p.scroll.x, y: box.y - p.scroll.y }, at)
+            if inner != ichor.tree.NONE { found = inner }
+        }
+        next = m.next[next]
+    }
+    found
 }
 
 /// What to deliver to the program when the tool asks for `action`, or `.None` when the node is gone
@@ -160,8 +185,9 @@ pub fn Mirror.act(m: Mirror, id: ichor.core.NodeId, action: Action) -> Option<As
     .Some(.Act { node: id, action: action.clone() })
 }
 
-/// Whether the node takes the action now.
+/// Whether the node takes the action now. One that a tool cannot find takes none.
 pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool requires m.contains(id) {
+    if !m.is_reachable(id.slot) { return false }
     let can = m.entries[id.slot].can
     let enabled = !m.entries[id.slot].disabled
     match action {
@@ -172,18 +198,33 @@ pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool re
     }
 }
 
+/// Whether the layer of the node shows, with no modal above it. Everything that finds a node or acts on
+/// one asks this, so that a tool cannot press what it does not list.
+priv fn Mirror.is_reachable(m: Mirror, slot: u32) -> bool {
+    let at = slot
+    while m.starts[at] == 0 && m.parents[at] != ichor.tree.NONE { at = m.parents[at] }
+    m.starts[at] >= m.floor && !m.layers[m.starts[at]].hidden
+}
+
 /// Whether a tool hears of the node, and not only of what is in it.
 priv fn Mirror.is_shown(m: Mirror, slot: u32) -> bool {
-    if slot == 0 || m.entries[slot].can.press || m.entries[slot].can.focus { return true }
+    if slot == 0 { return true }
+    m.is_reachable(slot) && m.says_something(slot)
+}
+
+/// Whether there is more to the node than how it lays out what is in it.
+priv fn Mirror.says_something(m: Mirror, slot: u32) -> bool {
+    if m.entries[slot].can.press || m.entries[slot].can.focus { return true }
     if m.entries[slot].role is .Group {
         if !m.entries[slot].name.is_empty() { return true }
         if !m.entries[slot].clips { return false }
     } else if !(m.entries[slot].role is .Text) { return true }
-    // Text, or a part that scrolls: a text field has both, and is one thing to a tool.
-    let up = m.parents[slot]
+    // Text, or a part that scrolls: a text field has both, and is one thing to a tool. The name of a
+    // control does not stand for the tooltip or the menu that was opened in it.
+    let up = if m.starts[slot] == 0 { m.parents[slot] } else { ichor.tree.NONE }
     while up != ichor.tree.NONE {
         if m.entries[up].hides_text() is .Some(hides) { return !hides }
-        up = m.parents[up]
+        up = if m.starts[up] == 0 { m.parents[up] } else { ichor.tree.NONE }
     }
     true
 }
@@ -221,6 +262,7 @@ priv fn Mirror.claim(mut m: Mirror, id: ichor.core.NodeId) -> bool {
         m.parents.push(ichor.tree.NONE)
         m.first.push(ichor.tree.NONE)
         m.next.push(ichor.tree.NONE)
+        m.starts.push(0)
     }
     m.gens[id.slot] = id.gen
     m.live[id.slot] = true
@@ -239,6 +281,18 @@ priv fn Mirror.fill(mut m: Mirror, parent: u32, children: [ichor.core.NodeId]) {
         m.parents[c.slot] = parent
         m.next[c.slot] = ichor.tree.NONE
         last = c.slot
+    }
+}
+
+/// Takes over the layers, of which the first is the root.
+priv fn Mirror.stack(mut m: Mirror, layers: [Layer]) {
+    for l in m.layers { if l.id.slot.to_u64() < m.starts.len() { m.starts[l.id.slot] = 0 } }
+    m.layers.clear()
+    m.floor = 0
+    for k in 0..layers.len() {
+        m.layers.push(layers[k])
+        m.starts[layers[k].id.slot] = k.to_u32()
+        if layers[k].modal && !layers[k].hidden { m.floor = k.to_u32() }
     }
 }
 
