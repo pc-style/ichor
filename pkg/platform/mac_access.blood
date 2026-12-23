@@ -33,11 +33,17 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityStaticTextRole") fn text() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityButtonRole") fn button() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityCheckBoxRole") fn check_box() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRadioButtonRole") fn radio() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRadioGroupRole") fn radio_group() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTabGroupRole") fn tab_group() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityPopUpButtonRole") fn pop_up() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityProgressIndicatorRole") fn progress() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySliderRole") fn slider() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityScrollAreaRole") fn scroll_area() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySwitchSubrole") fn switch_subrole() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTabButtonSubrole") fn tab_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySecureTextFieldSubrole") fn secure_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityPressAction") fn press() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityLayoutChangedNotification") fn arranged() -> std.ffi.Ptr<Obj>;
@@ -143,7 +149,7 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
             .Valued(id) => access_tell(h, id, SAY_VALUE)
             .Caret(id) => access_tell(h, id, SAY_CARET)
-            .Selected(id) => access_tell(h, access_parent(h, id), SAY_SELECTED)
+            .Selected(id) => if access_is_choice(access_role_of(h, id)) { access_tell(h, id, SAY_VALUE) } else { access_tell(h, access_parent(h, id), SAY_SELECTED) }
             .Expanded(id) => access_tell(h, id, if access_is_open(h, id) { SAY_EXPANDED } else { SAY_COLLAPSED })
         }
     }
@@ -311,11 +317,17 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
     let .Some(e) = access_entry(this) else { return .None }
     let name = match e.role {
         .Window | .Group => if e.clips { AccessNames.scroll_area() } else { AccessNames.group() }
-        .Item | .Dialog | .Alert | .RadioGroup | .TabList | .Progress => AccessNames.group()
+        .Item | .Dialog | .Alert => AccessNames.group()
         .Text => AccessNames.text()
-        .Button | .Radio | .Tab | .Select => AccessNames.button()
+        .Button => AccessNames.button()
         .Checkbox | .Switch => AccessNames.check_box()
+        // AppKit has no role for a tab. It is a radio button with a subrole.
+        .Radio | .Tab => AccessNames.radio()
+        .RadioGroup => AccessNames.radio_group()
+        .TabList => AccessNames.tab_group()
+        .Select => AccessNames.pop_up()
         .Slider => AccessNames.slider()
+        .Progress => AccessNames.progress()
         .TextField => AccessNames.field()
         .List => AccessNames.list()
     }
@@ -332,6 +344,7 @@ priv fn access_subrole(this: Obj) -> Option<Obj> needs { Cocoa, CocoaAccess, Acc
     let .Some(e) = access_entry(this) else { return .None }
     match e.role {
         .Switch => .Some(AccessNames.switch_subrole().read())
+        .Tab => .Some(AccessNames.tab_subrole().read())
         .TextField if e.secret => .Some(AccessNames.secure_subrole().read())
         .Dialog => .Some(access_text("AXApplicationDialog"))
         .Alert => .Some(access_text("AXApplicationAlert"))
@@ -348,7 +361,7 @@ pub fn mac_access_description(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     } }
 }
 
-/// Buttons, checkboxes and switches are spoken by their title.
+/// What a user presses is spoken by its title. A select is not, because its value is on it instead.
 @c_fn("ichor_mac_access_title")
 pub fn mac_access_title(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } { if access_entry(this) is .Some(e) && access_has_title(e.role) { access_name(e.name) } else { .None } }
@@ -362,16 +375,20 @@ pub fn mac_access_label(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     }
 }
 
-priv fn access_has_title(role: ichor.access.Role) -> bool { role is .Button | .Checkbox | .Switch }
+priv fn access_has_title(role: ichor.access.Role) -> bool { role.is_pressed() && !(role is .Select) }
 
-/// Text is spoken by its value. A check box has 0 for off, 1 for on and 2 for mixed.
+/// One of several choices. AppKit has its `State.selected` as the value.
+priv fn access_is_choice(role: ichor.access.Role) -> bool { role is .Radio | .Tab }
+
+/// Text is spoken by its value. A check box has 0 for off, 1 for on and 2 for mixed, and a choice 0 or 1.
 @c_fn("ichor_mac_access_value")
 pub fn mac_access_value(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
         let .Some(e) = access_entry(this) else { return .None }
         if e.role is .Text { return access_name(e.name) }
         // An empty field has a value too, which a missing one would not say.
-        if e.role is .TextField { return .Some(access_text(e.text)) }
+        if e.role is .TextField | .Select { return .Some(access_text(e.text)) }
+        if access_is_choice(e.role) { return .Some(CocoaAccess.number(CocoaAccess.ns_number(), if e.state.selected == .Some(true) { 1 } else { 0 })) }
         match e.state.value {
             .None => .None
             .Checked(on) => .Some(CocoaAccess.number(CocoaAccess.ns_number(), if on { 1 } else { 0 }))
