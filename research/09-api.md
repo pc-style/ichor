@@ -214,6 +214,7 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 ```
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
+- **Short names:** `Color`, `Edges`, `Point`, `Size` and `Rect` are in `ichor`, next to `Style`. `ichor.scene`, `ichor.layout` and `ichor.core` declare them there, because those packages need them too and Blood has no aliases.
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
@@ -270,6 +271,8 @@ ui.on_key() { k => me.key(k, page) }?
 | `ichor.testing` calls `dbg` | The report goes into the failed assertion, which shows only about 200 bytes of it |
 | `ichor.testing` reaches the FFI of `ichor.platform` through `ichor.work` | `Waker` moves to `ichor.event` |
 | `ichor.work` starts threads | The app writes `Grant { via: ["ichor.testing", "ichor.work"], caps: [.Scheduler] }`, and each of our manifests on the way passes it on |
+
+The short names, such as `ichor.Color`, need one more step. A fetched package may declare names only under its own, so `ichor.scene` could not declare that one. A single package `ichor` with all of our namespaces may, which I tried with a small one. No name in an application would change.
 
 With only the first change, all 821 tests passed and a build of 1,000 rows took 0.7% fewer instructions. No call in a view changed. A component that hands on its own call site has to pass it by hand, and `std.dbg_site` is public but undocumented. I did not run all tests with the four changes together, and did not try the 68 callback names that an app with a window would have to list.
 

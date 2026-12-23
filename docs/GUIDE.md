@@ -57,7 +57,7 @@ fn books(mut ui: ichor.Ui, mut _me: Books) {
 
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
-    let options = ichor.platform.WindowOptions { title: "Books", size: ichor.core.Size { w: 420.0, h: 360.0 } }
+    let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 420.0, h: 360.0 } }
     provide { ichor.desktop.Mac } {
         let _ = ichor.desktop.run(options, Books {}, books, move setup)?
     }
@@ -92,7 +92,7 @@ struct Books { titles: Vec<str> = [] }
 
 fn books(mut ui: ichor.Ui, mut me: Books) {
     try {
-        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+        ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.text("Books: ${me.titles.len()}")
             ui.button("Add") { me.titles.push("Untitled") }?
         }
@@ -149,7 +149,7 @@ fn Books.add(mut me: Books) {
 
 fn books(mut ui: ichor.Ui, mut me: Books) {
     try {
-        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+        ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.on_key() { k =>
                 let enter = k.is_press(.Enter)
                 if enter { me.add() }
@@ -265,14 +265,14 @@ test "no order of clicks and keys breaks a rule" {
 A style is a value. Colors and styles are constants with names, and other styles build on them:
 
 ```blood lab/guide/books.blood
-const ACCENT: ichor.scene.Color = ichor.scene.Color.hex(0x2d54c2)
-const ACCENT_LIT: ichor.scene.Color = ichor.scene.Color.hex(0x3f68d4)
+const ACCENT: ichor.Color = ichor.Color.hex(0x2d54c2)
+const ACCENT_LIT: ichor.Color = ichor.Color.hex(0x3f68d4)
 ```
 
 ```blood lab/guide/books.blood
 const ROW: ichor.Style = ichor.Style {
     width: .Fill(1.0)
-    pad: ichor.layout.Edges.xy(12.0, 8.0)
+    pad: ichor.Edges.xy(12.0, 8.0)
     gap: 8.0
     align_y: .Center
     radius: 8.0

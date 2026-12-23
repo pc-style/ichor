@@ -9,7 +9,7 @@ A view is a function that draws the state, and a handler is a block that changes
 ```blood lab/guide/adding.blood
 fn books(mut ui: ichor.Ui, mut me: Books) {
     try {
-        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+        ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.text("Books: ${me.titles.len()}")
             ui.button("Add") { me.titles.push("Untitled") }?
         }
