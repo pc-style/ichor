@@ -73,8 +73,8 @@ priv struct Drawn {
     /// Its top in the viewport, and its height.
     y: f32
     h: f32
-    /// Drawn away from its place because it is out of view. It has the focus, is pressed, or has a
-    /// popover open.
+    /// Drawn away from its place because it is out of view. It has the focus or gets it back, is pressed,
+    /// or has a popover open.
     apart: bool
 }
 
@@ -114,8 +114,8 @@ priv enum Seek {
     Moved { row: Drawn, to: u64 }
     Focused
     Pressed
-    /// The one at this place among those with an open popover.
-    Open(u64)
+    /// The one at this place in `List.stay`.
+    Stay(u64)
     Target
     /// The outermost rows of the last run that are still in the list. What lies between them is drawn
     /// again, or a row that stays in view would lose what it keeps in the interface.
@@ -189,10 +189,11 @@ struct List {
     focused: Option<Drawn> = .None
     target: Option<Drawn> = .None
     pressed: Option<Drawn> = .None
-    open: Vec<Drawn> = []
+    /// Those with an open popover, and those that get the focus back when a layer closes.
+    stay: Vec<Drawn> = []
     focus_at: Option<u64> = .None
     press_at: Option<u64> = .None
-    open_at: Vec<u64> = []
+    stay_at: Vec<u64> = []
     target_at: Option<u64> = .None
     order: Vec<u64> = []
     turn: u64 = 0
@@ -211,8 +212,8 @@ struct List {
 /// ```
 ///
 /// `key` names a row, whatever its index. No two rows share one. What a row keeps in the interface goes
-/// when it is out of view, except for a row that has the focus, is pressed, or has a popover or a modal
-/// open.
+/// when it is out of view, except for a row that has the focus or gets it back from a menu or a modal, is
+/// pressed, or has a popover or a modal open.
 @inline
 pub fn Ui.list<S>(mut ui: Ui, mut state: S, count: u64, key: (S, u64) -> u64, options: ListOptions = ListOptions {}, body: (mut Ui, mut S, u64) -> () fails E, @caller site: std.Site) fails E {
     let box = ui.open_list(site, count, options)
@@ -326,10 +327,13 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
     let pressed = ui.drawn_around(k, ui.pressed_node())
     let input = ui.pass is .Input
     let target = if input { ui.drawn_around(k, .Some(ui.target)) } else { Option<Drawn>.None }
-    ui.lists[k].open.clear()
+    ui.lists[k].stay.clear()
     for layer in ui.above.layers {
         if layer.leaving || !ui.holds_row(layer.id) { continue }
-        if ui.drawn_around(k, .Some(layer.id)) is .Some(r) { ui.lists[k].open.push(r) }
+        if ui.drawn_around(k, .Some(layer.id)) is .Some(r) { ui.lists[k].stay.push(r) }
+    }
+    for n in 0..ui.input.state.traps.len() {
+        if ui.drawn_around(k, ui.behind_trap(n)) is .Some(r) { ui.lists[k].stay.push(r) }
     }
     ui.lists[k].repeats = ui.repeats
     if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
@@ -401,6 +405,14 @@ priv fn Ui.pressed_node(ui: Ui) -> Option<ichor.core.NodeId> {
     if n > 0 { .Some(ui.input.state.press[n - 1]) } else { .None }
 }
 
+/// The node that gets the focus back when layer `n` of those that hold it closes.
+priv fn Ui.behind_trap(ui: Ui, n: u64) -> Option<ichor.core.NodeId> {
+    let traps = ui.input.state.traps.len()
+    let from = ui.input.state.traps[n].from.to_u64()
+    let end = if n + 1 < traps { ui.input.state.traps[n + 1].from.to_u64() } else { ui.input.state.behind.len() }
+    if end > from { .Some(ui.input.state.behind[end - 1]) } else { .None }
+}
+
 /// Whether a layer keeps the row it was opened in. A tooltip does not, or every row under the pointer
 /// would stay.
 priv fn Ui.holds_row(ui: Ui, layer: ichor.core.NodeId) -> bool { ui.tree.contains(layer) && !(ui.nodes[layer.slot.to_u64()].layer is .Tooltip(_)) }
@@ -451,11 +463,12 @@ fn Ui.keeps_left_row(ui: Ui) -> bool {
     false
 }
 
-/// Whether the row has the focus, is pressed, or has a popover open.
+/// Whether the row has the focus or gets it back, is pressed, or has a popover open.
 priv fn Ui.stays_drawn(ui: Ui, row: ichor.core.NodeId) -> bool {
     if ui.input.focused() is .Some(id) && ui.holds(row.slot, id.slot) { return true }
     if ui.pressed_node() is .Some(id) && ui.tree.contains(id) && ui.holds(row.slot, id.slot) { return true }
     for layer in ui.above.layers { if !layer.leaving && ui.holds_row(layer.id) && ui.holds(row.slot, layer.id.slot) { return true } }
+    for n in 0..ui.input.state.traps.len() { if ui.behind_trap(n) is .Some(id) && ui.tree.contains(id) && ui.holds(row.slot, id.slot) { return true } }
     false
 }
 
@@ -479,7 +492,7 @@ priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool,
     l.target = target
     l.focus_at = .None
     l.press_at = .None
-    l.open_at.clear()
+    l.stay_at.clear()
     l.target_at = .None
     l.was = 0
     l.is_now = 0
@@ -524,8 +537,8 @@ priv fn List.look_for(mut l: List, what: Seek) {
         }
         .Moved { .. } => {}
         .Focused => match l.focused { .Some(r) => l.look_near(r), .None => l.look_for(.Pressed) }
-        .Pressed => match l.pressed { .Some(r) => l.look_near(r), .None => l.look_for(.Open(0)) }
-        .Open(k) => if k < l.open.len() { l.look_near(l.open[k]) } else { l.look_for(.Target) }
+        .Pressed => match l.pressed { .Some(r) => l.look_near(r), .None => l.look_for(.Stay(0)) }
+        .Stay(k) => if k < l.stay.len() { l.look_near(l.stay[k]) } else { l.look_for(.Target) }
         .Target => match l.target { .Some(r) => l.look_near(r), .None => l.look_for(.First) }
         .First => if l.past.all { l.look_for_past(0) } else { l.look_for(.Shown) }
         .Last => l.look_for_past(l.past.rows.len() - 1)
@@ -610,14 +623,14 @@ priv fn List.hear(mut l: List, key: u64) {
             if r.index < index { l.settle_on(row, to) } else if r.index < row.index { l.look_for(.Moved { row: r, to: at }) }
         }
         // Rows were removed, and those around this one have closed up. Do not go through the whole list.
-        .Clicked | .Focused | .Pressed | .Open(_) | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
+        .Clicked | .Focused | .Pressed | .Stay(_) | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
         .First | .Last | .Shown | .Draw => {}
     }
 }
 
 /// Whether a search of this run is about the row with `key`.
 priv fn List.is_sought(l: List, key: u64) -> bool {
-    for r in l.open { if r.key == key { return true } }
+    for r in l.stay { if r.key == key { return true } }
     (l.now.hold is .Top { key: .Some(k), .. } && k == key) || (l.focused is .Some(f) && f.key == key) || (l.pressed is .Some(p) && p.key == key) || (l.target is .Some(t) && t.key == key)
 }
 
@@ -667,11 +680,11 @@ priv fn List.found(mut l: List, at: Option<u64>) {
         }
         .Pressed => {
             l.press_at = at
-            l.look_for(.Open(0))
+            l.look_for(.Stay(0))
         }
-        .Open(k) => {
-            if at is .Some(i) { l.open_at.push(i) }
-            l.look_for(.Open(k + 1))
+        .Stay(k) => {
+            if at is .Some(i) { l.stay_at.push(i) }
+            l.look_for(.Stay(k + 1))
         }
         .Target => {
             l.target_at = at
@@ -827,7 +840,7 @@ priv fn List.line_up(mut l: List) {
     l.step = 0
     for i in l.now.first..l.now.last { l.order.push(i) }
     for i in [l.focus_at, l.press_at, l.target_at] { if i is .Some(at) { l.draw_apart(at) } }
-    for k in 0..l.open_at.len() { l.draw_apart(l.open_at[k]) }
+    for k in 0..l.stay_at.len() { l.draw_apart(l.stay_at[k]) }
     l.order.sort_unstable()
 }
 
@@ -1239,24 +1252,24 @@ priv fn Ui.enter_bare<S: std.Storable>(mut ui: Ui, mut state: S, here: u64, left
 }
 
 /// Puts the row that `node` is in back in its place, if a list draws it elsewhere because the user scrolled
-/// it out of view.
+/// it out of view. It is then just outside the edge that it lies beyond, and `reveal` does the rest, as far
+/// as in a column. A node in a menu does not scroll the list that the menu was opened in.
 fn Ui.fetch_row<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) {
     let far = false
     for k in 0..ui.lists.len() {
         let .Some(r) = ui.drawn_around(k, .Some(node)) else { continue }
-        if !r.apart { continue }
-        let l = ui.lists[k].plan
-        let some = (l.last - l.first) / 4
-        if r.index < l.first {
-            let first = minus(r.index, some)
-            ui.lists[k].plan = Plan { hold: .Top { index: r.index, key: .None, y: 0.0 }, first, last: first + l.last - l.first }
-        } else {
-            let last = std.num.min(r.index + 1 + some, ui.lists[k].count)
-            ui.lists[k].plan = Plan { hold: .Bottom { index: r.index }, first: last - (l.last - l.first), last }
-        }
+        if !r.apart || ui.layer_of(node.slot) != ui.layer_of(ui.lists[k].id.slot) { continue }
+        ui.lists[k].plan = ui.lists[k].plan_beyond(r.index)
         far = true
     }
-    if far { ui.run_build(mut state, view) }
+    // Not `run_build`, which would drop the row again for lying out of view.
+    if far { ui.run_view(mut state, view) }
+}
+
+/// Rows around `index`, which is out of view, with that one just outside the edge it lies beyond.
+priv fn List.plan_beyond(l: List, index: u64) -> Plan {
+    let page = l.plan.last - l.plan.first
+    if index < l.plan.first { Plan { hold: .Above, first: index, last: std.num.min(index + page, l.count) } } else { Plan { hold: .Below, first: minus(index + 1, page), last: index + 1 } }
 }
 
 /// Returns whether the list has a control after `id`, or before it when `back`.
@@ -1326,9 +1339,7 @@ priv fn Ui.go_to_edge<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
     let plan = ui.lists[at].plan
     if ui.drawn_around(at, .Some(id)) is .Some(r) && r.apart {
         // `id` is in a row out of view, such as the pressed one. If the focus stays there, so does the list.
-        let page = plan.last - plan.first
-        let count = ui.lists[at].count
-        plan = if r.index < plan.first { Plan { hold: .Above, first: r.index, last: std.num.min(r.index + page, count) } } else { Plan { hold: .Below, first: minus(r.index + 1, page), last: r.index + 1 } }
+        plan = ui.lists[at].plan_beyond(r.index)
     }
     for _ in 0..PAGES {
         let .Some(k) = ui.list_at(list) else { return false }
