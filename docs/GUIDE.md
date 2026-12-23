@@ -19,7 +19,7 @@ Ichor is an early version, so check this list first.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
-- VoiceOver has read one small program aloud, and no more than that. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
