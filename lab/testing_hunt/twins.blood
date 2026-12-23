@@ -1,0 +1,122 @@
+/// Holds equal states against each other: when a state is reached a second time, every next step has to
+/// do the same to both.
+namespace lab.testing_hunt
+
+priv fn own<S: Clone + Storable>(s: S) -> S { s.clone() }
+
+priv fn next_of<P: ichor.testing.Stage<S>, S: Clone + Storable>(p: P, state: S, seen: ichor.testing.Snapshot, step: ichor.testing.Step) -> Option<(S, ichor.testing.Snapshot)> {
+    let run = ichor.testing.Run<S> { state: own(state) }
+    if run.perform(p, seen, step) is .Some(_) { return .None }
+    p.rebase(mut run.state, run.now)
+    let after = ichor.testing.look(p, run.state, 0);
+    .Some((run.state, after))
+}
+
+priv struct Seen<S> { states: Vec<S> = [], from: Vec<u32> = [], by: Vec<ichor.testing.Step> = [], hashes: Map<u64, u32> = Map.new() }
+
+priv fn Seen.way<S>(v: Seen<S>, to: u32) -> str {
+    let back: Vec<str> = []
+    let at = to
+    while at != 0 {
+        back.push(v.by[at].code())
+        at = v.from[at]
+    }
+    let out: str = ""
+    for i in 0..back.len() {
+        out.push("    ")
+        out.push(back[back.len() - 1 - i])
+        out.push("\n")
+    }
+    out
+}
+
+/// Answers how two ways to one state differ, or that none do.
+pub fn twins<P: ichor.testing.Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, o: ichor.testing.Explore, most: u64) -> str {
+    let v = Seen<S> {}
+    v.states.push(own(start))
+    v.from.push(0)
+    v.by.push(.Wait(0))
+    v.hashes.insert(start.hash(), 0)
+    let (next, pairs): (u64, u64) = (0, 0)
+    let choices: Vec<ichor.testing.Step> = []
+    let more: Vec<ichor.testing.Step> = []
+    while next < v.states.len() && v.states.len() < most {
+        let at: S = own(v.states[next])
+        let seen = ichor.testing.look(p, at, 0)
+        choices.clear()
+        seen.choices(o, mut choices)
+        for step in choices {
+            let .Some((after, shown)) = next_of(p, at, seen, step) else { continue }
+            let hash = after.hash()
+            let .Some(twin) = v.hashes.get_cloned(hash) else {
+                v.hashes.insert(hash, v.states.len().to_u32())
+                v.states.push(after)
+                v.from.push(next.to_u32())
+                v.by.push(step.clone())
+                continue
+            }
+            if v.states[twin] != after { continue }
+            pairs += 1
+            let twin_seen = ichor.testing.look(p, v.states[twin], 0)
+            let differs = twin_seen.text(.Layout) != shown.text(.Layout)
+            if differs {
+                return "equal states look different\none way:\n${v.way(twin)}the other:\n${v.way(next.to_u32())}    ${step.code()}\n${ichor.testing.line_diff(twin_seen.text(.Layout), shown.text(.Layout))}"
+            }
+            more.clear()
+            shown.choices(o, mut more)
+            for then in more {
+                let a = next_of(p, v.states[twin], twin_seen, then)
+                let b = next_of(p, after, shown, then)
+                if a is .None && b is .None { continue }
+                let .Some((x, sx)) = a else { return "only one way can go on with ${then.code()}" }
+                let .Some((y, sy)) = b else { return "only one way can go on with ${then.code()}" }
+                let (tx, ty) = (sx.text(.Layout), sy.text(.Layout))
+                if tx == ty && x == y { continue }
+                return "after $pairs pairs, ${then.code()} does not do the same after\none way:\n${v.way(twin)}the other:\n${v.way(next.to_u32())}    ${step.code()}\nstates equal: ${x == y}\n${ichor.testing.line_diff(tx, ty)}"
+            }
+        }
+        next += 1
+    }
+    "$pairs pairs of equal states among ${v.states.len()} go on the same way"
+}
+
+priv fn values(s: ichor.testing.Snapshot) -> str {
+    let out: str = ""
+    for n in s.nodes { if n.role is .TextField { out.push("${n.name}=${n.value}${if n.focused { "*" } else { "" }} ") } }
+    out
+}
+
+/// In every state, what undoing takes back, doing it again brings back.
+pub fn undo_returns<P: ichor.testing.Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, o: ichor.testing.Explore, most: u64) -> str {
+    let v = Seen<S> {}
+    v.states.push(own(start))
+    v.from.push(0)
+    v.by.push(.Wait(0))
+    v.hashes.insert(start.hash(), 0)
+    let (next, undone): (u64, u64) = (0, 0)
+    let choices: Vec<ichor.testing.Step> = []
+    while next < v.states.len() {
+        let at: S = own(v.states[next])
+        let seen = ichor.testing.look(p, at, 0)
+        if next_of(p, at, seen, .Press("Main+z")) is .Some((back, shown)) && values(shown) != values(seen) {
+            undone += 1
+            if next_of(p, back, shown, .Press("Main+Shift+z")) is .Some((_, again)) && values(again) != values(seen) {
+                return "undo and redo do not come back:\n${v.way(next.to_u32())}was ${values(seen)}\nundo ${values(shown)}\nredo ${values(again)}"
+            }
+        }
+        choices.clear()
+        seen.choices(o, mut choices)
+        for step in choices {
+            if v.states.len() >= most { break }
+            let .Some((after, _)) = next_of(p, at, seen, step) else { continue }
+            let hash = after.hash()
+            if v.hashes.get_cloned(hash) is .Some(_) { continue }
+            v.hashes.insert(hash, v.states.len().to_u32())
+            v.states.push(after)
+            v.from.push(next.to_u32())
+            v.by.push(step.clone())
+        }
+        next += 1
+    }
+    "$undone of ${v.states.len()} states had something to undo, and doing it again brought it back"
+}
