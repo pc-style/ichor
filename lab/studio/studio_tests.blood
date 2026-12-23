@@ -5,31 +5,39 @@ const SIZE: ichor.Size = ichor.Size { w: 900.0, h: 600.0 }
 fn job_name(job: Job) -> str {
     match job {
         .List(path) => "list $path"
+        .Look(path) => "look $path"
         .Read(path) => "read $path"
         .Write { path, text, seen, .. } => "${if seen is .Some(_) { "write" } else { "write over" }} $path: $text"
     }
 }
 
-/// A file reads as its answer, and a folder has the files that the answer names, one in each line.
+/// A file reads as its answer, and a folder has what the answer names, one in each line and with a slash behind each
+/// folder.
 fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
     match move reply {
         .Failed(why) => match move job {
-            .List(_) => .Listed(.Err(why))
+            .List(_) => .Listed([])
+            .Look(_) => .Looked(.Err(why))
             .Read(_) => .Read(.Err(why))
             .Write { .. } => .Wrote(.Err(if why == "changed" { .Changed } else { .Failed(why) }))
         }
         .Done(text) => match move job {
-            .List(path) => .Listed(.Ok(Folder { path, files: text.lines() }))
+            .List(_) => .Listed(text.lines())
+            .Look(path) => .Looked(.Ok(Folder { path, inside: found(text) }))
             .Read(_) => .Read(.Ok(File { text: ichor.edit.Document.new(text), seen: name_text(text) }))
             .Write { text, stamp, .. } => .Wrote(.Ok((stamp, name_text(text))))
         }
     }
 }
 
+fn found(text: str) -> Vec<Found> { [Found { name: name.replace("/", ""), folder: name.ends_with("/") } for name in text.lines()] }
+
 fn sample() -> Studio {
     let me = Studio.new()
-    me.folder = "/app"
-    me.files = ["main.blood", "disk.blood", "lib/map.blood", "readme.md"]
+    me.files = Files.new("/app")
+    me.files.all[0].reading = .Ready(.None)
+    me.files.put(0, found("lib/\ndisk.blood\nmain.blood\nreadme.md"))
+    me.names = ["main.blood", "disk.blood", "lib/map.blood", "readme.md"]
     me
 }
 
@@ -172,6 +180,56 @@ test "a tab with unsaved work asks before it closes" {
     s.gone(.TabList, "Open files")
 }
 
+/// Whether a job with this name was asked for and not given up. `finish` also takes the answer of one that was.
+fn waits(s: ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>>, name: str) -> bool { s.now().pending.any({ r => r.what == name }) }
+
+test "Don't Save gives up only what came after the last save" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.type_text("b")
+    s.press("Main+w")
+    s.click(.Button, "Don't Save")
+    s.gone(.Tab, "disk.blood, not saved")
+    assert waits(s, "write /app/disk.blood: aone")
+    s.finish("write /app/disk.blood: aone", .Done(""))
+    s.gone(.Tab, "disk.blood, not saved")
+    s.see(.Tab, "main.blood")
+}
+
+test "a tab whose save is on its way closes without a question, and comes back if the save fails" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.press("Main+w")
+    s.gone(.Dialog, "Save changes to disk.blood?")
+    s.gone(.Tab, "disk.blood, not saved")
+    s.finish("write /app/disk.blood: aone", .Failed("The disk is full."))
+    s.see(.Alert, "The disk is full.")
+    assert s.find(.Tab, "disk.blood, not saved").selected == .Some(true) && s.find(.TextField, "disk.blood").value == "aone"
+    // It comes back as well when the user opens it again.
+    s.press("Main+s")
+    s.press("Main+w")
+    s.press("Main+p")
+    s.type_text("disk")
+    s.press("Enter")
+    s.finish("write /app/disk.blood: aone", .Done(""))
+    s.see(.Tab, "disk.blood")
+}
+
+test "a second save waits for the first, and both get into the file" {
+    let s = show_files(["main.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.type_text("b")
+    s.press("Main+s")
+    assert !waits(s, "write /app/main.blood: abone") && !s.entry("Save").enabled
+    s.finish("write /app/main.blood: aone", .Done(""))
+    s.press("Main+w")
+    s.finish("write /app/main.blood: abone", .Done(""))
+    assert s.state().live.app.closed.is_empty() && s.state().live.app.tabs.is_empty()
+}
+
 test "the window asks about one file after the other" {
     let s = show_files(["main.blood", "disk.blood"])
     s.type_text("a")
@@ -189,27 +247,70 @@ test "a folder comes from the dialog, and the one before stays when it cannot be
     let s = show()
     s.press("Main+o")
     s.pick(["/other"])
-    s.finish("list /other", .Failed("Could not open /other."))
-    s.see(.Text, "Could not open /other.")
+    s.finish("look /other", .Failed("Could not open other."))
+    s.see(.Text, "Could not open other.")
     s.see(.Row, "main.blood")
     s.choose("Open Folder…")
     s.pick(["/other"])
+    s.finish("look /other", .Done("a.md\nb.md"))
+    s.gone(.Text, "Could not open other.")
+    s.press("Main+p")
+    // Nothing of the folder before is left.
+    s.see(.Text, "Reading the folder")
     s.finish("list /other", .Done("a.md\nb.md"))
-    s.gone(.Text, "Could not open /other.")
+    s.see(.Item, "b.md")
+    s.press("Escape")
     s.click(.Row, "b.md")
     s.finish("read /other/b.md", .Failed("Could not read b.md."))
     s.see(.Text, "Could not read b.md.")
 }
 
-test "the keyboard goes through the list of files and into the text" {
+test "the keyboard goes through the tree and into the text" {
     let s = show()
     s.press("Tab")
     s.press("Down")
-    s.press("Down")
     s.press("Enter")
-    s.finish("read /app/disk.blood", .Done("one"))
+    s.see(.Text, "Reading", within: "lib")
+    s.finish("look /app/lib", .Done("map.blood"))
+    s.press("Down")
+    // Only looking at a row opens nothing.
+    s.gone(.TabList, "Open files")
+    s.press("Enter")
+    s.finish("read /app/lib/map.blood", .Done("one"))
     s.type_text("a")
-    assert s.find(.TextField, "disk.blood").value == "aone"
+    assert s.find(.TextField, "map.blood").value == "aone"
+}
+
+test "the tree opens the folders around the file in front, also when they have to be read first" {
+    let s = show()
+    s.press("Main+p")
+    s.type_text("map")
+    s.press("Enter")
+    s.finish("look /app/lib", .Done("deep/\nmap.blood"))
+    assert s.find(.Row, "map.blood").selected == .Some(true)
+    // Another folder is not in the way of a file that Git ignores.
+    s.press("Main+p")
+    s.type_text("disk")
+    s.press("Enter")
+    assert s.find(.Row, "disk.blood").selected == .Some(true) && s.find(.Row, "map.blood").selected == .Some(false)
+}
+
+test "reading the folder again keeps what is open and chosen" {
+    let s = show()
+    s.click(.Row, "lib")
+    s.press("Right")
+    s.finish("look /app/lib", .Done("map.blood"))
+    s.click(.Row, "map.blood")
+    s.press("Main+r")
+    s.finish("look /app", .Done("lib/\nnew.blood"))
+    s.finish("look /app/lib", .Done("a.blood\nmap.blood"))
+    s.gone(.Row, "main.blood")
+    s.see(.Row, "new.blood")
+    s.see(.Row, "a.blood")
+    assert s.find(.Row, "map.blood").selected == .Some(true)
+    s.finish("list /app", .Done("new.blood"))
+    s.press("Main+p")
+    s.see(.Item, "new.blood")
 }
 
 test "Tab writes spaces in the text, and goes from control to control elsewhere" {
@@ -224,8 +325,8 @@ test "Tab writes spaces in the text, and goes from control to control elsewhere"
 
 test "whatever the user does, no rule breaks" {
     let me = sample()
-    me.files.truncate(2)
+    me.names.truncate(2)
     let app = ichor.testing.job_app(studio, job_name, answer, SIZE, "Studio", keys)
-    app.app.targets = { me, calls => calls.list(mut me.palette.show); calls.list(mut me.row.show); calls.field(mut me.to_text) }
+    app.app.targets = { me, calls => calls.list(mut me.palette.show); calls.list(mut me.files.tree.chosen.show); calls.field(mut me.to_text) }
     let _ = ichor.testing.explore(app, app.start(move me), ichor.testing.basics(), states: 2_000, walks: 50, menus: true, closes: true, longest: 1, keys: ["Tab", "Enter", "Escape", "Down", "Main+p", "Main+Shift+p"])
 }

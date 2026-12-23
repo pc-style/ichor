@@ -3,14 +3,18 @@ namespace studio
 
 @derive(Eq, Hash)
 pub enum Job {
+    /// The paths of all files in a folder and in the folders in it.
     List(str)
+    /// What is in a folder.
+    Look(str)
     Read(str)
     /// `stamp` comes back with the answer. With `seen`, nothing is written if the file says something else by now.
     Write { path: str, text: str, stamp: u64, seen: Option<u64> }
 }
 
 pub enum Reply {
-    Listed(Result<Folder, str>)
+    Listed(Vec<str>)
+    Looked(Result<Folder, str>)
     Read(Result<File, str>)
     /// The stamp of the text, and what `File.seen` is now.
     Wrote(Result<(u64, u64), Trouble>)
@@ -23,8 +27,12 @@ enum Trouble { Changed, Failed(str) }
 /// A file as it was read. `seen` names what it said.
 pub struct File { text: ichor.edit.Document, seen: u64 }
 
+/// What is in a folder, folders first.
 @derive(Eq, Hash)
-pub struct Folder { pub path: str, pub files: Vec<str> }
+pub struct Folder { pub path: str, pub inside: Vec<Found> }
+
+@derive(Eq, Hash)
+pub struct Found { pub name: str, pub folder: bool }
 
 /// More bytes than this are no code that somebody wrote.
 priv const LONGEST: u64 = 64_000_000
@@ -32,21 +40,33 @@ priv const LONGEST: u64 = 64_000_000
 fn work(move job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     match move job {
         .List(path) => .Listed(list(path, stop))
+        .Look(path) => .Looked(look(path))
         .Read(path) => .Read(read(path))
         .Write { path, text, stamp, seen } => .Wrote(match write(path, text, seen) { .Ok(now) => .Ok((stamp, now)), .Err(why) => .Err(why) })
     }
 }
 
-/// The files in a folder and in the folders in it, without hidden ones and those that Git ignores.
-fn list(path: str, stop: std.tasks.CancelSource) -> Result<Folder, str> needs { std.sys.Fs, std.tasks.Tasks } {
+/// Leaves out hidden files and those that Git ignores, as `look` does.
+fn list(path: str, stop: std.tasks.CancelSource) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
     let files: Vec<str> = []
     let all = walk.Walk.new(walk.Options.new([path.clone()]))
     while all.next() is .Some(entry) {
         if stop.token().is_cancelled() { break }
         if entry.kind is .File { files.push(entry.rel.clone()) }
     }
-    if files.is_empty() && !all.all_errors().is_empty() { return .Err("Could not open $path.") }
-    .Ok(Folder { path: path.clone(), files })
+    files
+}
+
+fn look(path: str) -> Result<Folder, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (folders, files): (Vec<Found>, Vec<Found>) = ([], [])
+    let all = walk.Walk.new(walk.Options { max_depth: 1, ..walk.Options.new([path.clone()]) })
+    while all.next() is .Some(entry) {
+        if entry.kind is .Dir && entry.depth > 0 { folders.push(Found { name: entry.name.clone(), folder: true }) }
+        if entry.kind is .File { files.push(Found { name: entry.name.clone(), folder: false }) }
+    }
+    if folders.is_empty() && files.is_empty() && !all.all_errors().is_empty() { return .Err("Could not open ${name_of(path)}.") }
+    folders.append(mut files)
+    .Ok(Folder { path: path.clone(), inside: folders })
 }
 
 fn read(path: str) -> Result<File, str> needs { std.sys.Fs } {
