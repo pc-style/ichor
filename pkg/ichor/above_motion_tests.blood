@@ -1,0 +1,300 @@
+/// Layers that come and go slowly. A fade takes 200 ms and a frame 10 ms.
+namespace ichor.tests
+
+priv const MENU: ichor.scene.Color = ichor.scene.Color { rgba: 0xff000011 }
+priv const MORE: ichor.scene.Color = ichor.scene.Color { rgba: 0xff000022 }
+priv const ASK: ichor.scene.Color = ichor.scene.Color { rgba: 0xff000033 }
+priv const ANCHOR: ichor.scene.Color = ichor.scene.Color { rgba: 0xff000044 }
+priv const DIMS: ichor.scene.Color = ichor.scene.Color { rgba: 0x80000000 }
+priv const CLEAR: ichor.motion.Look = ichor.motion.Look { opacity: 0.0 }
+
+struct Stage {
+    menu: bool = false
+    more: bool = false
+    asking: bool = false
+    /// The menu has no motion.
+    quick: bool = false
+    /// The menu has a second button.
+    tall: bool = false
+    /// How long the second menu takes to go. Without it that menu goes at once.
+    inner: Option<f32> = .None
+    top: f32 = 50.0
+    log: str = ""
+}
+
+/// A list, 100 tall, with a row that travels. The row opens a menu, 100 by 30 like every button, and
+/// the menu opens a second one to its right. Below the list is a button. A modal goes over all of it.
+fn stage(mut ui: ichor.Ui, mut me: Stage) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fixed(100.0), scroll_y: true) { ui =>
+            ui.column(height: .Fixed(me.top)) { _ => }
+            ui.row(fill: ANCHOR) { ui =>
+                ui.animate(moves: true)
+                ui.button("File", style: PLAIN) { me.log.push("file ") }?
+                if me.menu {
+                    ui.popover(distance: 0.0, style: ichor.Style { fill: MENU }) { ui =>
+                        if !me.quick { ui.animate(exit: .Some(CLEAR), how: ichor.motion.Transition.fade(0.2)) }
+                        ui.on_dismiss() { me.menu = false }?
+                        ui.button("New", style: PLAIN) { me.log.push("new ") }?
+                        if me.tall { ui.button("Old", style: PLAIN) { me.log.push("old ") }? }
+                        if me.more {
+                            ui.popover(side: .Right, distance: 0.0, style: ichor.Style { fill: MORE }) { ui =>
+                                let out: Option<ichor.motion.Look> = if me.inner.is_some() { .Some(CLEAR) } else { .None }
+                                ui.animate(enter: .Some(CLEAR), exit: out, how: ichor.motion.Transition.fade(me.inner ?? 0.1))
+                                ui.button("Rename", style: PLAIN) { me.log.push("rename ") }?
+                            }
+                        }
+                    }
+                }
+            }
+            ui.column(height: .Fixed(500.0)) { _ => }
+        }
+        ui.button("Status", style: PLAIN) { me.log.push("status ") }?
+        if me.asking {
+            ui.modal(style: ichor.Style { fill: ASK }) { ui =>
+                ui.animate(enter: .Some(CLEAR), exit: .Some(CLEAR), how: ichor.motion.Transition.fade(0.2))
+                ui.on_dismiss() { me.asking = false }?
+                ui.button("Yes", style: PLAIN) { me.log.push("yes ") }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Play { ui: ichor.Ui, me: Stage, scene: ichor.scene.Scene, now: u64 }
+
+priv fn play(move me: Stage) -> Play {
+    let p = Play { ui: ichor.Ui.new(SPACE), me: move me, scene: ichor.scene.Scene.new(SPACE), now: T0 }
+    p.ui.build(mut p.me, stage)
+    p
+}
+
+priv fn redo(mut p: Play) { p.ui.build(mut p.me, stage) }
+
+priv fn paint_frames(mut p: Play, n: u64) {
+    for _ in 0..n {
+        p.ui.paint(mut p.scene, .Some(p.now))
+        p.now += TICK
+    }
+}
+
+/// Paints until nothing moves. Returns whether that happened.
+priv fn calm(mut p: Play) -> bool {
+    p.ui.dirty = true
+    for _ in 0..1000 {
+        if !p.ui.dirty { return true }
+        paint_frames(mut p, 1)
+    }
+    false
+}
+
+priv fn press_at(mut p: Play, x: f32, y: f32) {
+    let at = spot(x, y)
+    p.ui.handle(mut p.me, p.now, .Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at }), stage)
+    p.ui.handle(mut p.me, p.now, .Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at }), stage)
+}
+
+/// How much of the box filled with `color` the last picture shows: 1 at rest, 0 when it is not there.
+priv fn strength(scene: ichor.scene.Scene, color: ichor.scene.Color) -> f32 {
+    let around: Vec<f32> = [1.0]
+    for it in scene.items {
+        let now = around[around.len() - 1]
+        match it.kind {
+            .Open => around.push(now * scene.groups[it.first].opacity)
+            .Close => around.truncate(around.len() - 1)
+            .Quad => for k in it.first..it.first + it.count { if scene.quads[k].fill == .Solid(color) { return now } }
+            _ => {}
+        }
+    }
+    0.0
+}
+
+priv fn is_halfway(x: f32) -> bool { x > 0.05 && x < 0.95 }
+
+test "a menu fades out next to its container, and hears nothing more" {
+    let p = play(Stage {})
+    let count = p.ui.tree.len()
+    p.me.menu = true
+    redo(mut p)
+    assert calm(mut p) && seen(p.scene, MENU) == .Some(box(8.0, 80.0, 100.0, 30.0))
+    p.me.menu = false
+    redo(mut p)
+    paint_frames(mut p, 6)
+    assert seen(p.scene, MENU) == .Some(box(8.0, 80.0, 100.0, 30.0)) && is_halfway(strength(p.scene, MENU))
+    // The menu still covers the upper part of the button below the list.
+    press_at(mut p, 50.0, 105.0)
+    assert p.me.log == "status "
+    p.ui.scroll_to(p.ui.tree.id_at(p.ui.tree.first_child(0)), 0.0, 20.0)
+    paint_frames(mut p, 1)
+    assert seen(p.scene, MENU) == .Some(box(8.0, 60.0, 100.0, 30.0))
+    // It hides when its container is out of sight, also on its way out.
+    p.ui.scroll_to(p.ui.tree.id_at(p.ui.tree.first_child(0)), 0.0, 90.0)
+    paint_frames(mut p, 1)
+    assert strength(p.scene, MENU) == 0.0
+    assert calm(mut p) && p.ui.tree.len() == count && p.ui.above.layers.is_empty()
+}
+
+test "a menu in a menu goes with it, by its own motion, and does not show again" {
+    let p = play(Stage { menu: true, more: true, inner: .Some(0.08) })
+    assert calm(mut p) && seen(p.scene, MORE) == .Some(box(108.0, 80.0, 100.0, 30.0))
+    p.me.menu = false
+    redo(mut p)
+    paint_frames(mut p, 4)
+    assert is_halfway(strength(p.scene, MORE)) && strength(p.scene, MENU) > strength(p.scene, MORE)
+    for _ in 0..8 { paint_frames(mut p, 1) }
+    for _ in 0..4 {
+        paint_frames(mut p, 1)
+        assert strength(p.scene, MORE) == 0.0 && strength(p.scene, MENU) > 0.0
+        // A build in between finds it as it is.
+        redo(mut p)
+    }
+    assert calm(mut p) && p.ui.above.layers.is_empty()
+
+    let q = play(Stage { menu: true, more: true })
+    assert calm(mut q) && strength(q.scene, MORE) == 1.0
+    q.me.menu = false
+    redo(mut q)
+    paint_frames(mut q, 1)
+    assert strength(q.scene, MORE) == 0.0 && strength(q.scene, MENU) > 0.0
+}
+
+test "a modal fades with what it dims, and blocks nothing on its way out" {
+    let p = play(Stage { asking: true })
+    paint_frames(mut p, 1)
+    assert strength(p.scene, ASK) == 0.0 && strength(p.scene, DIMS) == 0.0
+    paint_frames(mut p, 6)
+    assert is_halfway(strength(p.scene, ASK)) && is_halfway(strength(p.scene, DIMS))
+    assert calm(mut p) && strength(p.scene, ASK) == 1.0 && seen(p.scene, ASK) == .Some(box(150.0, 135.0, 100.0, 30.0))
+    p.ui.handle(mut p.me, p.now, .Key(ESCAPE.clone()), stage)
+    assert !p.me.asking
+    paint_frames(mut p, 6)
+    assert is_halfway(strength(p.scene, ASK)) && is_halfway(strength(p.scene, DIMS))
+    press_at(mut p, 50.0, 115.0)
+    assert p.me.log == "status "
+    assert calm(mut p) && strength(p.scene, DIMS) == 0.0 && p.ui.above.layers.is_empty()
+
+    // It fades in as well when the same build closes a menu, whose slots in the tree it takes.
+    p.me.menu = true
+    p.me.more = true
+    redo(mut p)
+    assert calm(mut p)
+    p.me.more = false
+    p.me.asking = true
+    redo(mut p)
+    paint_frames(mut p, 6)
+    assert is_halfway(strength(p.scene, ASK)) && is_halfway(strength(p.scene, DIMS))
+
+    // Escape goes to the menu behind a modal that is leaving.
+    assert calm(mut p)
+    p.me.asking = false
+    redo(mut p)
+    paint_frames(mut p, 3)
+    p.ui.handle(mut p.me, p.now, .Key(ESCAPE.clone()), stage)
+    assert !p.me.menu
+}
+
+test "a menu that turns around on its way out is on top again, with the one in it" {
+    let p = play(Stage { menu: true, more: true, inner: .Some(0.2) })
+    assert calm(mut p)
+    p.me.menu = false
+    redo(mut p)
+    paint_frames(mut p, 3)
+    p.me.asking = true
+    redo(mut p)
+    paint_frames(mut p, 3)
+    p.me.menu = true
+    redo(mut p)
+    press_at(mut p, 50.0, 95.0)
+    press_at(mut p, 150.0, 95.0)
+    assert p.me.log == "new rename " && p.me.asking
+    assert calm(mut p) && strength(p.scene, MENU) == 1.0 && strength(p.scene, MORE) == 1.0
+
+    // The window grows while the modal is leaving. When that comes back it is in the new middle.
+    p.me.asking = false
+    redo(mut p)
+    paint_frames(mut p, 3)
+    p.ui.handle(mut p.me, p.now, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 600.0, h: 400.0 } }), stage)
+    p.me.asking = true
+    redo(mut p)
+    assert calm(mut p) && seen(p.scene, ASK) == .Some(box(250.0, 185.0, 100.0, 30.0))
+}
+
+test "a menu wholly outside the clip of its container is painted, at rest and while something moves" {
+    // The row lies from 75 to 105 and the list ends at 100.
+    let p = play(Stage { menu: true, top: 75.0 })
+    assert calm(mut p) && seen(p.scene, MENU) == .Some(box(8.0, 105.0, 100.0, 30.0))
+    p.me.asking = true
+    redo(mut p)
+    paint_frames(mut p, 6)
+    assert seen(p.scene, MENU) == .Some(box(8.0, 105.0, 100.0, 30.0)) && is_halfway(strength(p.scene, DIMS))
+}
+
+test "a menu does not travel with the box that it was opened in" {
+    let p = play(Stage { menu: true, quick: true })
+    assert calm(mut p)
+    p.me.top = 0.0
+    p.me.tall = true
+    redo(mut p)
+    paint_frames(mut p, 3)
+    let anchor = seen(p.scene, ANCHOR) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert anchor.y > 5.0 && seen(p.scene, MENU) == .Some(box(8.0, 30.0, 100.0, 60.0))
+}
+
+/// Whether both pictures show the same boxes at rest, in any order: layers lie in the order in which
+/// they opened, which a single build does not know.
+priv fn same_boxes(a: ichor.scene.Scene, b: ichor.scene.Scene) -> bool {
+    if a.quads.len() != b.quads.len() || a.shadows.len() != b.shadows.len() || !a.groups.is_empty() { return false }
+    for q in a.quads {
+        if a.scopes[q.scope.raw].transform != ichor.scene.Transform.identity() { return false }
+        let here: u64 = 0
+        let there: u64 = 0
+        for x in a.quads { if x.x == q.x && x.y == q.y && x.w == q.w && x.h == q.h && x.fill == q.fill { here += 1 } }
+        for x in b.quads { if x.x == q.x && x.y == q.y && x.w == q.w && x.h == q.h && x.fill == q.fill { there += 1 } }
+        if here != there { return false }
+    }
+    true
+}
+
+test "however layers come and go, they come to rest as if they had been built that way" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let p = play(Stage {})
+        let ok = true
+        for _ in 0..14 {
+            for _ in 0..t.pick(3) + 1 {
+                match t.pick(6) {
+                    0 | 1 => p.me.menu = !p.me.menu
+                    2 => p.me.more = !p.me.more
+                    3 => p.me.asking = !p.me.asking
+                    4 => p.me.inner = match t.pick(3) { 0 => .None, 1 => .Some(0.05), _ => .Some(0.4) }
+                    _ => p.me.top = t.pick(60).to_f32()
+                }
+            }
+            redo(mut p)
+            if t.pick(4) == 0 { press_at(mut p, t.pick(400).to_f32(), t.pick(300).to_f32()) }
+            for _ in 0..t.pick(4) {
+                p.now += t.uint_span(0, 100_000_000)
+                p.ui.paint(mut p.scene, .Some(p.now))
+            }
+            if t.pick(3) != 0 { continue }
+            if t.pick(2) == 0 { if !calm(mut p) { ok = false } } else { p.ui.paint(mut p.scene) }
+            let fresh = play(Stage { menu: p.me.menu, more: p.me.more, asking: p.me.asking, inner: p.me.inner, top: p.me.top })
+            fresh.ui.paint(mut fresh.scene)
+            if !same_boxes(p.scene, fresh.scene) || p.ui.tree.len() != fresh.ui.tree.len() { ok = false }
+            if p.ui.above.layers.len() != fresh.ui.above.layers.len() { ok = false }
+        }
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn free_fade(mut p: Play) { paint_frames(mut p, 8) }
+
+test "frames in which menus and a modal fade allocate nothing" {
+    let p = play(Stage { menu: true, more: true, asking: true, inner: .Some(0.2) })
+    assert calm(mut p)
+    p.me.menu = false
+    p.me.asking = false
+    redo(mut p)
+    paint_frames(mut p, 3)
+    free_fade(mut p)
+    assert is_halfway(strength(p.scene, MORE)) && is_halfway(strength(p.scene, DIMS))
+}

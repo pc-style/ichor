@@ -1,0 +1,211 @@
+/// Outlines against samples: a point is inside a stroke when it is near the line, and inside a fill by
+/// its winding number. Neither uses anything of the rasterizer.
+namespace lab.render_outlines
+
+@derive(Copy)
+priv struct Dice { state: u32 }
+priv fn Dice.roll(mut d: Dice, sides: u32) -> u32 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 17)
+    d.state = d.state ^ (d.state << 5)
+    d.state % sides
+}
+priv fn Dice.real(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * d.roll(100_000).to_f32() / 100_000.0 }
+priv fn Dice.point(mut d: Dice, r: f32) -> ichor.core.Point { ichor.core.Point { x: d.real(-r, 64.0 + r), y: d.real(-r, 64.0 + r) } }
+
+/// The lines of an outline, with curves cut finely and, for a fill, every part closed.
+priv fn lines_of(steps: [ichor.scene.PathStep], close: bool) -> Vec<[f64; 4]> {
+    let out: Vec<[f64; 4]> = []
+    let at = ichor.core.Point { x: 0.0, y: 0.0 }
+    let start = at
+    for step in steps {
+        match step {
+            .Move { to } => {
+                if close { out.push([at.x.to_f64(), at.y.to_f64(), start.x.to_f64(), start.y.to_f64()]) }
+                start = to
+                at = to
+            }
+            .Line { to } => {
+                out.push([at.x.to_f64(), at.y.to_f64(), to.x.to_f64(), to.y.to_f64()])
+                at = to
+            }
+            .Quadratic { by, to } => {
+                let last: [f64; 2] = [at.x.to_f64(), at.y.to_f64()]
+                for i in 1..=40u32 {
+                    let t = i.to_f64() / 40.0
+                    let u = 1.0 - t
+                    let x = u * u * at.x.to_f64() + 2.0 * u * t * by.x.to_f64() + t * t * to.x.to_f64()
+                    let y = u * u * at.y.to_f64() + 2.0 * u * t * by.y.to_f64() + t * t * to.y.to_f64()
+                    out.push([last[0], last[1], x, y])
+                    last = [x, y]
+                }
+                at = to
+            }
+            .Cubic { by, then, to } => {
+                let last: [f64; 2] = [at.x.to_f64(), at.y.to_f64()]
+                for i in 1..=60u32 {
+                    let t = i.to_f64() / 60.0
+                    let u = 1.0 - t
+                    let x = u * u * u * at.x.to_f64() + 3.0 * u * u * t * by.x.to_f64() + 3.0 * u * t * t * then.x.to_f64() + t * t * t * to.x.to_f64()
+                    let y = u * u * u * at.y.to_f64() + 3.0 * u * u * t * by.y.to_f64() + 3.0 * u * t * t * then.y.to_f64() + t * t * t * to.y.to_f64()
+                    out.push([last[0], last[1], x, y])
+                    last = [x, y]
+                }
+                at = to
+            }
+            .Close => {
+                out.push([at.x.to_f64(), at.y.to_f64(), start.x.to_f64(), start.y.to_f64()])
+                at = start
+            }
+        }
+    }
+    if close { out.push([at.x.to_f64(), at.y.to_f64(), start.x.to_f64(), start.y.to_f64()]) }
+    out
+}
+
+priv fn winding(lines: [[f64; 4]], x: f64, y: f64) -> i32 {
+    let n: i32 = 0
+    for l in lines {
+        if (l[1] <= y) != (l[3] <= y) {
+            let at = l[0] + (y - l[1]) / (l[3] - l[1]) * (l[2] - l[0])
+            if at < x { n += if l[1] <= y { 1 } else { -1 } }
+        }
+    }
+    n
+}
+
+priv fn near(lines: [[f64; 4]], x: f64, y: f64, half: f64) -> bool {
+    for l in lines {
+        let dx = l[2] - l[0]
+        let dy = l[3] - l[1]
+        let size = dx * dx + dy * dy
+        let t = if size > 0.0 { std.f64.min(std.f64.max(((x - l[0]) * dx + (y - l[1]) * dy) / size, 0.0), 1.0) } else { 0.0 }
+        let ex = x - l[0] - t * dx
+        let ey = y - l[1] - t * dy
+        if ex * ex + ey * ey <= half * half { return true }
+    }
+    false
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = ichor.scene.Scene.new(ichor.core.Size {})
+    let d = ichor.scene.DrawList.new()
+    // By kind of shape: pixels checked, the sum of errors, the largest one and pixels off by over 0.25.
+    let names: [str; 6] = ["convex fill", "one curve, filled", "random nonzero", "random even-odd", "smooth stroke", "random stroke"]
+    let seen: [u64; 6] = [0; 6]
+    let total: [f64; 6] = [0.0; 6]
+    let worst: [f64; 6] = [0.0; 6]
+    let bad: [u64; 6] = [0; 6]
+    let worst_seed: [u32; 6] = [0; 6]
+    let inner_bad: u64 = 0
+    for seed in 1..=240u32 {
+        let dice = Dice { state: seed * 7919 }
+        for _ in 0..4 { let _ = dice.roll(2) }
+        let kind = (seed % 6).to_u64()
+        s.begin(ichor.core.Size { w: 64.0, h: 64.0 })
+        // Every other shape is turned and squeezed.
+        let t = if seed % 4 < 2 { ichor.scene.Transform.identity() } else {
+            ichor.scene.Transform.translate(32.0, 32.0).concat(ichor.scene.Transform.rotate(dice.real(0.0, 6.0))).concat(ichor.scene.Transform { a: dice.real(0.3, 1.8), d: dice.real(-1.5, 1.8) }).concat(ichor.scene.Transform.translate(-32.0, -32.0))
+        }
+        let scope = s.transformed(ichor.scene.ScopeId.window(), t)
+        let steps: Vec<ichor.scene.PathStep> = []
+        let paint = ichor.scene.Paint.Solid(ichor.scene.Color.hex(0))
+        let width: f32 = 0.0
+        if kind == 0 {
+            let r = dice.real(3.0, 60.0)
+            let c = dice.point(0.0)
+            let n = 3 + dice.roll(6)
+            for i in 0..n {
+                let (sin, cos) = std.f32.sin_cos((i.to_f32() + dice.real(0.0, 0.8)) * 6.2831853 / n.to_f32())
+                let to = ichor.core.Point { x: c.x + cos * r, y: c.y + sin * r }
+                steps.push(if i == 0 { .Move { to } } else { .Line { to } })
+            }
+        } else if kind == 1 {
+            steps.push(.Move { to: dice.point(20.0) })
+            steps.push(.Quadratic { by: dice.point(20.0), to: dice.point(20.0) })
+        } else if kind == 4 {
+            // A gentle curve and a line thinner than its bends.
+            width = dice.real(0.3, 9.0)
+            steps.push(.Move { to: ichor.core.Point { x: -5.0, y: dice.real(20.0, 40.0) } })
+            steps.push(.Cubic { by: ichor.core.Point { x: 20.0, y: dice.real(0.0, 64.0) }, then: ichor.core.Point { x: 44.0, y: dice.real(0.0, 64.0) }, to: ichor.core.Point { x: 69.0, y: dice.real(20.0, 40.0) } })
+        } else {
+            for i in 0..3 + dice.roll(6) {
+                let to = dice.point(15.0)
+                if i == 0 {
+                    steps.push(.Move { to })
+                    continue
+                }
+                match dice.roll(8) {
+                    0 | 1 | 2 => steps.push(.Line { to })
+                    3 | 4 => steps.push(.Cubic { by: dice.point(15.0), then: dice.point(15.0), to })
+                    5 => steps.push(.Quadratic { by: dice.point(15.0), to })
+                    6 => steps.push(.Close)
+                    _ => steps.push(.Move { to })
+                }
+            }
+            if kind == 5 { width = if dice.roll(3) == 0 { dice.real(10.0, 60.0) } else { dice.real(0.3, 9.0) } }
+        }
+        if width > 0.0 {
+            s.stroke(scope, ichor.scene.Stroke { paint, width, cap: .Round, join: .Round }) { p => p.add(steps) }
+        } else {
+            s.fill(scope, ichor.scene.Fill { paint, rule: if kind == 3 { .EvenOdd } else { .NonZero } }) { p => p.add(steps) }
+        }
+        d.build(s, 1.0)
+        let got: Vec<f64> = Vec.filled(64 * 64, 0.0)
+        for i in 0..d.slots.len() {
+            let slot = d.slots[i]
+            let patch = d.patches[slot.index]
+            for y in slot.pixels.y0..slot.pixels.y1 {
+                for x in slot.pixels.x0..slot.pixels.x1 {
+                    let v = if patch.first == ichor.scene.EVEN { slot.opacity.to_f64() } else {
+                        d.coverage[patch.first.to_u64() + (y - slot.pixels.y0).to_u64() * (slot.pixels.x1 - slot.pixels.x0).to_u64() + (x - slot.pixels.x0).to_u64()].to_f64() / 255.0
+                    }
+                    let at = y.to_u64() * 64 + x.to_u64()
+                    if got[at] != 0.0 { std.sys.Stdio.write_out("seed $seed: pixel $x $y painted twice\n")? }
+                    got[at] = v
+                }
+            }
+        }
+        let lines = lines_of(steps, width == 0.0)
+        let .Some(back) = t.inverse() else { continue }
+        let a = back.a.to_f64()
+        let b = back.b.to_f64()
+        let c = back.c.to_f64()
+        let e = back.d.to_f64()
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let hits: u32 = 0
+                for j in 0..8u32 {
+                    for i in 0..8u32 {
+                        let px = x.to_f64() + (i.to_f64() + 0.5) / 8.0
+                        let py = y.to_f64() + (j.to_f64() + 0.5) / 8.0
+                        let lx = a * px + c * py + back.tx.to_f64()
+                        let ly = b * px + e * py + back.ty.to_f64()
+                        let inside = if width > 0.0 { near(lines, lx, ly, width.to_f64() * 0.5) } else {
+                            let n = winding(lines, lx, ly)
+                            if kind == 3 { n % 2 != 0 } else { n != 0 }
+                        }
+                        if inside { hits += 1 }
+                    }
+                }
+                let want = hits.to_f64() / 64.0
+                let off = std.f64.abs(got[y.to_u64() * 64 + x.to_u64()] - want)
+                seen[kind] += 1
+                total[kind] += off
+                if off > 0.25 { bad[kind] += 1 }
+                if (hits == 0 || hits == 64) && off > 0.25 {
+                    inner_bad += 1
+                    if inner_bad < 12 { std.sys.Stdio.write_out("seed $seed ${names[kind]} at $x $y: want $want, off by $off, width $width\n")? }
+                }
+                if off > worst[kind] {
+                    worst[kind] = off
+                    worst_seed[kind] = seed
+                }
+            }
+        }
+    }
+    for k in 0..6u64 {
+        std.sys.Stdio.write_out("${names[k]}: ${seen[k]} pixels, mean error ${total[k] / seen[k].to_f64()}, worst ${worst[k]} (seed ${worst_seed[k]}), ${bad[k]} off by more than a quarter\n")?
+    }
+    std.sys.Stdio.write_out("$inner_bad pixels wholly in or out are off by more than a quarter\n")?
+}

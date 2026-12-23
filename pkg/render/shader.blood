@@ -37,6 +37,14 @@ priv fn metal_source() -> str {
         metal_of<ichor.scene.Paint>()
         metal_of<ichor.scene.Quad>()
         metal_of<ichor.scene.Shadow>()
+        metal_of<ichor.scene.FillRule>()
+        metal_of<ichor.scene.LineCap>()
+        metal_of<ichor.scene.LineJoin>()
+        metal_of<ichor.scene.Fill>()
+        metal_of<ichor.scene.Stroke>()
+        metal_of<ichor.scene.Ink>()
+        metal_of<ichor.scene.Outline>()
+        metal_of<ichor.scene.Patch>()
         metal_of<ichor.scene.Tile>()
         metal_of<ichor.scene.Glyph>()
         metal_of<ichor.scene.Crop>()
@@ -110,6 +118,9 @@ priv const FUNCTIONS: str = """
         if (x < r.bl && y > h - r.bl) return arc(l, straight, x - r.bl, y - h + r.bl, r.bl - inset.left, r.bl - inset.bottom);
         return straight;
     }
+
+    // `ichor.scene.EVEN`.
+    constant uint EVEN = 0xffffffff;
 
     constant float SQRT_HALF = 0.70710678f;
     constant float NODES[3] = { 0.23861919f, 0.66120939f, 0.93246951f };
@@ -236,6 +247,11 @@ priv const FUNCTIONS: str = """
         return g.mix == Mix_Oklab ? oklab_to_srgb(c) : c;
     }
 
+    static float4 paint_at(const device MixedStop *stops, const device Gradient *gradients, Paint paint, float x, float y, float w, float h) {
+        if (paint.tag == Paint_Solid) return tint(paint.payload.Solid.color, 1.0f);
+        return gradient_at(stops, gradients[paint.payload.Gradient.id], x, y, w, h);
+    }
+
     // The average of four texels. Reading them one by one keeps the weights exact, where a sampler
     // rounds them to 1/256.
     static float4 smooth(texture2d<float> t, float2 at, float2 lo, float2 hi, bool outside) {
@@ -277,14 +293,32 @@ priv const FUNCTIONS: str = """
         float2 p = apply(l.map, pixel) - float2(q.x, q.y);
         float outer = rounded(l, p.x, p.y, q.w, q.h, q.radii, NO_INSET);
         if (outer <= 0.0f) return float4(0.0f);
-        float4 ink = q.fill.tag == Paint_Solid ? tint(q.fill.payload.Solid.color, 1.0f)
-                                               : gradient_at(stops, gradients[q.fill.payload.Gradient.id], p.x, p.y, q.w, q.h);
+        float4 ink = paint_at(stops, gradients, q.fill, p.x, p.y, q.w, q.h);
         if (q.border.top != 0.0f || q.border.right != 0.0f || q.border.bottom != 0.0f || q.border.left != 0.0f) {
             float inner = rounded(l, p.x, p.y, q.w, q.h, q.radii, q.border);
             float4 edge = tint(q.border_color, 1.0f - min(inner / outer, 1.0f));
             ink = edge + ink * (1.0f - edge.a);
         }
         return ink * (outer * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+    }
+
+    fragment float4 outline_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                     const device Outline *outlines [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                     const device Clip *clips [[buffer(3)]], const device Gradient *gradients [[buffer(4)]],
+                                     const device MixedStop *stops [[buffer(5)]], const device Patch *patches [[buffer(6)]],
+                                     const device uchar *coverage [[buffer(7)]]) {
+        Patch patch = patches[in.index];
+        Outline it = outlines[patch.outline];
+        ScopeRow scope = scopes[it.scope];
+        float2 pixel = in.position.xy + float2(pass.x, pass.y);
+        float2 p = apply(lens(scope.to_local, pass.scale).map, pixel) - float2(it.x, it.y);
+        float amount = 1.0f;
+        if (patch.first != EVEN) {
+            uint2 at = uint2(pixel) - uint2(patch.pixels.x0, patch.pixels.y0);
+            amount = float(coverage[patch.first + at.y * uint(patch.pixels.x1 - patch.pixels.x0) + at.x]) / 255.0f;
+        }
+        Paint paint = it.ink.tag == Ink_Fill ? it.ink.payload.Fill.fill.paint : it.ink.payload.Stroke.stroke.paint;
+        return paint_at(stops, gradients, paint, p.x, p.y, it.w, it.h) * (amount * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
     }
 
     fragment float4 image_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
