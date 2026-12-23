@@ -80,7 +80,7 @@ Package {
 }
 ```
 
-`main` stays the same until section 8, so the next sections leave it out.
+`main` stays the same until section 9, so the next sections leave it out.
 
 ## 2. Change the state in a handler
 
@@ -128,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test app` runs the tests.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6, 7 and 10. `blood test app` runs the tests.
 
 ## 4. Take text
 
@@ -272,7 +272,58 @@ test "no order of clicks and keys breaks a rule" {
 
 `prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste. That is how `disabled:` came to stand behind "Move": without it, a single book had a submenu in which nothing could be picked, and the focus was lost there.
 
-## 7. Give it a look
+## 7. Offer choices
+
+Two controls above the list say which books it shows and in what order. Both edit a value of the app, as the text field does:
+
+```blood lab/guide/choosing.blood
+ui.row(width: .Fill(1.0), gap: 16.0, align_y: .Center) { ui =>
+    ui.checkbox("Unread only", mut me.unread)?
+    ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")]) catch { done => {
+        me.sort()
+        fail done
+    } }
+}
+```
+
+A select takes its choices as pairs of a value and the name to show. The value can be of any type that is `Eq` and `Clone`, here an enum:
+
+```blood lab/guide/choosing.blood
+@derive(Copy, Eq, Hash)
+enum Order { Added, Title }
+```
+
+The checkbox needs no more than `?`, because the view asks `me.unread` each time it draws. It counts the books to show, and gives the list only those:
+
+```blood lab/guide/choosing.blood
+let shown = [i for i in 0..me.all.len() if !me.unread || !me.all[i].read]
+ui.list(mut me, shown.len(), { me, i => me.all[shown[i]].id }) { ui, me, i => book(mut ui, mut me, shown[i])? }
+```
+
+**When something else has to follow a change, do it in a `catch`.** The control changes `me.order` and then ends the run of the view, like any handler. So a `me.sort()` on the line below would never run after a change. In the `catch` it does, and `fail done` ends the run as `?` would have.
+
+These are the controls that edit a value. All of them work with the keyboard alone, and take `disabled: true`.
+
+| For | Call |
+|---|---|
+| Something to tick, alone or among others. `mixed: true` shows that only some are ticked | `ui.checkbox(name, mut on)?` |
+| Something to turn on and off that takes effect at once | `ui.switch(name, mut on)?` |
+| A few values that are all in view. `across: true` puts them side by side | `ui.radios(name, mut value, choices)?` |
+| More values, in a menu | `ui.select(name, mut value, choices)?` |
+| The part of a window to show. The view draws what belongs to it | `ui.tabs(name, mut value, choices)?` |
+| A number. `step: 1.0` keeps it whole | `ui.slider(name, mut at, from: 9.0, to: 24.0)?` |
+
+A checkbox and a switch show their name. The others give theirs only to screen readers and tests, so put a `ui.text` beside them where the choices do not speak for themselves. `ui.progress(name, done, to: all)` shows how far something is. It has no handler, so it takes no `?`.
+
+A test picks a choice by its name. The entries of a select are radio buttons to it, as they are to a screen reader:
+
+```blood lab/guide/choosing.blood
+s.click(.Select, "Order")
+s.click(.Radio, "By title")
+assert s.find(.Select, "Order").value == "By title"
+```
+
+## 8. Give it a look
 
 A style is a value. Colors and styles are constants with names, and other styles build on them:
 
@@ -304,7 +355,7 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 A window has no background color of its own, so give the outermost container a `fill`.
 
-## 8. Work in the background
+## 9. Work in the background
 
 A view cannot read a file, use the network or look at the clock. It asks for a job, a worker does the job on another thread, and the answer comes back into the state.
 
@@ -407,7 +458,7 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 9. Let a test look for trouble
+## 10. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -525,7 +576,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 |---|---|
 | A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
 | A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
-| Settings with checkboxes, switches, radio buttons and tabs | [`prefs.blood`](../lab/api_examples/prefs.blood) |
+| Settings with every control of section 7 | [`prefs.blood`](../lab/api_examples/prefs.blood) |
 | A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |
 | Several windows with one state | [`windows.blood`](../pkg/app/windows.blood) |
 | Keyboard shortcuts | [`action.blood`](../pkg/ichor/action.blood) |
