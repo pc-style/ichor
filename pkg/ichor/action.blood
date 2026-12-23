@@ -1,0 +1,97 @@
+/// Actions: what the user can ask for by key. An application lists its actions in an enum, ties keys to
+/// them with `Ui.bind`, and says in the view who does them.
+///
+/// ```text
+/// @derive(Copy, Hash, ichor.Action)
+/// enum Act { Save, Close }
+///
+/// ui.bind([ichor.input.Stroke { key: .Char('s'), mods: CTRL }], Act.Save, .Some(EDITOR))
+///
+/// ui.column() { ui =>
+///     ui.tag(EDITOR)
+///     ui.on_action(Act.Save) { file.save() }?
+/// }
+/// ```
+namespace ichor
+
+/// Tells the actions of one enum from those of another. Write `@derive(Hash, ichor.Action)`.
+@deriver(derive_action)
+pub trait Action { fn type_code() -> u64 }
+
+priv fn derive_action(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let code = std.meta.u64_lit(mut b, Hash.hash(std.meta.def_info(s, s.target).path))
+    std.meta.emit(b, [std.meta.ImplFn { name: "type_code", overflow: .Default, body: code }])
+}
+
+/// An action without its type, so that `Ui` can hold actions of any application.
+@derive(Copy, Eq, Hash)
+pub struct ActionCode { priv id: u64 }
+
+@overflow(wrap)
+priv fn code_of<A: Action + Hash>(action: A) -> ActionCode {
+    ActionCode { id: (Action.type_code<A>() ^ Hash.hash(action)) * 0x9E37_79B9_7F4A_7C15 }
+}
+
+/// A node with a handler for an action.
+@derive(Copy, Eq)
+priv struct Answer {
+    node: ichor.core.NodeId
+    action: ActionCode
+}
+
+/// Ties a chord to an action. The binding belongs to the innermost container around the focus that has
+/// the tag `at` and for which `when` holds, or to the window. Of all that fit, the one whose container
+/// lies deepest wins, and then the one added last.
+///
+/// Call it between events. A view runs again and again, so it must not bind.
+pub fn Ui.bind<A: Action + Hash>(
+    mut ui: Ui
+    chord: [ichor.input.Stroke]
+    action: A
+    at: Option<ichor.input.Tag> = .None
+    move when: ichor.input.When = .Always
+) requires ui.pass is .Idle && !chord.is_empty() {
+    ui.keymap.add(ichor.input.Binding { chord: chord.to_vec(), action: .Some(code_of(action)), at, when })
+}
+
+/// Marks the container around this call for the bindings that name this tag.
+pub fn Ui.tag(mut ui: Ui, tag: ichor.input.Tag) { ui.targets.tag(ui.tree.current(), tag) }
+
+/// Runs `act` when a key asks for `action` while the focus is in the container around this call, and
+/// ends the pass. A container further in is asked first. Outside every container it hears of the
+/// action wherever the focus is.
+@inline
+pub fn Ui.on_action<A: Action + Hash>(mut ui: Ui, action: A, act: () -> ()) fails { Done } {
+    if ui.asks_for(code_of(action)) {
+        act()
+        ui.done()?
+    }
+}
+
+/// Notes the handler in a build, and says in an input pass whether it has to run.
+fn Ui.asks_for(mut ui: Ui, action: ActionCode) -> bool {
+    let id = ui.tree.current()
+    if ui.pass is .Build { ui.answers.push(Answer { node: id, action }) }
+    ui.hears(id, .Action) && ui.action == .Some(action)
+}
+
+/// Does the action of a binding if the node has a handler for it. The view only runs if it has.
+fn Ui.act<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, binding: u32, view: fn(mut Ui, mut S) -> ()) -> bool {
+    let .Some(action) = ui.keymap.binding(binding).action else { return false }
+    if !ui.answers.contains(Answer { node, action }) { return false }
+    ui.action = .Some(action)
+    ui.deliver(mut state, node, .Action, view)
+}
+
+/// When to call `wake`, or none. Keys that begin a chord are held back until then.
+pub fn Ui.deadline(ui: Ui) -> Option<u64> { ui.input.deadline() }
+
+/// Moves the clock back by `now`, for tests that compare states reached at different times.
+pub fn Ui.rebase(mut ui: Ui, now: u64) { ui.input.rebase(now) }
+
+/// Lets the time of `deadline` pass when no event does.
+pub fn Ui.wake<S: std.Storable>(mut ui: Ui, mut state: S, now: u64, view: fn(mut Ui, mut S) -> ()) {
+    ui.input.wake(now)
+    ui.follow(mut state, .None, view)
+}

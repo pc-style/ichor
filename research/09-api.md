@@ -29,7 +29,7 @@ if gone is .Some(i) { let _ = try items.remove(i) }
 
 A handler fails with `Done`, and every view on the way out passes that on. The second line of the wrong form runs only in passes without a click, when `gone` is `.None`. The value that a component returns is lost the same way, so a component reports through a block it is given.
 
-**`Ui.probe` finds this in a test.** It clicks, and if neither the state nor the interface changed, it runs the view again past the handler. If the state changes that time, the result is `.Lost`. A reset of zero gives `.Idle`. Running past the handler is safe there, because nothing changed that could make an index stale. It misses a handler that changes something and leaves the rest for later, and the state needs `Hash`.
+**`Ui.probe` finds this in a test.** It clicks, and if neither the state nor the interface changed, it runs the view again past the handler. If the state changes that time, the result is `.Lost`. A reset of zero gives `.Idle`. Running past the handler is safe there, because nothing changed that could make an index stale. It misses a handler that changes something and leaves the rest for later. The state needs `Eq` and `Clone`.
 
 ## The forms compared
 
@@ -132,10 +132,11 @@ One point goes to messages here: they can write `for item in me.items`. The chos
 
 ### Extracting a component
 
-Move the lines into a function, add `fails { ichor.Done }`, and put `?` on the call. State goes in as `mut`, down to one field: `stepper(mut ui, mut line.count)?`. Nothing is registered and no type changes. Three cases need more:
+Move the lines into a function, add `fails { ichor.Done }`, and put `?` on the call. State goes in as `mut`, down to one field: `stepper(mut ui, mut line.count)?`. Nothing is registered and no type changes. Four cases need more:
 
 - **It reports to its parent:** it takes a block. `confirm(mut ui, "Clear?") { me.items.clear() }?`
 - **It takes two blocks that change the same state:** it has to be `@inline`, or the call is refused with `call_aliases`. If one block only reads the state and the other changes it, `@inline` did not help, and the state has to be passed through to the blocks.
+- **It edits an item and can also remove it:** it takes the whole list and the index, `item(mut ui, mut me, i)?`. Blood refuses to lend it `mut me.items[i]` together with a block that changes `me.items`, with or without `@inline`. This ties the component to its list.
 - **It wraps content that may hold buttons:** it cannot hand that content to `ui.column() { .. }`, because Blood refuses to call a block that may fail inside another block. It uses the open form instead. The token is `linear`, so a missing `close` does not compile.
 
 ```blood
@@ -165,11 +166,14 @@ Compiled against `pkg/ichor`, one mistake at a time. Shortened to the first sent
 | Handler that uses `ui` | `call_aliases: this call's arguments alias one another` |
 | The old `if ui.button("+") { .. }` | `argument_arity_mismatch: expected 5 arguments, got 2` |
 | `?` on a container | `type_mismatch: the operand of ? is a call that can fail` |
+| A list in `ui.local`, or a struct without the derive | `trait_impl: no impl of the required trait for std.Vec<u64>` |
 | Duplicate key | nothing |
 
-The first eight say what is wrong. The next three are refused, but a newcomer will not understand why. We cannot change them, so the guide should list them.
+The first eight say what is wrong. The next four are refused, but a newcomer will not understand why. We cannot change them, so the guide should list them.
 
-**A duplicate key is silent today, and that is a gap in `pkg/ichor`.** Two rows with one key match in order. After the first is removed, the second takes over its node, and with it the scroll offset, focus and local state. `lab/api_h1` reported "two rows share key" at run time, and `ichor` should do the same while testing.
+**A duplicate key shows only at run time, so a test has to look for it.** Two rows of a loop with one key match in order. After the first is removed, the second takes over its node, and with it the scroll offset, focus and local state. After `ui.check_keys()`, each build leaves the first such pair in `ui.twin`, with the key as text and the call site of `keyed`. Turned off, it costs `keyed` 3 instructions, out of about 511 for a warm row with one text. It cannot cost nothing, because Blood has no constant that differs between test and release builds.
+
+The rows of two different loops may use the same keys. `keyed` mixes in its own call site, so they keep separate nodes.
 
 ## Cost
 
@@ -192,7 +196,7 @@ Write short text plainly. Keep long text in the state. Use `ui.write` in pieces 
 ## Who owns state
 
 - **The application owns its state** as an ordinary struct, and lends each component the part it may change. It needs `std.Storable`, so it cannot hold borrows or `fn` values.
-- **State of one component**, such as whether a row is unfolded, will come from `ui.local`, built on the cells of `lab/language_local`. My version with `std.hot` boxes worked in `lab/api_stop`, but costs 170 to 210 ns per call by the lead's figure. In `pkg/ichor` it was also refused: with a stored `fn` in it, Blood treats `Ui` as something that can hold a borrow.
+- **State of one component**, such as whether a row is unfolded, comes from `ui.local<bool>() { ui, open => .. }`. It starts at the type's default, follows the row's key, and goes with the container around it or when a build does not reach the call. The values live in the cells of `ichor.state`, which thread 01 measured at 14 to 22 ns per call. My version with `std.hot` boxes worked in `lab/api_stop`, but was slower and needed a stored `fn`, and with that in it Blood treats `Ui` as something that can hold a borrow.
 - **A request is state too:** `me.page.ask(mut me.asks, Job.Load(url))` in a handler, from `lab/language_work`. I tested a form of my own in `lab/api_stop`, `me.known.ask(AccountExists { .. })`. It ties the answer's type to the question, but the runtime would have to search the state for questions, and it cannot cancel.
 
 ## Styling
@@ -213,18 +217,17 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
 - **States:** `hover`, `pressed` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view.
 
-Two things are proposed and not in `pkg/ichor`. Today `hover` and `pressed` change only the fill, while `lab/api_kit/style.blood` has a `Look` for each state, with fill, text and border color. And its colors are roles such as `.Accent` that the renderer looks up in the theme, so a theme change would not run the view at all. The lab compiles both. No renderer uses them yet.
+Today `hover` and `pressed` change only the fill. `lab/api_kit/style.blood` has a `Look` for each state, with fill, text and border color, and that will come. The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
 ## Not verified
 
 - The virtualized list, command palette, animated modal, drawing surface and multi-window app are not written in any of the forms. Threads 07 and 06 are building the list and the modal in `pkg/ichor`.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
-- A large application. The longest one here has 28 lines.
-- `ui.local` together with handler blocks, and requests on real threads in this form.
+- A large application. The longest one in the comparison has 28 lines. `lab/api_examples/cart.blood` is the first on `pkg/ichor`: a cart with shared state, state of its own in each item, and a card that wraps content.
+- Requests on real threads in this form.
 - A custom drawing surface. Nothing here says how a view paints its own shapes.
 
 ## Next
 
-1. Report duplicate keys while testing.
-2. Add `ui.local` when thread 01 is done.
-3. Write the command palette, a drawing surface and a two-window program on `pkg/ichor`.
+1. Write the example applications on `pkg/ichor`, and then `docs/GUIDE.md` with code taken from them. The drawing surface comes last, because thread 05 is building it.
+2. Let `hover` and `pressed` change text and border as well, once thread 04 agrees on how motion animates them.
