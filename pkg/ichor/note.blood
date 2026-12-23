@@ -1,5 +1,5 @@
-/// Lines under the parts of a document that a check has found something about. The notes are in the document, so they
-/// stay with their text while the user writes.
+/// Lines under the parts of a document that a check has found something about, and a box that says what. The notes are
+/// in the document, so they stay with their text while the user writes.
 namespace ichor
 
 /// The color of the line for each kind of note. The defaults are those of `NOTES_DARK`.
@@ -14,6 +14,27 @@ pub struct NoteColors {
 pub const NOTES_DARK: NoteColors = NoteColors {}
 pub const NOTES_LIGHT: NoteColors = NoteColors { error: ichor.Color.hex(0xcf222e), warning: ichor.Color.hex(0x9a6700), hint: ichor.Color.hex(0x0969da) }
 
+/// The box with what is said about a letter. A message that is too long for the window can be scrolled.
+pub const NOTE_BOX: Style = Style { gap: 4.0, max_width: 480.0, scroll_y: true, cursor: .Some(.Arrow), ..TOOLTIP }
+/// How many of them it has room for. The worst come first.
+priv const MOST_SAID: u64 = 20
+/// How low the box may get. In a window that has less room it covers the letter, or nobody could read it.
+priv const LEAST_ROOM: f32 = 40.0
+
+/// The letter under the pointer that an editor says something about. Where `go_to_note` went is in the document.
+@derive(Copy, Eq)
+struct Tip {
+    editor: ichor.core.NodeId
+    /// As a place in the document.
+    at: u32
+    /// No build has seen it yet.
+    fresh: bool = true
+}
+
+/// The box that says it, and the letter in a row that it is next to.
+@derive(Copy)
+struct Said { layer: ichor.core.NodeId, label: ichor.core.NodeId, byte: u32 }
+
 /// How thick a line is and how far below the baseline it begins, in points.
 priv const TALL: f32 = 1.5
 priv const BELOW: f32 = 2.5
@@ -26,6 +47,7 @@ priv const MOST: u64 = 100
 /// place in the document where the row shows text that is not in it yet, and how long that is.
 fn Ui.note_line(mut ui: Ui, id: ichor.core.NodeId, doc: ichor.edit.Document, line: u32, start: u32, end: u32, gap: (u32, u32), colors: NoteColors) {
     if doc.notes().is_empty() { return }
+    ui.letters.drawn[id.slot.to_u64()].under = ui.unders.len().to_u32()
     let full = ui.unders.len() + MOST
     for (kind, color) in [(ichor.edit.NoteKind.Error, colors.error), (.Warning, colors.warning), (.Hint, colors.hint)] {
         for k in doc.first_note(start)..doc.notes().len() {
@@ -36,32 +58,49 @@ fn Ui.note_line(mut ui: Ui, id: ichor.core.NodeId, doc: ichor.edit.Document, lin
             let from = std.num.clamp(n.from, start, end)
             let to = std.num.clamp(n.to, start, end)
             let begins = n.from >= start && (n.from <= end || doc.text().place(n.from).line == line)
-            if from == to && !begins { continue }
             // Text that is not in the document yet belongs to a note that goes on behind it. One about a place stays with
             // the character before it.
             let (at, more) = gap
             from = from - start + (if n.from > at || n.from == at && n.from != n.to { more } else { 0 })
             to = to - start + (if n.to > at { more } else { 0 })
+            if from == to && !begins { continue }
             ui.unders.push(Span { node: id, from, to: std.num.max(from, to), breaks: false, color })
         }
     }
 }
 
-/// Draws the lines under a node's label. Those for errors come last and are on top.
+/// Which of `unders` are for a node, from the first to the one after the last. Most texts in a window have none, and
+/// they are asked in every picture.
+@inline(always)
+priv fn Ui.unders_of(ui: Ui, slot: u32) -> (u64, u64) {
+    let first = ui.letters.drawn[slot.to_u64()].under.to_u64()
+    if first >= ui.unders.len() || ui.unders[first].node != ui.tree.id_at(slot) { return (0, 0) }
+    let past = first + 1
+    while past < ui.unders.len() && ui.unders[past].node == ui.unders[first].node { past += 1 }
+    (first, past)
+}
+
+/// Fills `letters.marked` with the boxes in the window that a line goes under.
+priv fn Ui.find_under(mut ui: Ui, u: Span) {
+    if u.from != u.to { return ui.find_marked(u.node, u.from, u.to) }
+    let at = ui.caret_box(u.node, ichor.text.Position { byte: u.from, side: .Before })
+    ui.letters.marked.clear()
+    ui.letters.marked.push(ichor.Rect { w: ui.letters.styles[u.node.slot.to_u64()].size * ALONE, ..at })
+}
+
+/// Draws the lines under a node's label. Those for errors come last and are on top. It stays a call, because most
+/// windows have no lines, and in the loop over all nodes it would take registers from what they do have.
+@inline(never)
 fn Ui.paint_notes(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32) {
-    let id = ui.tree.id_at(slot)
+    let (first, past) = ui.unders_of(slot)
+    if first == past { return }
     let scale = ui.letters.scale
-    let k = ui.unders.len()
-    while k > 0 {
+    let k = past
+    while k > first {
         k -= 1
         let u = ui.unders[k]
-        if u.node != id { continue }
         let base = ui.baseline_of(slot.to_u64()) + BELOW
-        if u.from == u.to {
-            let at = ui.caret_box(id, ichor.text.Position { byte: u.from, side: .Before })
-            ui.letters.marked.clear()
-            ui.letters.marked.push(ichor.Rect { w: ui.letters.styles[slot.to_u64()].size * ALONE, ..at })
-        } else { ui.find_marked(id, u.from, u.to) }
+        ui.find_under(u)
         for r in ui.letters.marked {
             // On whole pixels, or it would look different in each row. Below small text it moves up to stay in its line.
             let tall = std.f32.floor(TALL * scale + 0.5)
@@ -70,4 +109,203 @@ fn Ui.paint_notes(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
             scene.quad(scope, ichor.scene.Quad { fill: .Solid(u.color), ..ichor.scene.Quad.at(ichor.Rect { x: r.x, y, w: r.w, h }) })
         }
     }
+}
+
+// ---- What a note says
+
+/// Decides which letter the editor says something about: the one under the pointer or the one that `go_to_note` went
+/// to, whichever came last.
+fn Ui.choose_note(mut ui: Ui, e: u64, mut doc: ichor.edit.Document, composing: bool, disabled: bool) {
+    let id = ui.here()
+    let focused = !disabled && ui.has_focus(id)
+    if composing || ui.editors[e].had_focus && !focused { doc.hide_note() }
+    ui.editors[e].had_focus = focused
+    ui.editors[e].tells = .None
+    ui.editors[e].said = .None
+    if ui.tip is .Some(t) && t.editor == id {
+        if t.fresh { doc.hide_note() }
+        if composing || doc.shown.is_some() { ui.tip = .None } else {
+            ui.tip = .Some(Tip { fresh: false, ..t })
+            ui.editors[e].tells = .Some(t.at)
+        }
+    }
+    if doc.shown.is_some() {
+        ui.editors[e].tells = doc.shown
+        // The user asked to go there, also when the caret was there before and he had scrolled away.
+        if ui.editors[e].shown != doc.shown {
+            ui.editors[e].chase = true
+            ui.editors[e].chase_far = true
+        }
+    }
+    ui.editors[e].shown = doc.shown
+}
+
+/// Opens the box for the letter that `choose_note` has chosen, if its row is drawn.
+fn Ui.say_notes(mut ui: Ui, e: u64, doc: ichor.edit.Document, options: EditorOptions, @caller site: std.Site) {
+    ui.editors[e].lost = ui.editors[e].tells.is_some() && ui.editors[e].said.is_none()
+    let at = ui.editors[e].tells ?? return
+    let found = std.mem.take(mut ui.found)
+    let line = std.mem.take(mut ui.scratch)
+    doc.find_notes(at, mut line, mut found)
+    ui.scratch = move line
+    found.retain({ k => !doc.notes()[k].message.is_empty() })
+    found.truncate(MOST_SAID)
+    if ui.editors[e].said is .Some(s) && !found.is_empty() {
+        let salt = ui.salt
+        // A box of its own for each letter, so that a screen reader hears of it as something new.
+        ui.salt = ichor.tree.key_of(salt ^ site.raw, at.to_u64())
+        let box = ui.open_layer(site, Node { layer: .Note(Beside { side: .Below, align: .Start, distance: 0.0 }), style: options.note_box })
+        ui.editors[e].said = .Some(Said { layer: ui.here(), ..s })
+        let _ = ui.takes(ui.here(), .Dismiss)
+        // A screen reader says an alert as soon as it is there. Only what `go_to_note` went to is one, or it would talk
+        // whenever the pointer rests somewhere.
+        if ui.editors[e].shown.is_some() { ui.say(.Alert, "") }
+        for k in found {
+            let n = doc.notes()[k]
+            ui.keyed(k) { ui => ui.row(gap: 8.0) { ui =>
+                ui.column(pad: ichor.Edges { top: 5.0 }) { ui => ui.column(width: .Fixed(6.0), height: .Fixed(6.0), radius: 3.0, fill: options.note_colors.of(n.kind)) { _ => } }
+                ui.text(n.message, width: .Fill(1.0))
+            } }
+        }
+        ui.close(move box)
+        ui.salt = salt
+    } else {
+        ui.editors[e].said = .None
+        if ui.tip is .Some(t) && t.editor == ui.here() { ui.tip = .None }
+    }
+    ui.found = move found
+}
+
+fn NoteColors.of(c: NoteColors, kind: ichor.edit.NoteKind) -> ichor.Color { match kind { .Error => c.error, .Warning => c.warning, .Hint => c.hint } }
+
+/// Whether the user wants the box of the editor around this call gone.
+fn Ui.drops_note(ui: Ui) -> bool {
+    if !(ui.pass is .Input) || !(ui.delivers is .Dismiss) { return false }
+    let e = ui.editor_at(ui.here()) ?? return false
+    ui.hears(ui.here(), .Dismiss) || ui.editors[e].said is .Some(s) && ui.hears(s.layer, .Dismiss)
+}
+
+/// Where the letter is in the window that the box of an editor is next to, and the part of the window it can show in.
+fn Ui.letter_of_note(mut ui: Ui, editor: ichor.core.NodeId) -> (ichor.Rect, ichor.Rect) {
+    let nowhere = (ichor.Rect {}, ichor.Rect {})
+    let e = ui.editor_at(editor) ?? return nowhere
+    let s = ui.editors[e].said ?? return nowhere
+    if !ui.tree.contains(s.label) { return nowhere }
+    let slot = s.label.slot.to_u64()
+    let to = ui.letter_end(slot, s.byte)
+    if to > s.byte { ui.find_marked(s.label, s.byte, to) } else { ui.letters.marked.clear() }
+    let box = if ui.letters.marked.is_empty() { ui.caret_box(s.label, ichor.text.Position { byte: s.byte, side: .Before }) } else { ui.letters.marked[0] }
+    (box, ui.clips[slot])
+}
+
+/// Keeps each box as low as the larger room above or below its letter, so that it does not cover what it is about.
+/// The rest can be scrolled to.
+fn Ui.fit_notes(mut ui: Ui) {
+    let any = false
+    for e in 0..ui.editors.len() {
+        let s = ui.editors[e].said ?? continue
+        let (letter, clip) = ui.letter_of_note(ui.editors[e].id)
+        if letter.intersect(clip).is_empty() { continue }
+        let style = ui.fitted(ui.nodes[s.layer.slot.to_u64()])
+        let room = std.f32.max(letter.y, ui.size.h - letter.bottom()) - EDGE
+        style.max_height = std.f32.min(style.max_height, std.f32.max(room, LEAST_ROOM))
+        ui.layout.set_style(s.layer, style)
+        any = true
+    }
+    if any {
+        ui.arrange()
+        ui.settle()
+    }
+}
+
+/// Takes the boxes away whose letter the user has scrolled out of sight. They do not come back with it.
+fn Ui.drop_unseen_notes<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let e: u64 = 0
+    while e < ui.editors.len() {
+        let gone = if ui.editors[e].said is .Some(s) { ui.clips[s.layer.slot.to_u64()].is_empty() } else { ui.editors[e].lost }
+        let editor = ui.editors[e].id
+        if gone && ui.deliver(mut state, editor, .Dismiss, view) { ui.settle_view(mut state, view) }
+        e += 1
+    }
+}
+
+/// Opens and closes the box for the letter under the pointer, after an event of the pointer. Nothing opens while a
+/// button is held.
+fn Ui.point_at_note<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.Point, kind: ichor.event.PointerKind, view: fn(mut Ui, mut S) -> ()) {
+    if ui.tip is .None && ui.unders.is_empty() { return }
+    let tip: Option<Tip> = match kind {
+        .Move if ui.input.state.held == 0 => ui.tip_at(at)
+        .Leave => .None
+        _ => return
+    }
+    if tip == ui.tip { return }
+    ui.tip = tip
+    ui.describe(mut state, view)
+    ui.settle_view(mut state, view)
+    ui.fit(mut state, view)
+}
+
+/// What the pointer is on at a point of the window. On a box, and on another letter with the same notes, that stays as
+/// it is, so that the box does not run along with the pointer.
+priv fn Ui.tip_at(mut ui: Ui, at: ichor.Point) -> Option<Tip> {
+    let hit = ui.targets.hit(at) ?? return .None
+    for e in ui.editors { if e.said is .Some(s) && ui.holds(s.layer.slot, hit.slot) { return ui.tip } }
+    let slot = hit.slot
+    while slot != ichor.tree.NONE && ui.editor_at(ui.tree.id_at(slot)) is .None { slot = ui.around(slot) }
+    if slot == ichor.tree.NONE { return .None }
+    let editor = ui.tree.id_at(slot)
+    let e = ui.editor_at(editor) ?? return .None
+    let k = ui.lines_list(editor) ?? return .None
+    if ui.composing == .Some(editor) { return .None }
+    for j in 0..ui.lists[k].rows.len() {
+        let r = ui.lists[k].rows[j]
+        let box = ui.rect(r.id)
+        if at.y < box.y || at.y >= box.y + box.h { continue }
+        let label = ui.tree.id_at(ui.tree.first_child(r.id.slot))
+        let byte = ui.noted_letter(label, at) ?? return .None
+        if ui.editors[e].said is .Some(s) && s.label == label && ui.has_same_notes(label.slot, s.byte, byte) { return ui.tip }
+        for n in 0..ui.editors[e].lines.len() {
+            if ui.editors[e].lines[n].to_u64() == r.index { return .Some(Tip { editor, at: ui.editors[e].starts.at[n] + byte }) }
+        }
+    }
+    .None
+}
+
+/// The letter of a label under a point of the window, if a note is about it. A note about the end of a line has the
+/// place behind the letters.
+priv fn Ui.noted_letter(mut ui: Ui, label: ichor.core.NodeId, at: ichor.Point) -> Option<u32> {
+    let slot = label.slot.to_u64()
+    let (first, past) = ui.unders_of(label.slot)
+    if first == past { return .None }
+    let box = ui.text_box(slot)
+    let near = ui.letters.hit(ui.labels[slot], ui.look_of(slot), ichor.Point { x: at.x - box.x, y: at.y - box.y }).byte.to_u64()
+    let around = [if near > 0 { ui.labels[slot].prev_grapheme(near) } else { 0 }.to_u32(), near.to_u32(), ui.letter_end(slot, near.to_u32())]
+    for i in 0..2 {
+        if around[i] == around[i + 1] { continue }
+        ui.find_marked(label, around[i], around[i + 1])
+        if !ui.letters.marked.any({ r => r.contains(at) }) { continue }
+        for k in first..past { if ui.unders[k].is_about(around[i]) { return .Some(around[i]) } }
+    }
+    for k in first..past {
+        let u = ui.unders[k]
+        if u.from != u.to { continue }
+        ui.find_under(u)
+        if ui.letters.marked[0].contains(at) { return .Some(u.from) }
+    }
+    .None
+}
+
+/// Where the letter of a label ends that begins at `byte`. There is none at the end.
+priv fn Ui.letter_end(ui: Ui, slot: u64, byte: u32) -> u32 {
+    let at = byte.to_u64()
+    if at < ui.labels[slot].len() { ui.labels[slot].next_grapheme(at).to_u32() } else { byte }
+}
+
+/// Whether the line is for the letter that begins at `byte`.
+priv fn Span.is_about(s: Span, byte: u32) -> bool { s.from <= byte && (byte < s.to || s.from == byte) }
+
+priv fn Ui.has_same_notes(ui: Ui, slot: u32, a: u32, b: u32) -> bool {
+    let (first, past) = ui.unders_of(slot)
+    for k in first..past { if ui.unders[k].is_about(a) != ui.unders[k].is_about(b) { return false } }
+    true
 }

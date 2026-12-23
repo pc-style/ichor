@@ -39,7 +39,7 @@ priv fn About.now(a: About, all: Vec<Named>) -> Option<(u32, u32)> {
 }
 
 test "a note stays with its first and its last character, through any edits and undos, and goes with them" (seed: u64) {
-    verify.property(seed: seed, trials: 400) { mut t => notes_stay(mut t) }
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 400) { mut t => notes_stay(mut t) }
 }
 
 priv fn some_named(mut t: std.Tape, most: u64, mut next: u64) -> Named {
@@ -59,6 +59,7 @@ priv fn notes_stay(mut t: std.Tape) -> bool {
     let done: Vec<u64> = [0]
     let undone: Vec<u64> = []
     let d = ichor.edit.Document.new(all[0].text())
+    let stamps: Vec<u64> = [d.stamp()]
     let notes: Vec<About> = []
     for _ in 0..t.pick(30) {
         let now = all[all.len() - 1].clone()
@@ -101,8 +102,10 @@ priv fn notes_stay(mut t: std.Tape) -> bool {
                 all.push(all[to].clone())
             }
             _ => {
-                // A check of this text or of an earlier one has an answer.
+                // A check of this text or of an earlier one has an answer. When that text was there again later, the
+                // answer is about the last time.
                 let since = if t.pick(2) == 0 { all.len() - 1 } else { t.pick(all.len()) }
+                for k in since..all.len() { if stamps[k] == stamps[since] { since = k } }
                 let text = all[since].clone()
                 let found: Vec<ichor.edit.Note> = []
                 notes.clear()
@@ -114,9 +117,10 @@ priv fn notes_stay(mut t: std.Tape) -> bool {
                     notes.push(About { first: if i < j { text.ids[i] } else { 0 }, last: if j > 0 { text.ids[j - 1] } else { 0 }, place: i == j, name, since })
                 }
                 t.show("found", found)
-                if !d.put_notes(move found, since.to_u32()) { return false }
+                if !d.put_notes(move found, stamps[since]) { return false }
             }
         }
+        if stamps.len() < all.len() { stamps.push(d.stamp()) }
         if d.text().revision.to_u64() != all.len() - 1 || d.read() != all[all.len() - 1].text() { return false }
         let left: u64 = 0
         for a in notes {
@@ -133,38 +137,105 @@ priv fn notes_stay(mut t: std.Tape) -> bool {
 test "an undo puts a note back to where it was, and a note whose end was cut off comes back with the next check" {
     let d = ichor.edit.Document.new("let nmae = 1")
     let found = ichor.edit.Note { from: 4, to: 8, message: "no such name" }
-    assert d.put_notes([found.clone()], 0) && d.notes()[0] == found
+    assert d.put_notes([found.clone()], d.stamp()) && d.notes()[0] == found
     // In the middle of it, and before it.
     d.edit([ichor.buffer.Edit { at: 0, cut: 3, add: "const" }, ichor.buffer.Edit { at: 5, cut: 2, add: "am" }])
     assert (d.notes()[0].from, d.notes()[0].to) == (6, 10) && d.undo() && d.notes()[0] == found
     // Typing counts too.
     d.insert("a", true)
     assert (d.notes()[0].from, d.notes()[0].to) == (5, 9) && d.undo() && d.notes()[0] == found
-    // Across its end.
+    // Across its end. The check that comes next may have been asked before that.
+    let asked = d.stamp()
     d.edit([ichor.buffer.Edit { at: 7, cut: 3 }])
     assert d.notes().is_empty() && d.undo() && d.notes().is_empty()
-    assert d.put_notes([found.clone()], d.text().revision) && d.notes()[0] == found
+    assert d.put_notes([found.clone()], asked) && d.notes()[0] == found
 }
 
 test "a long note counts among those that reach a place, and two documents with other notes are different" {
     let (one, two) = (ichor.edit.Document.new("a = (b, c)"), ichor.edit.Document.new("a = (b, c)"))
-    assert one.put_notes([ichor.edit.Note { from: 0, to: 10 }, ichor.edit.Note { from: 5, to: 6 }, ichor.edit.Note { from: 8, to: 9 }], 0)
+    assert one.put_notes([ichor.edit.Note { from: 0, to: 10 }, ichor.edit.Note { from: 5, to: 6 }, ichor.edit.Note { from: 8, to: 9 }], one.stamp())
     assert one.first_note(9) == 0 && one != two
     // Without the long one those that end before the place do not count.
-    assert one.put_notes([ichor.edit.Note { from: 5, to: 6 }, ichor.edit.Note { from: 8, to: 9 }], 0) && one.first_note(9) == 1
+    assert one.put_notes([ichor.edit.Note { from: 5, to: 6 }, ichor.edit.Note { from: 8, to: 9 }], one.stamp()) && one.first_note(9) == 1
+}
+
+test "a program can go through the notes, and ask what is said about a letter" {
+    let d = ichor.edit.Document.new("a\r\nbe\u{301}c")
+    assert !d.go_to_note() && d.note_at(0) is .None
+    let hint = ichor.edit.Note { from: 0, to: 1, kind: .Hint, message: "hint" }
+    let wrong = ichor.edit.Note { from: 0, to: 3, kind: .Error, message: "wrong" }
+    let odd = ichor.edit.Note { from: 5, to: 7, kind: .Warning, message: "odd" }
+    let end = ichor.edit.Note { from: 8, to: 8, message: "end" }
+    assert d.put_notes([hint, wrong.clone(), odd.clone(), end.clone()], d.stamp())
+    // The accent belongs to the letter before it, and a line break is one letter.
+    for byte in [0u32, 1, 2] { assert d.note_at(byte) == .Some(wrong.clone()) }
+    assert d.note_at(4) == .Some(odd.clone()) && d.note_at(5) == .Some(odd) && d.note_at(8) == .Some(end)
+    assert d.note_at(3) is .None && d.note_at(7) is .None
+    // Two about one place are one stop, and it goes around at both ends. The caret goes to the start of the letter.
+    let stops: Vec<u32> = []
+    for back in [false, false, false, true, true] {
+        assert d.go_to_note(back)
+        stops.push(d.selection().caret)
+    }
+    assert stops == [4, 8, 0, 8, 4] && d.selection().anchor == 4
+    // One about the letter without its accent is about the accent too.
+    let bare = ichor.edit.Note { from: 4, to: 5 }
+    assert d.put_notes([bare.clone()], d.stamp()) && d.note_at(6) == .Some(bare)
+}
+
+test "the message goes with whatever the user or the program does next" {
+    for k in 0..11 {
+        // Two that differ only in how the caret came to the note.
+        let docs = [ichor.edit.Document.new("one two three"), ichor.edit.Document.new("one two three")]
+        for i in 0..2 {
+            docs[i].insert("a", true)
+            let _ = docs[i].put_notes([ichor.edit.Note { from: 5, to: 8, message: "no" }], docs[i].stamp())
+        }
+        assert docs[0].go_to_note()
+        docs[1].place(5)
+        assert docs[0] != docs[1]
+        for i in 0..2 {
+            match k {
+                0 => docs[i].hide_note()
+                1 => docs[i].edit([ichor.buffer.Edit { at: 9, add: "b" }])
+                2 => docs[i].insert("b", true)
+                3 => { let _ = docs[i].undo() }
+                4 => docs[i].select_all()
+                5 => docs[i].press(2, .Place)
+                6 => docs[i].place(5)
+                10 => docs[i].press(2, .Word)
+                7 => docs[i].go(.Forward)
+                8 => { let _ = docs[i].delete(.Back) }
+                _ => { let _ = docs[i].put_notes([], docs[i].stamp()) }
+            }
+        }
+        assert docs[0] == docs[1]
+    }
+    // Nor does one come up later where there was nothing to say.
+    let docs = [ichor.edit.Document.new("one"), ichor.edit.Document.new("one")]
+    for i in 0..2 {
+        let _ = docs[i].put_notes([ichor.edit.Note { from: 1, to: 3 }], docs[i].stamp())
+        if i == 0 { let _ = docs[i].go_to_note() } else { docs[i].place(1) }
+        let _ = docs[i].put_notes([ichor.edit.Note { from: 1, to: 3, message: "no" }], docs[i].stamp())
+    }
+    assert docs[0] == docs[1]
 }
 
 test "notes from a text that the document never had or has forgotten are refused, and wrong ones left out" {
     let d = ichor.edit.Document.new("日 x")
     let note = ichor.edit.Note { from: 0, to: 3 }
-    assert d.put_notes([note.clone()], 0) && !d.put_notes([], 1) && d.notes().len() == 1
+    let first = d.stamp()
+    // The user may have opened another file while a check was running.
+    let other = ichor.edit.Document.new("one")
+    assert d.put_notes([note.clone()], first) && !d.put_notes([], other.stamp()) && !other.put_notes([note.clone()], first)
+    assert d.notes().len() == 1 && other.notes().is_empty()
     // Either end inside a character, the wrong way round, and beyond the end.
-    assert d.put_notes([ichor.edit.Note { from: 1, to: 4 }, ichor.edit.Note { from: 0, to: 2 }, ichor.edit.Note { from: 4, to: 3 }, ichor.edit.Note { from: 4, to: 9 }, ichor.edit.Note { from: 5, to: 5 }], 0)
+    assert d.put_notes([ichor.edit.Note { from: 1, to: 4 }, ichor.edit.Note { from: 0, to: 2 }, ichor.edit.Note { from: 4, to: 3 }, ichor.edit.Note { from: 4, to: 9 }, ichor.edit.Note { from: 5, to: 5 }], first)
     assert d.notes().len() == 1 && d.notes()[0].from == 5
     let long = "x".repeat(2_100_000)
     for _ in 0..2 {
         d.edit([ichor.buffer.Edit { at: 0, add: long.clone() }])
         d.edit([ichor.buffer.Edit { at: 0, cut: 2_100_000 }])
     }
-    assert !d.put_notes([note.clone()], 0) && d.notes().len() == 1 && d.notes()[0].from == 5
+    assert !d.put_notes([note.clone()], first) && d.notes().len() == 1 && d.notes()[0].from == 5
 }
