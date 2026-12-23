@@ -1,0 +1,220 @@
+namespace ichor.tests
+
+@derive(Copy, Eq)
+enum Sort { Name, Size, Date, Never }
+
+struct Sorting {
+    by: Sort = .Size
+    /// A choice by a number that the application made, with names from its state.
+    page: u64 = 7
+    pages: Vec<(u64, str)> = three_pages()
+    off: bool = false
+    across: bool = false
+}
+
+priv fn three_pages() -> Vec<(u64, str)> { [(7, "Look"), (9, "Keys"), (4, "Mail")] }
+
+fn sorting(mut ui: ichor.Ui, mut me: Sorting) {
+    try {
+        ui.column(width: .Fill(1.0)) { ui =>
+            ui.radios("Sort by", mut me.by, [(.Name, "Name"), (.Size, "Size"), (.Date, "Date")], disabled: me.off, across: me.across)?
+            ui.button("Between") {}?
+            ui.tabs("Page", mut me.page, me.pages, disabled: me.off)?
+            ui.button("After") {}?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Sorter { ui: ichor.Ui, me: Sorting }
+
+fn sorter(move me: Sorting) -> Sorter {
+    let s = Sorter { ui: ichor.Ui.new(WINDOW), me }
+    s.ui.build(mut s.me, sorting)
+    s
+}
+
+fn Sorter.send(mut s: Sorter, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, 0, what, sorting) }
+
+fn Sorter.press(mut s: Sorter, name: ichor.event.KeyName) { s.send(.Key(named_key(name))) }
+
+fn Sorter.id(s: Sorter, role: ichor.access.Role, name: str) -> ichor.core.NodeId { s.ui.find(role, name) ?? s.ui.tree.root() }
+
+fn Sorter.click(mut s: Sorter, role: ichor.access.Role, name: str) {
+    let r = s.ui.rect(s.id(role, name))
+    let at = ichor.Point { x: r.right() - 4.0, y: r.y + 4.0 }
+    s.send(.Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at }))
+    s.send(.Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at }))
+}
+
+fn Sorter.holder(s: Sorter) -> str { match s.ui.focused() { .Some(id) => s.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// The names of the choices with this role that a tool hears are chosen.
+fn Sorter.chosen(s: Sorter, role: ichor.access.Role) -> str {
+    let out = ""
+    let at = s.ui.after(0)
+    while at != ichor.tree.NONE {
+        if s.ui.role_of(at) == role && s.ui.access(at).state.selected == .Some(true) { out.push(s.ui.label(at)) }
+        at = s.ui.after(at)
+    }
+    out
+}
+
+test "a click or a tool chooses one of several, and the others are not chosen" {
+    let s = sorter(Sorting {})
+    assert s.chosen(.Radio) == "Size" && s.chosen(.Tab) == "Look"
+    s.click(.Radio, "Date")
+    assert s.me.by == .Date && s.chosen(.Radio) == "Date" && s.holder() == "Date" && s.chosen(.Tab) == "Look"
+    s.click(.Tab, "Mail")
+    assert s.me.page == 4 && s.chosen(.Tab) == "Mail" && s.holder() == "Mail" && s.me.by == .Date
+    let keys = s.id(.Tab, "Keys")
+    s.send(.Access(.Act { node: keys, action: .Press }))
+    assert s.me.page == 9 && s.chosen(.Tab) == "Keys" && s.holder() == "Keys"
+    // The program chooses. The focus goes along, because it was on the one chosen before.
+    s.me.page = 7
+    s.ui.build(mut s.me, sorting)
+    assert s.chosen(.Tab) == "Look"
+    s.press(.Right)
+    assert s.me.page == 9
+}
+
+test "Tab stops once in a group, at the chosen one, and arrow keys go around" {
+    let s = sorter(Sorting {})
+    let stops = ""
+    for _ in 0..5 {
+        s.press(.Tab)
+        stops.push("${s.holder()} ")
+    }
+    assert stops == "Size Between Look After Size "
+    s.press(.Down)
+    assert s.me.by == .Date && s.holder() == "Date"
+    s.press(.Down)
+    assert s.me.by == .Name && s.holder() == "Name"
+    s.press(.Up)
+    assert s.me.by == .Date
+    s.press(.Left)
+    assert s.me.by == .Size
+    s.press(.Right)
+    assert s.me.by == .Date && s.holder() == "Date"
+    // It goes on from the one that is chosen now.
+    s.press(.Tab)
+    s.press(.Tab)
+    // Down is left to what is around the tabs.
+    s.press(.Down)
+    assert s.me.page == 7 && s.holder() == "Look"
+    s.press(.Left)
+    assert s.me.page == 4 && s.holder() == "Mail"
+    s.press(.Right)
+    assert s.me.page == 7 && s.holder() == "Look"
+}
+
+test "when none is chosen, Tab stops at the first, and Space chooses it" {
+    let s = sorter(Sorting { by: .Never })
+    assert s.chosen(.Radio) == ""
+    s.press(.Tab)
+    assert s.holder() == "Name" && s.me.by == .Never
+    s.send(space())
+    assert s.me.by == .Name && s.chosen(.Radio) == "Name"
+    let t = sorter(Sorting { by: .Never })
+    t.press(.Tab)
+    t.press(.Down)
+    assert t.me.by == .Size && t.holder() == "Size"
+}
+
+test "a choice that goes away leaves the rest to choose from" {
+    let s = sorter(Sorting {})
+    s.click(.Tab, "Mail")
+    let _ = try s.me.pages.pop()
+    s.ui.build(mut s.me, sorting)
+    assert s.chosen(.Tab) == "" && s.me.page == 4
+    s.click(.Tab, "Look")
+    assert s.me.page == 7 && s.chosen(.Tab) == "Look"
+    s.me.pages.clear()
+    s.ui.build(mut s.me, sorting)
+    assert s.ui.find(.Tab, "Look").is_none()
+}
+
+test "disabled choices keep the value and take no focus" {
+    let s = sorter(Sorting { off: true })
+    for (role, name) in [(ichor.access.Role.Radio, "Date"), (.Tab, "Mail")] {
+        let id = s.id(role, name)
+        assert s.ui.access(id.slot).disabled && !s.ui.is_focusable(id)
+        s.click(role, name)
+        s.send(.Access(.Act { node: id, action: .Press }))
+    }
+    assert s.me.by == .Size && s.me.page == 7 && s.chosen(.Radio) == "Size"
+    s.press(.Tab)
+    assert s.holder() == "Between"
+}
+
+test "arrow keys do nothing in a group that is disabled while it has the focus, or with a modifier" {
+    let s = sorter(Sorting {})
+    s.press(.Tab)
+    s.send(.Key(ichor.event.Key { mods: ichor.event.Mods { shift: true }, ..named_key(.Down) }))
+    assert s.me.by == .Size && s.holder() == "Size"
+    s.me.off = true
+    s.ui.build(mut s.me, sorting)
+    assert s.holder() == "Size"
+    s.press(.Down)
+    assert s.me.by == .Size && s.holder() == "Size"
+    s.me.off = false
+    s.ui.build(mut s.me, sorting)
+    s.press(.Down)
+    assert s.me.by == .Date
+}
+
+test "radio buttons stand below each other or side by side" {
+    let s = sorter(Sorting {})
+    let (a, b) = (s.ui.rect(s.id(.Radio, "Name")), s.ui.rect(s.id(.Radio, "Size")))
+    assert a.x == b.x && b.y >= a.bottom()
+    let t = sorter(Sorting { across: true })
+    let (a, b) = (t.ui.rect(t.id(.Radio, "Name")), t.ui.rect(t.id(.Radio, "Size")))
+    assert a.y == b.y && b.x >= a.right()
+}
+
+/// Takes no size but the smallest.
+fn stubborn(mut ui: ichor.Ui, mut me: Sorting) {
+    try {
+        ui.column() { ui =>
+            let by = me.by
+            ui.radios("Sort by", mut by, [(.Name, "Name"), (.Size, "Size"), (.Date, "Date")]) catch { done => {
+                me.by = if by is .Date { .Name } else { by }
+                fail done
+            } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the focus stays with the chosen one when the application does not take the new value" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Sorting { by: .Name }
+    ui.build(mut me, stubborn)
+    let r = ui.rect(ui.find(.Radio, "Date") ?? ui.tree.root())
+    let at = ichor.Point { x: r.x + 4.0, y: r.y + 4.0 }
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at }), stubborn)
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at }), stubborn)
+    assert me.by == .Name && ui.focused() == ui.find(.Radio, "Name")
+    ui.handle(mut me, 0, .Key(named_key(.Down)), stubborn)
+    assert me.by == .Size && ui.focused() == ui.find(.Radio, "Size")
+}
+
+test "choices that do not change allocate nothing" {
+    let s = sorter(Sorting {})
+    s.ui.build(mut s.me, few_choices)
+    s.ui.build(mut s.me, few_choices)
+    same_choices(mut s.ui, mut s.me)
+    assert s.chosen(.Radio) == "Size" && s.chosen(.Tab) == "Look"
+}
+
+priv const SORTS: [(Sort, str); 2] = [(.Name, "Name"), (.Size, "Size")]
+
+fn few_choices(mut ui: ichor.Ui, mut me: Sorting) {
+    try {
+        ui.column() { ui =>
+            ui.radios("Sort by", mut me.by, SORTS)?
+            ui.tabs("Page", mut me.page, me.pages)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_choices(mut ui: ichor.Ui, mut me: Sorting) { ui.build(mut me, few_choices) }

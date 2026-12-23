@@ -71,6 +71,8 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 `ui.menu("More") { ui => .. }?` is a button with such a popover, and keeps by itself whether that is open. `ui.entry("Remove") { .. }?` runs its handler and then dismisses the popover around it, and those further out that have entries of their own. So it works in a popover of the application too.
 
+**A control with a value takes it as `mut`, changes only that, and ends the pass.** `ui.checkbox`, `ui.switch`, `ui.radios` and `ui.tabs` do not return that they changed something. Code that follows a change stands in the `catch` of the call, because below it the view would go on with state that is no longer what it was built from (`lab/api_told`, `research/09-api.md`). Radio buttons and tabs are one Tab stop, and the arrow keys choose.
+
 **Several windows show one state.** `ichor.desktop.run_windows` asks the state which windows are open (`ichor.app.Windows`), so a handler opens or closes one by changing the state. Name a window by something that stays, such as the id of its document.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
