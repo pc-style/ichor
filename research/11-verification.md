@@ -137,7 +137,7 @@ It works the same on the real `Ui`:
 
 Each has a test in `lab/testing_ui/found_tests.blood`.
 
-**Not fixed yet**, on `a006e58`. The random tests of submenus, scroll bars (`pkg/ichor`) and closing windows (`pkg/app`) find these. They step around each one, with a comment at the place. Take that out together with the fix.
+**Not fixed yet**, on `6eb8f1b`. The random tests of submenus, scroll bars (`pkg/ichor`) and closing windows (`pkg/app`) find these. They step around each one, with a comment at the place. Take that out together with the fix.
 
 | What a person sees | Shortest way there |
 |---|---|
