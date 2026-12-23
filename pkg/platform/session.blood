@@ -1,5 +1,7 @@
 /// Recording a program's whole conversation with its platform, and running the program again from the
 /// recording alone. A session recorded on macOS replays on Linux.
+///
+/// A recording ends when the user comes to a secret field, so that it never holds a password.
 namespace ichor.platform
 
 /// One thing the platform told the program: an event, or the answer to a question.
@@ -14,17 +16,24 @@ pub enum Step {
     Clipboard(Option<str>)
     Appearance(ichor.event.Appearance)
     ReduceMotion(bool)
+    MacKeys(bool)
     Now(u64)
+    /// The user came to a secret field. This is the last step, whatever happened afterwards.
+    Secret
 }
 
 /// Reads what `Platform.Record` has written so far.
 pub service Recording { fn steps() -> Vec<Step> }
 
-priv fn tape_push(tape: Shared<Mutex<Vec<Step>>>, move step: Step) { Shared.with_mutex(tape, { mut t => t.push(step) }) }
+priv fn tape_push(tape: Shared<Mutex<Vec<Step>>>, move step: Step) {
+    Shared.with_mutex(tape, { mut t => if t.is_empty() || !(t[t.len() - 1] is .Secret) { t.push(step) } })
+}
 
 priv fn steps_new() -> Shared<Mutex<Vec<Step>>> { Shared.new_mutex([]) }
 
-/// Passes every call to the platform outside it and writes down each answer and event.
+/// Passes every call to the platform outside it and writes down each answer and event, up to the first
+/// secret field. What is typed or pasted there could be a password, and a replay with something else in its
+/// place could go another way without anyone noticing.
 pub layer Platform.Record: Platform, Recording needs { Platform } {
     let tape: Shared<Mutex<Vec<Step>>> = steps_new()
 
@@ -50,7 +59,10 @@ pub layer Platform.Record: Platform, Recording needs { Platform } {
     fn set_title(window: Window, title: str) { Platform.set_title(window, title) }
     fn set_cursor(window: Window, cursor: ichor.event.Cursor) { Platform.set_cursor(window, cursor) }
     fn set_text_input(window: Window, input: Option<TextInput>) { Platform.set_text_input(window, input) }
-    fn set_secret_input(window: Window, on: bool) { Platform.set_secret_input(window, on) }
+    fn set_secret_input(window: Window, on: bool) {
+        if on { tape_push(tape, .Secret) }
+        Platform.set_secret_input(window, on)
+    }
     fn request_frame(window: Window) { Platform.request_frame(window) }
     fn publish(window: Window, changes: ichor.access.Changes) { Platform.publish(window, changes) }
     fn clipboard() -> Option<str> {
@@ -68,6 +80,11 @@ pub layer Platform.Record: Platform, Recording needs { Platform } {
         let on = Platform.reduce_motion()
         tape_push(tape, .ReduceMotion(on))
         on
+    }
+    fn mac_keys() -> bool {
+        let mac = Platform.mac_keys()
+        tape_push(tape, .MacKeys(mac))
+        mac
     }
     fn now() -> u64 {
         let n = Platform.now()
@@ -92,10 +109,14 @@ priv fn playback_new(move steps: Vec<Step>) -> Shared<Mutex<Playback>> { Shared.
 /// Traps when the program asks for something else than it did in the recording.
 priv fn replay_matches_recording(ok: bool) requires ok {}
 
+/// Traps when the program goes on where the recording stopped because of a secret field.
+priv fn recording_goes_on(step: Step) requires !(step is .Secret) {}
+
 priv fn playback_next(tape: Shared<Mutex<Playback>>) -> Step {
     Shared.with_mutex(tape, { mut p =>
         replay_matches_recording(p.at < p.steps.len())
         p.at += 1
+        recording_goes_on(p.steps[p.at - 1])
         p.steps[p.at - 1].clone()
     })
 }
@@ -142,6 +163,11 @@ pub layer Platform.Replay(move steps: Vec<Step>): Platform {
     }
     fn reduce_motion() -> bool {
         if playback_next(tape) is .ReduceMotion(on) { return on }
+        replay_matches_recording(false)
+        false
+    }
+    fn mac_keys() -> bool {
+        if playback_next(tape) is .MacKeys(mac) { return mac }
         replay_matches_recording(false)
         false
     }
