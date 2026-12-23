@@ -345,6 +345,8 @@ ui.row(ROOM) { ui =>
 
 **The smallest sizes are those of the panes,** `min_width` and `min_height`. The divider reads them and stops there, and also where the other panes have no more to give.
 
+**A maximum holds for the pane that the divider sizes, and between two shares for the other one too.** Past that only the number would go on, and the next change of the window would show it. A `.Fixed` pane gets smaller past the maximum of its neighbor, and room stays free behind. To stop there would be a trap in a wide window that has such room from the start: the user could make the pane larger and never smaller again.
+
 **In a narrow window layout takes from the panes, and the number stays.** With 240, 300 and 200 points as above and an outline on the right:
 
 | Window | Files, 240, at least 160 | Middle, at least 300 | Outline, 200, at least 120 |
@@ -427,4 +429,4 @@ Not there: dragging rows, and opening a branch together with all that is in it.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
-- The tree and the divider on a Mac. `mac_access.blood` gives a tree the role of a table, and does not say which row is in which.
+- The tree and the divider with VoiceOver. With a mouse and keys both work on a Mac. `mac_access.blood` gives a tree the role of a table, and does not say which row is in which.

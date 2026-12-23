@@ -917,7 +917,7 @@ ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
 
 **The size of the pane is a number in your state**, here `side: f32`. The divider changes that number, and the pane is drawn with it. So you can save it, and a pane that you hide with an `if` comes back as wide as it was.
 
-A drag stops at the `min_width` of each pane. In a column that is `min_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
+A drag stops at the `min_width` of each pane, and at the `max_width` of the one that it sizes. In a column those are `min_height` and `max_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
 
 For a pane on the right or at the bottom, write `ui.divider("Terminal", mut me.terminal, after: true)?`. The divider then sizes the pane after it. Two panes that share their room draw with `.Fill(me.left)` and `.Fill(1.0 - me.left)`, and their divider takes `mut me.left`. Panes can hold other panes.
 
