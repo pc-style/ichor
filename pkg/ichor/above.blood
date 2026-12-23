@@ -88,10 +88,21 @@ pub const TOOLTIP: Style = Style {
 /// Lies over what is behind a modal.
 priv const DIM: ichor.scene.Color = ichor.scene.Color { rgba: 0x80000000 }
 
-/// The open layers.
+/// A layer, from when the view opens it until it is out of the picture.
+@derive(Copy)
+priv struct Raised {
+    id: ichor.core.NodeId
+    /// The run of the view that opened it. It is a new one when the layer turns around on its way out.
+    opened: u32
+    /// The view does not open it any more, or not the container it is in. It may still be painted, but
+    /// does nothing else.
+    leaving: bool = false
+}
+
+/// The layers.
 priv struct Above {
     /// Those that opened later come after, so a layer inside another one always does.
-    layers: Vec<ichor.core.NodeId> = []
+    layers: Vec<Raised> = []
     /// Those whose view called `on_dismiss` in the last build.
     closers: Vec<ichor.core.NodeId> = []
     /// Layers that hold the focus and are still open in the walk of `list_controls`.
@@ -126,7 +137,7 @@ pub fn Ui.tooltip(mut ui: Ui, text: str, options: TooltipOptions = TooltipOption
     let beside = Beside { side: options.side, align: options.align, distance: options.distance }
     let old = ui.tree.added.len()
     let id = ui.leaf(site, Node { role: .Text, flow: .Measured, layer: .Tooltip(beside), style: options.style }, text)
-    if ui.tree.added.len() > old { ui.above.layers.push(id) }
+    if ui.tree.added.len() > old { ui.above.layers.push(Raised { id, opened: ui.run }) }
 }
 
 /// Runs `act` when the user wants the layer around this call gone: with Escape, or with a press outside
@@ -145,7 +156,7 @@ priv fn Ui.open_layer(mut ui: Ui, site: std.Site, node: Node) -> Open {
     let salt = ui.salt
     let old = ui.tree.added.len()
     let id = ui.enter(site, node, "")
-    if ui.tree.added.len() > old && node.layer.starts() { ui.above.layers.push(id) }
+    if ui.tree.added.len() > old && node.layer.starts() { ui.above.layers.push(Raised { id, opened: ui.run }) }
     ui.salt = 0
     Open { salt }
 }
@@ -178,8 +189,8 @@ priv fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
 @derive(Copy)
 priv struct Walk { top: u32 = 0, begun: u64 = 0 }
 
-/// The node painted after `slot`. It is the next one in reading order without the layers, and after
-/// that come the layers, one by one.
+/// The node painted after `slot`, without those that are leaving. It is the next one in reading order
+/// without the layers, and after that come the layers, one by one.
 @inline
 fn Ui.over(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
     if ui.above.layers.is_empty() { ui.after(slot) } else { ui.over_layers(slot, mut walk) }
@@ -191,31 +202,56 @@ priv fn Ui.over_layers(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
     loop {
         while at != ichor.tree.NONE && ui.nodes[at.to_u64()].layer.starts() { at = ui.tree.next_sibling(at) }
         if at != ichor.tree.NONE { return at }
-        if up == walk.top { return ui.next_layer(mut walk) }
+        if up == walk.top {
+            at = ui.next_layer(mut walk)
+            while at != ichor.tree.NONE && ui.above.layers[walk.begun - 1].leaving { at = ui.next_layer(mut walk) }
+            return at
+        }
         at = ui.tree.next_sibling(up)
         up = ui.tree.parent_of(up)
     }
 }
 
-/// The first node of the next layer.
+/// The first node of the next layer, which may be leaving.
 fn Ui.next_layer(ui: Ui, mut walk: Walk) -> u32 {
     if walk.begun == ui.above.layers.len() { return ichor.tree.NONE }
-    walk.top = ui.above.layers[walk.begun].slot
+    walk.top = ui.above.layers[walk.begun].id.slot
     walk.begun += 1
     walk.top
 }
 
-/// Drops the layers that a run of the view left out.
+/// Goes with every report of the tree. It drops the layers that are gone and notes which are leaving.
+/// One that came back goes on top, together with those in it, as if it had just opened.
 fn Ui.prune_layers(mut ui: Ui) {
     let kept: u64 = 0
     for k in 0..ui.above.layers.len() {
-        let id = ui.above.layers[k]
-        if ui.tree.contains(id) {
-            ui.above.layers[kept] = id
-            kept += 1
+        let layer = ui.above.layers[k]
+        if !ui.tree.contains(layer.id) { continue }
+        let leaving = is_going(ui.tree, ui.nodes, layer.id.slot)
+        if layer.leaving && !leaving {
+            layer.opened = ui.run
+            // The window may have changed its size in the meantime.
+            ui.layout.set_style(layer.id, ui.fitted(ui.nodes[layer.id.slot.to_u64()]))
         }
+        layer.leaving = leaving
+        let at = kept
+        while at > 0 && ui.above.layers[at - 1].opened > layer.opened {
+            ui.above.layers[at] = ui.above.layers[at - 1]
+            at -= 1
+        }
+        ui.above.layers[at] = layer
+        kept += 1
     }
     ui.above.layers.truncate(kept)
+}
+
+/// Whether the node is on its way out. A layer goes together with whatever it was opened in, and so
+/// does the box of a modal, but each with a motion of its own.
+fn is_going(tree: ichor.tree.Tree, nodes: Vec<Node>, slot: u32) -> bool {
+    if nodes[slot.to_u64()].layer is .None || !tree.has_leaving() { return tree.is_leaving(slot) }
+    let at = slot
+    while at != ichor.tree.NONE && !tree.is_leaving(at) { at = tree.parent_of(at) }
+    at != ichor.tree.NONE
 }
 
 /// The node's style for layout. A layer is laid out as a pinned box, so it takes no room where it was
@@ -246,8 +282,8 @@ fn Ui.fitted(ui: Ui, node: Node) -> ichor.layout.Style {
 /// Fits the layers to a window of a new size.
 fn Ui.fit_layers(mut ui: Ui) {
     for k in 0..ui.above.layers.len() {
-        let id = ui.above.layers[k]
-        ui.layout.set_style(id, ui.fitted(ui.nodes[id.slot.to_u64()]))
+        let layer = ui.above.layers[k]
+        if !layer.leaving { ui.layout.set_style(layer.id, ui.fitted(ui.nodes[layer.id.slot.to_u64()])) }
     }
 }
 
@@ -322,6 +358,8 @@ fn Ui.ends_pointer(ui: Ui, node: ichor.core.NodeId) -> bool {
 /// Whether the layer that starts at `slot` is left out of the picture.
 fn Ui.is_hidden(ui: Ui, slot: u32) -> bool {
     if ui.clips[slot.to_u64()].is_empty() { return true }
+    // On its way out it shows until its motion ends, and without one not at all.
+    if is_going(ui.tree, ui.nodes, slot) && !ui.still_shows(slot) { return true }
     if !(ui.nodes[slot.to_u64()].layer is .Tooltip(_)) { return false }
     let of = ui.tree.id_at(ui.tree.parent_of(slot))
     !(ui.is_pointed(of) && !ui.input.presses(of) || ui.input.state.keyboard && ui.input.state.focus.contains(of))
@@ -336,10 +374,10 @@ fn Ui.box_in_parent(ui: Ui, slot: u32) -> ichor.core.Rect {
 }
 
 /// Draws what makes a layer stand out from what is behind it.
-fn paint_shadow(mut scene: ichor.scene.Scene, layer: Layer, box: ichor.core.Rect, radius: f32) {
+fn paint_shadow(mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, layer: Layer, box: ichor.core.Rect, radius: f32) {
     if layer is .None | .Modal { return }
     let low = ichor.core.Rect { y: box.y + 6.0, ..box }
-    scene.shadow(ichor.scene.ScopeId.window(), ichor.scene.Shadow {
+    scene.shadow(scope, ichor.scene.Shadow {
         radii: ichor.scene.Corners.all(radius)
         blur: 24.0
         color: ichor.scene.Color { rgba: 0x70000000 }
@@ -377,9 +415,9 @@ fn Ui.press_outside<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ic
     let under = ui.tree.id_at(ui.layer_of(hit.slot))
     let closed = false
     let k = ui.above.layers.len()
-    while k > 0 && ui.above.layers[k - 1] != under {
+    while k > 0 && ui.above.layers[k - 1].id != under {
         k -= 1
-        if ui.dismiss(mut state, ui.above.layers[k], view) { closed = true }
+        if ui.dismiss(mut state, ui.above.layers[k].id, view) { closed = true }
         // The view may have closed more than it was asked to.
         k = std.num.min(k, ui.above.layers.len())
     }
@@ -399,7 +437,8 @@ fn Ui.escape<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view
     let n = ui.above.layers.len()
     while n > 0 {
         n -= 1
-        let id = ui.above.layers[n]
+        if ui.above.layers[n].leaving { continue }
+        let id = ui.above.layers[n].id
         if ui.can_dismiss(id) {
             let _ = ui.dismiss(mut state, id, view)
             return
@@ -433,8 +472,9 @@ fn Ui.is_blocked(ui: Ui, id: ichor.core.NodeId, escape: bool = false) -> bool {
     while k > 0 {
         k -= 1
         let layer = ui.above.layers[k]
-        if layer.slot == own { return false }
-        if ui.nodes[layer.slot.to_u64()].layer is .Modal || escape && ui.can_dismiss(layer) { return true }
+        if layer.id.slot == own { return false }
+        if layer.leaving { continue }
+        if ui.nodes[layer.id.slot.to_u64()].layer is .Modal || escape && ui.can_dismiss(layer.id) { return true }
     }
     false
 }
