@@ -222,7 +222,7 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 In a box that is too short, centered text sticks out as far above as below. Text at the top still starts at the top, because a paragraph that is cut should show its beginning. Only `End` shows the end.
 
-A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
+A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. What `on_pointer` holds, such as a slider or a divider, keeps both until the button is up, wherever the pointer goes, and nothing beside it lights up meanwhile. A button goes out when the pointer leaves it, because letting go there does not press it. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
