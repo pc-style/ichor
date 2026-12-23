@@ -22,7 +22,6 @@ Ichor is an early version, so check this list first.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
@@ -224,7 +223,7 @@ The editor fills the height that it is given, so the column around it needs one.
 
 For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
 
-Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. They are made for a dark background, and `ichor.CODE_LIGHT` has all of them for a light one. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
+Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. The others go by the window. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
 
 To mark what a compiler has found, call `me.text.put_notes(found, stamp)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.stamp()` when you ask for it. That number names what the text says. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since or the user has opened another file, and you check again. A note moves with its text and goes when its first or its last character does.
 
@@ -247,7 +246,7 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
 
 Escape closes the box, and only the next Escape goes outwards. The box also goes with the next edit or step of the caret. A screen reader reads the message out after `go_to_note`, and not when the pointer rests on a letter. For a list of all messages there is `me.text.notes()`, and for a line at the bottom of the window `me.text.note_at(byte)`, which returns the worst note there.
 
-An editor that fills its window needs no outline to show that it has the focus. `ring: ichor.Color {}` takes that away, as here. For a light editor there are `note_colors: ichor.NOTES_LIGHT` and `note_box`, the style of the box: start from `..ichor.NOTE_BOX`.
+An editor that fills its window needs no outline to show that it has the focus. `ring: ichor.Color {}` takes that away, as here. The style of the box is `note_box`: start from `..ichor.NOTE_BOX`.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
@@ -569,7 +568,7 @@ const ROW: ichor.Style = ichor.Style {
     fill: PANEL
     hover: ichor.Tint { fill: LIT }
 }
-const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT_LIT }, ..ichor.BUTTON }
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, color: ichor.ON_ACCENT, hover: ichor.Tint { fill: ACCENT_LIT }, ..ichor.BUTTON }
 ```
 
 `..ichor.BUTTON` takes everything else from the look that buttons have anyway. `hover`, `pressed` and `disabled` hold the colors for those states.
@@ -582,21 +581,39 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
-A window has no background color of its own, so give the outermost container a `fill`.
+### Light and dark
 
-An app can be light or dark as the system is, and let the user choose. `look` is an `Option<ichor.event.Appearance>` in the state, and `.None` means "like the system":
+**A window is light or dark as the system is**, and so is all that Ichor draws by itself: the window, text, buttons, fields and menus. You need no code for that.
+
+It works because these colors are names. `ichor.TEXT` is nearly black in a light window and nearly white in a dark one. Your styles can use the same names, such as `ichor.CONTROL` for the fill of a button, or `ichor.ACCENT` for what is chosen and `ichor.ON_ACCENT` for the text on it. [`colors.blood`](../pkg/ichor/colors.blood) has them all.
+
+For a color of your own, make a name with `ichor.Color.own` and say what it is in each look:
 
 ```blood lab/guide/looks.blood
-ui.title_bar(me.look)
-let look = me.look ?? ui.appearance()
-let colors = if look is .Dark { NIGHT } else { DAY }
+const CARD: ichor.Color = ichor.Color.own(0)
+const DAY: ichor.Colors = ichor.LIGHT.with(CARD, ichor.Color.hex(0xe4ecfa))
+const NIGHT: ichor.Colors = ichor.DARK.with(CARD, ichor.Color.hex(0x22304a))
 ```
 
-**`ui.appearance()` says how the system looks**, and the view runs again when the user changes that. `ui.title_bar` is for the part of the window that the system draws. Give it the choice itself, so that `.None` leaves the title bar to the system. An app without such a choice does not need the call, unless its own colors are always light or always dark. Then `appearance: .Some(.Dark)` in its `WindowOptions` is enough.
+`.with` can also change a name of Ichor, such as `ichor.ACCENT`. The first line of the view says which colors count:
 
-`colors` has a `fill` and a `color`, and text takes over the `color` of the container around it. Buttons, fields and menus have colors of their own, which are made for a dark window. Pass them a `style` in a light one.
+```blood lab/guide/looks.blood
+ui.theme(me.look, light: DAY, dark: NIGHT)
+```
 
-A test switches the system:
+`me.look` is an `Option<ichor.event.Appearance>` in the state, for an app that lets the user choose. `.None` means "like the system". An app without such a choice writes `ui.theme(.None, light: DAY, dark: NIGHT)`. The title bar and the dialogs of the window go along.
+
+**An app whose own colors are always dark has to say so**, with `appearance: .Some(.Dark)` in its `WindowOptions`. The books do that, because `PAPER` and `PANEL` are fixed colors. Otherwise a light system brings dark text, and nobody can read it.
+
+A name has no red, green or blue to work with. Ask for its value first: `ui.color(ichor.TEXT).with_alpha(0.5)`.
+
+What is no color can ask the system, such as a picture that has a second version for the night:
+
+```blood lab/guide/looks.blood
+let look = me.look ?? ui.appearance()
+```
+
+The view runs again when the user changes the system. A test switches it too:
 
 ```blood lab/guide/looks.blood
 s.system_look(.Dark)
@@ -966,7 +983,7 @@ const SMALLEST: ichor.Size = ichor.Size { w: 120.0 + 1.0 + 200.0, h: 200.0 }
 ```
 
 ```blood lab/guide_panes/main.blood
-let options = ichor.platform.WindowOptions { title: "Books", appearance: .Some(.Dark), size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
+let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
 ```
 
 A test drags the divider by its name:
@@ -997,7 +1014,7 @@ fn help(mut ui: ichor.Ui, mut me: Library) fails { ichor.Done } {
 The spaces are part of the text, so write them into the pieces. Of a style, a span uses the font, `text_size`, `weight`, `color`, `fill` and `radius`. The rest belongs to the paragraph:
 
 ```blood lab/guide/reading.blood
-const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.Color.hex(0x3a3a3a), radius: 4.0 }
+const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.CONTROL, radius: 4.0 }
 ```
 
 `weight: 700` needs a bold font. Without one, the text looks the same as before.
@@ -1104,8 +1121,8 @@ fn file(mut ui: ichor.Ui, me: Files, row: ichor.OutlineRow) {
         ui.branch(row)
         ui.text(me.all[row.key].name)
         match me.all[row.key].reading {
-            .Waiting(_) => ui.text("Reading", color: QUIET)
-            .Ready(.Some(why)) => ui.text(why, color: QUIET)
+            .Waiting(_) => ui.text("Reading", color: ichor.PLACEHOLDER)
+            .Ready(.Some(why)) => ui.text(why, color: ichor.PLACEHOLDER)
             _ => {}
         }
     }
@@ -1288,7 +1305,7 @@ The message goes away only if you sign the app with a certificate of the Apple D
 
 ## Mistakes that the compiler does not catch
 
-These compile. For the first five, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
+These compile. For the first six, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
 
 ### Work after a handler
 
@@ -1355,6 +1372,32 @@ Both calls run the same lines, so Ichor tells what they draw apart only by its o
 if !me.titles.is_empty() { ui.keyed("new") { ui => folder(mut ui, "New")? } }
 ui.keyed("old") { ui => folder(mut ui, "Old")? }
 ```
+
+### A color without a value
+
+```blood lab/guide/mistakes.blood
+ui.theme(.None, light: ichor.LIGHT.with(PANEL, ichor.Color.hex(0xffffff)))
+```
+
+`PANEL` is `ichor.Color.own(0)`, and only the light look says what that is. In a dark window it is bright magenta. A test says so in either look:
+
+```text lab/guide/mistakes.blood
+every color has a value: ichor.Color.own(0) has no value in a dark window
+```
+
+### Text that nobody can read
+
+```blood lab/guide/mistakes.blood
+ui.button("Add", style: ichor.Style { fill: BLUE, ..ichor.BUTTON }) { me.titles.push("Untitled") }?
+```
+
+`BLUE` is a fixed color, but the text comes from `ichor.BUTTON`. In a light window it is nearly black, and too dark for this blue. **Whoever sets a `fill` should set the `color` too.** The blue of Ichor has a color that goes with it:
+
+```blood lab/guide/mistakes.blood
+ui.button("Sort", style: ichor.Style { fill: ichor.ACCENT, color: ichor.ON_ACCENT, ..ichor.BUTTON }) { me.titles.sort() }?
+```
+
+The same happens to a page with a dark `fill` in an app that names no look, as [section 10](#10-give-it-a-look) explains. No test notices either, so look at your app once in each look.
 
 ### A job that nobody cancels
 
