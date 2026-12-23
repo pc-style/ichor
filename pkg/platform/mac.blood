@@ -77,6 +77,8 @@ priv struct MacState {
     nudge: Obj
     slots: Slots
     windows: Vec<MacWindow>
+    /// Those that are open and not on the screen yet, oldest first.
+    unseen: Vec<ichor.event.WindowId> = []
     menu: MacMenu = MacMenu {}
     /// A window has a dialog that has yet to open.
     opens: bool = false
@@ -189,6 +191,7 @@ pub fn mac_pump(slot: u64, until: u64, on: std.ffi.CFn<fn(u64) -> ()>, ctx: u64)
         }
         loop {
             let pool = Cocoa.pool_push()
+            mac_show_new(slot)
             // No loop of AppKit's own runs here, so no menu is open.
             mac_menu_rebuild(slot)
             mac_open_dialogs(slot)
@@ -378,11 +381,40 @@ priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.Windo
     let corner = mac_with(slot) { mut s => s.corner }
     if corner == objc.CgPoint.zero() { Cocoa.center(window) }
     let next = Cocoa.cascade(window, move corner)
-    mac_with(slot) { mut s => s.corner = next }
-    Cocoa.show(window, .None)
-    // AppKit says nothing of a window that never had the keyboard, such as the first of two that open at the start.
-    if !mac_with(slot, { mut s => s.windows[id.slot].keyed }) { mac_push(slot, .Window { id, at: mac_now(), what: .Focused(false) }) }
+    mac_with(slot) { mut s =>
+        s.corner = next
+        s.unseen.push(id)
+    }
+    // It has no keyboard before it shows, and AppKit says nothing of a window that never gets it, such as the first
+    // of two that open at the start.
+    mac_push(slot, .Window { id, at: mac_now(), what: .Focused(false) })
     .Some((id, layer.raw))
+}
+
+/// Shows the windows that opened since the last `pump`. If the program waits for a frame it gets one first, so that
+/// nobody sees the window empty. That frame comes from here, because the display link of a window that is not on a
+/// screen may never fire. The window shows whatever became of the picture.
+priv fn mac_show_new(slot: u64) needs { Cocoa } {
+    loop {
+        let next: Option<ichor.event.WindowId> = mac_with(slot) { mut s => if s.unseen.is_empty() { .None } else { .Some(s.unseen[0]) } }
+        let .Some(id) = next else { return }
+        let now = mac_now()
+        let layer: Option<Obj> = mac_with(slot) { mut s =>
+            if s.windows[id.slot].wants_frame {
+                mac_queue_live(mut s, id.slot.to_u64(), now)
+                .Some(s.windows[id.slot].layer)
+            } else { .None }
+        }
+        if layer is .Some(layer) { mac_deliver_live(slot, layer) }
+        // The program may have closed or raised it meanwhile.
+        if mac_with(slot, { mut s => take_unseen(mut s, id) }) { Cocoa.show(mac_get(slot, id).window, .None) }
+    }
+}
+
+/// Whether the window had yet to show. From now on it counts as shown.
+priv fn take_unseen(mut s: MacState, id: ichor.event.WindowId) -> bool {
+    for i in 0..s.unseen.len() { if s.unseen[i] == id { return s.unseen.try_remove(i).is_some() } }
+    false
 }
 
 priv fn mac_keep(mut s: MacState, w: MacWindow) -> ichor.event.WindowId {
