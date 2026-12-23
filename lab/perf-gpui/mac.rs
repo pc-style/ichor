@@ -114,7 +114,9 @@ fn open<V: Render>(
     make: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1200.), px(HEIGHT)), cx);
+    // With the title bar, unlike in Ichor.
+    let extent = size(px(1200.), px(HEIGHT + 32.));
+    let bounds = Bounds::centered(None, extent, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         // GPUI draws 30 times a second in a window that is not in front. Ichor has no such limit.

@@ -51,6 +51,7 @@ static ALLOCATOR: Counting = Counting;
 const FILES: usize = 10_000;
 const COLUMNS: usize = 20;
 const LINES: usize = 25;
+const LINE: f32 = 21.;
 const REPS: usize = 9;
 const PANEL: u32 = 0x202020;
 const RAISED: u32 = 0x2c2c2c;
@@ -295,7 +296,7 @@ fn cells(values: &[u64], line: usize, turn: usize) -> Div {
                 .items_center()
                 .justify_center()
                 .w(px(56.))
-                .h(px(36.))
+                .h(px(LINE))
                 .bg(rgb(TINTS[(line * COLUMNS + column + turn) % 8]))
                 .child(values[column].to_string())
         }))
@@ -349,7 +350,7 @@ impl Render for Line {
 
 impl Render for Lines {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let style = || StyleRefinement::default().flex_none().w_full().h(px(36.));
+        let style = || StyleRefinement::default().flex_none().w_full().h(px(LINE));
         root()
             .gap(px(4.))
             .children(self.0.iter().map(|line| line.clone().cached(style())))
