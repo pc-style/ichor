@@ -223,7 +223,7 @@ The lab also has colors as roles that the renderer looks up, so that a theme cha
 
 ## Proposed: the rows that Page Up and Page Down go to
 
-**`ui.page(at)` would say which rows lie one page before and after row `at`.** Only the list knows how many rows fit, so `lab/api_examples/files.blood` moves by 10, whatever the size of the window. Not built.
+**`ui.page(at)` would say which rows lie one page before and after row `at`.** Only the list knows how many rows fit, so `lab/api_examples/files.blood` moves by 10, whatever the size of the window. The lead accepted this form, and it is not built yet.
 
 ```blood
 let page = ui.page(me.at)
@@ -240,12 +240,11 @@ ui.on_key() { k => me.key(k, page) }?
 
 ## Not verified
 
-- Command palette, text editor and multi-window app are not written in any of the forms. The searchable list with its menu is `lab/api_examples/files.blood`, and the cart is `cart.blood` beside it.
+- Command palette, text editor and multi-window app are not written in any of the forms. `lab/api_examples` has a cart, a searchable list with a menu, and a login form that waits for a server.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
 
 ## Next
 
-1. A login form as the third example, and then `docs/GUIDE.md` with code taken from the examples.
-2. `ui.page`, once the lead agrees with its form.
+`docs/GUIDE.md`, with code taken from the examples. Thread 07 builds `ui.page`.
