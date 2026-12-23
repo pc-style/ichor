@@ -40,12 +40,18 @@ pub fn ListTarget.row(mut t: ListTarget, index: u64) { t = ListTarget { calls: t
 /// Shows the row with `key`, wherever it is. This asks for the key of every row in the worst case.
 pub fn ListTarget.key(mut t: ListTarget, key: u64) { t = ListTarget { calls: t.calls + 1, keyed: true, at: key } }
 
+/// The rows that Page Up and Page Down go to.
+@derive(Copy, Eq, Hash)
+pub struct Page { pub up: u64, pub down: u64 }
+
 /// How far rows are drawn beyond each edge, as a share of the viewport. More of them make each run of
 /// the view dearer, and runs while scrolling rarer.
 priv const SPARE: f32 = 0.25
 /// Up to this many viewports away the list draws every row on the way, so that it scrolls exactly as
 /// far as it was told. Beyond that it goes by the average height.
 priv const EXACT: f32 = 4.0
+/// A row that is cut off by less than this counts as wholly in view.
+priv const ROUND: f32 = 0.5
 /// The height assumed for rows before any was laid out.
 priv const GUESS: f32 = 32.0
 /// Runs of the view after one change, in case rows keep turning out shorter than those before them.
@@ -64,8 +70,9 @@ priv struct Drawn {
     key: u64
     index: u64
     id: ichor.core.NodeId
-    /// Its top in the viewport.
+    /// Its top in the viewport, and its height.
     y: f32
+    h: f32
     /// Drawn away from its place because it is out of view. It has the focus, is pressed, or has a
     /// popover open.
     apart: bool
@@ -219,6 +226,92 @@ pub fn Ui.list<S>(mut ui: Ui, mut state: S, count: u64, key: (S, u64) -> u64, op
     }
 }
 
+/// The rows one page before and after row `at`, in the first list inside the container around this call.
+/// Call it in front of the handler for the keys, and have that choose the row and show it:
+///
+/// ```text
+/// let page = ui.page(me.at)
+/// ui.on_key() { k => me.key(k, page) }?
+/// ```
+///
+/// `down` is the last row that is wholly in view. From there, or from a row out of view, it is the last
+/// one that fits in the viewport together with `at`, and at least the next one. `up` is the same the other
+/// way. Rows that are not drawn count with the average height.
+///
+/// This tells what the last build drew. Before the first one both rows are `at`.
+pub fn Ui.page(ui: Ui, at: u64) -> Page {
+    let .Some(k) = ui.list_inside(ui.tree.current()) else { return Page { up: at, down: at } }
+    // Behind the list in a build, `rows` are those of the run under way, which have no place yet.
+    let under_way = ui.pass is .Build && ui.lists[k].run == ui.run
+    if if under_way { ui.lists[k].next.is_empty() } else { ui.lists[k].rows.is_empty() } { return Page { up: at, down: at } }
+    let id = ui.lists[k].id
+    let view = ui.layout.rect(id).h
+    let gap = ui.nodes[id.slot.to_u64()].style.gap
+    let l = PageOf { count: ui.lists[k].count, view, gap, stride: ui.lists[k].stride }
+    if under_way { l.page(ui.lists[k].next, at) } else { l.page(ui.lists[k].rows, at) }
+}
+
+/// The first list below `node`, in reading order.
+priv fn Ui.list_inside(ui: Ui, node: ichor.core.NodeId) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..ui.lists.len() {
+        let id = ui.lists[k].id
+        if ui.is_list_leaving(k) || !ui.holds(node.slot, id.slot) { continue }
+        if found is .Some(f) && !ui.comes_after(ui.lists[f].id, id) { continue }
+        found = .Some(k)
+    }
+    found
+}
+
+/// What the length of a page depends on, besides the rows.
+@derive(Copy)
+priv struct PageOf { count: u64, view: f32, gap: f32, stride: f32 }
+
+priv fn PageOf.page(l: PageOf, rows: Vec<Drawn>, at: u64) -> Page {
+    if l.count == 0 { return Page { up: at, down: at } }
+    let from = std.num.min(at, l.count - 1)
+    // Those wholly in view, where the first of `rows` in its place is, and whether `from` is in view.
+    let top = from
+    let bottom = from
+    let start = rows.len()
+    let shows = false
+    for j in 0..rows.len() {
+        let r = rows[j]
+        if r.apart { continue }
+        if start == rows.len() { start = j }
+        if r.index == from { shows = r.y < l.view && r.y + r.h > 0.0 }
+        if r.y < 0.0 - ROUND || r.y + r.h > l.view + ROUND { continue }
+        top = std.num.min(top, r.index)
+        bottom = std.num.max(bottom, r.index)
+    }
+    Page {
+        up: if shows && top < from { top } else { l.fill(rows, start, from, true) }
+        down: if shows && bottom > from { bottom } else { l.fill(rows, start, from, false) }
+    }
+}
+
+/// The last row that fits in the viewport together with `from`, and at least the next one if there is one.
+/// The rows in their places begin at `rows[start]`.
+priv fn PageOf.fill(l: PageOf, rows: Vec<Drawn>, start: u64, from: u64, back: bool) -> u64 {
+    let room = l.view - l.height(rows, start, from)
+    let to = from
+    while if back { to > 0 } else { to + 1 < l.count } {
+        let next = if back { to - 1 } else { to + 1 }
+        room -= l.gap + l.height(rows, start, next)
+        if room < 0.0 - ROUND && to != from { break }
+        to = next
+    }
+    to
+}
+
+priv fn PageOf.height(l: PageOf, rows: Vec<Drawn>, start: u64, index: u64) -> f32 {
+    if start < rows.len() && index >= rows[start].index {
+        let j = start + (index - rows[start].index)
+        if j < rows.len() && rows[j].index == index { return rows[j].h }
+    }
+    l.stride - l.gap
+}
+
 // ---- A run of the view
 
 fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) -> Open {
@@ -278,7 +371,7 @@ fn Ui.take_row(mut ui: Ui, site: std.Site, key: u64) -> bool {
     ui.lists[k].turn += 1
     ui.salt = ichor.tree.key_of(0, key)
     if ui.checks_keys { ui.note_key(site, key) }
-    ui.lists[k].next.push(Drawn { key, index, id: ui.tree.root(), y: 0.0, apart: index < ui.lists[k].now.first || index >= ui.lists[k].now.last })
+    ui.lists[k].next.push(Drawn { key, index, id: ui.tree.root(), y: 0.0, h: 0.0, apart: index < ui.lists[k].now.first || index >= ui.lists[k].now.last })
     if ui.pass is .Build || ui.lists[k].target_at == .Some(index) { return true }
     // An input pass has no business in the other rows.
     let row = ui.open_row(site)
@@ -856,6 +949,7 @@ fn Ui.note_lists(mut ui: Ui) {
             let box = ui.layout.rect(r.id)
             r.y = box.y - scroll
             ui.lists[k].rows[j].y = r.y
+            ui.lists[k].rows[j].h = box.h
             if r.apart { continue }
             if r.index == l.first { top = r.y }
             bottom = r.y + box.h
