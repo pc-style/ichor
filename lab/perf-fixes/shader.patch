@@ -1,0 +1,188 @@
+Gives plain boxes and glyphs at their own size a cheap path in the Metal shaders. Apply from the root with
+`git apply lab/perf-fixes/shader.patch`. Made for 89a2458, not part of the framework. research/12-performance.md,
+section 2, says what it saves. The vertex shader decides for each box and glyph whether every pixel of it is
+covered fully and cut by no clip that needs work. The fragment shader then returns the color at once.
+
+diff --git a/pkg/render/metal.blood b/pkg/render/metal.blood
+index d9abc13..18e6ecd 100644
+--- a/pkg/render/metal.blood
++++ b/pkg/render/metal.blood
+@@ -84,17 +84,17 @@ pub fn MetalRenderer.new() -> MetalRenderer needs { MetalCalls } fails { MetalEr
+     let error: Option<MetalRef> = .None
+     let .Some(library) = MetalCalls.new_library(device, source, options, mut error) else { fail metal_error(error) }
+     defer MetalCalls.release(library)
+-    let shadows = metal_pipeline(device, library, "shadow_fragment")?
++    let shadows = metal_pipeline(device, library, "shadow_fragment", "slot_vertex")?
+     errdefer MetalCalls.release(shadows)
+-    let quads = metal_pipeline(device, library, "quad_fragment")?
++    let quads = metal_pipeline(device, library, "quad_fragment", "quad_vertex")?
+     errdefer MetalCalls.release(quads)
+-    let outlines = metal_pipeline(device, library, "outline_fragment")?
++    let outlines = metal_pipeline(device, library, "outline_fragment", "slot_vertex")?
+     errdefer MetalCalls.release(outlines)
+-    let images = metal_pipeline(device, library, "image_fragment")?
++    let images = metal_pipeline(device, library, "image_fragment", "slot_vertex")?
+     errdefer MetalCalls.release(images)
+-    let glyphs = metal_pipeline(device, library, "glyph_fragment")?
++    let glyphs = metal_pipeline(device, library, "glyph_fragment", "glyph_vertex")?
+     errdefer MetalCalls.release(glyphs)
+-    let group = metal_pipeline(device, library, "group_fragment")?
++    let group = metal_pipeline(device, library, "group_fragment", "slot_vertex")?
+     let buffers: Vec<MetalBuffer> = []
+     for _ in 0..FRAMES * ARRAYS { buffers.push(MetalBuffer {}) }
+     MetalRenderer {
+@@ -132,8 +132,8 @@ priv fn metal_error(error: Option<MetalRef>) -> MetalError needs { MetalCalls }
+ }
+ 
+ /// The pipeline that fills slots with what `fragment` returns, over what is there.
+-priv fn metal_pipeline(device: MetalRef, library: MetalRef, fragment: str) -> MetalRef needs { MetalCalls } fails { MetalError } {
+-    let vertex_name = metal_string("slot_vertex")
++priv fn metal_pipeline(device: MetalRef, library: MetalRef, fragment: str, vertex: str) -> MetalRef needs { MetalCalls } fails { MetalError } {
++    let vertex_name = metal_string(vertex)
+     defer MetalCalls.release(vertex_name)
+     let fragment_name = metal_string(fragment)
+     defer MetalCalls.release(fragment_name)
+@@ -361,6 +361,8 @@ priv fn MetalRenderer.run(r: MetalRenderer, commands: MetalRef, d: ichor.scene.D
+     let size = std.mem.size_of<PassInfo>()
+     MetalCalls.set_vertex_info(e, info, size, 0)
+     MetalCalls.set_vertex_buffer(e, r.array(SLOTS), 0, 1)
++    MetalCalls.set_vertex_buffer(e, r.array(SCOPES), 0, 3)
++    MetalCalls.set_vertex_buffer(e, r.array(CLIPS), 0, 4)
+     MetalCalls.set_fragment_info(e, info, size, 0)
+     MetalCalls.set_fragment_buffer(e, r.array(SCOPES), 0, 2)
+     MetalCalls.set_fragment_buffer(e, r.array(CLIPS), 0, 3)
+@@ -376,6 +378,7 @@ priv fn MetalRenderer.run(r: MetalRenderer, commands: MetalRef, d: ichor.scene.D
+             .Quads => {
+                 MetalCalls.use_pipeline(e, r.quads)
+                 MetalCalls.set_fragment_buffer(e, r.array(QUADS), 0, 1)
++                MetalCalls.set_vertex_buffer(e, r.array(QUADS), 0, 2)
+             }
+             .Outlines => {
+                 MetalCalls.use_pipeline(e, r.outlines)
+@@ -393,6 +396,7 @@ priv fn MetalRenderer.run(r: MetalRenderer, commands: MetalRef, d: ichor.scene.D
+                 let .Some(t) = r.textures.lookup(id) else { continue }
+                 MetalCalls.use_pipeline(e, r.glyphs)
+                 MetalCalls.set_fragment_buffer(e, r.array(GLYPHS), 0, 1)
++                MetalCalls.set_vertex_buffer(e, r.array(GLYPHS), 0, 2)
+                 MetalCalls.set_fragment_texture(e, t, 0)
+             }
+             .Group { id } => {
+diff --git a/pkg/render/shader.blood b/pkg/render/shader.blood
+index 2da1838..b3a0ed3 100644
+--- a/pkg/render/shader.blood
++++ b/pkg/render/shader.blood
+@@ -269,6 +269,75 @@ priv const FUNCTIONS: str = """
+         return out;
+     }
+ 
++    static float snap(float x) { return floor(x + 0.515625f); }
++
++    static bool whole(float4 edges) { return all(abs(edges - round(edges)) < 0.001f); }
++
++    static bool square(Corners r) { return r.tl == 0.0f && r.tr == 0.0f && r.br == 0.0f && r.bl == 0.0f; }
++
++    // Whether clip `id` and those around it cut only between pixels. The slot is already cut to them.
++    static bool cuts_between_pixels(const device Clip *clips, ClipId id, float scale) {
++        while (id != 0) {
++            Clip c = clips[id];
++            Transform t = c.to_local;
++            if (t.b != 0.0f || t.c != 0.0f || !square(c.radii)) return false;
++            if (!whole(float4((c.x - t.tx) / t.a, (c.y - t.ty) / t.d, (c.x + c.w - t.tx) / t.a, (c.y + c.h - t.ty) / t.d) * scale)) return false;
++            id = c.parent;
++        }
++        return true;
++    }
++
++    static float4 place(Slot s, uint corner, constant PassInfo &pass) {
++        float x = float((corner & 1) != 0 ? s.pixels.x1 : s.pixels.x0) - pass.x;
++        float y = float((corner & 2) != 0 ? s.pixels.y1 : s.pixels.y0) - pass.y;
++        return float4(x / pass.w * 2.0 - 1.0, 1.0 - y / pass.h * 2.0, 0.0, 1.0);
++    }
++
++    struct PlainVarying {
++        float4 position [[position]];
++        uint index [[flat]];
++        float opacity [[flat]];
++        // When `plain`, every pixel is `ink`, for a glyph times the texel at the pixel plus `shift`.
++        uint plain [[flat]];
++        float4 ink [[flat]];
++        float2 shift [[flat]];
++    };
++
++    vertex PlainVarying quad_vertex(uint corner [[vertex_id]], uint instance [[instance_id]],
++                                    constant PassInfo &pass [[buffer(0)]], const device Slot *slots [[buffer(1)]],
++                                    const device Quad *quads [[buffer(2)]], const device ScopeRow *scopes [[buffer(3)]],
++                                    const device Clip *clips [[buffer(4)]]) {
++        Slot s = slots[instance];
++        Quad q = quads[s.index];
++        ScopeRow scope = scopes[q.scope];
++        Transform t = scope.to_window;
++        bool plain = q.fill.tag == Paint_Solid && t.b == 0.0f && t.c == 0.0f && square(q.radii)
++            && q.border.top == 0.0f && q.border.right == 0.0f && q.border.bottom == 0.0f && q.border.left == 0.0f
++            && whole(float4(t.a * q.x + t.tx, t.d * q.y + t.ty, t.a * (q.x + q.w) + t.tx, t.d * (q.y + q.h) + t.ty) * pass.scale)
++            && cuts_between_pixels(clips, scope.clip, pass.scale);
++        float4 ink = plain ? tint(q.fill.payload.Solid.color, 1.0f) * s.opacity : float4(0.0f);
++        return PlainVarying { place(s, corner, pass), s.index, s.opacity, uint(plain), ink, float2(0.0f) };
++    }
++
++    static bool is_native(Glyph g, Transform t, float scale) {
++        float k = g.texel * scale;
++        return t.b == 0.0f && t.c == 0.0f && abs(t.a * k - 1.0f) < 0.001f && abs(t.d * k - 1.0f) < 0.001f;
++    }
++
++    vertex PlainVarying glyph_vertex(uint corner [[vertex_id]], uint instance [[instance_id]],
++                                     constant PassInfo &pass [[buffer(0)]], const device Slot *slots [[buffer(1)]],
++                                     const device Glyph *glyphs [[buffer(2)]], const device ScopeRow *scopes [[buffer(3)]],
++                                     const device Clip *clips [[buffer(4)]]) {
++        Slot s = slots[instance];
++        Glyph g = glyphs[s.index];
++        ScopeRow scope = scopes[g.scope];
++        Transform t = scope.to_window;
++        bool plain = (g.texture >> 30) == 0 && is_native(g, t, pass.scale) && cuts_between_pixels(clips, scope.clip, pass.scale);
++        float2 at = float2(snap((t.a * g.x + t.tx) * pass.scale), snap((t.d * g.y + t.ty) * pass.scale));
++        return PlainVarying { place(s, corner, pass), s.index, s.opacity, uint(plain), tint(g.color, 1.0f) * s.opacity,
++                              float2(g.tile.u, g.tile.v) - at + float2(pass.x, pass.y) };
++    }
++
+     fragment float4 shadow_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                     const device Shadow *shadows [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                     const device Clip *clips [[buffer(3)]]) {
+@@ -282,10 +351,11 @@ priv const FUNCTIONS: str = """
+         return tint(it.color, amount * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+     }
+ 
+-    fragment float4 quad_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
++    fragment float4 quad_fragment(PlainVarying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                   const device Quad *quads [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                   const device Clip *clips [[buffer(3)]], const device Gradient *gradients [[buffer(4)]],
+                                   const device MixedStop *stops [[buffer(5)]]) {
++        if (in.plain != 0) return in.ink;
+         Quad q = quads[in.index];
+         ScopeRow scope = scopes[q.scope];
+         float2 pixel = in.position.xy + float2(pass.x, pass.y);
+@@ -339,13 +409,6 @@ priv const FUNCTIONS: str = """
+         return texel * (amount * clip_at(clips, scope.clip, pass.scale, pixel)) * in.opacity;
+     }
+ 
+-    static bool is_native(Glyph g, Transform t, float scale) {
+-        float k = g.texel * scale;
+-        return t.b == 0.0f && t.c == 0.0f && abs(t.a * k - 1.0f) < 0.001f && abs(t.d * k - 1.0f) < 0.001f;
+-    }
+-
+-    static float snap(float x) { return floor(x + 0.515625f); }
+-
+     static float4 glyph_texel(texture2d<float> page, Glyph it, ScopeRow scope, float scale, float2 pixel) {
+         float2 origin = float2(it.tile.u, it.tile.v);
+         float2 size = float2(it.tile.w, it.tile.h);
+@@ -359,9 +422,10 @@ priv const FUNCTIONS: str = """
+         return smooth(page, origin + (p - float2(it.x, it.y)) / it.texel, origin, origin + size - 1.0f, true);
+     }
+ 
+-    fragment float4 glyph_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
++    fragment float4 glyph_fragment(PlainVarying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
+                                    const device Glyph *glyphs [[buffer(1)]], const device ScopeRow *scopes [[buffer(2)]],
+                                    const device Clip *clips [[buffer(3)]], texture2d<float> page [[texture(0)]]) {
++        if (in.plain != 0) return in.ink * page.read(uint2(in.position.xy + in.shift)).r;
+         Glyph it = glyphs[in.index];
+         ScopeRow scope = scopes[it.scope];
+         float2 pixel = in.position.xy + float2(pass.x, pass.y);
