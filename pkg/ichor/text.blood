@@ -47,6 +47,9 @@ struct Typesetter {
     marked: Vec<ichor.Rect>
     /// For `numbers.blood`.
     digits: Digits
+    /// The tones of labels that have some, from 1 to `toning`. The entry at 0 is empty, for all other labels.
+    toned: Vec<Toned>
+    toning: u64
 }
 
 /// The glyphs of a label as they were last drawn.
@@ -60,6 +63,8 @@ priv struct Letters {
     color: ichor.Color
     /// Some have colors of their own, and those can go by the color of the text.
     colorful: bool
+    /// The place of the label's tones in `Typesetter.toned`.
+    toned: u32
 }
 
 @derive(Copy, Eq)
@@ -73,7 +78,7 @@ struct Made {
     epoch: u32
 }
 
-fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, part: .None, color: ichor.Color {}, colorful: false } }
+fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, part: .None, color: ichor.Color {}, colorful: false, toned: 0 } }
 
 /// Pages of the glyph atlas to keep between frames.
 priv const ATLAS_PAGES: u64 = 4
@@ -81,7 +86,7 @@ priv const ATLAS_PAGES: u64 = 4
 fn new_typesetter(scale: f32) -> Typesetter {
     Typesetter {
         fonts: ichor.text.Fonts.new(), faces: [], cache: ichor.text.TextCache.new(), atlas: ichor.text.Atlas.new(ATLAS_PAGES)
-        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], drawn: [new_letters()], marked: [], digits: Digits {}
+        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], drawn: [new_letters()], marked: [], digits: Digits {}, toned: [Toned { node: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 } }], toning: 0
     }
 }
 
@@ -225,7 +230,7 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
     }
     if !ui.shows(scene, scope, slot, reach) { return }
     if ui.letters.faces.is_empty() {
-        paint_blocks(mut scene, scope, box, ui.labels[slot], style)
+        paint_blocks(mut scene, scope, box, ui.labels[slot], style, ui.letters.toned[ui.letters.drawn[slot].toned].tones)
         return
     }
     // Glyphs land on quarter pixels across and whole pixels down. Counted from the pixel that the box starts in,
@@ -242,8 +247,9 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
         let long = ui.letters.cache.paragraph(lines).shaped.glyphs.len() > SHORT
         let part: Option<ichor.scene.Bounds> = if long { .Some(with_margin(sight(scene, scope, corner, scale))) } else { .None }
         let run = std.mem.replace(mut ui.letters.drawn[slot].run, ichor.scene.GlyphRun.new())
-        let colorful = ui.letters.fill(mut run, made, color, part)
-        ui.letters.drawn[slot] = Letters { run: move run, made: .Some(made), part, color, colorful }
+        let toned = ui.letters.drawn[slot].toned
+        let colorful = ui.letters.fill(mut run, made, color, part, toned)
+        ui.letters.drawn[slot] = Letters { run: move run, made: .Some(made), part, color, colorful, toned }
     }
     scene.kept_run(scope, corner, ui.letters.drawn[slot].run)
 }
@@ -291,13 +297,14 @@ priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: 
 priv const SHORT: u64 = 256
 
 /// Fills `run` with the glyphs of a text, counted from the whole pixel that its box starts in. With a `part` it takes
-/// only those that can show there. Returns whether some have colors of their own.
-fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made, color: ichor.Color, part: Option<ichor.scene.Bounds> = .None) -> bool {
+/// only those that can show there. `toned` is that of the `Letters`. Returns whether some have colors of their own.
+fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made, color: ichor.Color, part: Option<ichor.scene.Bounds> = .None, toned: u32 = 0) -> bool {
     run.clear()
-    let colorful = false
+    let colorful = !t.toned[toned].tones.is_empty()
     let texel = 1.0 / t.scale
     let p = t.cache.paragraph(made.lines)
-    let ink = [(color.rgba & 255).to_u8(), ((color.rgba >> 8) & 255).to_u8(), ((color.rgba >> 16) & 255).to_u8()]
+    let shade = color
+    let finder = Finder {}
     for line in p.lines.lines {
         let base = nearest(made.down + line.baseline * t.scale)
         for i in line.piece_start..line.piece_end {
@@ -310,19 +317,32 @@ fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made,
                 from = showing.0
                 to = showing.1
             }
-            for g in from..to {
-                let glyph = p.shaped.glyphs[g]
-                let quarter = nearest((made.across + (piece.x + glyph.x) * t.scale) * 4.0)
-                let tile = t.atlas.glyph(t.fonts, shaped.font, glyph.id, shaped.size * t.scale, (quarter & 3).to_u32(), ink)
-                if tile.w == 0 { continue }
-                if tile.kind is .Color { colorful = true }
-                let left = (quarter >> 2) + tile.left.to_i32()
-                let top = base + nearest(glyph.y * t.scale) - tile.top.to_i32()
-                run.push(ichor.scene.Glyph {
-                    x: left.to_f32() * texel, y: top.to_f32() * texel
-                    tile: ichor.scene.Tile { u: tile.x, v: tile.y, w: tile.w, h: tile.h }
-                    texel: texel, texture: page_texture(tile.kind, tile.page), color: color
-                })
+            // Glyphs of one color at a time, because looking for the color of each takes 4% more instructions for
+            // the labels that have only one.
+            while from < to {
+                let stop = to
+                if toned != 0 && !(shaped.kind is .Ellipsis) {
+                    shade = finder.color(t.toned[toned].tones, p.shaped.glyphs[from].byte, color)
+                    stop = from + 1
+                    while stop < to && finder.color(t.toned[toned].tones, p.shaped.glyphs[stop].byte, color) == shade { stop += 1 }
+                } else { shade = color }
+                let ink = [(shade.rgba & 255).to_u8(), ((shade.rgba >> 8) & 255).to_u8(), ((shade.rgba >> 16) & 255).to_u8()]
+                for g in from..stop {
+                    let glyph = p.shaped.glyphs[g]
+                    let quarter = nearest((made.across + (piece.x + glyph.x) * t.scale) * 4.0)
+                    let tile = t.atlas.glyph(t.fonts, shaped.font, glyph.id, shaped.size * t.scale, (quarter & 3).to_u32(), ink)
+                    if tile.w == 0 { continue }
+                    if tile.kind is .Color { colorful = true }
+                    let left = (quarter >> 2) + tile.left.to_i32()
+                    // Only marks above and below letters are off the baseline.
+                    let top = base + (if glyph.y == 0.0 { 0 } else { nearest(glyph.y * t.scale) }) - tile.top.to_i32()
+                    run.push(ichor.scene.Glyph {
+                        x: left.to_f32() * texel, y: top.to_f32() * texel
+                        tile: ichor.scene.Tile { u: tile.x, v: tile.y, w: tile.w, h: tile.h }
+                        texel: texel, texture: page_texture(tile.kind, tile.page), color: shade
+                    })
+                }
+                from = stop
             }
         }
     }
