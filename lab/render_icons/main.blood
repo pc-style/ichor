@@ -1,0 +1,250 @@
+namespace lab.render_icons
+
+/// Room around each icon in a sheet, in points.
+priv const GAP: f32 = 4.0
+priv const WHITE: ichor.scene.Color = ichor.scene.Color { rgba: 0xffff_ffff }
+priv const BLACK: ichor.scene.Color = ichor.scene.Color { rgba: 0xff00_0000 }
+
+struct Sheet { icons: Vec<ichor.scene.Scene>, columns: u64, size: f32 }
+
+fn view(mut ui: ichor.Ui, mut sheet: Sheet) {
+    ui.column(fill: WHITE, color: BLACK) { ui =>
+        let i: u64 = 0
+        while i < sheet.icons.len() {
+            ui.keyed(i) { ui =>
+                ui.row() { ui =>
+                    for k in i..std.num.min(i + sheet.columns, sheet.icons.len()) {
+                        ui.keyed(k) { ui =>
+                            ui.row(pad: ichor.layout.Edges.all(GAP)) { ui => ui.icon(sheet.icons[k], "", size: sheet.size) }
+                        }
+                    }
+                }
+            }
+            i += sheet.columns
+        }
+    }
+}
+
+/// Reads every file that `list` names, one to a line, and tells what was refused and why.
+fn check(list: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let good: u64 = 0
+    let bad: u64 = 0
+    for path in std.sys.Fs.read_text(list)?.lines() {
+        let text = std.sys.Fs.read_text(path)?
+        let failed = try ichor.scene.Scene.svg(text)
+        match failed {
+            .Ok(s) => if s.items.is_empty() { std.sys.Stdio.write_out("$path: draws nothing\n")? } else { good += 1 }
+            .Err(e) => {
+                bad += 1
+                std.sys.Stdio.write_out("$path: byte ${e.at}: ${e.reason}\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$good files read, $bad refused\n")?
+}
+
+/// Draws the files that `list` names, with `Ui.icon` into `out.png`, and writes `out.html` for Chrome.
+fn draw(list: str, size: f32, scale: f32, columns: u64, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error } {
+    let sheet = Sheet { icons: [], columns, size }
+    let page: str = "<!doctype html><meta charset=utf-8><style>body{margin:0;background:#fff;color:#000}svg{position:absolute;width:${size}px;height:${size}px}</style>\n"
+    let cell = size + 2.0 * GAP
+    for path in std.sys.Fs.read_text(list)?.lines() {
+        let text = std.sys.Fs.read_text(path)?
+        let n = sheet.icons.len()
+        sheet.icons.push(ichor.scene.Scene.svg(text)?)
+        let x = (n % columns).to_f32() * cell + GAP
+        let y = (n / columns).to_f32() * cell + GAP
+        let at = text.find("<svg") ?? 0
+        page.push("<svg style=\"left:${x}px;top:${y}px\"${text[at + 4..text.len()]}\n")
+    }
+    let rows = (sheet.icons.len() + columns - 1) / columns
+    let window = ichor.core.Size { w: columns.to_f32() * cell, h: rows.to_f32() * cell }
+    let ui = ichor.Ui.new(window, scale)
+    ui.build(mut sheet, view)
+    let s = ichor.scene.Scene.new(window)
+    ui.paint(mut s)
+    let d = ichor.scene.DrawList.new()
+    d.build(s, scale)
+    let p = ichor.render.Picture {}
+    let cpu = ichor.render.CpuRenderer.new()
+    cpu.render(s, d, mut p)
+    std.sys.Fs.write("$out.png", image.png_encode(image.Image { w: p.w, h: p.h, pixels: move p.pixels })?)?
+    std.sys.Fs.write("$out.html", std.bytes.of_str(page))?
+    std.sys.Stdio.write_out("${window.w.to_u32()},${window.h.to_u32()}\n")?
+}
+
+/// Compares two sheets icon by icon, and prints the largest differences first.
+fn compare(list: str, size: f32, scale: f32, columns: u64, ours: str, theirs: str, shown: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, image.Error } {
+    let a = image.decode(std.sys.Fs.read(ours)?, image.Caps.default())?
+    let b = image.decode(std.sys.Fs.read(theirs)?, image.Caps.default())?
+    let cell = ((size + 2.0 * GAP) * scale).to_u64()
+    let worst: Vec<(u32, str)> = []
+    let over: [u64; 256] = [0; 256]
+    let edge: u64 = 0
+    let total: u64 = 0
+    let n: u64 = 0
+    for path in std.sys.Fs.read_text(list)?.lines() {
+        let most: u32 = 0
+        let where: (u64, u64) = (0, 0)
+        for y in 0..cell {
+            for x in 0..cell {
+                let i = (((n / columns) * cell + y) * a.w.to_u64() + (n % columns) * cell + x) * 4
+                let p = a.pixels[i].to_u32()
+                let q = b.pixels[i].to_u32()
+                let off = if p > q { p - q } else { q - p }
+                over[off] += 1
+                if p != 255 || q != 255 {
+                    edge += 1
+                    total += off.to_u64()
+                }
+                if off > most {
+                    most = off
+                    where = (x, y)
+                }
+            }
+        }
+        let from = path.rfind("/") ?? 0
+        worst.push((most, "${path[from + 1..path.len()]} at ${where.0}, ${where.1}"))
+        n += 1
+    }
+    worst.sort_by { x, y => y.0.cmp(x.0) }
+    let above: str = ""
+    for limit in [8u64, 16, 32, 64, 128] {
+        let count: u64 = 0
+        for k in limit + 1..256 { count += over[k] }
+        above.push(" $count over $limit,")
+    }
+    std.sys.Stdio.write_out("$n icons of $size points at ${scale}x: largest difference ${worst[0].0} of 255, mean ${total.to_f64() / edge.to_f64()} over $edge inked pixels,$above\n")?
+    for k in 0..std.num.min(shown, n) { std.sys.Stdio.write_out("  ${worst[k].0} ${worst[k].1}\n")? }
+}
+
+/// Paints and plans a window of 200 icons `frames` times, and runs the view before each when `builds`. Run
+/// it twice under cachegrind: the difference is what the additional frames cost.
+fn frames(list: str, size: f32, scale: f32, frames: u64, builds: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError } {
+    let texts: Vec<str> = []
+    for path in std.sys.Fs.read_text(list)?.lines() { texts.push(std.sys.Fs.read_text(path)?) }
+    let sheet = Sheet { icons: [], columns: 20, size }
+    for i in 0..200u64 { sheet.icons.push(ichor.scene.Scene.svg(texts[i % texts.len()])?) }
+    let window = ichor.core.Size { w: 20.0 * (size + 2.0 * GAP), h: 10.0 * (size + 2.0 * GAP) }
+    let ui = ichor.Ui.new(window, scale)
+    let s = ichor.scene.Scene.new(window)
+    let d = ichor.scene.DrawList.new()
+    ui.build(mut sheet, view)
+    let allocs: u64 = 0
+    let best: [u64; 3] = [std.u64.MAX; 3]
+    for n in 0..frames {
+        let before = std.perf.heap_allocs()
+        let a = std.perf.now_ns()
+        if builds { ui.build(mut sheet, view) }
+        let b = std.perf.now_ns()
+        ui.paint(mut s)
+        let c = std.perf.now_ns()
+        d.build(s, scale)
+        let e = std.perf.now_ns()
+        if n > 2 { allocs += std.perf.heap_allocs() - before }
+        best = [std.num.min(best[0], b - a), std.num.min(best[1], c - b), std.num.min(best[2], e - c)]
+    }
+    std.sys.Stdio.write_out("200 icons of $size points at ${scale}x: view ${best[0] / 1000} us, paint ${best[1] / 1000} us, plan ${best[2] / 1000} us, $allocs allocations once warm, ${s.outlines.len()} outlines, ${s.steps.len()} steps, ${d.slots.len()} slots, ${d.coverage.len()} bytes, ${d.batches.len()} draw calls\n")?
+}
+
+/// What damage puts into a file: pieces of the format in wrong places, and numbers at the edge of what fits.
+priv const SHARDS: [str; 20] = [
+    "9e999", ".", "-", "e", ",", "\"", "'", "<", ">", "/", "/>", "<!--", "<?", "</svg>", "A", "a1 1 0 0 1 ", "M", "z", "<path d=\"", "\u{e9}"
+]
+priv const NUMBERS: [str; 16] = [
+    "0", "-0", "1e38", "-1e38", "3.4e38", "-3.4e38", "1e19", "-1e19", "4294967296", "1e7", "-1e5", "1e-300", "-1e-300", "1e-40", "1e-20", "1e-3"
+]
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn add(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// The text of `of` with one to eight places damaged. Half of the files only have numbers changed, so
+/// that most of those are still read.
+fn damaged(of: str, seed: u64) -> str {
+    let bytes: Vec<u8> = []
+    add(mut bytes, std.bytes.of_str(of))
+    let draw: u64 = 0
+    for _ in 0..1 + (std.rand.splitmix_word(seed, 0) >> 1) % 8 {
+        let from = std.rand.splitmix_word(seed, draw + 1) % (bytes.len() + 1)
+        let pick = std.rand.splitmix_word(seed, draw + 2)
+        let to = std.num.min(from + std.rand.splitmix_word(seed, draw + 3) % 12, bytes.len())
+        draw += 3
+        let out: Vec<u8> = []
+        if seed % 2 == 0 {
+            // Another number in the place of the next one.
+            while from < bytes.len() && !is_digit(bytes[from]) { from += 1 }
+            to = from
+            while to < bytes.len() && (is_digit(bytes[to]) || bytes[to] == '.') { to += 1 }
+            if from > 0 && bytes[from - 1] == '.' { from -= 1 }
+            if from > 0 && bytes[from - 1] == '-' { from -= 1 }
+            add(mut out, bytes[0..from])
+            if to > from {
+                add(mut out, std.bytes.of_str(NUMBERS[pick % NUMBERS.len()]))
+                out.push(' ')
+            }
+        } else {
+            add(mut out, bytes[0..from])
+            match (pick >> 32) % 4 {
+                0 => add(mut out, std.bytes.of_str(SHARDS[pick % SHARDS.len()]))
+                1 => out.push(pick.to_u8())
+                // Twice.
+                2 => {
+                    add(mut out, bytes[from..to])
+                    to = from
+                }
+                // Gone, now and then with all that follows.
+                _ => if pick & 15 == 0 { to = bytes.len() }
+            }
+        }
+        add(mut out, bytes[to..bytes.len()])
+        bytes = move out
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Damages the files that `list` names `count` times, reads what comes out, and draws what is accepted.
+/// It is done when nothing trapped. `loud` tells every seed first, to find the one that did.
+fn fuzz(list: str, first: u64, count: u64, loud: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let texts: Vec<str> = []
+    for path in std.sys.Fs.read_text(list)?.lines() { texts.push(std.sys.Fs.read_text(path)?) }
+    let window = ichor.core.Size { w: 64.0, h: 64.0 }
+    let s = ichor.scene.Scene.new(window)
+    let d = ichor.scene.DrawList.new()
+    let read: u64 = 0
+    let slowest: [(u64, u64); 2] = [(0, 0); 2]
+    for seed in first..first + count {
+        let text = damaged(texts[seed / 2 % texts.len()], seed)
+        if loud { std.sys.Stdio.write_out("$seed: $text\n")? }
+        let a = std.perf.now_ns()
+        let got = try ichor.scene.Scene.svg(text)
+        let b = std.perf.now_ns()
+        slowest[0] = std.num.max(slowest[0], (b - a, seed))
+        let icon = match got {
+            .Ok(icon) => icon
+            .Err(e) => {
+                if loud { std.sys.Stdio.write_out("byte ${e.at}: ${e.reason}\n")? }
+                continue
+            }
+        }
+        read += 1
+        s.begin(window)
+        let k = 64.0 / std.f32.max(icon.size.w, icon.size.h)
+        s.place(s.transformed(.window(), ichor.scene.Transform.scale(k)), icon, .Some(BLACK))
+        d.build(s, 2.0)
+        slowest[1] = std.num.max(slowest[1], (std.perf.now_ns() - b, seed))
+    }
+    std.sys.Stdio.write_out("$count damaged files: $read read, ${count - read} refused, slowest to read ${slowest[0].0 / 1000} us (seed ${slowest[0].1}), slowest to draw ${slowest[1].0 / 1000} us (seed ${slowest[1].1})\n")?
+}
+
+priv fn number(s: str) -> f32 fails { std.Malformed } { std.num.parse_f32(s)? }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "check" { check(args[1])? }
+        else if args.len() == 6 && args[0] == "draw" { draw(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5])? }
+        else if args.len() == 8 && args[0] == "compare" { compare(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5], args[6], number(args[7])?.to_u64())? }
+        else if args.len() == 6 && args[0] == "frames" { frames(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5] == "build")? }
+        else if args.len() == 5 && args[0] == "fuzz" { fuzz(args[1], number(args[2])?.to_u64(), number(args[3])?.to_u64(), args[4] == "loud")? }
+        else { std.sys.Stdio.write_out("check LIST | fuzz LIST FIRST COUNT quiet|loud | draw LIST SIZE SCALE COLUMNS OUT | compare LIST SIZE SCALE COLUMNS OURS THEIRS SHOWN | frames LIST SIZE SCALE COUNT build|paint\n")? }
+}

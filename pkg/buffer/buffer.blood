@@ -1,0 +1,283 @@
+/// A text that is edited: it knows how to undo what was done to it, and can tell others what changed.
+namespace ichor.buffer
+
+/// How much the buffer keeps for those who follow it. The last change is always there.
+priv const LOG: u64 = 4_000_000
+/// How much it keeps for undo. The last group is always there.
+priv const HISTORY: u64 = 64_000_000
+
+/// A caret, or a selection that ends at it.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    /// The end that stays. It equals `caret` when nothing is selected.
+    pub anchor: u32
+    pub caret: u32
+}
+
+/// What a change does, which decides what is undone with it.
+@derive(Copy, Eq, Show)
+pub enum Kind { Typing, DeleteBack, DeleteForward, Other }
+
+/// Why a buffer does not take an edit.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The edits overlap, or do not go from the start of the text to its end.
+    OutOfOrder
+    /// An edit reaches past the end of the text.
+    PastEnd
+    /// An edit starts or ends inside a character.
+    SplitsCharacter
+    /// The text would have more than 4 GB.
+    TooLong
+}
+
+/// What is undone at once: the changes since the group before it.
+@derive(Copy)
+priv struct Group {
+    /// The end of its changes in `History.run`.
+    changes: u64
+    /// Where `History.carets` has the carets from before it, those from after it, and where they end.
+    before: u64
+    after: u64
+    end: u64
+}
+
+/// Everything that can be undone or done again. The groups share three lists, so that a new one takes no
+/// memory of its own.
+priv struct History {
+    run: Run = Run {}
+    groups: Vec<Group> = []
+    carets: Vec<Selection> = []
+    /// How many groups are done. The ones after them are undone.
+    done: u64 = 0
+}
+
+/// What the last change was, for the next one to go on with.
+@derive(Copy, Eq)
+priv enum Last { Nothing, Word, Space, Spaces, DeleteBack, DeleteForward }
+
+pub struct Buffer {
+    text: Text
+    /// What happened lately, without the text that was cut.
+    log: Run
+    /// The revision before the first change in `log`.
+    log_from: u32
+    priv past: History
+    priv last: Last
+}
+
+pub fn Buffer.new(text: str) -> Buffer requires text.len() <= std.u32.MAX.to_u64() {
+    Buffer { text: Text.new(text), log: Run {}, log_from: 0, past: History {}, last: .Nothing }
+}
+
+/// The text as it is now. `text().to_owned()` is a snapshot, which `Text.follow` brings up to date.
+pub fn Buffer.text(b: Buffer) -> view Text { b.text }
+
+/// Why `apply` would stop at these edits, for edits that come from outside, such as a language server.
+pub fn Buffer.fault(b: Buffer, edits: [Edit]) -> Option<Fault> {
+    let end: u64 = 0
+    let len = b.text.len().to_u64()
+    for e in edits {
+        let from = e.at.to_u64()
+        if from < end { return .Some(.OutOfOrder) }
+        end = from + e.cut.to_u64()
+        if end > b.text.len().to_u64() { return .Some(.PastEnd) }
+        if !b.text.is_boundary(e.at) || (e.cut > 0 && !b.text.is_boundary(end.to_u32())) { return .Some(.SplitsCharacter) }
+        len = len + e.add.len() - e.cut.to_u64()
+    }
+    if len > std.u32.MAX.to_u64() { .Some(.TooLong) } else { .None }
+}
+
+/// Makes one change of one or more edits. All offsets are those of the text before it, from first to last,
+/// and no two edits may overlap: `fault` tells whether they are right. `carets` are where the carets were;
+/// each ends up after the text that was added at it.
+///
+/// Changes are undone in groups, as in VS Code. Typing goes on in one group, and so do deleting back and
+/// deleting forward. A space starts a new group together with the word after it, and a line break starts
+/// one as well. So does a caret that is not where the last change left it.
+pub fn Buffer.apply(mut b: Buffer, edits: [Edit], how: Kind, mut carets: Vec<Selection>) {
+    match b.fault(edits) {
+        .Some(.OutOfOrder) => edits_are_sorted_and_apart(false)
+        .Some(.PastEnd) => edits_end_inside_the_text(false)
+        .Some(.SplitsCharacter) => edits_split_no_character(false)
+        .Some(.TooLong) => text_stays_under_4_gb(false)
+        .None => {}
+    }
+    if edits.len == 0 { return }
+    let now = kind_of(how, edits[0].add, b.last)
+    let joins = goes_on(b.last, now, edits[0].add) && b.past.left_at(carets)
+    b.last = now
+    b.past.forget_undone()
+    if !joins { b.past.begin(carets) }
+    note(b.text, mut b.past.run, edits)
+    b.play(b.past.run.changes() - 1, false)
+    let (first, last) = b.log.steps_of(b.log.changes() - 1)
+    for c in mut carets {
+        c.anchor = b.log.moved(first, last, c.anchor, .After)
+        c.caret = b.log.moved(first, last, c.caret, .After)
+    }
+    b.past.end_with(carets)
+    b.past.trim()
+}
+
+/// Tells where the last change left the carets when that is not after the added text, as between two
+/// brackets. Typing there then goes on in the same group.
+pub fn Buffer.put_carets(mut b: Buffer, carets: Vec<Selection>) {
+    if !(b.last is .Nothing) { b.past.end_with(carets) }
+}
+
+/// Undoes the last group and returns where the carets were before it, or `.None` when there is none.
+pub fn Buffer.undo(mut b: Buffer) -> Option<Vec<Selection>> {
+    if b.past.done == 0 { return .None }
+    b.last = .Nothing
+    let g = b.past.groups[b.past.done - 1]
+    b.past.done -= 1
+    let k = g.changes
+    while k > b.past.changes_done() {
+        k -= 1
+        b.play(k, true)
+    }
+    .Some(b.past.carets.slice(g.before, g.after))
+}
+
+/// Does again what was undone last, and returns where the carets were after it.
+pub fn Buffer.redo(mut b: Buffer) -> Option<Vec<Selection>> {
+    if b.past.done == b.past.groups.len() { return .None }
+    let g = b.past.groups[b.past.done]
+    for k in b.past.changes_done()..g.changes { b.play(k, false) }
+    b.past.done += 1
+    .Some(b.past.carets.slice(g.after, g.end))
+}
+
+/// What happened since a revision, for `Text.follow`. When that is longer ago than the buffer remembers, it
+/// is the whole text.
+pub fn Buffer.since(b: Buffer, revision: u32) -> Changes requires revision <= b.text.revision {
+    if revision < b.log_from { return Changes { from: revision, run: Run {}, whole: .Some(b.text.clone()) } }
+    let run = Run {}
+    for k in (revision - b.log_from).to_u64()..b.log.changes() { run.copy_change(b.log, k, false) }
+    Changes { from: revision, run: move run, whole: .None }
+}
+
+/// Makes change number `k` of the history, or undoes it.
+priv fn Buffer.play(mut b: Buffer, k: u64, back: bool) {
+    b.text.play(b.past.run, k, back)
+    b.log.copy_change(b.past.run, k, back)
+    if b.log.size_from(0) <= LOG { return }
+    // Half of the room is then free, so that this does not happen at every change.
+    let drop: u64 = 0
+    while drop + 1 < b.log.changes() && b.log.size_from(drop) > LOG / 2 { drop += 1 }
+    b.log.drop_first(drop)
+    b.log_from += drop.to_u32()
+}
+
+/// How many changes are done and not undone.
+priv fn History.changes_done(h: History) -> u64 { if h.done == 0 { 0 } else { h.groups[h.done - 1].changes } }
+
+/// Whether the last group left the carets there.
+priv fn History.left_at(h: History, carets: Vec<Selection>) -> bool {
+    let g = h.groups[h.done - 1]
+    h.carets[g.after..g.end] == carets[..]
+}
+
+/// Drops what is undone.
+priv fn History.forget_undone(mut h: History) {
+    if h.done == h.groups.len() { return }
+    let k = h.changes_done()
+    let (first, _) = h.run.steps_of(k)
+    h.run.kept.truncate(h.run.steps[first].cut_from)
+    drop_items(mut h.run.kept, 0)
+    h.run.steps.truncate(first)
+    h.run.ends.truncate(k)
+    h.carets.truncate(h.groups[h.done].before)
+    h.groups.truncate(h.done)
+}
+
+priv fn History.begin(mut h: History, carets: Vec<Selection>) {
+    let before = h.carets.len()
+    h.carets.append_copy(carets)
+    h.groups.push(Group { changes: 0, before, after: h.carets.len(), end: h.carets.len() })
+    h.done += 1
+}
+
+/// Ends the last group for now, with the carets there.
+priv fn History.end_with(mut h: History, carets: Vec<Selection>) {
+    let g = h.done - 1
+    h.carets.truncate(h.groups[g].after)
+    h.carets.append_copy(carets)
+    h.groups[g].end = h.carets.len()
+    h.groups[g].changes = h.run.changes()
+}
+
+/// About how many bytes the groups from number `g` on take.
+priv fn History.size_from(h: History, g: u64) -> u64 {
+    let k = if g == 0 { 0 } else { h.groups[g - 1].changes }
+    h.run.size_from(k) + (h.carets.len() - h.groups[g].before) * 8 + (h.groups.len() - g) * 32
+}
+
+/// Drops the oldest groups once they take too much room, down to three quarters of it.
+priv fn History.trim(mut h: History) {
+    if h.size_from(0) <= HISTORY { return }
+    let drop: u64 = 0
+    while drop + 1 < h.groups.len() && h.size_from(drop) > HISTORY / 4 * 3 { drop += 1 }
+    if drop == 0 { return }
+    let changes = h.groups[drop - 1].changes
+    let carets = h.groups[drop].before
+    h.run.drop_first(changes)
+    drop_items(mut h.carets, carets)
+    drop_items(mut h.groups, drop)
+    for g in mut h.groups {
+        g.changes -= changes
+        g.before -= carets
+        g.after -= carets
+        g.end -= carets
+    }
+    h.done -= drop
+}
+
+/// Adds a change made of `edits` to `run`. The text is still the one before it.
+priv fn note(t: Text, mut run: Run, edits: [Edit]) {
+    let grown: u64 = 0
+    let gone: u64 = 0
+    for e in edits {
+        let cut_from = run.kept.len()
+        let at = e.at
+        while at < e.at + e.cut {
+            let part = t.part(at)
+            let left = (e.at + e.cut - at).to_u64()
+            let n = if part.len < left { part.len } else { left }
+            run.kept.push_bytes(part[0..n])
+            at += n.to_u32()
+        }
+        let add_from = run.kept.len()
+        run.kept.push_bytes(e.add)
+        run.steps.push(Step { at: e.at, to: (e.at.to_u64() + grown - gone).to_u32(), cut: e.cut, add: e.add.len().to_u32(), cut_from, add_from })
+        grown += e.add.len()
+        gone += e.cut.to_u64()
+    }
+    run.ends.push(run.steps.len())
+}
+
+priv fn kind_of(how: Kind, add: str, last: Last) -> Last {
+    match how {
+        .Typing => if add != " " { .Word } else if last is .Space | .Spaces { .Spaces } else { .Space }
+        .DeleteBack => .DeleteBack
+        .DeleteForward => .DeleteForward
+        .Other => .Nothing
+    }
+}
+
+/// Whether a change goes on with the group of the one before.
+priv fn goes_on(last: Last, now: Last, add: str) -> bool {
+    match now {
+        .Nothing => false
+        .Word => (last is .Word | .Space) && !add.starts_with("\n") && !add.starts_with("\r")
+        .Space => false
+        .Spaces => true
+        _ => last == now
+    }
+}
+
+priv fn edits_are_sorted_and_apart(ok: bool) requires ok {}
+priv fn edits_end_inside_the_text(ok: bool) requires ok {}
+priv fn edits_split_no_character(ok: bool) requires ok {}
+priv fn text_stays_under_4_gb(ok: bool) requires ok {}

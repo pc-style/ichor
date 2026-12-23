@@ -1,0 +1,53 @@
+namespace ichor.buffer.tests
+
+priv enum News { Whole(ichor.buffer.Text), More(ichor.buffer.Changes) }
+
+/// Finds where the lines begin, in place of a parser: it reads its whole copy after each piece of news.
+priv fn find_lines(news: std.sync.Channel<News>, found: std.sync.Channel<ichor.buffer.Marks>) {
+    let copy = ichor.buffer.Text.new("")
+    loop {
+        let .Ok(item) = try news.recv() else { return }
+        match move item {
+            .Whole(text) => copy = move text
+            .More(changes) => copy.follow(move changes)
+        }
+        let at: Vec<u32> = [0]
+        let from: u32 = 0
+        while from < copy.len() {
+            let part = copy.part(from)
+            for i in 0..part.len { if part[i] == '\n' { at.push(from + i.to_u32() + 1) } }
+            from += part.len.to_u32()
+        }
+        let _ = found.try_send(ichor.buffer.Marks { at: move at, side: .Before, revision: copy.revision })
+    }
+}
+
+test "a worker on another thread reads its copy while letters are typed, and what it finds late still fits" {
+    let b = ichor.buffer.Buffer.new(wide(2000, "0123456789abcde\n"))
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    let found: std.sync.Channel<ichor.buffer.Marks> = std.sync.Channel.new(0)
+    let answers: u32 = 0
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { find_lines(news, found) }
+            let _ = news.try_send(.Whole(b.text().to_owned()))
+            let r = std.rand.seeded(5)
+            let none: Vec<ichor.buffer.Selection> = []
+            for n in 1..=250u32 {
+                b.apply([ichor.buffer.Edit { at: r.below(b.text().len().to_u64()).to_u32(), add: "e" }], .Typing, mut none)
+                let _ = news.try_send(.More(b.since(n - 1)))
+                if n < 50 { continue }
+                // It answers for the text of 50 letters ago.
+                let .Ok(marks) = try found.recv() else { break }
+                assert marks.revision == n - 50 && marks.follow(b) && marks.at.len() == 2001
+                answers += 1
+                for k in 0..marks.at.len() { assert marks.at[k] == b.text().line_start(k.to_u32()) }
+            }
+            std.sync.Channel.close(news)
+            let _ = worker.join()
+        }
+    }
+    assert answers == 201
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move found)
+}

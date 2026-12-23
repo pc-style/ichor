@@ -1,0 +1,295 @@
+namespace ichor.buffer.tests
+
+/// The characters that the model writes: one to four bytes long.
+const LETTERS: [str; 7] = ["a", "\n", "é", " ", "日", "🙂", "\r"]
+priv const BREAK: u64 = 1
+priv const RETURN: u64 = 6
+
+/// One character, with a number that no other one ever has.
+@derive(Copy, Eq)
+priv struct Cell { id: u64, letter: u64 }
+
+/// A text as a plain list of characters.
+priv struct Model {
+    cells: Vec<Cell>
+    next: u64
+    /// Whether two edits of the last change have no character between them. A position there has no nearest
+    /// character that was in both texts, so the model does not say where it goes.
+    touching: bool = false
+}
+
+priv fn Model.text(m: Model) -> str {
+    let out = ""
+    for c in m.cells { out.push(LETTERS[c.letter]) }
+    out
+}
+
+/// The byte where character number `i` starts.
+priv fn Model.byte(m: Model, i: u64) -> u32 {
+    let n: u64 = 0
+    for k in 0..i { n += LETTERS[m.cells[k].letter].len() }
+    n.to_u32()
+}
+
+priv fn Model.write(mut m: Model, mut t: std.Tape, n: u64, mut out: Vec<Cell>, mut text: str) {
+    for _ in 0..n {
+        let letter = t.pick(LETTERS.len() + 1)
+        // Both kinds of line break, and each of their characters alone.
+        let letters: Vec<u64> = if letter < LETTERS.len() { [letter] } else { [RETURN, BREAK] }
+        for l in letters {
+            out.push(Cell { id: m.next, letter: l })
+            text.push(LETTERS[l])
+            m.next += 1
+        }
+    }
+}
+
+/// Whether character number `i` ends a line together with the one before it.
+priv fn Model.is_pair(m: Model, i: u64) -> bool {
+    i > 0 && i < m.cells.len() && m.cells[i].letter == BREAK && m.cells[i - 1].letter == RETURN
+}
+
+/// The first or last character of a page, or one near it.
+priv fn Model.near_border(m: Model, t: ichor.buffer.Text, mut tape: std.Tape) -> u64 {
+    if t.len() == 0 { return 0 }
+    let at = tape.pick(t.len().to_u64())
+    let border = at + t.part(at.to_u32()).len
+    let i: u64 = 0
+    let byte: u64 = 0
+    while byte < border { byte += LETTERS[m.cells[i].letter].len(); i += 1 }
+    i - std.num.min(i, tape.pick(4))
+}
+
+/// Picks up to three edits and makes them in the model.
+priv fn Model.change(mut m: Model, text: ichor.buffer.Text, mut t: std.Tape) -> Vec<ichor.buffer.Edit> {
+    let border = m.near_border(text, mut t)
+    let edits: Vec<ichor.buffer.Edit> = []
+    let after: Vec<Cell> = []
+    let i: u64 = 0
+    m.touching = false
+    for _ in 0..t.pick(3) + 1 {
+        if i > m.cells.len() { break }
+        let from = match t.pick(3) {
+            0 => i + t.pick(std.num.min(4, m.cells.len() - i) + 1)
+            1 => std.num.max(i, border)
+            _ => i + t.pick(m.cells.len() - i + 1)
+        }
+        for k in i..from { after.push(m.cells[k]) }
+        let left = m.cells.len() - from
+        let cut = if t.pick(5) == 0 { t.pick(left + 1) } else { t.pick(std.num.min(6, left) + 1) }
+        let add = ""
+        let n = if t.pick(6) == 0 { t.pick(2500) } else { t.pick(4) }
+        m.write(mut t, n, mut after, mut add)
+        edits.push(ichor.buffer.Edit { at: m.byte(from), cut: m.byte(from + cut) - m.byte(from), add: move add })
+        i = from + cut
+        if t.pick(4) == 0 { m.touching = true; continue }
+        if i < m.cells.len() { after.push(m.cells[i]) }
+        i += 1
+    }
+    for k in i..std.num.max(i, m.cells.len()) { after.push(m.cells[k]) }
+    m.cells = move after
+    edits
+}
+
+/// Where a position before character `i` of `was` is in `now`: next to the nearest character on its side
+/// that is in both.
+priv fn expected(was: Model, now: Model, i: u64, side: ichor.buffer.Side) -> u32 {
+    let place: Map<u64, u64> = Map.new()
+    for k in 0..now.cells.len() { let _ = place.insert(now.cells[k].id, k) }
+    if side is .Before {
+        let k = i
+        while k > 0 {
+            k -= 1
+            if (try place.get(was.cells[k].id)) is .Ok(at) { return now.byte(at + 1) }
+        }
+        return 0
+    }
+    for k in i..was.cells.len() { if (try place.get(was.cells[k].id)) is .Ok(at) { return now.byte(at) } }
+    now.byte(now.cells.len())
+}
+
+priv fn read_all(t: ichor.buffer.Text) -> str {
+    let out = ""
+    t.read(0, t.len(), mut out)
+    out
+}
+
+/// Asks a text about lines and offsets, and counts the answers by hand.
+priv fn answers(m: Model, t: ichor.buffer.Text, mut tape: std.Tape) -> bool {
+    let text = m.text()
+    if read_all(t) != text || t.len().to_u64() != text.len() { return false }
+    let i = if tape.pick(2) == 0 { m.near_border(t, mut tape) } else { tape.pick(m.cells.len() + 1) }
+    let line: u32 = 0
+    let start: u64 = 0
+    for k in 0..i { if m.cells[k].letter == BREAK { line += 1; start = k + 1 } }
+    let at = m.byte(i)
+    let shown = if m.is_pair(i) { at - 1 } else { at }
+    let place = ichor.buffer.Place { line, column: shown - m.byte(start) }
+    if t.place(at) != place || t.offset(place) != shown || t.line_start(line) != m.byte(start) { return false }
+    let end = start
+    while end < m.cells.len() && m.cells[end].letter != BREAK { end += 1 }
+    if m.is_pair(end) { end -= 1 }
+    if t.line_end(line) != m.byte(end) { return false }
+    let shown = "old"
+    t.line(line, mut shown)
+    if shown != text[m.byte(start).to_u64()..m.byte(end).to_u64()] { return false }
+    if t.offset(ichor.buffer.Place { line, column: 1_000_000 }) != m.byte(end) { return false }
+    let lines: u32 = 1
+    for c in m.cells { if c.letter == BREAK { lines += 1 } }
+    if t.lines() != lines || t.offset(ichor.buffer.Place { line: lines + tape.pick(3).to_u32(), column: 1_000_000 }) != t.len() { return false }
+    // Every byte of one character, and only the first one is a boundary.
+    if i < m.cells.len() {
+        for k in 0..LETTERS[m.cells[i].letter].len().to_u32() { if t.is_boundary(at + k) != (k == 0) { return false } }
+    }
+    t.is_boundary(t.len()) && !t.is_boundary(t.len() + 1)
+}
+
+test "a buffer reads, undoes, moves marks and feeds a worker as a plain list of characters says" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t => agrees(mut t) }
+}
+
+priv fn agrees(mut t: std.Tape) -> bool {
+    let m = Model { cells: [], next: 0 }
+    let first: Vec<Cell> = []
+    let text = ""
+    let n = if t.pick(3) == 0 { 0 } else { t.pick(4000) }
+    m.write(mut t, n, mut first, mut text)
+    m.cells = move first
+    let b = ichor.buffer.Buffer.new(text)
+    let past: Vec<Model> = []
+    let future: Vec<Model> = []
+    let worker = b.text().to_owned()
+    let lazy = ichor.buffer.Marks { at: [], side: .After, revision: 0 }
+    let brisk: Vec<u32> = []
+    for _ in 0..25 {
+        let was = m.clone()
+        let i = t.pick(was.cells.len() + 1)
+        let revision = b.text().revision
+        let marks = [ichor.buffer.Marks { at: [was.byte(i)], side: side, revision } for side in [ichor.buffer.Side.Before, ichor.buffer.Side.After]]
+        let touched = false
+        match t.pick(4) {
+            0 => {
+                if b.undo().is_some() != !past.is_empty() { return false }
+                if (try past.pop()) is .Ok(old) {
+                    future.push(m.clone())
+                    touched = m.touching
+                    m.cells = old.cells.clone()
+                    m.touching = old.touching
+                }
+            }
+            1 => {
+                if b.redo().is_some() != !future.is_empty() { return false }
+                if (try future.pop()) is .Ok(new) {
+                    past.push(m.clone())
+                    touched = new.touching
+                    m.cells = new.cells.clone()
+                    m.touching = new.touching
+                }
+            }
+            _ => {
+                let edits = m.change(b.text(), mut t)
+                touched = m.touching
+                let none: Vec<ichor.buffer.Selection> = []
+                b.apply(edits, .Other, mut none)
+                past.push(was.clone())
+                future.clear()
+            }
+        }
+        if !answers(m, b.text(), mut t) { return false }
+        for k in mut marks {
+            if !k.follow(b) || k.revision != b.text().revision { return false }
+            if !touched && k.at != [expected(was, m, i, k.side)] { return false }
+        }
+        // These follow now and then, and end where they would have if they had followed each time.
+        for at in mut brisk {
+            let k = ichor.buffer.Marks { at: [at], side: .After, revision }
+            let _ = k.follow(b)
+            at = k.at[0]
+        }
+        if t.pick(3) == 0 {
+            if !lazy.follow(b) || lazy.at != brisk { return false }
+            lazy.at.push(marks[1].at[0])
+            brisk.push(marks[1].at[0])
+            worker.follow(b.since(worker.revision))
+            if worker != b.text() || read_all(worker) != m.text() || worker.revision != b.text().revision { return false }
+        }
+    }
+    ichor.buffer.Text.new(m.text()) == b.text()
+}
+
+/// Any place in a plain string that splits no character, and often one of its ends.
+priv fn any_place(s: str, from: u64, mut t: std.Tape) -> u64 {
+    match t.pick(6) {
+        0 => return from
+        1 => return s.len()
+        _ => {}
+    }
+    let at = s.floor_char_boundary(from + t.pick(s.len() - from + 1))
+    if at < from { from } else { at }
+}
+
+priv fn long_text(mut t: std.Tape, lines: u64) -> str {
+    let out = ""
+    for k in 0..lines {
+        out.push("line $k ")
+        for _ in 0..t.pick(6) { out.push(["let", "日本", "é", "0123456789", "\r", ""][t.pick(6)]) }
+        out.push(if t.pick(2) == 0 { "\n" } else { "\r\n" })
+    }
+    out
+}
+
+/// Compares every eleventh line with the ones that a scan of the plain string finds.
+priv fn same_lines(s: str, t: ichor.buffer.Text) -> bool {
+    let bytes: [u8] = s
+    let line: u32 = 0
+    let start: u64 = 0
+    for i in 0..bytes.len {
+        if bytes[i] != '\n' { continue }
+        if line % 11 == 0 {
+            let end = if i > 0 && bytes[i - 1] == '\r' { i - 1 } else { i }
+            if t.line_start(line).to_u64() != start || t.line_end(line).to_u64() != end { return false }
+            let place = t.place(end.to_u32())
+            if place.line != line || place.column.to_u64() != end - start { return false }
+        }
+        line += 1
+        start = i + 1
+    }
+    t.line_start(line).to_u64() == start && t.line_end(line) == t.len() && t.lines() == line + 1
+}
+
+/// Looks at the last byte of every page, which belongs to that page and not to the next one.
+priv fn same_borders(s: str, t: ichor.buffer.Text) -> bool {
+    let bytes: [u8] = s
+    let at: u32 = 0
+    while at < t.len() {
+        at += t.part(at).len.to_u32()
+        let last = t.part(at - 1)
+        if last.len != 1 || last[0] != bytes[at.to_u64() - 1] { return false }
+    }
+    true
+}
+
+test "a text of hundreds of pages takes and undoes large pastes and cuts as a plain string does" (seed: u64) {
+    verify.property(seed: seed, trials: 3) { mut t => agrees_at_length(mut t) }
+}
+
+priv fn agrees_at_length(mut t: std.Tape) -> bool {
+    let plain = long_text(mut t, t.pick(20_000))
+    let b = ichor.buffer.Buffer.new(plain)
+    let past: Vec<str> = []
+    let none: Vec<ichor.buffer.Selection> = []
+    for _ in 0..6 {
+        let at = any_place(plain, 0, mut t)
+        let to = if t.pick(3) == 0 { any_place(plain, at, mut t) } else { at }
+        let add = if t.pick(3) == 0 { "x" } else { long_text(mut t, t.pick(20_000)) }
+        b.apply([ichor.buffer.Edit { at: at.to_u32(), cut: (to - at).to_u32(), add: add.clone() }], .Other, mut none)
+        past.push(plain.clone())
+        plain = "${plain[..at]}$add${plain[to..]}"
+        if read_all(b.text()) != plain || !same_lines(plain, b.text()) || !same_borders(plain, b.text()) { return false }
+    }
+    while (try past.pop()) is .Ok(was) {
+        if b.undo().is_none() || read_all(b.text()) != was || !same_lines(was, b.text()) { return false }
+    }
+    while b.redo().is_some() {}
+    read_all(b.text()) == plain && same_lines(plain, b.text())
+}
