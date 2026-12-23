@@ -4,7 +4,7 @@ This guide builds a small app from an empty window: a list of books, with a text
 
 ![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
 
-You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window) and [`lab/guide_files`](../lab/guide_files), and [a test keeps it that way](#how-this-page-stays-true).
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
 
 ## What Ichor cannot do yet
 
@@ -20,7 +20,7 @@ Ichor is an early version, so check this list first.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
-- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -632,14 +632,12 @@ fn find_author(job: WhoWrote, stop: std.tasks.CancelSource) -> str needs { std.t
 }
 ```
 
-`main` starts two workers around the window, and calls `run_jobs` in place of `run`:
+`main` provides `std.tasks.PoolTasks` next to `ichor.desktop.Mac`. It starts two workers around the window, and calls `run_jobs` in place of `run`:
 
 ```blood lab/guide/books.blood
-provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
-    let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
-        ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
-    }) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
-}
+let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
+    ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
+}) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
 ```
 
 In a test no worker runs. The test gives the answers, in the order it likes:
@@ -876,7 +874,56 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 17. Build it for others
+## 17. Ask the window why it looks as it does
+
+The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, point at something and click:
+
+![The books beside the inspector, which shows the title that was clicked](../lab/guide/inspect.png)
+
+From top to bottom, the sheet shows:
+
+- the line of your code that made it, and the containers around it, which you can click too
+- its box and padding, its style, and for colors and fonts the container they come from
+- the words of a text that look different from the rest of it
+- its role, name and key, and what it takes, such as clicks or keys
+- what the last frame cost, without the work of the GPU
+
+**Until you click, the app hears nothing of the pointer**, so a menu stays open while you look into it. After the click the app works as usual beside the sheet. "Pick" starts again, and "Close" or Cmd-Alt-I twice closes the sheet. It never shows a password or how long one is.
+
+**An app that you ship does not contain the inspector**, because the inspector comes with a `main` of its own. Move what `main` does into a function that both can call:
+
+```blood lab/guide/books.blood
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } { start()? }
+}
+
+/// Opens the window. `lab.guide_inspect` calls it too.
+pub fn start() needs { std.sys.Fs, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+```
+
+The other `main` provides `ichor.inspect.Mac`, and that is the only difference:
+
+```blood lab/guide_inspect/main.blood
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    provide { std.tasks.PoolTasks, ichor.inspect.Mac } { guide.books.start()? }
+}
+```
+
+It is in a small package that depends on the app. Add its folder to `members` in `workspace.blood`:
+
+```blood lab/guide_inspect/package.blood
+Package {
+    name: "lab.guide_inspect"
+    entry: "guide.inspect.main"
+    deps: [Dep { name: "lab.guide", allow_ffi: true }, Dep { name: "ichor.inspect", allow_ffi: true }]
+    // Blood asks for this before `main` may provide the Mac, and for `allow_ffi` to link it.
+    ffi: Ffi {}
+}
+```
+
+`blood run guide.inspect.main` opens the finished app of this guide with the inspector. The app's own package has to name its `entry`, as in section 1, or Blood does not build this one.
+
+## 18. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 
@@ -1005,4 +1052,4 @@ Mistakes that are easy to make in a view, with the start of each message:
 
 Each block of code names the program that it comes from, after the three backquotes in the source of this page. [`guide_tests.blood`](../lab/guide/guide_tests.blood) reads this page and fails when a block is not in that program line for line. The programs themselves are compiled and tested like the rest of the repository. So `blood test` fails when Ichor changes and this page does not.
 
-The test does not check the text between the blocks, the table of compiler messages or the picture. `blood run lab.guide_picture.main` draws the picture again.
+The test does not check the text between the blocks, the table of compiler messages or the pictures. `blood run lab.guide_picture.main` draws the pictures again.
