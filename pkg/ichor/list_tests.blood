@@ -1,0 +1,651 @@
+namespace ichor.list_tests
+
+@derive(Eq, Hash)
+struct Line { id: u64, tall: f32, button: bool, hits: u64 = 0 }
+
+@derive(Eq, Hash)
+struct Doc { lines: Vec<Line>, presses: u64 = 0, target: ichor.ListTarget = ichor.ListTarget.new(), follow: bool = false }
+
+priv const VIEW: ichor.core.Size = ichor.core.Size { w: 200.0, h: 100.0 }
+priv const FULL: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0) }
+
+/// Rows from 5 to 44 points tall. About one in three has no button.
+fn doc(n: u64) -> Doc {
+    Doc { lines: [Line { id: i + 1, tall: 5.0 + (i * 7919 % 40).to_f32(), button: i * 31 % 3 != 1 } for i in 0..n] }
+}
+
+fn line(mut ui: ichor.Ui, mut l: Line) fails { ichor.Done } {
+    ui.row(height: .Fixed(l.tall)) { ui =>
+        ui.column(width: .Fixed(20.0), height: .Fixed(2.0)) { ui => ui.text("${l.id}", height: .Fixed(2.0)) }
+        if l.button { ui.button("hit ${l.id} ${l.hits}", style: ichor.Style { height: .Fixed(4.0) }) { l.hits += 1 }? }
+    }
+}
+
+/// Every row, in an ordinary column that scrolls.
+fn plain(mut ui: ichor.Ui, mut me: Doc) {
+    try {
+        ui.column(ichor.Style { scroll_y: true, ..FULL }) { ui =>
+            for i in 0..me.lines.len() { ui.keyed(me.lines[i].id) { ui => ui.column(width: .Fill(1.0)) { ui => line(mut ui, mut me.lines[i])? } } }
+        }
+        ui.button("after") { me.presses += 1 }?
+    } catch { ichor.Done {} => {} }
+}
+
+fn listed(mut ui: ichor.Ui, mut me: Doc) {
+    try {
+        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }, show: me.target, follow: me.follow) { ui, me, i => line(mut ui, mut me.lines[i])? }
+        ui.button("after") { me.presses += 1 }?
+    } catch { ichor.Done {} => {} }
+}
+
+/// Everything with a text or a name that can be seen, and where, and what has the focus.
+fn seen(ui: ichor.Ui) -> str {
+    let out = ""
+    let frame = ui.rect(ui.tree.id_at(ui.tree.first_child(0)))
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        let r = ui.rect(ui.tree.id_at(slot))
+        if ui.label(slot).len() > 0 && r.y < frame.h && r.y + r.h > 0.0 { out.push("${ui.label(slot)} at ${r.y} to ${r.y + r.h}\n") }
+        slot = ui.after(slot)
+    }
+    let focus = match ui.focused() { .Some(id) => ui.label(id.slot).to_owned(), .None => "nothing" }
+    out.push("focus on $focus")
+    out
+}
+
+fn names(ui: ichor.Ui) -> str {
+    let out = ""
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.label(slot).len() > 0 { out.push("${ui.label(slot)}, ") }
+        slot = ui.after(slot)
+    }
+    out
+}
+
+/// What a second build from the same state changes, which must be nothing. It runs on a copy, as in
+/// `ichor.testing`, so that it cannot hide what the next event would meet.
+fn unrest(ui: ichor.Ui, me: Doc) -> str {
+    let again = ui.clone()
+    let state = me.clone()
+    again.build(mut state, listed)
+    if again.run == ui.run + 1 && again.changed.is_empty() && again.outline() == ui.outline() && seen(again) == seen(ui) && state == me { return "" }
+    "${again.run - ui.run} runs, ${again.changed.len()} changed\n--was\n${names(ui)}\n--is\n${names(again)}"
+}
+
+fn wheel(dy: f32) -> ichor.event.WindowEvent {
+    .Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 100.0, y: 30.0 }, dx: 0.0, dy: dy, unit: .Points, phase: .Notch })
+}
+fn tab(back: bool) -> ichor.event.WindowEvent { .Key(ichor.event.Key { down: true, name: .Tab, mods: ichor.event.Mods { shift: back } }) }
+priv const ENTER: ichor.event.Key = ichor.event.Key { down: true, name: .Enter }
+
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+struct Pair { a: ichor.Ui, x: Doc, b: ichor.Ui, y: Doc }
+
+fn pair(n: u64) -> Pair {
+    let p = Pair { a: ichor.Ui.new(VIEW), x: doc(n), b: ichor.Ui.new(VIEW), y: doc(n) }
+    p.a.build(mut p.x, plain)
+    p.b.build(mut p.y, listed)
+    p
+}
+
+fn both(mut p: Pair, e: ichor.event.WindowEvent) {
+    p.a.handle(mut p.x, 0, e, plain)
+    p.b.handle(mut p.y, 0, e, listed)
+}
+
+test "a list shows what a column with every row shows, through wheel, Tab, Enter and clicks" {
+    for start in 1..=12u64 {
+        let seed = start
+        let p = pair(3 + next(mut seed) % 160)
+        assert seen(p.b) == seen(p.a)
+        for _ in 0..120 {
+            let far: u64 = match next(mut seed) % 4 { 0 => 8, 1 => 60, 2 => 250, _ => 260 }
+            match next(mut seed) % 8 {
+                0 | 1 | 2 => both(mut p, wheel(0.0 - (next(mut seed) % far).to_f32()))
+                3 | 4 => both(mut p, wheel((next(mut seed) % far).to_f32()))
+                5 => both(mut p, tab(false))
+                6 => both(mut p, tab(true))
+                _ => both(mut p, .Key(ENTER.clone()))
+            }
+            assert seen(p.b) == seen(p.a)
+            assert unrest(p.b, p.y) == ""
+        }
+        assert Hash.hash(p.x) == Hash.hash(p.y)
+    }
+}
+
+/// Where the first row of the whole list is, worked out from one row in view and the heights of the
+/// others. Fails when the rows in view are not exactly those that belong there.
+fn origin(ui: ichor.Ui, me: Doc) -> f32 needs { std.test.Asserts } {
+    let view = ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h
+    let got: Vec<(u64, f32)> = []
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.node(slot).role is .Text {
+            let id = std.num.parse_u64(ui.label(slot).to_owned()) ?? 0
+            let y = ui.rect(ui.tree.id_at(slot)).y
+            for l in me.lines { if l.id == id && y < view && y + l.tall > 0.0 { got.push((id, y)) } }
+        }
+        slot = ui.after(slot)
+    }
+    if me.lines.is_empty() { return 0.0 }
+    assert !got.is_empty()
+    let top = got[0].1
+    for l in me.lines { if l.id == got[0].0 { break }; top -= l.tall }
+    let want: Vec<(u64, f32)> = []
+    let y = top
+    for l in me.lines {
+        if y < view && y + l.tall > 0.0 { want.push((l.id, y)) }
+        y += l.tall
+    }
+    assert got == want
+    // No empty room at either end while there are rows to fill it.
+    assert top <= 0.0 && (y >= view || top == 0.0)
+    top
+}
+
+/// The rows that are drawn, in view or not.
+fn ids(ui: ichor.Ui) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.node(slot).role is .Text { out.push(std.num.parse_u64(ui.label(slot).to_owned()) ?? 0) }
+        slot = ui.after(slot)
+    }
+    out
+}
+
+/// The row that must not move: the first one that begins in view, or the one that fills the view.
+fn steady(me: Doc, top: f32, view: f32) -> (u64, f32) {
+    let y = top
+    let over: (u64, f32) = (0, 0.0)
+    for i in 0..me.lines.len() {
+        if y >= 0.0 && y < view { return (i, y) }
+        if y < 0.0 { over = (i, y) }
+        y += me.lines[i].tall
+    }
+    over
+}
+
+test "what is in view stays there when rows anywhere change height, come or go" {
+    for start in 1..=20u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 120 + 1)
+        let ui = ichor.Ui.new(VIEW)
+        let fresh: u64 = 1000
+        ui.build(mut me, listed)
+        for _ in 0..150 {
+            let top = origin(ui, me)
+            let view = ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h
+            if next(mut seed) % 3 == 0 {
+                let d = (next(mut seed) % 250).to_f32()
+                ui.handle(mut me, 0, wheel(if next(mut seed) % 2 == 0 { d } else { 0.0 - d }), listed)
+                let _ = origin(ui, me)
+                assert unrest(ui, me) == ""
+                continue
+            }
+            let (held, y) = steady(me, top, view)
+            // The rows from the held one on, in the order in which they stand in for it.
+            let drawn = ids(ui)
+            let heirs: Vec<u64> = [me.lines[i].id for i in held..me.lines.len()]
+            let at = next(mut seed) % (me.lines.len() + 1)
+            match next(mut seed) % 4 {
+                0 => { if at < me.lines.len() { me.lines[at].tall = (next(mut seed) % 60 + 1).to_f32() } }
+                1 | 2 => for _ in 0..next(mut seed) % 20 + 1 {
+                    fresh += 1
+                    me.lines.insert(at, Line { id: fresh, tall: (next(mut seed) % 40 + 5).to_f32(), button: fresh % 2 == 0 })?
+                }
+                _ => for _ in 0..next(mut seed) % 5 + 1 { if at < me.lines.len() { let _ = me.lines.try_remove(at) } }
+            }
+            ui.build(mut me, listed)
+            let now = origin(ui, me)
+            assert unrest(ui, me) == ""
+            // Where the list has to begin so that the held row, or the next one left, is at `y`.
+            // Without a drawn row that is still there, a list cannot know which row comes next.
+            if !(for l in me.lines { if drawn.contains(l.id) { break true } } else { false }) { continue }
+            let left = false
+            for id in heirs {
+                let above: f32 = 0.0
+                let all: f32 = 0.0
+                let found = false
+                for l in me.lines {
+                    if l.id == id { found = true; above = all }
+                    all += l.tall
+                }
+                if !found { continue }
+                left = true
+                let want = y - above
+                let lowest = if all > view { view - all } else { 0.0 }
+                assert now == (if want > 0.0 { 0.0 } else if want < lowest { lowest } else { want })
+                break
+            }
+            if left { continue }
+            // Nothing is left from there on, so the list ends at the bottom.
+            let all: f32 = 0.0
+            for l in me.lines { all += l.tall }
+            assert now == (if all > view { view - all } else { 0.0 })
+        }
+    }
+}
+
+fn focus_of(ui: ichor.Ui) -> str { match ui.focused() { .Some(id) => ui.label(id.slot).to_owned(), .None => "nothing" } }
+
+/// Moves the focus with a press that ends without a click.
+fn press_in_column(mut ui: ichor.Ui, mut me: Doc, name: str) {
+    let id = ui.find(.Button, name) ?? ui.tree.root()
+    let column = ui.tree.id_at(ui.tree.first_child(0))
+    ui.scroll_to(column, 0.0, ui.scroll(column).y + ui.rect(id).y)
+    let r = ui.rect(id)
+    let at = ichor.core.Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), plain)
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Cancel, at }), plain)
+}
+
+test "Tab goes where it would go in a column while rows come and go" {
+    for start in 1..=12u64 {
+        let seed = start
+        let p = pair(next(mut seed) % 60 + 3)
+        let fresh: u64 = 1000
+        // The focus vanished with a control in view, and nothing was scrolled or added since.
+        let near = false
+        for _ in 0..150 {
+            let n = p.x.lines.len()
+            let at = next(mut seed) % (n + 1)
+            let was = focus_of(p.b)
+            let shown = seen(p.b).contains("$was at ")
+            let what = next(mut seed) % 7
+            match what {
+                0 | 1 => both(mut p, tab(false))
+                2 => both(mut p, tab(true))
+                3 => {
+                    let d = (next(mut seed) % 200).to_f32()
+                    both(mut p, wheel(if next(mut seed) % 2 == 0 { d } else { 0.0 - d }))
+                }
+                4 => {
+                    fresh += 1
+                    let l = Line { id: fresh, tall: (next(mut seed) % 40 + 5).to_f32(), button: fresh % 3 != 0 }
+                    p.x.lines.insert(at, l.clone())?
+                    p.y.lines.insert(at, move l)?
+                }
+                5 => if at < n {
+                    p.x.lines[at].button = !p.x.lines[at].button
+                    p.y.lines[at].button = p.x.lines[at].button
+                }
+                _ => if at < n {
+                    let _ = p.x.lines.try_remove(at)
+                    let _ = p.y.lines.try_remove(at)
+                }
+            }
+            p.a.build(mut p.x, plain)
+            p.b.build(mut p.y, listed)
+            let _ = origin(p.b, p.y)
+            if was == "nothing" && focus_of(p.b) != was && !near {
+                // The column goes on from a place that is out of sight, and the list from what is in view.
+                press_in_column(mut p.a, mut p.x, focus_of(p.b))
+            }
+            assert focus_of(p.b) == focus_of(p.a)
+            if focus_of(p.b) != "nothing" { near = false } else if was != "nothing" { near = shown } else if what >= 3 && what <= 5 { near = false }
+        }
+    }
+}
+
+/// How far the last row ends above the bottom of the view.
+fn room_below(ui: ichor.Ui, me: Doc) -> f32 needs { std.test.Asserts } {
+    let y = origin(ui, me)
+    for l in me.lines { y += l.tall }
+    VIEW.h - ui.rect(ui.find(.Button, "after") ?? ui.tree.root()).h - y
+}
+
+test "a list that follows stays at the end until the user scrolls away, and again once he is back" {
+    for start in 1..=12u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 60)
+        me.follow = true
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, listed)
+        let fresh: u64 = 1000
+        let at_end = true
+        for _ in 0..150 {
+            let top = origin(ui, me)
+            let n = me.lines.len()
+            match next(mut seed) % 6 {
+                0 | 1 => for _ in 0..next(mut seed) % 9 + 1 {
+                    fresh += 1
+                    me.lines.push(Line { id: fresh, tall: (next(mut seed) % 200 + 5).to_f32(), button: fresh % 2 == 0 })
+                }
+                2 => if n > 0 { me.lines[n - 1].tall += (next(mut seed) % 150).to_f32() }
+                3 => if n > 0 { let _ = me.lines.try_remove(n - 1) }
+                4 => {
+                    ui.handle(mut me, 0, wheel((next(mut seed) % 90).to_f32()), listed)
+                    at_end = room_below(ui, me) >= 0.0
+                    assert unrest(ui, me) == ""
+                    continue
+                }
+                _ => {
+                    ui.handle(mut me, 0, wheel(0.0 - (next(mut seed) % 900).to_f32()), listed)
+                    at_end = room_below(ui, me) >= 0.0
+                    assert unrest(ui, me) == ""
+                    continue
+                }
+            }
+            ui.build(mut me, listed)
+            assert unrest(ui, me) == ""
+            let room = room_below(ui, me)
+            // Rows that do not fill the view begin at its top.
+            if at_end { assert room == 0.0 || (room > 0.0 && origin(ui, me) == 0.0) } else if me.lines.len() >= n { assert origin(ui, me) == top }
+            if room >= 0.0 { at_end = true }
+        }
+    }
+}
+
+test "a list brings the row it is asked for into view, just far enough, once" {
+    for start in 1..=20u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 300 + 2)
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, listed)
+        let view = ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h
+        for _ in 0..60 {
+            let n = me.lines.len()
+            if next(mut seed) % 4 == 0 { me.lines[next(mut seed) % n].tall = (next(mut seed) % 150 + 1).to_f32() }
+            ui.build(mut me, listed)
+            let was = origin(ui, me)
+            let to = next(mut seed) % (n + 3)
+            if next(mut seed) % 2 == 0 { me.target.row(to) } else { me.target.key(to + 1) }
+            // A key that no row has asks for nothing, and an index past the end for the last row.
+            let keyed = me.target.keyed
+            let i = if to < n { to } else { n - 1 }
+            ui.build(mut me, listed)
+            let now = origin(ui, me)
+            assert unrest(ui, me) == ""
+            let above: f32 = 0.0
+            for j in 0..i { above += me.lines[j].tall }
+            let tall = me.lines[i].tall
+            let y = was + above
+            let want = if keyed && to >= n { was } else if y < 0.0 || tall > view { 0.0 - above } else if y + tall > view { view - tall - above } else { was }
+            let all = above
+            for j in i..n { all += me.lines[j].tall }
+            let lowest = if all > view { view - all } else { 0.0 }
+            assert now == (if want < lowest { lowest } else { want })
+            // The user may scroll away from it.
+            ui.handle(mut me, 0, wheel(if next(mut seed) % 2 == 0 { 70.0 } else { -70.0 }), listed)
+            let left = origin(ui, me)
+            ui.build(mut me, listed)
+            assert origin(ui, me) == left
+        }
+    }
+}
+
+@derive(Eq, Hash)
+struct Long { count: u64, target: ichor.ListTarget = ichor.ListTarget.new(), open: u64 = 0, runs: u64 = 0 }
+
+fn tall(i: u64) -> f32 { 10.0 + (i * 7919 % 31).to_f32() }
+
+fn long(mut ui: ichor.Ui, mut me: Long) {
+    try {
+        ui.list(mut me, me.count, { _, i => i }, show: me.target) { ui, me, i =>
+            me.runs += 1
+            ui.column(width: .Fill(1.0), height: .Fixed(tall(i) + (if me.open == i + 1 { 33.0 } else { 0.0 }))) { ui =>
+                ui.on_click() { me.open = if me.open == i + 1 { 0 } else { i + 1 } }?
+                ui.text("$i", height: .Fixed(2.0))
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// The first and the last row in view with their tops. Fails unless those between lie side by side.
+fn span(ui: ichor.Ui) -> ((u64, f32), (u64, f32)) needs { std.test.Asserts } {
+    let first: Option<(u64, f32)> = .None
+    let last: (u64, f32) = (0, 0.0)
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.node(slot).role is .Text {
+            let i = std.num.parse_u64(ui.label(slot).to_owned()) ?? 0
+            let y = ui.rect(ui.tree.id_at(slot)).y
+            if y < ui.size.h && y + tall(i) > 0.0 {
+                if first is .None { first = .Some((i, y)) } else { assert i == last.0 + 1 && y == last.1 + tall(last.0) }
+                last = (i, y)
+            }
+        }
+        slot = ui.after(slot)
+    }
+    (first ?? (0, std.f32.INFINITY), last)
+}
+
+test "a list of 1,000,000 rows is exact at every distance, and draws a few of them" {
+    let me = Long { count: 1_000_000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    assert span(ui).0 == (0, 0.0)
+    for to in [999_999u64, 0, 500_000, 262_144, 999_000, 17] {
+        me.target.row(to)
+        me.runs = 0
+        ui.build(mut me, long)
+        assert me.runs < 60
+        let (a, z) = span(ui)
+        assert a.0 <= to && to <= z.0 && a.1 <= 0.0 && z.1 + tall(z.0) >= VIEW.h
+        // A point at a time, away from the end and back.
+        let d: f32 = if to == 999_999 { 1.0 } else { -1.0 }
+        for step in [d, d, 0.0 - d, 0.0 - d] {
+            let (b, _) = span(ui)
+            ui.handle(mut me, 0, wheel(step), long)
+            let (c, _) = span(ui)
+            assert c == (b.0, b.1 + step) || c == (b.0 + 1, b.1 + tall(b.0) + step) || (b.0 > 0 && c == (b.0 - 1, b.1 - tall(b.0 - 1) + step))
+        }
+        assert span(ui).0 == a
+    }
+    // Far past either end in one go.
+    me.runs = 0
+    ui.handle(mut me, 0, wheel(-1.0e9), long)
+    let (_, z) = span(ui)
+    assert z == (999_999, VIEW.h - tall(999_999)) && me.runs < 200
+    ui.handle(mut me, 0, wheel(1.0e9), long)
+    assert span(ui).0 == (0, 0.0)
+    // Half the way, by the average height.
+    ui.handle(mut me, 0, wheel(-12_500_000.0), long)
+    let (a, _) = span(ui)
+    assert a.0 > 400_000 && a.0 < 600_000
+}
+
+test "a row that is clicked stays under the pointer when it grows" {
+    let me = Long { count: 1000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-3000.0), long)
+    let i = span(ui).1.0 - 1
+    let id = ui.find(.Text, "$i") ?? ui.tree.root()
+    let y = ui.rect(id).y
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Up { button: .Left }] {
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x: 50.0, y: y + 5.0 } }), long)
+    }
+    assert me.open == i + 1 && ui.rect(ui.find(.Text, "$i") ?? ui.tree.root()).y == y
+}
+
+test "a list keeps its first row in place when the window is resized, and fills it" {
+    let me = Long { count: 1000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-3000.0), long)
+    let before = steady_row(ui)
+    for h in [700.0f32, 60.0, 333.0, 100.0] {
+        ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 200.0, h } }), long)
+        ui.build(mut me, long)
+        let (a, z) = span(ui)
+        assert a.1 <= 0.0 && z.1 + tall(z.0) >= h && steady_row(ui) == before
+    }
+}
+
+/// The first row whose top is in view.
+fn steady_row(ui: ichor.Ui) -> (u64, f32) needs { std.test.Asserts } {
+    let (a, _) = span(ui)
+    if a.1 >= 0.0 { a } else { (a.0 + 1, a.1 + tall(a.0)) }
+}
+
+fn hugging(mut ui: ichor.Ui, mut me: Long) {
+    ui.list(mut me, me.count, { _, i => i }, style: ichor.Style { width: .Fill(1.0), max_height: 70.0 }) { ui, _, i => ui.text("$i", height: .Fixed(tall(i))) }
+}
+
+test "a list that hugs its rows is as tall as they are, up to its limit" {
+    let me = Long { count: 0 }
+    let ui = ichor.Ui.new(VIEW)
+    for n in [0u64, 1, 2, 3, 100_000, 2, 0] {
+        me.count = n
+        ui.build(mut me, hugging)
+        let all: f32 = 0.0
+        for i in 0..std.num.min(n, 100) { all += tall(i) }
+        assert ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h == (if all < 70.0 { all } else { 70.0 })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn scroll_warm(mut ui: ichor.Ui, mut me: Long, mut scene: ichor.scene.Scene) {
+    for d in [-25.0f32, -100.0, -100.0, 25.0, 100.0, 100.0, 1.0e6, -9.0e5] {
+        ui.handle(mut me, 0, wheel(d), long)
+        ui.paint(mut scene)
+    }
+}
+
+test "scrolling a list allocates nothing once warm, also when rows come and go" {
+    let me = Long { count: 1_000_000 }
+    let ui = ichor.Ui.new(VIEW)
+    let scene = ichor.scene.Scene.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-2.0e6), long)
+    for _ in 0..4 { for d in [-25.0f32, -100.0, -100.0, 25.0, 100.0, 100.0, 1.0e6, -9.0e5] {
+        ui.handle(mut me, 0, wheel(d), long)
+        ui.paint(mut scene)
+    } }
+    let was = span(ui)
+    scroll_warm(mut ui, mut me, mut scene)
+    assert span(ui) != was
+}
+
+/// Rows that count their clicks in state of their own.
+fn counting(mut ui: ichor.Ui, mut me: Doc) {
+    try {
+        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }, follow: me.follow) { ui, me, i =>
+            ui.local<u64>() { ui, n =>
+                ui.column(width: .Fill(1.0), height: .Fixed(me.lines[i].tall)) { ui =>
+                    ui.on_click() { n += 1 }?
+                    ui.text("${me.lines[i].id} $n", height: .Fixed(1.0))
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// The texts of the rows that are in view.
+fn in_view(ui: ichor.Ui) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in ui.lists[0].rows {
+        let box = ui.rect(r.id)
+        if box.y < VIEW.h && box.y + box.h > 0.0 { out.push(ui.label(ui.after(ui.after(r.id.slot))).to_owned()) }
+    }
+    out
+}
+
+test "a row that is in view before and after a change keeps its state" {
+    for start in 1..=20u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 60 + 1)
+        me.follow = start % 3 == 0
+        let ui = ichor.Ui.new(VIEW)
+        let fresh: u64 = 1000
+        ui.build(mut me, counting)
+        for _ in 0..100 {
+            let d = (next(mut seed) % 90).to_f32()
+            ui.handle(mut me, 0, wheel(if next(mut seed) % 2 == 0 { d } else { 0.0 - d }), counting)
+            // Every row in view has been clicked.
+            for r in ui.lists[0].rows.clone() { let _ = ui.click(mut me, ui.tree.id_at(ui.after(r.id.slot)), counting) }
+            let before = in_view(ui)
+            let at = next(mut seed) % (me.lines.len() + 1)
+            for i in 0..me.lines.len() { if next(mut seed) % 2 == 0 && !before.is_empty() && before[before.len() / 2].starts_with("${me.lines[i].id} ") { at = i } }
+            for _ in 0..next(mut seed) % 4 { if at < me.lines.len() { let _ = me.lines.try_remove(at) } }
+            for _ in 0..next(mut seed) % 12 {
+                fresh += 1
+                me.lines.insert(at, Line { id: fresh, tall: (next(mut seed) % 12 + 1).to_f32(), button: false })?
+            }
+            ui.build(mut me, counting)
+            for now in in_view(ui) {
+                for was in before { if was.split(" ")[0] == now.split(" ")[0] { assert now == was } }
+            }
+        }
+    }
+}
+
+/// Rows of one height, and a line above the list if there are fewer than 100 of them.
+fn even(mut ui: ichor.Ui, mut me: Doc) {
+    try {
+        if me.lines.len() < 100 { ui.text("few", height: .Fixed(1.0)) }
+        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }) { ui, me, i =>
+            ui.button("${me.lines[i].id}", style: ichor.Style { height: .Fixed(20.0) }) { me.presses += 1 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn scrolled(mut me: Doc, by: f32) -> ichor.Ui {
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, even)
+    ui.handle(mut me, 0, wheel(by), even)
+    ui
+}
+
+test "what is kept tells lists apart that show other rows, and only those" {
+    let me = doc(1000)
+    let near = scrolled(mut me, -600.0)
+    let far = scrolled(mut me, -1000.0)
+    // Both draw as many rows above the view, so the offset in what they draw is the same.
+    assert near.kept().scrolls == far.kept().scrolls && near.kept() != far.kept()
+
+    // The same screen again, by way of another one.
+    let other = doc(3)
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut other, even)
+    ui.build(mut me, even)
+    ui.handle(mut me, 0, wheel(-600.0), even)
+    assert ui.tree.id_at(ui.tree.first_child(0)) != near.tree.id_at(near.tree.first_child(0))
+    assert ui.kept() == near.kept() && ui.kept().hash() == near.kept().hash()
+
+    // The focus vanished with its row, and Tab goes on from there.
+    let on = ichor.core.Point { x: 5.0, y: 50.0 }
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Cancel] {
+        near.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: on }), even)
+    }
+    let at = (std.num.parse_u64(focus_of(near)) ?? 0) - 1
+    let gone = near.clone()
+    let less = me.clone()
+    let _ = try less.lines.remove(at)
+    gone.build(mut less, even)
+    let fresh = scrolled(mut less, -600.0)
+    assert gone.kept().lists[0].lost == .Some((at, false)) && fresh.kept().lists[0].lost is .None
+}
+
+/// Row 200 takes text, and nothing else has a control.
+fn field(mut ui: ichor.Ui, mut me: Doc) {
+    try {
+        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }) { ui, me, i =>
+            ui.column(width: .Fill(1.0), height: .Fixed(me.lines[i].tall)) { ui =>
+                if me.lines[i].id == 200 { ui.on_text(ichor.core.Rect {}) { _ => me.presses += 1 }? }
+                ui.text("${me.lines[i].id}", height: .Fixed(1.0))
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "Tab finds the one text field of a list in a row that is not drawn" {
+    let me = doc(300)
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, field)
+    ui.handle(mut me, 0, tab(false), field)
+    let id = ui.focused() ?? ui.tree.root()
+    assert ui.label(ui.after(id.slot)) == "200"
+    assert ui.rect(id).y >= 0.0 && ui.rect(id).y + ui.rect(id).h <= VIEW.h
+    ui.handle(mut me, 0, .Commit("x"), field)
+    assert me.presses == 1
+}
