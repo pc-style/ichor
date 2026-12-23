@@ -109,6 +109,8 @@ struct Shown {
     gone: bool
     /// The user or the view wants this one closed, and not only because somebody quits.
     closes: bool = false
+    /// `Shells.uses` when it opened or got the keyboard last.
+    used: u64 = 0
     shell: Shell
 }
 
@@ -121,6 +123,10 @@ linear struct Shells {
     /// The windows that quitting waited for last.
     asking: Vec<ichor.event.WindowId> = []
     quit: bool
+    /// Counts how often a window opened or got the keyboard.
+    uses: u64 = 0
+    /// Files that the user opened with the program, until a view takes them.
+    opened: Vec<str> = []
 }
 
 /// Opens and closes windows until they are those that the state lists. False when the program is over.
@@ -155,7 +161,8 @@ fn Shells.sync<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
             w.names.push(move name)
             w.at = j
             let shell = open(options, mut w, show<S, W>, Setup { fonts: setup.fonts.clone(), start: setup.start })?
-            all.shown.push(Shown { title: options.title.clone(), gone: false, shell: move shell })
+            all.uses += 1
+            all.shown.push(Shown { title: options.title.clone(), gone: false, used: all.uses, shell: move shell })
         } else if all.shown[j].title != options.title {
             ichor.platform.Platform.set_title(all.shown[j].shell.window, options.title)
             all.shown[j].title = options.title.clone()
@@ -232,6 +239,7 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
                     for i in 0..all.shown.len() { all.wake(mut w, i, at) }
                     woken(mut all, mut w)
                 }
+                if what is .OpenFiles(paths) { all.open_files(mut w, at, paths) }
             }
             .Window { id, what, at } => {
                 for i in 0..all.shown.len() {
@@ -239,14 +247,52 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
                     let runs = w.runs
                     w.at = i
                     if what is .CloseRequested { all.shown[i].closes = true }
+                    if what is .Focused(true) {
+                        all.uses += 1
+                        all.shown[i].used = all.uses
+                    }
                     all.shown[i].shell.take(mut w, at, what, show<S, W>, draw)
                     if w.runs != runs { all.refresh(mut w, i) }
                 }
             }
         }
         all.settle_leave(mut w)
+        let _ = all.hand_opened(mut w, e.at())
         for i in 0..all.shown.len() { if !all.shown[i].gone { all.shown[i].shell.ask_frame() } }
     })
+}
+
+/// The window that the user used last, of those whose view opens files, and with `now` can take some at once.
+priv fn Shells.opener(all: Shells, now: bool) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..all.shown.len() {
+        if all.shown[i].gone || !(if now { all.shown[i].shell.ui.can_open_files() } else { all.shown[i].shell.ui.opens_files() }) { continue }
+        if last is .Some(k) && all.shown[k].used > all.shown[i].used { continue }
+        last = .Some(i)
+    }
+    last
+}
+
+/// Gives a view the files that wait, if one can take them now. Returns the place of its window.
+priv fn Shells.hand_opened<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, at: u64) -> Option<u64> needs { ichor.platform.Platform } {
+    if all.quit || all.opened.is_empty() { return .None }
+    let i = all.opener(true) ?? return .None
+    w.at = i
+    let _ = all.shown[i].shell.ui.hand_opened(mut w, at, mut all.opened, show<S, W>)
+    all.shown[i].shell.serve(mut w, at, show<S, W>)
+    all.shown[i].shell.publish()
+    all.refresh(mut w, i)
+    .Some(i)
+}
+
+/// The user opens files with the program. They look for them, and the window that gets them may be in the Dock or behind
+/// another one.
+priv fn Shells.open_files<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, at: u64, paths: Vec<str>) needs { ichor.platform.Platform } {
+    for p in paths { all.opened.push(p.clone()) }
+    let i = all.hand_opened(mut w, at) ?? all.opener(false) ?? return
+    // A window that opens for them will be in front.
+    if all.shown[i].gone || w.want.any({ o => !w.names.contains(o.at) }) { return }
+    ichor.platform.Platform.show(all.shown[i].shell.window)
 }
 
 /// Carries out what came of the wishes to close windows.
@@ -368,6 +414,8 @@ fn Shells.exchange<S: Windows<W> + ichor.work.Program<J, R> + std.Storable, W: s
             ichor.work.Program.land(mut w.app, mut all.shown[at].shell.ui.locals, ticket, move answer)
         }
         all.refresh(mut w, ichor.platform.NEVER)
+        // See `Shell.exchange`.
+        let _ = all.hand_opened(mut w, ichor.platform.Platform.now())
     }
     for i in 1..all.shown.len() {
         for t in all.shown[i].shell.ui.locals.orphans { all.orphans.push(t) }
