@@ -1,0 +1,239 @@
+/// Dividers: lines between two panes that the user can move. A pane is an ordinary container in a row or a
+/// column, and the application owns the size of one of them.
+///
+/// ```text
+/// ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+///     ui.column(width: .Fixed(me.side), min_width: 160.0, height: .Fill(1.0)) { ui => files(mut ui, mut me)? }
+///     ui.divider("Side bar", mut me.side)?
+///     ui.column(width: .Fill(1.0), min_width: 300.0, height: .Fill(1.0)) { ui => editor(mut ui, mut me)? }
+/// }
+/// ```
+///
+/// A thin line is hard to hit, so the pointer also finds it a little beside it. That strip lies over the panes
+/// and under everything else, which is why `place` lists it only after the last pane.
+namespace ichor
+
+pub struct DividerOptions {
+    /// `size` is that of the pane after the divider and not of the one before, as for a panel on the right or
+    /// at the bottom.
+    pub after: bool = false
+    /// How thick the line is. It is as long as the row is high, or as the column is wide.
+    pub thick: f32 = 1.0
+    pub style: Style = DIVIDER
+}
+
+pub const DIVIDER: Style = Style {
+    fill: ichor.Color { rgba: 0x66808080 }
+    hover: Tint { fill: ichor.Color { rgba: 0xffe8783a } }
+}
+
+/// The pointer finds a divider in a strip at least this wide, with the line in the middle.
+priv const STRIP_OF_LINE: f32 = 7.0
+/// How far an arrow key moves a divider, in points.
+priv const ARROW: f32 = 10.0
+
+/// What the interface keeps for all dividers. It holds nothing while there is none.
+struct Dividers {
+    /// Those of the last build, in the order of the view.
+    priv all: Vec<Divider> = []
+    /// While `place` is at work: the strips of those whose panes it is still in, the innermost last.
+    priv strips: Vec<StripOfLine> = []
+}
+
+@derive(Copy)
+priv struct Divider { node: ichor.core.NodeId, after: bool }
+
+@derive(Copy)
+priv struct StripOfLine {
+    node: ichor.core.NodeId
+    rect: ichor.Rect
+    clip: ichor.Rect
+    /// The node that is painted after the last pane, or `NONE` when the layer ends there.
+    past: u32
+}
+
+/// What a divider keeps while the pointer holds it: where on the line that took it, and the size before.
+@derive(Copy, Default, ichor.state.Local)
+priv struct Taken { by: f32 = 0.0, was: f32 = 0.0 }
+
+/// Lets the user size the pane before it, with the pointer or with the arrow keys, Home and End. Call it in a
+/// row or a column, between two panes. It ends the pass each time `size` changes, also while the user drags.
+/// `name` says what is sized. Only a screen reader says it.
+///
+/// `size` is the number that the pane is drawn with: points for `.Fixed(me.side)`, or a share for
+/// `.Fill(me.left)` beside `.Fill(1.0 - me.left)`. The divider stops at the `min_width` or `min_height` of the
+/// panes, and at the maximum of the one that it sizes. When the window gets too narrow, layout makes panes
+/// smaller and leaves `size` as it is. A drag then goes on from what shows.
+///
+/// A press leaves the focus where it is. Tab stops at the divider.
+pub fn Ui.divider(mut ui: Ui, name: str, mut size: f32, options: DividerOptions = DividerOptions {}, @caller site: std.Site) fails { Done } {
+    let across = ui.lies_across(ui.here().slot)
+    let thick: ichor.layout.Length = .Fixed(options.thick)
+    let style = Style {
+        width: if across { thick } else { .Fill(1.0) }
+        height: if across { .Fill(1.0) } else { thick }
+        cursor: .Some(if across { .ResizeX } else { .ResizeY })
+        ..options.style
+    }
+    let box = ui.open_node(site, Node { role: .Splitter, style, focus_on_click: false, slides: true })
+    defer ui.close(move box)
+    let id = ui.here()
+    ui.say(.Splitter, name)
+    if ui.pass is .Build { ui.dividers.all.push(Divider { node: id, after: options.after }) }
+    let room = if ui.hears(id, .Pointer) || ui.hears(id, .Key) { ui.room_beside(id.slot, options.after) } else { Option<PaneRoom>.None }
+    let (place, held) = ui.locals.take<Taken>(id, 0)
+    defer ui.locals.put<Taken>(place, mut held)
+    ui.on_pointer() { p =>
+        let at = if across { p.at.x } else { p.at.y }
+        match p.kind {
+            .Down => held = Taken { by: at, was: size }
+            .Drag => if room is .Some(r) { size = r.moved(if options.after { held.by - at } else { at - held.by }) }
+            .Up => held = Taken {}
+            .Cancel => { size = held.was; held = Taken {} }
+        }
+    }?
+    ui.on_key() { k =>
+        let to = if room is .Some(r) { r.after_key(k, across, options.after) } else { Option<f32>.None }
+        if to is .Some(s) { size = s }
+        to.is_some()
+    }?
+}
+
+/// What layout made of the pane that a divider sizes.
+@derive(Copy)
+priv struct PaneRoom {
+    /// The points it has, and the fewest and the most that it can have.
+    now: f32
+    least: f32
+    most: f32
+    /// What one point is in the number of the application.
+    unit: f32
+}
+
+/// The size once the divider has moved by this many points away from the pane.
+priv fn PaneRoom.moved(r: PaneRoom, by: f32) -> f32 { std.f32.clamp(r.now + by, r.least, r.most) * r.unit }
+
+/// The size after a key, if it is one for this divider.
+priv fn PaneRoom.after_key(r: PaneRoom, k: ichor.event.Key, across: bool, after: bool) -> Option<f32> {
+    if !k.down || k.mods != (ichor.event.Mods {}) { return .None }
+    let (on, back): (ichor.event.KeyName, ichor.event.KeyName) = if across { (.Right, .Left) } else { (.Down, .Up) }
+    if k.name == on || k.name == back { return .Some(r.moved(if (k.name == on) == after { -ARROW } else { ARROW })) }
+    match k.name { .Home => .Some(r.least * r.unit), .End => .Some(r.most * r.unit), _ => .None }
+}
+
+/// The room for the pane beside the divider in `slot`, as of the last build. `None` when there is no pane on
+/// one of its sides, or when none could give way.
+priv fn Ui.room_beside(ui: Ui, slot: u32, after: bool) -> Option<PaneRoom> {
+    let up = ui.tree.parent_of(slot)
+    let across = ui.lies_across(up)
+    let before = ichor.tree.NONE
+    let at = ui.next_pane(ui.tree.first_child(up))
+    while at != slot && at != ichor.tree.NONE {
+        before = at
+        at = ui.next_pane(ui.tree.next_sibling(at))
+    }
+    let next = ui.next_pane(ui.tree.next_sibling(slot))
+    if before == ichor.tree.NONE || next == ichor.tree.NONE { return .None }
+    let (pane, other) = if after { (next, before) } else { (before, next) }
+    let now = ui.pane_long(pane, across)
+    let (least, high) = ui.pane_ends(pane, across)
+    // In a window that is too small it may already have less.
+    least = std.f32.min(least, now)
+    if ui.pane_share(pane, across) is .Some(w) {
+        let v = ui.pane_share(other, across)?
+        let all = now + ui.pane_long(other, across)
+        if !(all > 0.0) { return .None }
+        let most = std.f32.min(now + ui.pane_gives(other, across), high)
+        return .Some(PaneRoom { now, least, most: std.f32.max(most, now), unit: (w + v) / all })
+    }
+    let most = now
+    at = ui.next_pane(ui.tree.first_child(up))
+    while at != ichor.tree.NONE {
+        if ui.pane_share(at, across).is_some() { most += ui.pane_gives(at, across) }
+        at = ui.next_pane(ui.tree.next_sibling(at))
+    }
+    .Some(PaneRoom { now, least, most: std.f32.max(std.f32.min(most, high), now), unit: 1.0 })
+}
+
+/// Whether the children of the node in `slot` lie side by side, so that a divider among them moves sideways.
+priv fn Ui.lies_across(ui: Ui, slot: u32) -> bool { ui.nodes[slot.to_u64()].flow is .Row }
+
+/// `slot`, or the first of its siblings after it that is not a layer. A popover takes no room in a row.
+priv fn Ui.next_pane(ui: Ui, slot: u32) -> u32 {
+    let at = slot
+    while at != ichor.tree.NONE && ui.nodes[at.to_u64()].layer.starts() { at = ui.tree.next_sibling(at) }
+    at
+}
+
+priv fn Ui.pane_long(ui: Ui, slot: u32, across: bool) -> f32 {
+    let box = ui.boxes[slot.to_u64()]
+    if across { box.w } else { box.h }
+}
+
+/// The least and the most that the style of the pane allows.
+priv fn Ui.pane_ends(ui: Ui, slot: u32, across: bool) -> (f32, f32) {
+    let s = ui.nodes[slot.to_u64()].style
+    if across { (s.min_width, s.max_width) } else { (s.min_height, s.max_height) }
+}
+
+/// How much smaller the pane can get.
+priv fn Ui.pane_gives(ui: Ui, slot: u32, across: bool) -> f32 { std.f32.max(ui.pane_long(slot, across) - ui.pane_ends(slot, across).0, 0.0) }
+
+/// The weight of a pane that takes a share of the room.
+priv fn Ui.pane_share(ui: Ui, slot: u32, across: bool) -> Option<f32> {
+    let s = ui.nodes[slot.to_u64()].style
+    if (if across { s.width } else { s.height }) is .Fill(w) { .Some(w) } else { .None }
+}
+
+// ---- The strip around the line
+
+/// Takes note of the strip around the divider in `slot`, whose box in the window is known. `clip` is what can
+/// be seen of the row or the column around it.
+fn Ui.open_strip(mut ui: Ui, slot: u32, clip: ichor.Rect) {
+    let up = ui.tree.parent_of(slot)
+    let r = ui.boxes[slot.to_u64()]
+    if ui.lies_across(up) {
+        let more = std.f32.max(STRIP_OF_LINE - r.w, 0.0)
+        r = ichor.Rect { x: r.x - more * 0.5, w: r.w + more, ..r }
+    } else {
+        let more = std.f32.max(STRIP_OF_LINE - r.h, 0.0)
+        r = ichor.Rect { y: r.y - more * 0.5, h: r.h + more, ..r }
+    }
+    ui.dividers.strips.push(StripOfLine { node: ui.tree.id_at(slot), rect: r, clip: clip.intersect(ui.boxes[up.to_u64()]), past: ui.painted_past(up) })
+}
+
+/// Lists the strips that end before the node in `next`, or all of them where a layer begins or the walk ends.
+fn Ui.close_strips(mut ui: Ui, next: u32, all: bool) {
+    while !ui.dividers.strips.is_empty() {
+        let s = ui.dividers.strips[ui.dividers.strips.len() - 1]
+        if !all && s.past != next { return }
+        ui.targets.region(s.node, s.rect, s.clip)
+        ui.dividers.strips.truncate(ui.dividers.strips.len() - 1)
+    }
+}
+
+// ---- What a tool hears
+
+/// Notes that a tool has to look at the dividers again.
+@inline(never)
+fn Ui.tell_dividers(mut ui: Ui) { for d in ui.dividers.all { ui.watch.changed([d.node.slot]) } }
+
+/// The size of the pane that the divider in `slot` sizes, in points.
+fn Ui.divided(ui: Ui, slot: u32) -> ichor.access.Value {
+    let .Some(d) = ui.divider_at(slot) else { return .None }
+    let .Some(r) = ui.room_beside(slot, d.after) else { return .None }
+    .Number { at: r.now, from: r.least, to: r.most }
+}
+
+/// The key that does what a tool asks of a slider or a divider. The pane of a divider gets larger when that
+/// goes away from it.
+fn Ui.step_key(ui: Ui, slot: u32, up: bool) -> ichor.event.KeyName {
+    let .Some(d) = ui.divider_at(slot) else { return if up { .Right } else { .Left } }
+    if ui.lies_across(ui.tree.parent_of(slot)) { return if up == d.after { .Left } else { .Right } }
+    if up == d.after { .Up } else { .Down }
+}
+
+priv fn Ui.divider_at(ui: Ui, slot: u32) -> Option<Divider> {
+    for d in ui.dividers.all { if d.node == ui.tree.id_at(slot) { return .Some(d) } }
+    .None
+}

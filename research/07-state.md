@@ -177,7 +177,13 @@ A table is a header above a `ui.list`, both in a container that scrolls sideways
 
 **The right button chooses the row before anything in the row hears of the press.** The table does that in the capture phase, so a menu that a row opens is about the chosen rows. A chosen row keeps the others, another one is chosen alone, and a press below the rows lets go of all. A press in a popover that was opened from a row does not count. `ui.menu` opens beside the button that it draws, so a menu at the pointer is `ui.popover(at: ..)` with `ui.entry`, as in `lab/state_table/search.blood`.
 
-**In another order the list keeps its place, not its rows.** A list holds the first row in view by its key, so a table at the top that was turned around used to follow file 1 to the other end. Thread 10 saw that on a Mac. Now `ui.heads` tells the list when the order it shows is another one, whoever changed it. That is what Apple's example for a sorted `NSTableView` does: it sorts, reloads and scrolls nowhere. The rows have to be in the new order in the same run, so a table that a job sorts still follows the row. So does a plain `ui.list` that the application sorts, for example by a select.
+**In another order the list keeps its place, not its rows.** At its very top every list does that by itself. Further down a list holds the first row in view by its key, so `ui.heads` tells it when the order it shows is another one, whoever changed it. That is what Apple's example for a sorted `NSTableView` does: it sorts, reloads and scrolls nowhere. The rows have to be in the new order in the same run, so a table that is scrolled and that a job sorts later follows the row.
+
+**A list at its very top stays there**, whether its rows are sorted or some come in above. The CSS Scroll Anchoring draft has the same rule. A list that is scrolled by a pixel holds its row, and so does one with `follow: true` at its top, where a chat loads older messages. A random test compares a list at the top with a column that draws every row, while rows come in, are sorted and dragged, and with the focus, a press or an open menu in a row that moves far away.
+
+**While a menu is open over the rows, no key chooses any of them.** Shift with an arrow and "Select All" used to reach the table behind the menu of a row, and "Remove" then took rows that the user never chose. Thread 11 found this with random tests. The entry "Select All" is disabled as long as the menu has the focus.
+
+**Dragging an edge does not end the pass**, so the `catch` around `ui.heads` runs only for another order. It used to sort all rows for each point that the edge moved. A drag that is broken off gives every column back the width that the user had made it, or none.
 
 What Blood refuses, and so shaped this:
 
