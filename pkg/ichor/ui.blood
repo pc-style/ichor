@@ -122,6 +122,9 @@ pub struct Ui {
     pub copied: Option<str>
     /// Asks the program to read the clipboard and send `WindowEvent.Paste`.
     pub wants_paste: bool
+    /// Nothing here used the last key that went down, nothing is bound to it, and no menu is open. The system may do
+    /// something with it. Each key sets it anew, so `kept` leaves it out.
+    pub left_key: bool
     menus: MenuBar
     files: FileCalls
     drops: Drops
@@ -277,6 +280,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         follows_focus: false
         copied: .None
         wants_paste: false
+        left_key: false
         menus: MenuBar {}
         files: FileCalls {}
         drops: Drops {}
@@ -376,6 +380,8 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if what is .Files(paths) { ui.answer_files(mut state, paths, view) }
     if what is .Drop(d) { ui.drag_files(mut state, d, view) }
     if what is .CloseRequested {
+        // Or `before_close` would not know of a word that the input method has not finished.
+        ui.finish_composition(mut state, view)
         ui.leave = .Waits
         ui.build(mut state, view)
     }
@@ -396,7 +402,10 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.point_at_note(mut state, p.at, .Leave, view)
         return
     }
-    if what is .Key(k) { ui.go_on_from_lit(k) }
+    if what is .Key(k) {
+        ui.left_key = false
+        ui.go_on_from_lit(k)
+    }
     ui.input.start(at, what)
     ui.follow(mut state, match what {
         .Pointer(p) => .Pointer(p)
@@ -427,6 +436,8 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
     // What the program has scrolled out of sight before this event is not the user's doing.
     let hidden = ui.focused() is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
     let was = ui.focused()
+    // Set once an action is offered, also when nobody does it.
+    let bound = false
     while ui.next_step() is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
@@ -463,10 +474,16 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                 .Text(t) => ui.type_text(mut state, t, view)
                 .Nothing => {}
             }
-            .Action { binding, .. } => while ui.input.visit() is .Some(v) {
-                if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
+            .Action { binding, .. } => {
+                bound = true
+                ui.left_key = false
+                while ui.input.visit() is .Some(v) {
+                    if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
+                }
             }
-            .Key(k) => if !ui.type_key(mut state, k.clone(), view) {
+            .Key(k) => {
+                ui.left_key = false
+                if ui.type_key(mut state, k.clone(), view) { continue }
                 if ui.walks(k) {
                     // A handler that let the key go on may have removed the control or the menu with the focus.
                     ui.settle_view(mut state, view)
@@ -477,7 +494,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                 } else if ui.spells(k) {
                     ui.settle_view(mut state, view)
                     ui.jump(k)
-                }
+                } else if !(k.name is .Escape) { ui.left_key = k.down && !bound && ui.menu_in_use() is .None }
                 ui.escape(mut state, k, view)
             }
         }

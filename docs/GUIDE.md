@@ -21,7 +21,7 @@ Ichor is an early version, so check this list first.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
-- The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
+- The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
 
@@ -808,7 +808,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 
 **"Don't Save" gives up what the third argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
 
-The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
+The close button, Cmd-W, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
 
 A test closes the window like this:
 
@@ -845,6 +845,10 @@ ui.on_action(Act.SaveAs) { me.naming = true }?
 **An entry is disabled while nothing takes its action.** So "Save" is gray until there is something to save. Put these handlers next to the outermost container, as here. One inside a container hears its action only while the focus is in there too.
 
 `bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
+
+**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing.
+
+An app that needs one of these keys binds it, for example Cmd-W to close a tab. The key is then the app's, also while there is no tab to close, and the user closes the window by its button or from the Window menu. Give the action an entry in the menu bar as well. Otherwise "Close" still shows Cmd-W next to it.
 
 A key is tied to the action, and the menu shows it next to the entry. `main` passes this function as `start` in its `Setup`:
 

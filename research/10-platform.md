@@ -76,6 +76,25 @@ Work that arrives late is not lost either (verified with `lab/platform_leave`, f
 - Under a dialog the entries of the program are disabled, and the Edit entries work in its name field. Jobs and frames go on. Its answer comes once, or an empty one after Cancel.
 - After a quit event under a dialog, the dialog stays. Once it was cancelled, the question about unsaved work showed, and "Save" there wrote the text and closed the window.
 
+**Command-W and Command-M are in a Window menu of ours**, the last one in every bar. "Close" is there and not under File, because only the program knows which of its menus that is. System Settings and Calculator have it there too, TextEdit under File (verified, macOS 27.3). AppKit adds the list of windows, "Close All" and the entries for tiling by itself.
+
+Both keys go to the program before AppKit's menu sees them, and `Platform.leave_key` gives back those that nothing used or is bound to. The answer has to come inside AppKit's call, as with dropped files. Asking the program and not only its keymap keeps chords such as Command-K Command-W whole, and an `ui.on_key` that uses the key. Compared with a plain Swift app with the usual menus (verified, `lab/platform_close` and `lab/guide_files`):
+
+| State | Command-W | Command-M |
+|---|---|---|
+| Nothing open, or a field with the focus | Asks to close | Dock |
+| Japanese unfinished in the field | Asks to close. Ichor keeps the word, so it counts as unsaved | Dock |
+| Sheet in AppKit, `ui.modal` in Ichor | Nothing | Dock |
+| Dialog to open files | Cancels the dialog | Dock, with the dialog |
+| Dialog to save | Nothing | Dock, with the dialog |
+| Popover in AppKit, open menu in Ichor | Nothing | Nothing |
+
+In Ichor we did not try Command-M in an unfinished word or under a dialog to save.
+
+One difference is left: AppKit disables "Close" and the close button under a sheet. Ichor's modal leaves both enabled, and they ask `ui.before_close` as always.
+
+A window in the Dock comes back by a click there, from the Window menu, and by itself when somebody quits and it has a question. "Close All" (Command-Option-W) presses every close button at once: the window without unsaved work closed while the other one asked.
+
 Three facts about AppKit cost time:
 
 - After a sheet, AppKit gave the keyboard to no window. That hit our window after a dialog, and the open dialog after its own "Go to Folder" (Command-Shift-G). AppKit asks `isRunning` first, and that is false because `[NSApp run]` never runs here. Our application is a subclass that answers yes. In a plain Swift program that pulls events, this answer alone cured it, and calling `updateWindows` did not (verified, macOS 27.3.1).
@@ -118,6 +137,7 @@ Dragged from Finder with the real pointer (verified, `lab/platform_drop`):
 - After Escape, after leaving the window and over a place that takes nothing, no outline stayed and nothing arrived.
 - The view may change under a resting pointer. When the inner container stopped taking files, the outline moved to the outer one, and a modal that opened took it away.
 - With Command held, Finder only offers to move the files. Ichor takes them only as a copy, so they stay where they are.
+- A popover in front of the container covers the outline, and takes no files itself.
 - An open file dialog keeps files from the window behind it. Dropped on the dialog itself, a file gets selected there, which macOS does.
 - A window behind Finder shows the outline too, and macOS brings it to the front while the files rest. A plain AppKit window that accepts files does the same.
 - A folder from the Desktop arrived in a `.app` made by `ichor.bundle`. A scratch program in one could list the folder.
@@ -228,7 +248,7 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 ## Open
 
-- The menu bar has no Window or Help menu, no recent files and no Services. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
+- The menu bar has no Help menu, no recent files and no Services. A menu that a program calls Help comes before Window, and in AppKit apps it comes after. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
 - A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out. Files dropped on the icon in the Dock do not arrive.
 - macOS asks before a program reads the Desktop. On the satellite it did not ask, even for a file that nobody had dropped, so we have not seen that a drop alone gives a `.app` the right to read.
