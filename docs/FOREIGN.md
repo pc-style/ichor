@@ -17,3 +17,9 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `lab/render_waits/probe.m`, `run.sh` | Objective-C, Shell | Loaded into a Blood program on a Mac to time its waits for a drawable, without a hook in the renderer. Evidence for `research/05-rendering.md`. |
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
 | `lab/render_failures/gpu.blood`, the `KERNELS` string | Metal Shading Language | Two small kernels, to see what Metal reports about work that fails. Evidence for `research/05-rendering.md`. |
+
+These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`.
+
+| File | Functions | Reason |
+|---|---|---|
+| `pkg/inspect/site.blood` | `memcpy`, `strlen` | Reads the record that the compiler keeps of a call, which is where the inspector gets the file and the line. `std.Site` says nothing but its address. A program that ships does not depend on this package. |

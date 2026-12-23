@@ -1,0 +1,82 @@
+/// Writes four pictures into `/tmp/inspector`: a node that was chosen, one that is being picked, a small window,
+/// and a field for a password.
+namespace lab.inspect_picture
+
+const SCALE: f32 = 2.0
+
+struct Shown<S> { ui: ichor.Ui, me: S, view: fn(mut ichor.Ui, mut S) -> (), tool: ichor.inspect.Inspector, scene: ichor.scene.Scene, cpu: ichor.render.CpuRenderer, metrics: ichor.event.Metrics }
+
+fn show<S: std.Storable>(view: fn(mut ichor.Ui, mut S) -> (), move me: S, size: ichor.Size) -> Shown<S> needs { std.sys.Fs, ichor.inspect.Sites } fails { std.sys.IoError, ichor.text.FontError } {
+    let ui = ichor.Ui.new(size, SCALE)
+    ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+    ichor.inspect.prepare(mut ui)
+    let s = Shown<S> {
+        ui: move ui, me: move me, view, tool: ichor.inspect.Inspector.new(), scene: ichor.scene.Scene.new(size)
+        cpu: ichor.render.CpuRenderer.new(), metrics: ichor.event.Metrics { size, scale: SCALE }
+    }
+    s.ui.build(mut s.me, view)
+    s.frame()
+    s
+}
+
+fn Shown.send<S: std.Storable>(mut s: Shown<S>, what: ichor.event.WindowEvent) { if s.tool.hear(s.ui, 0, what) is .Passed { s.ui.handle(mut s.me, 0, what, s.view) } }
+
+fn Shown.point<S: std.Storable>(mut s: Shown<S>, kind: ichor.event.PointerKind, at: ichor.Point) { s.send(.Pointer(ichor.event.Pointer { kind, at })) }
+
+/// Brings the picture up to date.
+fn Shown.frame<S: std.Storable>(mut s: Shown<S>) needs { ichor.inspect.Sites } {
+    let cost: Option<ichor.perf.Frame> = .None
+    if s.ui.dirty || !s.tool.is_dirty() {
+        s.ui.paint(mut s.scene, .Some(0))
+        cost = s.ui.end_frame()
+    }
+    if s.tool.compose(s.ui, 0, cost, s.scene, s.metrics) { s.cpu.update(s.tool.textures) } else { s.cpu.update(s.ui.textures) }
+    s.tool.drawn(true)
+    s.ui.textures.clear()
+}
+
+fn Shown.save<S: std.Storable>(mut s: Shown<S>, name: str) needs { std.sys.Fs, ichor.inspect.Sites } fails { std.sys.IoError, image.Error } {
+    s.frame()
+    let list = ichor.scene.DrawList.new()
+    list.build(s.tool.picture, SCALE)
+    let out = ichor.render.Picture {}
+    s.cpu.render(s.tool.picture, list, mut out)
+    std.sys.Fs.write("/tmp/inspector/$name.png", image.png_encode(image.Image { w: out.w, h: out.h, pixels: out.pixels.clone() })?)?
+}
+
+fn Shown.shortcut<S: std.Storable>(mut s: Shown<S>) {
+    let mods = if s.ui.mac_keys { ichor.event.Mods { meta: true, alt: true } } else { ichor.event.Mods { ctrl: true, shift: true } }
+    s.send(.Key(ichor.event.Key { down: true, name: .Char, base: "i", mods }))
+}
+
+const PRESS: ichor.event.PointerKind = ichor.event.PointerKind.Down { button: ichor.event.Button.Left, clicks: 1 }
+const RELEASE: ichor.event.PointerKind = ichor.event.PointerKind.Up { button: ichor.event.Button.Left }
+
+/// Types into the example, and shows what lies at `at`.
+fn files(size: ichor.Size, at: ichor.Point, chosen: bool, name: str) needs { std.sys.Fs, ichor.inspect.Sites } fails { std.sys.IoError, image.Error, ichor.text.FontError } {
+    let s = show(example.files, example.files_sample(240), size)?
+    for word in ["r", "e", "c"] { s.send(.Commit(word.clone())); s.frame() }
+    s.shortcut()
+    s.point(.Move, at)
+    if chosen { s.point(PRESS, at); s.point(RELEASE, at) }
+    s.save(name)?
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, image.Error, ichor.text.FontError } {
+    provide { ichor.inspect.Sites } {
+        let on_row = ichor.Point { x: 21.0, y: 146.0 }
+        files(ichor.Size { w: 760.0, h: 620.0 }, on_row, true, "chosen")?
+        files(ichor.Size { w: 760.0, h: 620.0 }, ichor.Point { x: 340.0, y: 200.0 }, false, "picking")?
+        files(ichor.Size { w: 300.0, h: 480.0 }, on_row, true, "small")?
+        let s = show(example.login, example.Login.new(), ichor.Size { w: 700.0, h: 460.0 })?
+        let field = s.ui.rect(s.ui.find(.TextField, "Password") ?? s.ui.tree.root())
+        let at = ichor.Point { x: field.x + 14.0, y: field.y + field.h / 2.0 }
+        for kind in [ichor.event.PointerKind.Move, PRESS, RELEASE] { s.point(kind, at) }
+        s.send(.Commit("correct horse"))
+        s.frame()
+        s.shortcut()
+        s.point(PRESS, at)
+        s.point(RELEASE, at)
+        s.save("password")?
+    }
+}
