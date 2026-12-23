@@ -23,11 +23,16 @@ pub enum Notice {
     /// Nodes came, went or moved.
     Arranged
     Focused(ichor.core.NodeId)
+    /// This alert appeared, or its `Mirror.message` is another one. Say it now. It comes last, because a tool
+    /// may drop what it is saying when the focus or the caret moves.
+    Said(ichor.core.NodeId)
 }
 
 pub struct Mirror {
     /// What the last `apply` changed.
     pub notices: Vec<Notice>
+    /// While `apply` runs: the nodes with new words.
+    priv worded: Vec<ichor.core.NodeId>
     priv focus: ichor.core.NodeId
     /// By slot. An entry whose slot is not live is stale.
     priv gens: Vec<u32>
@@ -49,7 +54,7 @@ priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
 /// A copy that holds nothing. It has a root after the first `apply`.
 pub fn Mirror.new() -> Mirror {
     Mirror {
-        notices: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
+        notices: [], worded: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
         starts: [], layers: [Layer { id: ROOT }], floor: 0
     }
 }
@@ -57,6 +62,8 @@ pub fn Mirror.new() -> Mirror {
 /// Brings the copy up to date and lists in `notices` what differs.
 pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     m.notices.clear()
+    // A tool that has just come reads what is there by itself.
+    let starts = !m.contains(ROOT)
     let arranged = false
     let focused = m.focused()
     for id in c.gone {
@@ -67,6 +74,7 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     }
     for d in c.entries {
         let slot = d.id.slot
+        if d.entry.role is .Alert | .Text && !(m.contains(d.id) && m.entries[slot].role == d.entry.role && m.entries[slot].name == d.entry.name) { m.worded.push(d.id) }
         if m.claim(d.id) {
             m.entries[slot] = d.entry.clone()
             arranged = true
@@ -102,6 +110,8 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     }
     if c.focus is .Some(id) { m.focus = id }
     if m.focused() != focused { m.notices.push(.Focused(m.focused())) }
+    if !starts { for i in 0..m.worded.len() { m.tell_alert(m.worded[i]) } }
+    m.worded.clear()
 }
 
 /// Whether `id` still names a node.
@@ -128,8 +138,10 @@ pub fn Mirror.parent(m: Mirror, id: ichor.core.NodeId) -> ichor.core.NodeId requ
 
 /// Fills `out` with what a tool finds in `id`, in reading order. What is in a group that only serves
 /// layout counts as being in `id`. Text in a button, checkbox, switch, slider, cell or header is left out
-/// when that has a name, or a tool would say both. Text in a text field is always left out. So is a layer that does
-/// not show, and everything below a modal, but not a layer that was opened in there and shows.
+/// when that has a name, or a tool would say both. Text in a text field is always left out. The rows of a table
+/// are in the table and not in the part of it that scrolls. A text with links counts as a group: a tool finds the
+/// links and the words between them. Also left out is a layer that does not show, and everything below a modal, but
+/// not a layer that was opened in there and shows.
 pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
     out.clear()
     let at = m.first[id.slot]
@@ -138,6 +150,38 @@ pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core
         if shown { out.push(m.id_at(at)) }
         at = m.after(at, id.slot, !shown)
     }
+}
+
+/// What a tooltip says about `id`, or nothing. It explains the container that it was opened in. A tool does not
+/// find one that only serves layout, so there it explains each thing in it, as it shows for the user when one of
+/// them has the focus. A tooltip that only repeats the name is left out, or a tool would say it twice.
+pub fn Mirror.help(m: Mirror, id: ichor.core.NodeId) -> view str requires m.contains(id) {
+    let at = id.slot
+    loop {
+        for l in m.layers {
+            if !l.explains || m.parents[l.id.slot] != at { continue }
+            return if m.entries[l.id.slot].name == m.entries[id.slot].name { "" } else { m.entries[l.id.slot].name }
+        }
+        // What is in a layer is not explained by what is around it.
+        if m.starts[at] != 0 || m.parents[at] == ichor.tree.NONE { return "" }
+        at = m.parents[at]
+        if m.is_shown(at) { return "" }
+    }
+}
+
+/// What an alert says: its name, or the texts in it when it has none.
+pub fn Mirror.message(m: Mirror, id: ichor.core.NodeId) -> str requires m.contains(id) {
+    let out = m.entries[id.slot].name.clone()
+    if !out.is_empty() { return out }
+    let at = m.first[id.slot]
+    while at != ichor.tree.NONE {
+        if m.entries[at].role is .Text && m.is_shown(at) && !m.entries[at].name.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(m.entries[at].name)
+        }
+        at = m.after(at, id.slot, true)
+    }
+    out
 }
 
 /// The node's box in the window, in points. It is not cut to what a scrolling node shows of it.
@@ -183,7 +227,9 @@ priv fn Mirror.topmost(m: Mirror, slot: u32, from: ichor.Point, at: ichor.Point)
     while next != ichor.tree.NONE {
         if m.starts[next] == 0 {
             let inner = m.topmost(next, ichor.Point { x: box.x - p.scroll.x, y: box.y - p.scroll.y }, at)
-            if inner != ichor.tree.NONE { found = inner }
+            // The words after a link begin in its line, so that their box can cover it.
+            let covers = found != ichor.tree.NONE && inner != ichor.tree.NONE && m.entries[found].role is .Link && m.entries[inner].role is .Text && m.parents[found] == m.parents[inner]
+            if inner != ichor.tree.NONE && !covers { found = inner }
         }
         next = m.next[next]
     }
@@ -206,6 +252,7 @@ pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool re
         .Press => can.press && enabled
         .Focus => can.focus && enabled
         .Write(_) => can.edit && enabled
+        .Caret(_) => can.caret && enabled
         .Step { .. } => can.step && enabled
         .Select(_) => can.select && enabled
         .Reveal => true
@@ -233,14 +280,29 @@ priv fn Mirror.says_something(m: Mirror, slot: u32) -> bool {
         if !m.entries[slot].name.is_empty() { return true }
         if !m.entries[slot].clips { return false }
     } else if !(m.entries[slot].role is .Text | .Image) { return true }
+    if m.has_parts(slot) { return false }
     // Text, a picture, or a part that scrolls: a text field has the first and the last, and is one thing to a tool. The name of a
     // control does not stand for the tooltip or the menu that was opened in it.
     let up = if m.starts[slot] == 0 { m.parents[slot] } else { ichor.tree.NONE }
+    let scrolls = m.entries[slot].role is .Group
     while up != ichor.tree.NONE {
+        // The rows of a table scroll in a part of it, and a tool looks for them in the table itself. A table can
+        // have the focus, so this comes first.
+        if scrolls && m.entries[up].role is .Table { return false }
         if m.entries[up].hides_text() is .Some(hides) { return !hides }
+        // What scrolls inside a row is not that part.
+        if scrolls && m.entries[up].role is .Row { return true }
         up = if m.starts[up] == 0 { m.parents[up] } else { ichor.tree.NONE }
     }
     true
+}
+
+/// Whether it is a text with links, which says nothing that the nodes in it do not say.
+priv fn Mirror.has_parts(m: Mirror, slot: u32) -> bool {
+    if !(m.entries[slot].role is .Text) { return false }
+    let at = m.first[slot]
+    while at != ichor.tree.NONE && m.starts[at] != 0 { at = m.next[at] }
+    at != ichor.tree.NONE
 }
 
 /// Whether the name of a control stands for the text inside it. `None` for what is not a control: there
@@ -328,6 +390,16 @@ priv fn Mirror.compare(mut m: Mirror, id: ichor.core.NodeId, now: Entry) {
 /// Says once that other rows are selected in the table.
 priv fn Mirror.tell_rows(mut m: Mirror, table: ichor.core.NodeId) {
     if !m.notices.contains(.RowsSelected(table)) { m.notices.push(.RowsSelected(table)) }
+}
+
+/// Says once that the alert which `id` is, or belongs to, has new words. The name of an alert stands for the
+/// text in it.
+priv fn Mirror.tell_alert(mut m: Mirror, id: ichor.core.NodeId) {
+    let up = id.slot
+    while up != ichor.tree.NONE && !(m.entries[up].role is .Alert) { up = m.parents[up] }
+    if up == ichor.tree.NONE || !m.is_reachable(up) || up != id.slot && !m.entries[up].name.is_empty() { return }
+    let alert = m.id_at(up)
+    if !m.notices.contains(.Said(alert)) && !m.message(alert).is_empty() { m.notices.push(.Said(alert)) }
 }
 
 /// The table around the node in `slot` if that is a row.

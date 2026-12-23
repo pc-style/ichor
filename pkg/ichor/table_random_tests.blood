@@ -1,0 +1,457 @@
+/// Tables while the user, the program and time do anything in any order. A small model says which rows are chosen.
+namespace ichor.table_tests
+
+/// Rows with the keys 0, 1, .. in `names`, of which `rows` are shown. The menu of a row belongs to the chosen ones.
+struct Stock {
+    names: Vec<str>
+    rows: Vec<u64>
+    columns: ichor.Columns<By> = ichor.Columns.new()
+    chosen: ichor.Chosen = ichor.Chosen.new()
+    menu: Option<(u64, ichor.Point)> = .None
+    /// The row that was the current one when each was opened.
+    opened: Vec<u64> = []
+}
+
+const PAIR: [ichor.Column<By>; 2] = [ichor.Column { id: .Name, name: "Name" }, ichor.Column { id: .Count, name: "Count", width: 60.0 }]
+
+fn Stock.pick(mut me: Stock, p: ichor.Pick) {
+    if p is .Open && me.chosen.current() is .Some(k) { me.opened.push(k) }
+    me.chosen.pick(p, me.rows.len()) { i => me.rows[i] }
+}
+
+fn Stock.throw_away(mut me: Stock) {
+    me.rows.retain({ it => !me.chosen.has(it) })
+    me.menu = .None
+}
+
+fn stock_view(mut ui: ichor.Ui, mut me: Stock) {
+    let cells = ui.cells(me.columns, PAIR)
+    try {
+        ui.table("Stock") { ui =>
+            ui.heads(mut me.columns, PAIR, cells)?
+            ui.on_pick() { p => me.pick(p) }?
+            ui.on_letters() { word => me.chosen.find(word, me.rows.len(), { i => me.names[me.rows[i]] }) { i => me.rows[i] } }?
+            ui.list(mut me, me.rows.len(), { me, i => me.rows[i] }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
+                let key = me.rows[i]
+                ui.row(if me.chosen.has(key) { CHOSEN } else { LINE }) { ui =>
+                    ui.role(.Row, "$key", selected: .Some(me.chosen.has(key)))
+                    ui.on_pointer(.Right) { p => if p.kind is .Down { me.menu = .Some((key, p.at)) } }?
+                    ui.cell(cells, 0, me.names[key])
+                    ui.write_cell(cells, 1) { out => out.push_u64(key) }
+                    if me.menu is .Some(m) && m.0 == key {
+                        ui.popover(at: .Some(m.1), focus: true) { ui =>
+                            ui.on_dismiss() { me.menu = .None }?
+                            ui.entry("Throw away") { me.throw_away() }?
+                            ui.entry("Turn over") { me.rows.reverse(); me.menu = .None }?
+                        }
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+const ROOM: ichor.Size = ichor.Size { w: 240.0, h: 130.0 }
+
+struct Side { ui: ichor.Ui, me: Stock }
+
+/// What one step does. Both sides take the same.
+enum Deed { Send(ichor.event.WindowEvent), Rows(Vec<u64>), Size(f32), Shut }
+
+fn Side.take(mut s: Side, now: u64, d: Deed) {
+    match d {
+        .Send(e) => s.ui.handle(mut s.me, now, e.clone(), stock_view)
+        .Rows(rows) => {
+            s.me.rows = rows.clone()
+            s.ui.build(mut s.me, stock_view)
+        }
+        .Shut => {
+            s.me.menu = .None
+            s.ui.build(mut s.me, stock_view)
+        }
+        .Size(h) => s.ui.handle(mut s.me, now, .Resized(ichor.event.Metrics { size: ichor.Size { w: ROOM.w, h }, scale: 1.0 }), stock_view)
+    }
+}
+
+/// The word typed so far, as the model has it.
+struct Letters { word: str = "", until: u64 = 0 }
+
+fn Side.list(s: Side) -> ichor.Rect { s.ui.rect(s.ui.lists[0].id) }
+
+/// How far the rows are scrolled, from the first one that is drawn.
+fn Side.scrolled(s: Side) -> f32 {
+    for r in s.ui.lists[0].rows { if !r.apart { return r.index.to_f32() * 20.0 - (s.ui.rect(r.id).y - s.list().y) } }
+    0.0
+}
+
+/// The row at `y` in the window, worked out from how tall rows are: `.None` outside of the list.
+fn Side.row_at(s: Side, y: f32) -> Option<Option<u64>> {
+    let r = s.list()
+    if y < r.y || y >= r.y + r.h { return .None }
+    let i = ((y - r.y + s.scrolled()) / 20.0).to_u64()
+    .Some(if i < s.me.rows.len() { .Some(i) } else { .None })
+}
+
+fn Side.whole_rows(s: Side) -> (u64, u64) {
+    let (from, to) = (s.scrolled(), s.scrolled() + s.list().h)
+    let first = std.f32.ceil((from - 0.5) / 20.0).to_u64()
+    let last = std.num.min(std.f32.floor((to + 0.5) / 20.0).to_u64(), s.me.rows.len()).saturating_sub(1)
+    if first <= last { (first, last) } else { (last, last) }
+}
+
+/// Where a page key goes from row `at`: to the edge of the view, and from there as far again.
+fn page_to(at: Option<u64>, first: u64, last: u64, count: u64, down: bool) -> u64 {
+    let end = count.saturating_sub(1)
+    let far = std.num.max(last.saturating_sub(first), 1)
+    let .Some(i) = at else { return if down { 0 } else { end } }
+    if down { if i >= first && i < last { last } else { std.num.min(i + far, end) } } else if i > first && i <= last { first } else { i.saturating_sub(far) }
+}
+
+/// The box of the open menu, unless it is out of sight.
+fn Side.menu(s: Side) -> Option<ichor.Rect> {
+    let .Some(id) = s.ui.find(.Button, "Throw away") else { return .None }
+    if s.ui.is_dark(id.slot) { .None } else { .Some(s.ui.rect(s.ui.tree.id_at(s.ui.tree.parent_of(id.slot)))) }
+}
+
+fn Side.holder(s: Side) -> str { match s.ui.focused() { .Some(id) => s.ui.label(id.slot).to_owned(), .None => "" } }
+
+fn letter_key(text: str) -> ichor.event.WindowEvent { .Key(ichor.event.Key { down: true, name: .Char, base: text.lower(), text: text.clone() }) }
+
+fn same_things(a: ichor.access.Mirror, b: ichor.access.Mirror, ui: ichor.Ui) -> Option<str> {
+    if a.focused() != b.focused() { return .Some("focus") }
+    for slot in 0..ui.tree.slots() {
+        let id = ui.tree.id_at(slot.to_u32())
+        if !ui.tree.contains(id) { continue }
+        if a.frame(id) != b.frame(id) { return .Some("frame of ${ui.label(slot.to_u32())}") }
+        if a.entry(id).to_owned() != b.entry(id).to_owned() { return .Some("entry of ${ui.label(slot.to_u32())}") }
+    }
+    .None
+}
+
+const NAMES: [str; 8] = ["a", "ab", "Aab", "b", "ba", "Bab", "abb", ""]
+
+test "whatever happens to the rows, the picks, the words and the menu are for those that the user sees" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let n = t.pick(14)
+        let me = Stock { names: [NAMES[t.pick(8)].clone() for _ in 0..40u64], rows: [i for i in 0..n] }
+        let made = n
+        let heard = Side { ui: ichor.Ui.new(ROOM, 1.0, false), me }
+        heard.ui.build(mut heard.me, stock_view)
+        let s = heard.clone()
+        heard.take(0, .Send(.Access(.Listen)))
+        let old = ichor.access.Mirror.new()
+        let want = ichor.tests.Simple {}
+        let word = Letters {}
+        let opened: Vec<u64> = []
+        let (now, focus) = (0u64, false)
+        for _ in 0..30 {
+            let mods = [ichor.event.Mods {}, ichor.event.Mods {}, ichor.event.Mods { shift: true }, ichor.event.Mods { ctrl: true }][t.pick(4)]
+            let at = ichor.Point { x: t.pick(45).to_f32() * 5.0, y: t.pick(135).to_f32() }
+            let menu = s.menu()
+            now += [1_000_000u64, 100_000_000, 700_000_000, 1_100_000_000][t.pick(4)]
+            let was = s.me.clone()
+            // What the model makes of the step.
+            let pick: Option<ichor.Pick> = .None
+            let steps: Vec<Deed> = []
+            // The step brings the current row into view.
+            let shows = false
+            match t.pick(13) {
+                0 | 1 | 2 => {
+                    let clicks: u8 = if t.pick(4) == 0 { 2 } else { 1 }
+                    let button: ichor.event.Button = if t.pick(3) == 0 { .Right } else { .Left }
+                    t.show("press", "${at.x},${at.y} clicks $clicks right ${button is .Right} shift ${mods.shift} ctrl ${mods.ctrl}")
+                    for kind in [ichor.event.PointerKind.Down { button, clicks }, .Up { button }] { steps.push(.Send(.Pointer(ichor.event.Pointer { kind, at, mods }))) }
+                    if menu is .None && s.row_at(at.y) is .Some(row) {
+                        pick = .Some(match row {
+                            .None => .Nothing
+                            .Some(i) => if button is .Right { .Menu(i) } else if mods.shift { .Extend(i) } else if mods.ctrl { .Toggle(i) } else if clicks == 2 { .Open } else { .Only(i) }
+                        })
+                        focus = true
+                    }
+                }
+                3 | 4 | 5 => {
+                    let k = t.pick(7)
+                    let name = [ichor.event.KeyName.Up, .Down, .Home, .End, .PageUp, .PageDown, .Enter][k]
+                    let shift = k < 6 && mods.shift
+                    t.show("key", "$name shift $shift")
+                    steps.push(.Send(.Key(ichor.event.Key { down: true, name, mods: ichor.event.Mods { shift } })))
+                    if menu is .None && focus {
+                        let (first, last) = s.whole_rows()
+                        pick = .Some(match k {
+                            0 => .Go { to: .Up, extend: shift }
+                            1 => .Go { to: .Down, extend: shift }
+                            2 => .Go { to: .First, extend: shift }
+                            3 => .Go { to: .Last, extend: shift }
+                            4 | 5 => {
+                                let to = page_to(ichor.tests.index_of_key(was.rows, want.at), first, last, was.rows.len(), k == 5)
+                                if was.rows.is_empty() { .Go { to: .First } } else if shift { .Extend(to) } else { .Only(to) }
+                            }
+                            _ => .Open
+                        })
+                        shows = k < 6
+                    }
+                }
+                6 => {
+                    t.show("all", now)
+                    steps.push(.Send(.Key(ichor.event.Key { down: true, name: .Char, base: "a", mods: ichor.event.Mods { ctrl: true } })))
+                    if menu is .None && focus { pick = .Some(.All) }
+                }
+                7 | 8 => {
+                    let c = ["a", "b", "B", "x"][t.pick(4)]
+                    t.show("letter", "$c at $now")
+                    steps.push(.Send(letter_key(c)))
+                    if menu is .None && focus {
+                        if now >= word.until { word.word = "" }
+                        let next = "${word.word}$c"
+                        let names = [was.names[k].clone() for k in was.rows]
+                        let (to, whole) = ichor.tests.row_of_word(names, ichor.tests.index_of_key(was.rows, want.at), next)
+                        if whole { word.word = next }
+                        word.until = now + 1_000_000_000
+                        if to is .Some(i) {
+                            want.pick(was.rows, .Only(i))
+                            shows = true
+                        }
+                    }
+                }
+                9 => {
+                    let dy = [-37.0f32, 37.0, -200.0, 200.0][t.pick(4)]
+                    t.show("wheel", dy)
+                    steps.push(.Send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 50.0, y: 60.0 }, dx: 0.0, dy, unit: .Points, phase: .Notch })))
+                }
+                10 => {
+                    t.show("escape", now)
+                    steps.push(.Send(.Key(ichor.event.Key { down: true, name: .Escape })))
+                }
+                11 => {
+                    let h = [130.0f32, 60.0, 90.0, 300.0][t.pick(4)]
+                    t.show("height", h)
+                    steps.push(.Size(h))
+                }
+                _ => {
+                    let rows = s.me.rows.clone()
+                    match t.pick(5) {
+                        0 => rows.reverse()
+                        1 => rows = [k for k in rows if t.pick(3) > 0]
+                        2 => rows = [k for k in 0..made]
+                        3 => if made < 40 {
+                            rows.insert(t.pick(rows.len() + 1), made) ?? ()
+                            made += 1
+                        }
+                        _ => if !rows.is_empty() { rows.swap(t.pick(rows.len()), t.pick(rows.len())) }
+                    }
+                    t.show("rows", rows.clone())
+                    steps.push(.Rows(rows))
+                }
+            }
+            if pick is .Some(p) {
+                if p is .Open && want.at is .Some(k) { opened.push(k) }
+                want.pick(was.rows, p)
+                word.word = ""
+            }
+            for d in steps {
+                heard.take(now, d)
+                s.take(now, d)
+            }
+            // FAULT: a menu that a job moves out of sight can come back without the focus. Here it closes.
+            if s.me.menu is .Some(_) && s.menu() is .None {
+                heard.take(now, .Shut)
+                s.take(now, .Shut)
+            }
+            want.set.sort()
+            t.show("chosen", s.me.chosen.keys().to_vec())
+            t.show("wanted", want.set.clone())
+            if s.me.chosen.keys().to_vec() != want.set || s.me.chosen.current() != want.at || s.me.opened != opened { return false }
+            if heard.me.chosen != s.me.chosen || heard.me.rows != s.me.rows { t.show("why", "a tool that listens changes something"); return false }
+            // The focus stays in the table, or in its menu.
+            let holder = s.holder()
+            let open = s.menu().is_some()
+            t.show("focus", "$holder, menu $open")
+            if open && !["Throw away", "Turn over"].any({ it => it == holder }) || !open && holder != (if focus { "Stock" } else { "" }) { return false }
+            if open && !(s.me.menu is .Some(m) && s.me.rows.contains(m.0)) { return false }
+            if shows && want.at is .Some(k) && !s.me.rows.is_empty() {
+                let .Some(row) = s.ui.find(.Row, "$k") else { t.show("why", "the current row is not drawn"); return false }
+                let (r, l) = (s.ui.rect(row), s.list())
+                if r.y < l.y - 0.5 || r.y + r.h > l.y + l.h + 0.5 { t.show("why", "the current row is out of view"); return false }
+            }
+            let again = s.clone()
+            again.ui.build(mut again.me, stock_view)
+            if again.ui.kept() != s.ui.kept() || !again.ui.changed.is_empty() { t.show("why", "another build changes something"); return false }
+            if t.pick(3) == 0 { continue }
+            let _ = ichor.tests.hear(mut heard.ui, mut old)
+            let new = ichor.access.Mirror.new()
+            let other = s.clone()
+            other.take(now, .Send(.Access(.Listen)))
+            let _ = ichor.tests.hear(mut other.ui, mut new)
+            if same_things(old, new, other.ui) is .Some(what) { t.show("a tool knows another", what); return false }
+        }
+        true
+    }
+}
+
+/// A table whose columns come and go, by their place in `SHELF`.
+struct Shelf { shown: Vec<u64>, columns: ichor.Columns<By> = ichor.Columns.new(), query: str = "" }
+
+const SHELF: [(By, str, f32, f32); 5] = [(.Mark, "Mark", 50.0, 40.0), (.Name, "Name", 0.0, 80.0), (.Note, "Note", 100.0, 30.0), (.Count, "Count", 60.0, 40.0), (.Place, "Place", 0.0, 40.0)]
+
+/// "Mark" sorts nothing.
+fn column_of(c: u64) -> ichor.Column<By> { ichor.Column { id: SHELF[c].0, name: SHELF[c].1, width: SHELF[c].2, least: SHELF[c].3, sorts: c != 0, align: if c == 3 { .End } else { .Start } } }
+
+fn shelf_view(mut ui: ichor.Ui, mut me: Shelf) {
+    let columns = [column_of(c) for c in me.shown]
+    let cells = ui.cells(me.columns, columns)
+    try {
+        ui.field("Search", mut me.query)?
+        ui.table("Shelf") { ui =>
+            ui.heads(mut me.columns, columns, cells)?
+            ui.on_pick() { _ => {} }?
+            ui.list(mut me, 30, { _, i => i }, style: cells.rows()) { ui, me, i =>
+                ui.row(LINE) { ui =>
+                    ui.role(.Row, "$i")
+                    for k in 0..me.shown.len() { ui.cell(cells, k, SHELF[me.shown[k]].1) }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Bench { ui: ichor.Ui, me: Shelf }
+
+fn Bench.send(mut b: Bench, e: ichor.event.WindowEvent) { b.ui.handle(mut b.me, 0, e, shelf_view) }
+
+fn Bench.head(b: Bench, c: u64) -> Option<ichor.Rect> { if b.ui.find(.ColumnHeader, SHELF[c].1) is .Some(id) { .Some(b.ui.rect(id)) } else { .None } }
+
+/// Where a column begins, from the first one. A narrower table scrolls less far sideways.
+fn Bench.place(b: Bench, c: u64) -> Option<f32> { if b.me.shown.contains(c) && b.head(c) is .Some(r) && b.head(b.me.shown[0]) is .Some(first) { .Some(r.x - first.x) } else { .None } }
+
+fn Bench.wide(b: Bench) -> Vec<(u64, f32)> { [(c, if b.head(c) is .Some(r) { r.w } else { 0.0 }) for c in b.me.shown] }
+
+fn Bench.holder(b: Bench) -> str { match b.ui.focused() { .Some(id) => b.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// Whether each name stands above its cells in every row, and nothing lies above another.
+fn Bench.lines_up(b: Bench) -> bool {
+    for r in b.ui.lists[0].rows {
+        let at = b.ui.tree.first_child(b.ui.tree.first_child(r.id.slot))
+        if at == ichor.tree.NONE { at = b.ui.tree.first_child(r.id.slot) }
+        let end: Option<f32> = .None
+        for c in b.me.shown {
+            let .Some(h) = b.head(c) else { return false }
+            let cell = b.ui.rect(b.ui.tree.id_at(at))
+            if (cell.x - h.x).abs() > 0.01 || (cell.w - h.w).abs() > 0.01 || end is .Some(e) && (h.x - e).abs() > 0.01 { return false }
+            end = .Some(h.x + h.w)
+            at = b.ui.tree.next_sibling(at)
+        }
+    }
+    true
+}
+
+/// A drag of the edge of a column: where it began, how wide that was, and what the columns were before.
+struct Pull { c: u64, x: f32, was: f32, before: ichor.Columns<By>, wide: Vec<(u64, f32)>, moved: bool = false }
+
+test "whatever columns come and go, an edge follows the pointer, the cells stay under their names and Tab stops once" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let some = [0u64, 1, 2, 3, 4]
+        let b = Bench { ui: ichor.Ui.new(ichor.Size { w: 400.0, h: 130.0 }, 1.0, false), me: Shelf { shown: [c for c in some if t.pick(4) > 0] } }
+        b.ui.build(mut b.me, shelf_view)
+        let pull: Option<Pull> = .None
+        for _ in 0..25 {
+            let (by, down) = (b.me.columns.sort, b.me.columns.down)
+            match t.pick(9) {
+                0 | 1 | 2 | 3 => match pull.clone() {
+                    .Some(p) => {
+                        let what = t.pick(6)
+                        let to = p.x + [0.0f32, 13.0, -9.0, 70.0, -200.0, 150.0][t.pick(6)]
+                        let at = ichor.Point { x: to, y: 28.0 }
+                        if what < 4 {
+                            t.show("move", to - p.x)
+                            let was = b.place(p.c)
+                            b.send(.Pointer(ichor.event.Pointer { kind: .Move, at }))
+                            if was is .Some(x) && b.head(p.c) is .Some(r) {
+                                let want = std.f32.max(p.was + to - p.x, SHELF[p.c].3)
+                                if to == p.x && !p.moved { want = p.was }
+                                t.show("width", (r.w, want))
+                                if (r.w - want).abs() > 0.01 || b.place(p.c) != .Some(x) { return false }
+                                pull = .Some(Pull { moved: true, ..p.clone() })
+                            }
+                        } else if what == 4 {
+                            t.show("up", to - p.x)
+                            b.send(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }))
+                            pull = .None
+                        } else {
+                            t.show("cancel", to - p.x)
+                            b.send(.Pointer(ichor.event.Pointer { kind: .Cancel, at }))
+                            if b.me.columns != p.before { t.show("why", "not the columns from before"); return false }
+                            if b.wide() != p.wide && b.me.shown == [w.0 for w in p.wide] { t.show("not the widths from before", (p.wide.clone(), b.wide())); return false }
+                            pull = .None
+                        }
+                    }
+                    .None => if !b.me.shown.is_empty() {
+                        let c = b.me.shown[t.pick(b.me.shown.len())]
+                        let .Some(r) = b.head(c) else { return false }
+                        let edge = t.pick(3) > 0
+                        let x = if edge { r.x + r.w - 4.0 } else { r.x + 9.0 }
+                        if x < 0.0 || x >= 400.0 { continue }
+                        t.show(if edge { "hold the edge of" } else { "press" }, SHELF[c].1)
+                        pull = if edge { .Some(Pull { c, x, was: r.w, before: b.me.columns.clone(), wide: b.wide() }) } else { .None }
+                        b.send(.Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: ichor.Point { x, y: r.y + 5.0 } }))
+                        if !edge {
+                            b.send(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: ichor.Point { x, y: r.y + 5.0 } }))
+                            if c != 0 {
+                                if b.me.columns.sort != .Some(SHELF[c].0) || b.me.columns.down != (by == .Some(SHELF[c].0) && !down) { return false }
+                                continue
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    if pull is .Some(_) { continue }
+                    let dx = [-60.0f32, 60.0, -500.0, 500.0][t.pick(4)]
+                    t.show("sideways", dx)
+                    b.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 100.0, y: 80.0 }, dx, dy: 0.0, unit: .Points, phase: .Notch }))
+                }
+                5 | 6 => {
+                    let k = t.pick(4)
+                    let was = b.holder()
+                    t.show("key", (k, was.clone()))
+                    b.send(.Key(ichor.event.Key { down: true, name: [ichor.event.KeyName.Tab, .Tab, .Left, .Right][k], mods: ichor.event.Mods { shift: k == 1 } }))
+                    let now = b.holder()
+                    t.show("then", now.clone())
+                    let names = [SHELF[c].1.clone() for c in b.me.shown if c != 0]
+                    if names.contains(was) {
+                        // Tab leaves the header, and an arrow goes to a neighbor.
+                        if k < 2 && names.contains(now) { return false }
+                        if k >= 2 {
+                            let i: u64 = 0
+                            while names[i] != was { i += 1 }
+                            let to = if k == 2 { i.saturating_sub(1) } else { std.num.min(i + 1, names.len() - 1) }
+                            if now != names[to] { return false }
+                        }
+                    }
+                }
+                7 => {
+                    let c = t.pick(5)
+                    if b.me.shown.contains(c) { b.me.shown.retain({ it => it != c }) } else { b.me.shown.insert(t.pick(b.me.shown.len() + 1), c) ?? () }
+                    t.show("columns", b.me.shown.clone())
+                    b.ui.build(mut b.me, shelf_view)
+                    if pull.clone() is .Some(p) && c == p.c {
+                        b.send(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: ichor.Point { x: p.x, y: 28.0 } }))
+                        pull = .None
+                    }
+                }
+                _ => if b.me.shown.len() > 1 {
+                    let (i, k) = (t.pick(b.me.shown.len()), t.pick(b.me.shown.len()))
+                    b.me.shown.swap(i, k)
+                    t.show("order", b.me.shown.clone())
+                    b.ui.build(mut b.me, shelf_view)
+                }
+            }
+            // Once other columns come, only pixels tell what the drag did.
+            if pull.clone() is .Some(p) && b.me.shown != [w.0 for w in p.wide] { pull = .Some(Pull { wide: [], ..p.clone() }) }
+            if b.me.columns.sort != by || b.me.columns.down != down { t.show("why", "something sorted"); return false }
+            if !b.lines_up() { t.show("why", "names and cells do not line up"); return false }
+            let again = b.clone()
+            again.ui.build(mut again.me, shelf_view)
+            if again.ui.kept() != b.ui.kept() || again.wide() != b.wide() { t.show("why", "another build changes something"); return false }
+        }
+        true
+    }
+}

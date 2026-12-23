@@ -2,7 +2,7 @@
 namespace ichor
 
 /// How thick the outline of the focused control is, in points.
-priv const RING: f32 = 2.0
+const RING: f32 = 2.0
 
 /// Works out where every node goes.
 fn Ui.arrange(mut ui: Ui) {
@@ -15,6 +15,8 @@ fn Ui.arrange(mut ui: Ui) {
         }
     }
     ui.watch.moved(ui.layout.changed())
+    // What a divider can do follows from the panes around it, which may have changed without it.
+    if !ui.dividers.all.is_empty() { ui.tell_dividers() }
     let _ = ui.enter_phase(.Some(.Place))
     ui.seat_lists()
     // A run lists the rows of a list anew, so their places have to be noted also when nothing moved.
@@ -61,7 +63,7 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene, at: Option<u64> = .Non
     ui.hand_over_pictures()
     ui.place_bars()
     let slot: u32 = 0
-    let walk = Walk {}
+    let walk = ui.start_walk()
     let marked = ui.marks.is_some() || !ui.spans.is_empty()
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
@@ -93,7 +95,7 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene, at: Option<u64> = .Non
         if seen { ui.paint_canvas(mut scene, scope, slot, box) }
         if seen && ui.nodes[i].content.w > 0.0 { ui.paint_picture(mut scene, scope, slot, box) }
         if ui.nodes[i].flow is .Measured {
-            if ui.letters.drawn[i].parts != 0 { ui.dress(mut scene, scope, i) }
+            if ui.letters.drawn[i].parts != 0 { ui.dress(mut scene, scope, i, ink.shown) }
             if marked { ui.paint_selection(mut scene, scope, slot) }
             if !ui.unders.is_empty() { ui.paint_notes(mut scene, scope, slot) }
             ui.paint_label(mut scene, scope, i, ui.text_box(i), ink.shown)
@@ -101,7 +103,8 @@ pub fn Ui.paint(mut ui: Ui, mut scene: ichor.scene.Scene, at: Option<u64> = .Non
             ui.paint_caret(mut scene, scope, slot, ui.inks[up.to_u64()].shown)
         }
         let ringed = seen && ui.input.shows_focus(ui.tree.id_at(slot))
-        if ringed {
+        // `dress` has done it for a link.
+        if ringed && !(ui.nodes[i].role is .Link) {
             // Inside the box, where no neighbour covers it and no scrolling node cuts it off.
             scene.quad(scope, ichor.scene.Quad {
                 radii: ichor.scene.Corners.all(style.radius)
@@ -144,6 +147,8 @@ priv struct Ink {
 
 /// Gives `style`, which is that of the node in `slot`, the colors that follow the pointer, or those of a
 /// control that is disabled.
+// Always inlined, because `paint` asks it for every node. As a call it made painting a page of settings 6% dearer.
+@inline(always)
 fn Ui.tint(ui: Ui, slot: u32, mut style: Style) {
     if (style.hover == Tint {} && style.pressed == Tint {} && style.disabled == Tint {}) { return }
     let of = if ui.nodes[slot.to_u64()].part { ui.tree.parent_of(slot) } else { slot }
@@ -158,16 +163,32 @@ fn Ui.tint(ui: Ui, slot: u32, mut style: Style) {
 /// parent comes before its children in the order of painting, and the container that opened a layer
 /// comes before the layer, so one walk is enough.
 fn Ui.place(mut ui: Ui) {
+    // Two loops, so that a view without a divider does not ask about one at each node.
+    if ui.dividers.all.is_empty() { ui.place_nodes(false) } else { ui.place_divided() }
+    ui.note_lists()
+    ui.note_dark_layers()
+    ui.place_leaving()
+    ui.place_caret()
+}
+
+/// It stays a call, because inside `place` it takes registers from the other loop.
+@inline(never)
+priv fn Ui.place_divided(mut ui: Ui) { ui.place_nodes(true) }
+
+/// `divided` says whether there is a divider.
+@inline(always)
+priv fn Ui.place_nodes(mut ui: Ui, divided: bool) {
     ui.unplaced = false
     let clip = ichor.Rect { w: ui.size.w, h: ui.size.h }
     ui.targets.begin_regions()
     let slot: u32 = 0
-    let walk = Walk {}
+    let walk = ui.start_walk()
     while slot != ichor.tree.NONE {
         let i = slot.to_u64()
         let id = ui.tree.id_at(slot)
         let box = ui.layout.rect(id)
         let up = ui.tree.parent_of(slot)
+        if divided { ui.close_strips(slot, slot == walk.top) }
         if slot == walk.top && walk.begun > 0 {
             let (put, open) = ui.float(slot, box)
             box = put
@@ -184,6 +205,8 @@ fn Ui.place(mut ui: Ui) {
         let scrolls = ui.nodes[i].style.scroll_x || ui.nodes[i].style.scroll_y
         ui.clips[i] = if scrolls { box.intersect(clip) } else { clip }
         if ui.is_solid(i) { ui.targets.region(id, box, clip) }
+        if divided && ui.nodes[i].role is .Splitter { ui.open_strip(slot, clip) }
+        if !walk.plain && ui.letters.drawn[i].parts != 0 { ui.place_parts(slot) }
         if scrolls || ui.scrolls[i].x != 0.0 || ui.scrolls[i].y != 0.0 {
             let to = ui.within_ends(id, ui.scrolls[i])
             if to != ui.scrolls[i] {
@@ -194,10 +217,7 @@ fn Ui.place(mut ui: Ui) {
         }
         slot = ui.over(slot, mut walk)
     }
-    ui.note_lists()
-    ui.note_dark_layers()
-    ui.place_leaving()
-    ui.place_caret()
+    if divided { ui.close_strips(ichor.tree.NONE, true) }
 }
 
 /// Whether the pointer stops at the node in `slot`, which has to be in the tree. It passes through what
@@ -219,7 +239,7 @@ priv fn Node.can_be_hit(n: Node) -> bool {
 
 /// Whether `place` treats both nodes the same, given the same box.
 fn Node.places_like(a: Node, b: Node) -> bool {
-    a.can_be_hit() == b.can_be_hit() && a.style.scroll_x == b.style.scroll_x && a.style.scroll_y == b.style.scroll_y && a.style.pad == b.style.pad && a.layer == b.layer
+    a.can_be_hit() == b.can_be_hit() && a.style.scroll_x == b.style.scroll_x && a.style.scroll_y == b.style.scroll_y && a.style.pad == b.style.pad && a.style.align_y == b.style.align_y && a.layer == b.layer
 }
 
 /// `to`, kept between the ends of what the node can show.
