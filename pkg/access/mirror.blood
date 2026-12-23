@@ -23,11 +23,16 @@ pub enum Notice {
     /// Nodes came, went or moved.
     Arranged
     Focused(ichor.core.NodeId)
+    /// This alert appeared, or its `Mirror.message` is another one. Say it now. It comes last, because a tool
+    /// may drop what it is saying when the focus or the caret moves.
+    Said(ichor.core.NodeId)
 }
 
 pub struct Mirror {
     /// What the last `apply` changed.
     pub notices: Vec<Notice>
+    /// While `apply` runs: the nodes with new words.
+    priv worded: Vec<ichor.core.NodeId>
     priv focus: ichor.core.NodeId
     /// By slot. An entry whose slot is not live is stale.
     priv gens: Vec<u32>
@@ -49,7 +54,7 @@ priv const ROOT: ichor.core.NodeId = ichor.core.NodeId { slot: 0, gen: 0 }
 /// A copy that holds nothing. It has a root after the first `apply`.
 pub fn Mirror.new() -> Mirror {
     Mirror {
-        notices: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
+        notices: [], worded: [], focus: ROOT, gens: [], live: [], entries: [], places: [], parents: [], first: [], next: []
         starts: [], layers: [Layer { id: ROOT }], floor: 0
     }
 }
@@ -57,6 +62,8 @@ pub fn Mirror.new() -> Mirror {
 /// Brings the copy up to date and lists in `notices` what differs.
 pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     m.notices.clear()
+    // A tool that has just come reads what is there by itself.
+    let starts = !m.contains(ROOT)
     let arranged = false
     let focused = m.focused()
     for id in c.gone {
@@ -67,6 +74,7 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     }
     for d in c.entries {
         let slot = d.id.slot
+        if d.entry.role is .Alert | .Text && !(m.contains(d.id) && m.entries[slot].role == d.entry.role && m.entries[slot].name == d.entry.name) { m.worded.push(d.id) }
         if m.claim(d.id) {
             m.entries[slot] = d.entry.clone()
             arranged = true
@@ -102,6 +110,8 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     }
     if c.focus is .Some(id) { m.focus = id }
     if m.focused() != focused { m.notices.push(.Focused(m.focused())) }
+    if !starts { for i in 0..m.worded.len() { m.tell_alert(m.worded[i]) } }
+    m.worded.clear()
 }
 
 /// Whether `id` still names a node.
@@ -138,6 +148,21 @@ pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core
         if shown { out.push(m.id_at(at)) }
         at = m.after(at, id.slot, !shown)
     }
+}
+
+/// What an alert says: its name, or the texts in it when it has none.
+pub fn Mirror.message(m: Mirror, id: ichor.core.NodeId) -> str requires m.contains(id) {
+    let out = m.entries[id.slot].name.clone()
+    if !out.is_empty() { return out }
+    let at = m.first[id.slot]
+    while at != ichor.tree.NONE {
+        if m.entries[at].role is .Text && m.is_shown(at) && !m.entries[at].name.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(m.entries[at].name)
+        }
+        at = m.after(at, id.slot, true)
+    }
+    out
 }
 
 /// The node's box in the window, in points. It is not cut to what a scrolling node shows of it.
@@ -328,6 +353,16 @@ priv fn Mirror.compare(mut m: Mirror, id: ichor.core.NodeId, now: Entry) {
 /// Says once that other rows are selected in the table.
 priv fn Mirror.tell_rows(mut m: Mirror, table: ichor.core.NodeId) {
     if !m.notices.contains(.RowsSelected(table)) { m.notices.push(.RowsSelected(table)) }
+}
+
+/// Says once that the alert which `id` is, or belongs to, has new words. The name of an alert stands for the
+/// text in it.
+priv fn Mirror.tell_alert(mut m: Mirror, id: ichor.core.NodeId) {
+    let up = id.slot
+    while up != ichor.tree.NONE && !(m.entries[up].role is .Alert) { up = m.parents[up] }
+    if up == ichor.tree.NONE || !m.is_reachable(up) || up != id.slot && !m.entries[up].name.is_empty() { return }
+    let alert = m.id_at(up)
+    if !m.notices.contains(.Said(alert)) && !m.message(alert).is_empty() { m.notices.push(.Said(alert)) }
 }
 
 /// The table around the node in `slot` if that is a row.
