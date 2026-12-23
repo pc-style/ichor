@@ -27,6 +27,7 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 
 - In generic code, call a trait method by its trait: `Measure.width(m, ..)`, not `m.width(..)`. A dot call becomes ambiguous as soon as any trait in the workspace has a method of that name, also in a package you do not depend on.
 - `blood check` does not find everything that a build does. Run `blood test` too.
+- The user runs the tests on a Mac, where shortcuts use Cmd instead of Ctrl. A test that presses one says which: `Ui.new(size, 1.0, false)` for Ctrl, `true` for Cmd.
 
 ## Hot loops
 
