@@ -238,12 +238,24 @@ fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
     let read = me.all[i].read
     ui.menu("More", align: .End) { ui =>
         ui.entry(if read { "Mark as unread" } else { "Mark as read" }) { me.all[i].read = !read }?
+        ui.submenu("Move", disabled: me.all.len() < 2) { ui =>
+            ui.entry("Up", disabled: i == 0) { me.all.swap(i, i - 1) }?
+            ui.entry("Down", disabled: i + 1 == me.all.len()) { me.all.swap(i, i + 1) }?
+        }
         ui.entry("Remove") { let _ = me.all.try_remove(i) }?
     }
 }
 ```
 
 `ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
+
+`ui.submenu` is an entry that opens another menu beside it: with a click, with the Right arrow, or when the pointer rests on it for a moment. The Left arrow closes it again. A test does both by name, and lets the time pass:
+
+```blood lab/guide/menu.blood
+s.move_to(.Button, "Move")
+s.wait(200)
+s.click(.Button, "Down")
+```
 
 Each row remembers for itself whether its menu is open. `Books` does not have to know, because only the screen cares. For such a value of your own there is `ui.local<bool>() { ui, open => .. }`. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
 
@@ -258,7 +270,7 @@ test "no order of clicks and keys breaks a rule" {
 }
 ```
 
-`prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste.
+`prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste. That is how `disabled:` came to stand behind "Move": without it, a single book had a submenu in which nothing could be picked, and the focus was lost there.
 
 ## 7. Give it a look
 
