@@ -429,4 +429,3 @@ Not there: dragging rows, and opening a branch together with all that is in it.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
-- The tree and the divider with VoiceOver. With a mouse and keys both work on a Mac. `mac_access.blood` gives a tree the role of a table, and does not say which row is in which.

@@ -26,7 +26,7 @@ Everything here was run on Blood 0.0.19 in an 8-vCPU orb (Xeon 2.6 GHz, KVM, Lin
 - `blood bench` reports 1 GiB peak RSS for every benchmark. An empty loop gets the same figure, and the same kind of binary run alone uses 1.5 MiB.
 - A benchmark whose checksum depends on how many iterations ran can fail `--compare` with `CHECKSUM_MISMATCH` on unchanged code. Return a value that one iteration determines.
 - **A partly filled build cache changes the generated code.** The same source gave up to 7% other instruction counts in total and 28% in one phase. Build both sides from an empty cache: `blood --db EMPTYDIR build --release`.
-- **Without `--lto`, a change anywhere moves the cost of code it does not touch.** A merge that only changed what assistive tools are told made `place` 21% dearer, with the same number of calls (section 3).
+- **Without `--lto`, a change anywhere moves the cost of code it does not touch.** A merge that only changed what assistive tools are told made `place` 21% dearer, with the same number of calls. With `--lto full` it still happens to small functions: packages that nothing uses moved a phase by up to 6% (section 3).
 - `blood test` and `blood run` build with `-O0`. A pass over 2,000 boxes took 13.2 ms there and 1.45 ms in release. Never quote a time from a test.
 
 ### How noisy it is
@@ -65,7 +65,7 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 | Push one by one | `for x in xs { out.push(x) }` | `out.append_copy(xs)` | 8.0 → 0.5 | 0.37 → 0.04 |
 | Find a node by key | `Map.lookup` | index a `Vec` by slot | 34 → 6.6 | 2.0 → 0.40 |
 | Sort, in a frame | `sort`, `sort_by` and `sort_u64` allocate | `std.slice.sort_unstable`, which did not at the sizes tried (`lab/perf-budget`) | | |
-| A small function that a walk calls for every node | `Ui.shows`, for paint, and `offset`, for layout | `@inline(always)` on it | 10% to 14% of paint, and 5% of layout, in the settings screens | |
+| A small function that a walk calls for every node | `Ui.shows` for paint, `Layout.rect` for place, `settle` and `offset` for layout | `@inline(always)` on it | 10% to 14% of paint, 7% of place, and 7% and 5% of layout, in the settings screens | |
 | A call repeated in each branch | `if a.right() < b.right() { a.right() } else { b.right() }` | bind both to locals first (`Rect.intersect`) | 17.0 → 12.3 per call of `Ui.shows` | |
 | A rare path that is inlined into a hot loop | `Ui.over_layers`, for open menus | `@inline(never)` on it | 3% to 4% of paint and place | |
 | Format a label | `"row $i ..."` | push into a reused `std.bytes.Bytes` | 660 → 141 | 36 → 7.9 |
@@ -167,13 +167,13 @@ The last two follow from what leaving things out showed. A pixel pays for the ge
 | tints | 0.5–0.9 | 1.7–3.9 / 4.1–4.3 | 2.0–2.5 | 3.4–5.5 |
 | one | 0.9 | 4.0 / 1.3 | 2.5 | 3.0 |
 
-**In 15 of 24 runs Ichor fell into a lasting wait for a drawable, and GPUI in none.** `nextDrawable` then blocks the main thread for 12 to 16 ms in nearly every frame, and "ready" rises to 15 to 18 ms. The queue of drawables is full and never drains, because each refresh asks for a new frame. That is the frame loop of `lab/perf-gpui`. `ichor.app` leaves out one refresh after such a wait, and there it does not last (`research/05-rendering.md`).
+**In 15 of 24 runs Ichor fell into a lasting wait for a drawable, and GPUI in none.** `nextDrawable` then blocks the main thread for 12 to 16 ms in nearly every frame, and "ready" rises to 15 to 18 ms. The queue of drawables is full and never drains, because each refresh asks for a new frame. `ichor.app` leaves out one refresh after such a wait, and there it does not last (`research/05-rendering.md`). `lab/perf-gpui` had a loop of its own without that. It now does the same, which no Mac has run yet (unverified).
 
 ### What Ichor does worse
 
 - **Lists on the GPU, by 4 to 5 µs a picture.** Pixels take 12 to 13 µs and in GPUI 2, and vertices save only 4 to 6 of that. The pixels are those of boxes: without any glyphs Ichor still takes 63 to 64. What runs the general shader there is the edge of the search field and 30 rounded icons. Which of the two costs more was not measured.
-- **One change costs as much as a full view.** In `one`, Ichor runs the view for all 500 boxes and plans all draw calls again: 879 thousand instructions for the view and layout, 664 for paint and 948 for the plan. GPUI keeps 24 of 25 lines, so on a larger screen with one change it probably wins (unverified). Its author has to give each line a size and notify it, and Ichor has no such means.
-- **The draw plan.** Ichor spends 192 to 948 thousand instructions on it and GPUI 68 to 81. Part of that is not a real difference: on Linux Ichor also writes what the GPU reads, and GPUI does not.
+- **One change costs as much as a full view.** In `one`, Ichor runs the view for all boxes and plans all draw calls again. GPUI skips the view, the layout and the text of every line that is cached, but its author has to give each line a size and notify it, and Ichor has no such means. **A larger board does not turn this against Ichor.** With 2,000 boxes in 100 lines Ichor takes 10.1 million instructions and GPUI with cached lines 12.0, and with 5,000 boxes 25.5 and 31.6 (Linux, ab96e3e). There GPUI puts all boxes and glyphs in order again, 7.3 and 19.8 million, also those of cached lines.
+- **The draw plan is not on this list.** Ichor spends 948 thousand instructions on it in `one` and 200 in `wheel`. GPUI looks for overlaps and sorts as well, while it builds its scene. That and its last walk over the finished lists take 1,619 and 478, with cached lines too.
 - **Steps are less even.** The slowest twentieth of the steps of `wheel` takes 4 times the median, because the view runs in one step of five, to add rows. The slowest step still takes a third of GPUI's median.
 - **The filter in `type`** is the application's own code: 1,776 thousand instructions in Blood and 1,227 in Rust.
 
@@ -208,6 +208,7 @@ Input and place are fixed in `pkg/ichor`. Against fe3ed2f, input of `scroll-code
 - **Its cost no longer is nodes times lists.** `list_controls` asked every list about every node. Now the lists around the current node are a stack. On f30887d, a program with 2,000 rows in 200 lists took 231 million instructions instead of 808, and with all rows in one list 183 instead of 201.
 - **The old and new walks agree.** Both ran side by side in all tests of the workspace and stopped at the first difference.
 - **`@inline(always)` keeps such costs in place, `@inline` does not.** With `@inline` on the helpers of both walks, a change to the style comparison moved input by 29% and place by 14%. With `@inline(always)` it moved them by at most 1.3%. Use it for a small function that a walk over all nodes calls. A phase can still move by 5% when nothing in it changed. Compare the two callgrind files by function then: as many calls as before, with more instructions in each, in a function whose code is the same, is the compiler and not work. Callgrind also counts the calls of the warm-up, here five times too many, but not its instructions.
+- **Thirteen more small functions got the attribute, and frames got up to 5.6% cheaper.** Layers also got a comparison of their own. `main` a30d2eb and the same with them were built four times each, as they are and with three sets of small packages that nothing uses. Such packages alone moved a phase by up to 6%, mostly because other functions became calls. Why the compiler changes its mind is not known. With the attributes, place takes 7% to 8% less, the view of `settings-same` 7%, layout of `settings-narrow` 7%, and paint of `scroll-code` 7%. Paint of `deep-change` takes 0.5% more, and layout of `drag-divider` up to 1.8%. Not every small function gains: `Ui.close` made the code 9% larger for 2% of the view, and `Ui.is_off` made paint 1.5% dearer.
 
 **The view compares nodes with a function that the compiler writes** (`pkg/ichor/differs.blood`). A trait names a `@deriver`, which makes the comparison from the list of fields, so none can be missing. That was the risk of a handwritten one: `Node` and `Style` got four new fields while this was being measured, and Blood 0.0.19 accepts a pattern that leaves fields out. The view of `settings-same` went from 3,355 to 3,106 and that of `scroll-code` from 1,410 to 1,307. The order matters: numbers and colors joined first, enums and flags after. With all of them in one chain it saved 1%.
 
@@ -221,18 +222,18 @@ A frame has 8.3 ms, and a picture that should appear at the next refresh needs t
 
 The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.24 to 0.36 ms in the cases with more than two million, and 0.17 in one of 14 runs. So the 11.7 million of all budgets together take 2.8 to 4.2 ms, at worst 0.1 more than the framework's share. Offscreen the same steps took 7 to 12 times less. If a real Mac does not slow down in a window, there is far more room.
 
-| Phase | Budget, thousands | Highest at aef733d | Where |
+| Phase | Budget, thousands | Highest at a624099 | Where |
 |---|---:|---:|---|
-| Input | 500 | 179 | `scroll-code` |
-| View | 3,500 | 3,158 | `settings-flip`, 5,283 nodes |
-| Layout | 1,000 | **1,350**, then 972 | `drag-divider`, then `settings-narrow` |
-| Place | 1,200 | 1,015 | `settings-scroll` |
-| Paint | 2,500 | 1,609 | `scroll-code`, 100 lines of 20 spans |
-| Encode | 3,000 | 1,297 | `scroll-code` |
+| Input | 500 | 177 | `scroll-code` |
+| View | 3,500 | 3,039 | `settings-flip`, 5,283 nodes |
+| Layout | 1,000 | **1,368**, then 932 | `drag-divider`, then `settings-narrow` |
+| Place | 1,200 | 956 | `settings-scroll` |
+| Paint | 2,500 | 1,526 | `settings-narrow` |
+| Encode | 3,000 | 1,297 | `scroll-code`, 100 lines of 20 spans |
 
 - The shares follow what the 5,283-node screen and the code editor needed. Encode has more than twice what it uses since boxes got batches of their own, and layout too little.
-- **`drag-divider` is 35% over the budget for layout,** and that is the work the case asks for: each step gives 200 wrapped paragraphs a new width, and breaking their lines takes 0.94 of the 1.35 million.
-- **Inlining alone moved `settings-narrow` across that budget.** Its layout calls `offset`, a small function, 2,550 times a frame, and took 992 or 1,019 depending on changes elsewhere. With `@inline(always)` on `offset` it takes 972 (aef733d).
+- **`drag-divider` is 37% over the budget for layout,** and that is the work the case asks for: each step gives 200 wrapped paragraphs a new width, and breaking their lines takes about 1.0 of the 1.37 million.
+- **Inlining alone moved `settings-narrow` across that budget.** Its layout calls `offset`, a small function, 2,550 times a frame, and took 992 or 1,019 depending on changes elsewhere. With `@inline(always)` on `offset` it took 972 (aef733d), and 1,012 when `gather` became a call (a30d2eb). With `settle` and `place_alone` inlined too, it takes 932 to 934.
 - `resize`, 200 wrapped paragraphs in a window that changes its width, takes 0.93 million for layout. It took 17.2 million before 38e2755, and 92% of that was shaping, of 37 paragraphs a frame that had all been shaped before. Layout asks for a paragraph only when its lines break elsewhere, and `TextCache` dropped a text two frames after its last use. Now texts stay until all of them weigh too much, at about 5 MB. A page with more wrapped text than that, about 110,000 letters, is as dear as before: 800 such cards take 66 million. GPUI keeps the shapes, because it asks for every text in every frame (read in `text_system/line_layout.rs`, not measured).
 - **Breaking lines went from 1.20 to 0.93 million** with a short loop that steps over the letters inside a word (e5594ef). 864,000 wraps came out as with the old code. Keeping the lines above the first one that changes would gain little: all 51 wraps a frame move a break, and only 20 of their 143 lines come before the first moved one.
 - The GPU takes 1.3 to 1.5 ms in a window, at a clock that is probably low.

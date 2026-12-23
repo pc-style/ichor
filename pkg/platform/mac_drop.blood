@@ -1,0 +1,92 @@
+/// Files that the user drags from another program, such as Finder, over a window.
+namespace ichor.platform
+
+/// What AppKit shows at the pointer: nothing, or the plus of a copy.
+priv const DRAG_NONE: u64 = 0
+priv const DRAG_COPY: u64 = 1
+
+/// The addresses of the functions below.
+priv extern service DropMethods {
+    @c_symbol("ichor_mac_drag") fn drag() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>;
+    @c_symbol("ichor_mac_drag_left") fn left() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
+    @c_symbol("ichor_mac_drag_done") fn done() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>;
+}
+
+/// What `IchorView` adds.
+priv fn mac_drop_methods(mut b: objc.ClassBuilder) needs { DropMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    mac_method(mut b, c"draggingEntered:", DropMethods.drag(), "Q@:@")
+    mac_method(mut b, c"draggingUpdated:", DropMethods.drag(), "Q@:@")
+    mac_method(mut b, c"draggingExited:", DropMethods.left(), "v@:@")
+    mac_method(mut b, c"performDragOperation:", DropMethods.done(), "B@:@")
+}
+
+/// Asks AppKit for drags with files. Others pass over the window as if it were not there.
+priv fn mac_drop_open(view: Obj) needs { Cocoa } {
+    let kind = ns_text("public.file-url")
+    Cocoa.hear_drags(view, Cocoa.array_of(Cocoa.ns_array(), kind))
+    Cocoa.release(kind)
+}
+
+priv fn mac_drag_point(view: Obj, info: Obj) -> ichor.Point needs { Cocoa } {
+    let p = Cocoa.point_from_window(view, move Cocoa.drag_location(info), .None)
+    ichor.Point { x: p.x.to_f32(), y: p.y.to_f32() }
+}
+
+/// AppKit wants the answer at once, so the program hears of a new place before this returns, as with a step of
+/// a live resize. AppKit also calls while the pointer rests, and then the last answer still holds, because the
+/// program changes it by itself.
+@c_fn("ichor_mac_drag")
+pub fn mac_drag(this: Obj, cmd: objc.ObjcSel, info: Obj) -> u64 {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return DRAG_NONE }
+        // With Command held, for example, Finder only offers to move the files.
+        let at: Option<ichor.Point> = if Cocoa.drag_offers(info) & DRAG_COPY == 0 { .None } else { .Some(mac_drag_point(this, info)) }
+        mac_drag_to(slot, this, at)
+        let takes = mac_with(slot) { mut s => if mac_find(s, this) is .Some(i) { s.windows[i].takes_files } else { false } }
+        if at is .Some(_) && takes { DRAG_COPY } else { DRAG_NONE }
+    }
+}
+
+/// Tells the program where the files are now, or that they are gone, if it does not know.
+priv fn mac_drag_to(slot: u64, view: Obj, at: Option<ichor.Point>) needs { Cocoa } {
+    let news = mac_with(slot) { mut s =>
+        let .Some(i) = mac_find(s, view) else { return false }
+        let news = s.windows[i].files_at != at
+        s.windows[i].files_at = at
+        news
+    }
+    if !news { return }
+    mac_tell(slot, view, mac_now(), .Drop(if at is .Some(p) { .Over(p) } else { .Leave }))
+    Cocoa.deliver(slot)
+}
+
+/// Comes also when the user gives up with Escape.
+@c_fn("ichor_mac_drag_left")
+pub fn mac_drag_left(this: Obj, cmd: objc.ObjcSel, info: Option<Obj>) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot != 0 { mac_drag_to(slot, this, .None) }
+    }
+}
+
+/// The user let go where the program takes files. Whoever dragged them waits for this to return, so the program
+/// hears of them only afterwards.
+@c_fn("ichor_mac_drag_done")
+pub fn mac_drag_done(this: Obj, cmd: objc.ObjcSel, info: Obj) -> bool {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return false }
+        mac_with(slot) { mut s => if mac_find(s, this) is .Some(i) { s.windows[i].files_at = .None } }
+        let paths: Vec<str> = []
+        if Cocoa.read_objects(Cocoa.drag_board(info), Cocoa.array_of_class(Cocoa.ns_array(), Cocoa.ns_url()), .None) is .Some(urls) {
+            for i in 0..Cocoa.array_count(urls) {
+                let url = Cocoa.array_at(urls, i)
+                if Cocoa.is_file(url) { paths.push(read_text(Cocoa.path(url))) }
+            }
+        }
+        let some = !paths.is_empty()
+        mac_tell(slot, this, mac_now(), .Drop(if some { .Files { at: mac_drag_point(this, info), paths } } else { .Leave }))
+        some
+    }
+}

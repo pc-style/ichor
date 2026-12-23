@@ -1,0 +1,375 @@
+/// Selecting text in any order with everything else that can happen to it, compared with a list of letters. What the
+/// pointer means follows from the size of the blocks: letters are 5 wide and lines 15 tall.
+namespace ichor.selectable_random_tests
+
+/// All letters are different, and some of them share bytes. None is the beginning of another one, as an e is of an e
+/// with an accent of its own. So it is always clear which ones a change took away.
+priv const LETTERS: [str; 28] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "é", "ê", "©", "日", "本", "旧", "😀", "😁", "z\u{301}", "🇵🇱", "🇵🇹", "👩‍🚀", "ö", "ß"
+]
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Text, Link, Row, Button }
+
+priv struct Line { id: u64, letters: Vec<str>, kind: Kind }
+
+priv struct Page { lines: Vec<Line>, draft: str = "draft", log: str = "", plain: bool = false }
+
+priv fn text_of(letters: Vec<str>) -> str {
+    let out = ""
+    for c in letters { out.push(c) }
+    out
+}
+
+fn page(mut ui: ichor.Ui, mut me: Page) {
+    let bare = ichor.Style { width: .Fill(1.0), align_x: .Start }
+    try {
+        ui.column(text_size: 10.0, width: .Fill(1.0)) { ui =>
+            ui.field("Draft", mut me.draft, style: ichor.Style { width: .Fill(1.0), height: .Fixed(TOP) })?
+            ui.column(width: .Fill(1.0)) { ui =>
+                if !me.plain { ui.selectable() }
+                for i in 0..me.lines.len() {
+                    let text = text_of(me.lines[i].letters)
+                    let id = me.lines[i].id
+                    ui.keyed(id) { ui =>
+                        match me.lines[i].kind {
+                            .Text => ui.text(text)
+                            .Link => ui.link(text) { me.log.push("$id ") }?
+                            .Row => ui.row(width: .Fill(1.0)) { ui =>
+                                ui.on_click() { me.log.push("$id ") }?
+                                ui.text(text)
+                            }
+                            .Button => ui.button(text, style: bare) { me.log.push("$id ") }?
+                        }
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// How tall the field above the lines is.
+priv const TOP: f32 = 20.0
+
+/// A place in front of a letter of a line.
+@derive(Copy, Eq)
+priv struct Spot { id: u64, at: u64 }
+
+/// What should be selected.
+priv struct Model {
+    ends: Option<(Spot, Spot)> = .None
+    /// While the button is down: what the press took, where, and whether it was on something that takes a click.
+    held: bool = false
+    from: Spot = Spot { id: 0, at: 0 }
+    to: u64 = 0
+    words: u8 = 1
+    down: ichor.Point = ichor.Point {}
+    clicks: Option<u64> = .None
+    selects: bool = false
+    over: bool = false
+    /// The line that has the focus, if it is one that takes a click.
+    focus: Option<u64> = .None
+}
+
+priv fn Page.find(p: Page, id: u64) -> Option<u64> {
+    for i in 0..p.lines.len() { if p.lines[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The line that takes the pointer at a place. A link is as wide as its text, and everything else as the window.
+priv fn Page.under(p: Page, at: ichor.Point) -> Option<u64> {
+    if at.y < TOP { return .None }
+    let k = ((at.y - TOP) / 15.0).to_u64()
+    if k >= p.lines.len() || p.lines[k].kind is .Link && at.x >= blocks_of(text_of(p.lines[k].letters)).to_f32() * 5.0 { return .None }
+    .Some(k)
+}
+
+priv fn blocks_of(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Where the focus goes when that line is gone: to the next one that takes a click, or else to the one before.
+priv fn Page.next_focus(p: Page, id: u64) -> Option<u64> {
+    let i = p.find(id)?
+    for k in i + 1..p.lines.len() { if !(p.lines[k].kind is .Text) { return .Some(p.lines[k].id) } }
+    while i > 0 {
+        i -= 1
+        if !(p.lines[i].kind is .Text) { return .Some(p.lines[i].id) }
+    }
+    .None
+}
+
+/// The nearest line that can be selected, and the nearest place in it.
+priv fn Page.near(p: Page, at: ichor.Point) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    let least = std.f32.INFINITY
+    for i in 0..p.lines.len() {
+        if p.lines[i].kind is .Button { continue }
+        let top = TOP + 15.0 * i.to_f32()
+        let y = std.f32.max(at.y, TOP)
+        let d = if y < top { top - y } else if y < top + 15.0 { -1.0 } else { y - top - 15.0 }
+        if d >= least { continue }
+        least = d
+        // A letter of several characters has as many blocks, and nobody can point into it.
+        let blocks = (std.f32.max(at.x, 0.0) / 5.0 + 0.5).to_u64()
+        let n: u64 = 0
+        while n < p.lines[i].letters.len() && blocks > 0 {
+            blocks = blocks.saturating_sub(blocks_of(p.lines[i].letters[n]))
+            n += 1
+        }
+        best = .Some(Spot { id: p.lines[i].id, at: n })
+    }
+    best
+}
+
+/// Whether a letter is a sign to a double click, and no part of a word.
+priv fn is_sign(c: str) -> bool {
+    for s in ["©", "😀", "😁", "🇵🇱", "🇵🇹", "👩‍🚀"] { if s == c { return true } }
+    false
+}
+
+/// What a press takes at a place: nothing yet, the word with the letter behind it, or the whole line.
+priv fn Page.unit(p: Page, s: Spot, words: u8) -> (u64, u64) {
+    if words < 2 { return (s.at, s.at) }
+    let letters = p.lines[p.find(s.id) ?? 0].letters.clone()
+    if words > 2 || letters.is_empty() { return (0, letters.len()) }
+    let from = std.num.min(s.at, letters.len() - 1)
+    let to = from + 1
+    let sign = is_sign(letters[from])
+    while from > 0 && is_sign(letters[from - 1]) == sign { from -= 1 }
+    while to < letters.len() && is_sign(letters[to]) == sign { to += 1 }
+    (from, to)
+}
+
+priv fn Page.before(p: Page, a: Spot, b: Spot) -> bool {
+    let (i, k) = (p.find(a.id) ?? 0, p.find(b.id) ?? 0)
+    i < k || i == k && a.at < b.at
+}
+
+/// The text between the ends, or none.
+priv fn Page.picked(p: Page, m: Model) -> str {
+    let .Some((a, b)) = m.ends else { return "" }
+    let (first, last) = if p.before(b, a) { (b, a) } else { (a, b) }
+    let out = ""
+    let i = p.find(first.id) ?? return "?"
+    let k = p.find(last.id) ?? return "?"
+    for n in i..k + 1 {
+        if p.lines[n].kind is .Button { continue }
+        let from = if n == i { first.at } else { 0 }
+        let to = if n == k { last.at } else { p.lines[n].letters.len() }
+        if from >= to { continue }
+        if !out.is_empty() { out.push("\n") }
+        for c in p.lines[n].letters[from..to] { out.push(c) }
+    }
+    out
+}
+
+priv fn Model.drag(mut m: Model, p: Page, at: ichor.Point) {
+    let to = p.near(at) ?? return
+    let (from, end) = p.unit(to, m.words)
+    let (a, b) = (m.from, Spot { at: end, ..to })
+    if m.words > 1 && p.before(Spot { at: from, ..to }, m.from) {
+        a.at = m.to
+        b.at = from
+    } else if m.words > 1 && to.id == m.from.id { b.at = std.num.max(end, m.to) }
+    m.ends = .Some((a, b))
+}
+
+/// Nothing is selected any more. The rest of a press selects nothing either, but it can still be a click.
+priv fn Model.drop(mut m: Model) {
+    m.ends = .None
+    if m.held { m.over = true }
+}
+
+/// Letters `from..to` of a line became `n` others.
+priv fn shifted(s: Spot, id: u64, from: u64, to: u64, n: u64) -> Spot {
+    if s.id != id || s.at <= from { return s }
+    Spot { at: if s.at >= to { s.at - (to - from) + n } else { from }, ..s }
+}
+
+/// Fewer than `most` letters that no line has.
+priv fn new_letters(p: Page, mut t: std.Tape, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = t.pick(most)
+    for _ in 0..count {
+        let k = t.pick(LETTERS.len())
+        for n in 0..LETTERS.len() {
+            let c = LETTERS[(k + n) % LETTERS.len()]
+            if !out.contains(c) && !p.lines.any({ l => l.letters.contains(c) }) {
+                out.push(c.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn anything(mut t: std.Tape) -> bool {
+    let ui = ichor.Ui.new(ichor.Size { w: 200.0, h: 400.0 }, 1.0, false)
+    let me = Page { lines: [] }
+    let ids: u64 = 0
+    for _ in 0..t.pick(5) + 1 {
+        let letters = new_letters(me, mut t, 6)
+        me.lines.push(Line { id: ids, letters, kind: [Kind.Text, .Text, .Text, .Link, .Row, .Button][t.pick(6)] })
+        ids += 1
+    }
+    ui.build(mut me, page)
+    let m = Model {}
+    // Where the pointer is.
+    let at = ichor.Point { x: 1.0, y: TOP + 1.0 }
+    for step in 0..t.pick(60) {
+        let ctrl = ichor.event.Mods { ctrl: true }
+        let mods = ichor.event.Mods { shift: t.pick(5) == 0 }
+        me.log.clear()
+        let log = ""
+        let what = t.pick(14)
+        t.show("step $step does", what)
+        match what {
+            // The pointer goes somewhere, and the button goes down or up.
+            w if w < 7 => {
+                // Not halfway between two letters.
+                let to = ichor.Point { x: t.pick(12).to_f32() * 5.0 + [0.5f32, 2.0, 3.0, 4.5][t.pick(4)], y: TOP + t.pick(me.lines.len() * 15 + 30).to_f32() + 0.5 }
+                if t.pick(4) == 0 { to = ichor.Point { x: at.x + 2.0, ..at } }
+                at = to
+                t.show("at", "${at.x} ${at.y}")
+                ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at }), page)
+                if m.held && !m.over {
+                    let far = (at.x - m.down.x) * (at.x - m.down.x) + (at.y - m.down.y) * (at.y - m.down.y) >= 16.0
+                    if m.selects || m.clicks is .None || far {
+                        m.selects = true
+                        m.focus = .None
+                        m.drag(me, at)
+                    }
+                }
+                if m.held && t.pick(2) == 0 {
+                    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), page)
+                    if m.clicks is .Some(id) && !m.selects && me.under(at) is .Some(k) && me.lines[k].id == id { log = "$id " }
+                    m.held = false
+                    m.over = false
+                    m.selects = false
+                } else if !m.held && t.pick(3) != 0 {
+                    let clicks = [1u8, 1, 1, 2, 3][t.pick(5)]
+                    t.show("clicks", clicks)
+                    t.show("shift", mods.shift)
+                    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks }, at, mods }), page)
+                    let k = me.under(at) ?? me.lines.len()
+                    let on: Option<Kind> = if k < me.lines.len() { .Some(me.lines[k].kind) } else { .None }
+                    let below = at.y >= TOP + 15.0 * me.lines.len().to_f32()
+                    if !below { m.focus = if on is .Some(.Link | .Row | .Button) { .Some(me.lines[k].id) } else { .None } }
+                    if me.plain || below || on is .Some(.Button) {
+                        // Below the lines there is nothing. A button takes its click and lets the selection be.
+                        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), page)
+                        if !below && on is .Some(w) && !(w is .Text) { log = "${me.lines[k].id} " }
+                    } else if me.near(at) is .Some(s) {
+                        m.held = true
+                        m.down = at
+                        m.words = clicks
+                        m.selects = false
+                        let control = on is .Some(.Link | .Row)
+                        m.clicks = if control { .Some(me.lines[k].id) } else { .None }
+                        if mods.shift && m.ends is .Some((a, _)) {
+                            m.from = a
+                            m.to = a.at
+                            m.words = 1
+                            m.selects = true
+                            m.focus = .None
+                            m.drag(me, at)
+                        } else {
+                            let (from, to) = me.unit(s, clicks)
+                            m.from = Spot { at: from, ..s }
+                            m.to = to
+                            m.ends = if control { .None } else { .Some((m.from, Spot { at: to, ..s })) }
+                        }
+                    } else {
+                        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), page)
+                        if on is .Some(w) && !(w is .Text) { log = "${me.lines[k].id} " }
+                    }
+                }
+            }
+            // A text changes.
+            7 | 8 | 9 => if !me.lines.is_empty() {
+                let i = t.pick(me.lines.len())
+                let n = me.lines[i].letters.len()
+                let from = [n, t.pick(n + 1)][t.pick(2)]
+                let to = from + t.pick(n - from + 1)
+                let new = new_letters(me, mut t, 3)
+                let id = me.lines[i].id
+                let count = new.len()
+                t.show("line $i", "$from..$to becomes ${text_of(new)}")
+                for _ in from..to { let _ = me.lines[i].letters.try_remove(from) }
+                for k in 0..count { me.lines[i].letters.insert(from + k, new[k].clone()) ?? () }
+                if m.ends is .Some((a, b)) { m.ends = .Some((shifted(a, id, from, to, count), shifted(b, id, from, to, count))) }
+                if m.held {
+                    let end = shifted(Spot { at: m.to, ..m.from }, id, from, to, count)
+                    m.from = shifted(m.from, id, from, to, count)
+                    m.to = end.at
+                }
+                ui.build(mut me, page)
+            }
+            // A line goes away, comes or moves.
+            10 => if !me.lines.is_empty() {
+                let i = t.pick(me.lines.len())
+                let id = me.lines[i].id
+                let lost = m.focus == .Some(id)
+                if lost { m.focus = me.next_focus(id) }
+                let _ = me.lines.try_remove(i)
+                t.show("without", id)
+                ui.build(mut me, page)
+                if m.held && !m.over && m.from.id == id { m.drop() } else if m.ends is .Some((a, b)) {
+                    if a.id == id { m.drop() } else if b.id == id {
+                        if m.held && m.selects && !m.over && me.near(at) is .Some(s) { m.ends = .Some((a, s)) } else { m.drop() }
+                    }
+                }
+                // Now it is on the field, which is not in the container.
+                if lost && m.focus is .None { m.drop() }
+            }
+            11 => {
+                let i = t.pick(me.lines.len() + 1)
+                me.lines.insert(i, Line { id: ids, letters: new_letters(me, mut t, 5), kind: [Kind.Text, .Link, .Row, .Button][t.pick(4)] }) ?? ()
+                ids += 1
+                ui.build(mut me, page)
+            }
+            12 => if m.ends is .Some(_) && !me.plain {
+                ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: "a", mods: ctrl }), page)
+                let first: Option<Spot> = .None
+                let last: Option<Spot> = .None
+                for l in me.lines {
+                    if l.kind is .Button { continue }
+                    if first is .None { first = .Some(Spot { id: l.id, at: 0 }) }
+                    last = .Some(Spot { id: l.id, at: l.letters.len() })
+                }
+                m.drop()
+                if first is .Some(a) && last is .Some(b) { m.ends = .Some((a, b)) }
+            }
+            _ => if t.pick(3) == 0 {
+                me.plain = !me.plain
+                ui.build(mut me, page)
+                if me.plain { m.drop() }
+            } else if !m.held {
+                for kind in [ichor.event.PointerKind.Move, .Down { button: .Left, clicks: 1 }, .Up { button: .Left }] { ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 5.0, y: 5.0 } }), page) }
+                at = ichor.Point { x: 5.0, y: TOP + 1.0 }
+                m.ends = .None
+            }
+        }
+        let want = me.picked(m)
+        if m.ends is .Some((a, b)) { t.show("ends", "${a.id}:${a.at} ${b.id}:${b.at} of ${me.lines.len()}, held ${m.held} over ${m.over}") }
+        ui.copied = .None
+        if !want.is_empty() { ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: "c", mods: ctrl }), page) }
+        let got = if want.is_empty() && !ui.reading.spans.is_empty() { "something" } else { std.mem.take(mut ui.copied) ?? "" }
+        if got != want || me.log != log {
+            t.show("want", want)
+            t.show("got", got)
+            t.show("clicked", me.log)
+            t.show("and not", log)
+            for l in me.lines { t.show("line ${l.id} ${l.kind}", text_of(l.letters)) }
+            return false
+        }
+    }
+    true
+}
+
+test "what is selected is what a list of letters says, whatever happens in between" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 100) { mut t => anything(mut t) }
+}

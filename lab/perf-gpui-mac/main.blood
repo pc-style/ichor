@@ -32,7 +32,7 @@ fn offscreen(c: lab.perf_gpui.Case, font: Vec<u8>, path: str)
     let marks = Marks { log: std.bytes.Bytes.with_capacity(1 << 20) }
     let shows = ""
     for rep in 0..lab.perf_gpui.REPS {
-        let r = lab.perf_gpui.Rig.new(c.name, font)?
+        let r = lab.perf_gpui.Rig.new(c, font)?
         for i in lab.perf_gpui.warm_steps(c.name) { let _ = step(mut gpu, mut r, mut out, i)? }
         for i in 0..c.steps { marks.add(rep, i, step(mut gpu, mut r, mut out, i)?) }
         shows = r.describe()
@@ -57,7 +57,7 @@ fn window(c: lab.perf_gpui.Case, font: Vec<u8>, path: str)
     needs { std.sys.Fs, ichor.platform.Platform, ichor.render.MetalCalls }
     fails { std.sys.IoError, ichor.platform.Refused, ichor.render.MetalError, ichor.text.FontError }
 {
-    let r = lab.perf_gpui.Rig.new(c.name, font)?
+    let r = lab.perf_gpui.Rig.new(c, font)?
     let steps: Vec<u64> = [i for i in lab.perf_gpui.warm_steps(c.name)]
     let warm = steps.len()
     for i in 0..FRAMES { steps.push(i) }
@@ -71,25 +71,32 @@ fn window(c: lab.perf_gpui.Case, font: Vec<u8>, path: str)
     gpu.attach(layer)
     let at: u64 = 0
     let missed: u64 = 0
+    // As in `ichor.app`: after a wait for a drawable the next refresh gets no picture. Otherwise the display never
+    // catches up, and every later frame waits too.
+    let rest_until: u64 = 0
+    let rested: u64 = 0
     ichor.platform.Platform.request_frame(window)
     while at < steps.len() {
         ichor.platform.Platform.pump(ichor.platform.NEVER) { e =>
             // What the machine's own pointer and keyboard do must not change the steps.
             if e is .Window { what: .Frame(frame), .. } && at < steps.len() {
-                let start = std.perf.now_ns()
-                lab.perf_gpui.phase_input(mut r, steps[at])
-                let handled = std.perf.now_ns()
-                lab.perf_gpui.phase_scene(mut r)
-                r.plan.build(r.scene, metrics.scale)
-                if gpu.present(layer, r.scene, r.plan, r.ui.textures, frame.live) { r.ui.textures.clear() } else { missed += 1 }
-                if at >= warm { marks.add(0, at - warm, [start, handled, std.perf.now_ns()]) }
-                at += 1
+                if frame.target < rest_until && !frame.live { rested += 1 } else {
+                    let start = std.perf.now_ns()
+                    lab.perf_gpui.phase_input(mut r, steps[at])
+                    let handled = std.perf.now_ns()
+                    lab.perf_gpui.phase_scene(mut r)
+                    r.plan.build(r.scene, metrics.scale)
+                    if gpu.present(layer, r.scene, r.plan, r.ui.textures, frame.live) { r.ui.textures.clear() } else { missed += 1 }
+                    if gpu.waited() > frame.period / 4 { rest_until = frame.target + frame.period + frame.period / 2 }
+                    if at >= warm { marks.add(0, at - warm, [start, handled, std.perf.now_ns()]) }
+                    at += 1
+                }
                 ichor.platform.Platform.request_frame(window)
             }
         }
     }
     ichor.platform.Platform.close(move window, move surface)
-    marks.save(path, "${r.describe()}, window ${metrics.size.w} x ${metrics.size.h} at ${metrics.scale}, no drawable for $missed steps")?
+    marks.save(path, "${r.describe()}, window ${metrics.size.w} x ${metrics.size.h} at ${metrics.scale}, no drawable for $missed steps, $rested refreshes left out")?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
