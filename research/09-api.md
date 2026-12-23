@@ -335,6 +335,20 @@ ui.on_key() { k => me.key(k, page) }?
 
 **`me.to_password.focus()` in a handler, and `target: me.to_password` on the field.** A `FocusTarget` only counts calls, and the interface remembers which call was answered at which place in the view. It goes by place and not by node, or a field that comes back into a list would take the focus for an old call. Blood has no counter that all targets could share, and `@caller` is refused in the default of a struct field, so two records' targets can look the same. A field that goes on to another record therefore needs `ui.keyed` with that record's key.
 
+## Enter and Space press only what shows that it has the focus
+
+The outline goes with a click, but the focus stays where it was. So a click on an empty place, on the close button or in the menu bar left a button that Enter pressed unseen. A click on "Remove eggs" was the worst: the row went, the focus went on to a button of the next row, and Enter pressed that one.
+
+- **With an outline the control takes the key.** An entry that the pointer lights in an open menu counts as well.
+- **Without one, Enter is for the containers around the control.** If none of them takes it, a button that was just clicked does. Any other only gets its outline back, and the next Enter presses it.
+- **Space goes to a button that was just clicked,** and otherwise only brings the outline back.
+- **A tool that moves the focus shows the outline,** because whoever uses one is not at the mouse.
+- **The box of a menu or a modal never has an outline,** also while it has the focus itself. Nothing in it would be pressed.
+
+`Ui.kept` has whether the last click was on the control with the focus, because the same screen goes on in another way with it.
+
+**A divider does not inherit the focus of a control that is gone.** The next arrow key would move it, and the user never went there. The focus goes on to the control after it, or back to the one before. Tab still stops at the divider.
+
 ## Ichor as a Git dependency
 
 **An app takes in Ichor as a Git submodule, because Blood 0.0.19 lets no fetched package use `std.Unsafe`.** `ichor.platform` and `objc` need it in 79 definitions to talk to macOS, so a Git dependency could never open a window. The compiler refuses it with "an external dependency may never hold" it, whatever the app grants, and Blood's HEAD `6e4a2f6` still does.
@@ -443,6 +457,17 @@ A row that shows takes 24 bytes. Opening and closing move those after it, which 
 What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. For the same reason `Outline.find` cannot call `Chosen.find` (`call_aliases`), and has the same loop. The block can use other fields, such as `me.all`, but no method of all of `me`.
 
 **A branch does not open inside itself.** Each key may show once, as in a list, but data can be wrong, and a link can lead back up. `fill` and `pick` leave a row closed when an open branch around it has the same key. They compare only with the branches around, so that costs by the depth. Both rows count as chosen then, and `check_keys` finds them in a test.
+
+**`Outline.show` goes to a row in branches that are closed.** The tree has no rows for those, so it cannot find the way alone. It asks the application about the rows that it has, from the top down, and opens the one that says `.Inside`:
+
+```blood
+let there = f.tree.show({ k => way(f.all[k].path, path) }) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
+```
+
+- **The other form names the key and says what is around each one:** `show(k, { k => f.all[k].around })`. It is shorter where every item knows its parent. But a file in a folder that nobody has read has no key yet, so `lab/studio` would still have to walk through the folders itself. With `way` its part went from 40 lines to 18.
+- **It returns whether it came to the row.** If not, the application calls it again when a folder was read. It should give up when the user picks something else.
+- **It chooses the row and scrolls to it, and leaves the focus alone.** The palette of the studio opens a file and puts the caret in its text, while the tree shows where the file is.
+- **`Outline.current()` is the current row only while it shows.** `chosen.current()` can name a row that is gone from the data, because `Chosen` has no rows. Asking costs a look at every row then, so it is not for every frame.
 
 Not there: dragging rows, and opening a branch together with all that is in it.
 

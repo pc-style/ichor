@@ -45,6 +45,28 @@ pub struct Node {
     pub content: ichor.Size = ichor.Size {}
 }
 
+/// The calls whose nodes keep something that no other call may find there, such as the focus, a caret or whether a menu
+/// is open. Calls can share a site, and then their nodes match by order, but only among those of one kind.
+@derive(Copy)
+enum Kind {
+    Text, Paragraph, Link, Button, Field, Editor, List, Table, Tree, Heads, Menu, Submenu, Select, Radios, Tabs
+    Checkbox, Switch, Slider, Progress, Divider, Image, Canvas, Popover, Modal, Tooltip
+    TabBar, Tab, Close, Finder
+}
+
+/// The site of a call of this kind. It is an address, so the upper 16 bits are free. Containers leave them at 0. That
+/// is for the outermost node of a call: what is inside shares no site with anything that a view writes there.
+@inline(always)
+fn site_of(site: std.Site, kind: Kind) -> std.Site {
+    let n: u64 = match kind {
+        .Text => 1, .Paragraph => 2, .Link => 3, .Button => 4, .Field => 5, .Editor => 6, .List => 7, .Table => 8, .Tree => 9
+        .Heads => 10, .Menu => 11, .Submenu => 12, .Select => 13, .Radios => 14, .Tabs => 15, .Checkbox => 16, .Switch => 17
+        .Slider => 18, .Progress => 19, .Divider => 20, .Image => 21, .Canvas => 22, .Popover => 23, .Modal => 24, .Tooltip => 25
+        .TabBar => 26, .Tab => 27, .Close => 28, .Finder => 29
+    }
+    std.Site { raw: site.raw | (n << 48) }
+}
+
 @derive(Copy, Eq)
 priv enum Pass { Idle, Build, Input }
 
@@ -197,6 +219,10 @@ pub struct Ui {
     entries: Vec<ActionEntry>
     dividers: Dividers
     tab_bars: TabBars
+    /// The user saw what had the focus when the key went down.
+    ringed: bool
+    /// The control with the focus, while the user knows that without its outline, because the last press was on it.
+    known: Option<ichor.core.NodeId>
     /// The letters typed in a menu.
     word: Word
     /// The time of the last event, and when the caret appears or disappears next.
@@ -328,6 +354,8 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         entries: []
         dividers: Dividers {}
         tab_bars: TabBars {}
+        ringed: false
+        known: .None
         word: Word {}
         now: 0
         flip: 0
@@ -390,7 +418,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     // The user clicked the close button or an entry of the system's menu bar, which no event of the pointer tells.
     // Only a key that was left right before can have done it too, as Command-W does.
     let left = std.mem.replace(mut ui.left_key, false)
-    if what is .CloseRequested | .Action(_) && !left { ui.input.state.keyboard = false }
+    if what is .CloseRequested | .Action(_) && !left { ui.hide_focus() }
     if what is .Action(code) { ui.choose(mut state, code, view) }
     if what is .Files(paths) { ui.answer_files(mut state, paths, view) }
     if what is .Drop(d) { ui.drag_files(mut state, d, view) }
@@ -402,7 +430,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     }
     if what is .Pointer(p) && p.kind is .Down { .. } && ui.bars.grab is .None {
         // Closing a menu gives the focus back. To scroll there now would put something else under the press.
-        ui.input.state.keyboard = false
+        ui.hide_focus()
         ui.finish_composition(mut state, view)
         if ui.press_outside(mut state, p.at, view) {
             // Input still learns where the pointer is. The release that follows finds no button held.
@@ -418,7 +446,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         return
     }
     if what is .Key(k) {
-        ui.tab_bars.ringed = ui.input.state.ring.is_some()
+        ui.ringed = ui.input.state.ring.is_some()
         ui.go_on_from_lit(k)
     }
     if what is .Wheel(w) { ui.input.wheel_from = ui.lines_behind(w.at) }
@@ -431,6 +459,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         _ => .Nothing
     }, view)
     if what is .Pointer(p) {
+        if p.kind is .Down { .. } && ui.focused() is .Some(id) && ui.input.state.press.contains(id) { ui.known = .Some(id) }
         ui.note_rest(p.kind)
         ui.point_at_tip(mut state, p.at, p.kind, view)
     }
@@ -442,6 +471,12 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     }
     // The bar that the wheel brought up can be under the pointer.
     if what is .Wheel(w) && ui.bar_at(w.at).is_some() { ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }), view) }
+}
+
+/// The user went on with the mouse, so the ring goes. Enter and Space then press only what a press gives the focus.
+fn Ui.hide_focus(mut ui: Ui) {
+    ui.input.leave_keyboard()
+    ui.known = .None
 }
 
 /// Takes all steps of an event.
@@ -913,7 +948,7 @@ pub fn Ui.keyed<K: Hash + Show>(mut ui: Ui, key: K, body: (mut Ui) -> () fails E
 }
 
 pub fn Ui.text(mut ui: Ui, text: str, style: Style = Style {}, @caller site: std.Site) {
-    let _ = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, text)
+    let _ = ui.leaf(site_of(site, .Text), Node { role: .Text, flow: .Measured, style }, text)
 }
 
 /// Text that is put together in a buffer the interface keeps. With a `push` for each piece it
@@ -923,14 +958,14 @@ pub fn Ui.write(mut ui: Ui, style: Style = Style {}, body: (mut str) -> (), @cal
     let text = std.mem.take(mut ui.scratch)
     text.clear()
     body(mut text)
-    let _ = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, text)
+    let _ = ui.leaf(site_of(site, .Text), Node { role: .Text, flow: .Measured, style }, text)
     ui.scratch = move text
 }
 
 /// Runs `act` when it is clicked, and ends the pass.
 @inline
 pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, act: () -> (), @caller site: std.Site) fails { Done } {
-    let id = ui.leaf(site, Node {
+    let id = ui.leaf(site_of(site, .Button), Node {
         role: .Button, flow: .Measured, disabled: options.disabled, style: options.style
         focus_on_click: options.focus_on_click, focus_on_tab: options.focus_on_tab
     }, label)
@@ -1119,7 +1154,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
 }
 
 /// The call in a view that made the node. For the root there is none.
-pub fn Ui.site(ui: Ui, slot: u32) -> std.Site { ui.sites[slot.to_u64()] }
+pub fn Ui.site(ui: Ui, slot: u32) -> std.Site { std.Site { raw: ui.sites[slot.to_u64()].raw & 0xffff_ffff_ffff } }
 
 /// Ends the frame that `meter` times, and returns what it cost. None without a meter.
 pub fn Ui.end_frame(mut ui: Ui) -> Option<ichor.perf.Frame> {
