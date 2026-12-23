@@ -60,8 +60,8 @@ The program is a package, and this is all of its `package.blood`:
 Package {
     name: "lab.guide_window"
     entry: "guide.window.main"
-    deps: [Dep { name: "ichor.desktop" }, Dep { name: "ichor.testing" }]
-    // Blood asks for this before `main` may provide the Mac.
+    deps: [Dep { name: "ichor.desktop", allow_ffi: true }, Dep { name: "ichor.testing" }]
+    // Blood asks for this before `main` may provide the Mac, and for `allow_ffi` to link it.
     ffi: Ffi {}
 }
 ```
@@ -479,6 +479,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | `aliased_loop_source: cannot mutate me while iterating over it` | A handler changes the `Vec` that the loop around it goes through. Loop over `0..me.all.len()`. |
 | `cannot_mutate_immutable_borrow` | The component takes its state without `mut`. |
 | `service_wiring: this call needs std.sys.Fs` | A view reads a file. Ask for a job. |
+| `native link failed`, then `Undefined symbols for architecture arm64` | The dependency on `ichor.desktop` lacks `allow_ffi: true`. Only a Mac says so. |
 | `foreign symbol 'objc:release' is @target(os = "macos")` | The program opens a window, and you are not on a Mac. |
 
 ## Where to look next
