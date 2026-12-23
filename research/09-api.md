@@ -218,6 +218,10 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
+**`align_x` and `align_y` place the text of a text or a button too**, each line of it. One pair of names does for both, because nothing has children and text of its own. `BUTTON` and `TAB` center theirs, and an `ENTRY` of a menu starts at the left. Layout decides how far down the text starts (`Layout.content_span`), so the letters, the caret, the selection, clicks and the baseline of a row all go by one rule.
+
+In a box that is too short, centered text sticks out as far above as below. Text at the top still starts at the top, because a paragraph that is cut should show its beginning. Only `End` shows the end.
+
 A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
@@ -270,6 +274,17 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 - **A click on its entry never closes it.** A pointer that comes to click has often rested there already, so the click would close what had just opened.
 - **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
 - **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
+
+## Letters typed in a menu go to an entry
+
+**Typing "sa" in an open menu, submenu or select moves the focus to the first entry that begins with it,** large or small. A second without a letter, or a key that moves the focus, ends the word. The rules are those of the lists in a browser, with two additions:
+
+- **Space belongs to the word only if a name goes on with it.** After "new", Space leads on to "New file". After "n" it picks the entry, as it does without a word.
+- **A letter that leads to no name is left out.** So "sxa" finds "Save" too, and what `Ui.kept` has to hold is never longer than a name.
+- The same letter again goes to the next entry that begins with it, and around.
+- **An open menu keeps all letters from what is around it,** also from the text of an editor and from shortcuts that are a plain letter. They would work on something behind the menu. This is new only for popovers with entries. Without any, letters still go on.
+- In a `ui.list` inside a menu, only the rows that are drawn can be found, because only the view knows the names of the others.
+- An accent has to be typed: "e" does not find "Écrire".
 
 ## Page Up and Page Down ask the list for a row
 

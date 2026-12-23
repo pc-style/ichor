@@ -10,6 +10,9 @@ pub struct EditorOptions {
     pub placeholder: Option<str> = .None
     pub placeholder_color: ichor.Color = ichor.Color.hex(0x8a8a8a)
     pub selection: ichor.Color = ichor.Color.hex(0x2f4f8f)
+    /// Shows the number of each line on its left, in the font of the text.
+    pub numbers: bool = false
+    pub number_color: ichor.Color = ichor.Color.hex(0x858585)
     /// Shown and scrolled, but takes no input and no focus.
     pub disabled: bool = false
     /// Takes the focus when it appears, as in `FieldOptions`.
@@ -66,6 +69,8 @@ priv struct Editor {
     /// The stamp and the lines of the text that tools have heard, and whether that is all of it.
     told: Option<(u64, u32, u32)>
     whole: bool
+    /// How the numbers of its lines look, if it shows them.
+    numbers: Option<TextStyle>
 }
 
 /// The pointer of a drag that is beyond an editor's edge, and when to go on from there.
@@ -140,11 +145,13 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
     if e == ui.editors.len() {
         ui.editors.push(Editor {
             id, stamp: doc.stamp(), lines: [], starts: ichor.buffer.Marks { at: [], side: .After, revision: text.revision }, shift: 0
-            selection: now, line: 0, caret: .None, chase: !doc.selects_all(), chase_far: false, seat: .None, told: .None, whole: true
+            selection: now, line: 0, caret: .None, chase: !doc.selects_all(), chase_far: false, seat: .None, told: .None, whole: true, numbers: .None
         })
     }
     let was = ui.editors[e].selection.caret
     if ui.editors[e].stamp != doc.stamp() {
+        // A line above changes the numbers of rows that stay as they are.
+        ui.dirty = true
         if doc.buffer.had(ui.editors[e].starts.revision, ui.editors[e].stamp) {
             ui.editors[e].starts.at.push(was)
             let _ = ui.editors[e].starts.follow(doc.buffer)
@@ -200,17 +207,22 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, doc: ichor.
         width: .Fill(1.0), height: if hugs { .Hug } else { .Fill(1.0) }, max_height: options.style.max_height
         pad: options.style.pad, border: options.style.border, radius: options.style.radius, bar: options.style.bar
     }
+    let numbers: Option<TextStyle> = if options.numbers { .Some(TextStyle { color: options.number_color, ..ui.letters.styles[ui.here().slot.to_u64()] }) } else { .None }
+    if ui.editors[e].numbers != numbers { ui.dirty = true }
+    ui.editors[e].numbers = numbers
+    let column: f32 = if numbers is .Some(look) { ui.letters.column(text.lines(), look) } else { 0.0 }
     let list = ui.open_list(site, text.lines().to_u64(), ListOptions { style })
     defer ui.close_list(move list)
     ui.lists[ui.open_lists[ui.open_lists.len() - 1]].plain = true
     let caret = text.place(doc.selection().caret)
     let empty = text.len() == 0 && kept.composed.is_empty()
     let shown = std.mem.take(mut ui.scratch)
+    let walk = text.walk()
     while ui.next_row() is .Some(i) {
         if !ui.take_row(site, key_of_line(i, ui.editors[e].shift)) { continue }
         let row = ui.open_row(site)
         let line = i.to_u32()
-        let start = text.line_start(line)
+        let (start, end) = walk.span(line)
         ui.editors[e].lines.push(line)
         ui.editors[e].starts.at.push(start)
         shown.clear()
@@ -219,16 +231,16 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, doc: ichor.
         } else if line == caret.line && !kept.composed.is_empty() {
             text.read(start, start + caret.column, mut shown)
             shown.push(kept.composed)
-            text.read(start + caret.column, text.line_end(line), mut shown)
-        } else { text.line(line, mut shown) }
-        let style = Style { width: .Fill(1.0), color: if empty { options.placeholder_color } else { ichor.Color {} }, pad: ichor.Edges { right: CARET } }
+            text.read(start + caret.column, end, mut shown)
+        } else { text.read(start, end, mut shown) }
+        let style = Style { width: .Fill(1.0), color: if empty { options.placeholder_color } else { ichor.Color {} }, pad: ichor.Edges { left: column, right: CARET } }
         let id = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, shown)
         if line == caret.line {
             let m = marks_in_line(id, caret.column, doc, kept, options.selection)
             ui.editors[e].caret = .Some((id, m.caret))
             if marked { ui.mark(m) }
         }
-        if marked && doc.has_selection() { ui.mark_line(id, line, doc, options.selection) }
+        if marked && doc.has_selection() { ui.mark_line(id, start, end, doc, options.selection) }
         ui.close(move row)
     }
     ui.scratch = move shown
@@ -250,11 +262,9 @@ priv fn marks_in_line(node: ichor.core.NodeId, column: u32, doc: ichor.edit.Docu
     }
 }
 
-/// Notes the part of the selection that is in a line.
-priv fn Ui.mark_line(mut ui: Ui, node: ichor.core.NodeId, line: u32, doc: ichor.edit.Document, color: ichor.Color) {
+/// Notes the part of the selection that is in the line from `start` to `end`.
+priv fn Ui.mark_line(mut ui: Ui, node: ichor.core.NodeId, start: u32, end: u32, doc: ichor.edit.Document, color: ichor.Color) {
     let (from, to) = doc.selected()
-    let start = doc.text().line_start(line)
-    let end = doc.text().line_end(line)
     if from > end || to <= start { return }
     ui.spans.push(Span { node, from: std.num.max(from, start) - start, to: std.num.min(to, end) - start, breaks: to > end, color })
 }
@@ -320,10 +330,7 @@ fn Ui.chase_carets(mut ui: Ui) {
 }
 
 /// Scrolls a list further down, as far as it goes.
-priv fn Ui.scroll_list(mut ui: Ui, list: ichor.core.NodeId, by: f32) {
-    let at = ui.scrolls[list.slot.to_u64()]
-    ui.put_scroll(list, ui.within_ends(list, ichor.Point { x: at.x, y: at.y + by }))
-}
+priv fn Ui.scroll_list(mut ui: Ui, list: ichor.core.NodeId, by: f32) { ui.put_scroll(list, ui.drawn_on(list, ichor.Point { y: by })) }
 
 // ---- What the user does
 
@@ -517,7 +524,7 @@ priv fn Ui.place_at(mut ui: Ui, doc: ichor.edit.Document, at: ichor.Point) -> Op
     let text = doc.text()
     if r.index >= text.lines().to_u64() { return .Some((text.len(), true)) }
     let slot = ui.tree.first_child(r.id.slot).to_u64()
-    let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
+    let box = ui.text_box(slot)
     let line = std.mem.take(mut ui.scratch)
     text.line(r.index.to_u32(), mut line)
     let to = ui.letters.hit(line, ui.look_of(slot), ichor.Point { x: at.x - box.x, y: at.y - box.y })
