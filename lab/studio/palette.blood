@@ -1,132 +1,61 @@
-/// The palette: a field, and below it the names that fit what is typed. It finds files and commands.
+/// The palette finds files and commands.
 namespace studio
 
 @derive(Copy, Eq, Hash)
 enum Kind { Files, Commands }
 
-@derive(Eq, Hash)
-struct Palette {
-    open: Option<Kind> = .None
-    query: str = ""
-    /// The query that `hits` belong to.
-    searched: Option<str> = .None
-    /// The names that fit, by their place among all of them, with the best one first.
-    hits: Vec<u64> = []
-    /// The chosen one of `hits`.
-    at: u64 = 0
-    show: ichor.ListTarget = ichor.ListTarget.new()
+/// Opens it for one kind.
+fn Studio.find(mut me: Studio, kind: Kind) {
+    me.kind = kind
+    me.finder.start()
 }
 
-/// Opens it with an empty field.
-fn Palette.start(mut p: Palette, kind: Kind) {
-    p.forget()
-    p.query.clear()
-    p.open = .Some(kind)
-}
-
-/// The names are others than before.
-fn Palette.forget(mut p: Palette) { p.searched = .None }
-
-fn Palette.choose(mut p: Palette, at: u64) {
-    p.at = std.num.min(at, p.hits.len().saturating_sub(1))
-    p.show.row(p.at)
-}
-
-/// Looks the names up again if the query is not the one that they were looked up for. `fits` can leave some out.
-fn Palette.search(mut p: Palette, names: [str], fits: (u64) -> bool) {
-    if p.searched is .Some(q) && q == p.query { return }
-    p.hits.clear()
-    if p.query.trim().is_empty() {
-        for i in 0..names.len() { if fits(i) { p.hits.push(i) } }
-    } else {
-        let matcher = fuzzy.Matcher.new(.Smart)
-        for hit in matcher.rank_lines(p.query, names, 0, .Fuzzy) { if fits(hit.index) { p.hits.push(hit.index) } }
-    }
-    p.searched = .Some(p.query.clone())
-    p.choose(0)
-}
-
-/// Moves through the names, and returns whether the key does that. `page` holds the rows one page away.
-fn Palette.go(mut p: Palette, k: ichor.event.Key, page: ichor.Page) -> bool {
-    if !k.down || k.mods != (ichor.event.Mods {}) { return false }
-    match k.name {
-        .Up => p.choose(p.at.saturating_sub(1))
-        .Down => p.choose(p.at + 1)
-        .PageUp => p.choose(page.up)
-        .PageDown => p.choose(page.down)
-        _ => return false
-    }
-    true
-}
-
-/// Closes the palette and does what the name at `at` says.
-fn Studio.take(mut me: Studio, kind: Kind, at: u64) {
-    if at >= me.palette.hits.len() { return }
-    let hit = me.palette.hits[at]
-    me.palette.open = .None
-    match kind {
+/// Does what the one that was picked says.
+priv fn Studio.take(mut me: Studio) {
+    let k = me.finder.take() ?? return
+    match me.kind {
         .Files => {
-            let i = me.open("${me.files.root}/${me.names[hit]}")
+            let i = me.open("${me.files.root}/${me.names[k]}")
             me.tabs[i].to_text.focus()
         }
-        .Commands => me.run(COMMANDS[hit].act)
+        .Commands => me.run(COMMANDS[k].act)
     }
 }
 
-const PALETTE: ichor.Style = ichor.Style { width: .Fill(1.0), max_width: 560.0, ..ichor.POPOVER }
-const QUERY: ichor.Style = ichor.Style { border: 0.0, ring: ichor.Color {}, ..ichor.FIELD }
-const HITS: ichor.Style = ichor.Style { width: .Fill(1.0), max_height: 340.0 }
-const HIT: ichor.Style = ichor.Style { width: .Fill(1.0), pad: ichor.Edges.xy(8.0, 5.0), gap: 10.0, radius: 5.0, align_y: .Center, hover: ichor.Tint { fill: LIT } }
-const CHOSEN_HIT: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..HIT }
+/// The places of the names that fit, with the best one first. An empty query keeps their order.
+priv fn look_up(query: str, names: [str], mut hits: Vec<u64>) {
+    if query.trim().is_empty() { for i in 0..names.len() { hits.push(i) } } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        for hit in matcher.rank_lines(query, names, 0, .Fuzzy) { hits.push(hit.index) }
+    }
+}
 
-/// Draws the palette while it is open. It hangs from the top edge of the window, so call it above everything else.
+const CHOSEN: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..ichor.HIT }
+
+/// Draws the palette while it is open. The commands are only those that can run.
 fn palette(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
-    let .Some(kind) = me.palette.open else { return }
-    let title = match kind { .Files => "Go to file", .Commands => "Find a command" }
-    match kind {
-        .Files => me.palette.search(me.names) { _ => true }
+    if !me.finder.open { return }
+    match me.kind {
+        .Files => me.finder.search() { query, hits => look_up(query, me.names, mut hits) }
         .Commands => {
             let (names, able) = ([c.name.clone() for c in COMMANDS], [me.can(c.act) for c in COMMANDS])
-            me.palette.search(names) { i => able[i] }
-        }
-    }
-    ui.row(width: .Fill(1.0)) { ui =>
-        ui.keyed(title) { ui =>
-            ui.popover(align: .Center, distance: 40.0, focus: true, style: PALETTE) { ui =>
-                ui.role(.Group, title)
-                ui.on_dismiss() { me.palette.open = .None }?
-                let page = ui.page(me.palette.at)
-                ui.on_key() { k =>
-                    if k.is_press(.Enter) {
-                        me.take(kind, me.palette.at)
-                        return true
-                    }
-                    me.palette.go(k, page)
-                }?
-                ui.field(title, mut me.palette.query, focus: true, style: QUERY)?
-                if me.palette.hits.is_empty() { ui.text(if kind is .Files && me.listing.waiting() { "Reading the folder" } else { "Nothing fits" }, HIT) }
-                ui.list(mut me, me.palette.hits.len(), { me, i => me.palette.hits[i] }, style: HITS, show: me.palette.show) { ui, me, i => hit(mut ui, mut me, kind, i)? }
+            me.finder.search() { query, hits =>
+                look_up(query, names, mut hits)
+                hits.retain { k => able[k] }
             }
         }
     }
-}
-
-/// One name that fits.
-fn hit(mut ui: ichor.Ui, mut me: Studio, kind: Kind, i: u64) fails { ichor.Done } {
-    let on = i == me.palette.at
-    let at = me.palette.hits[i]
-    ui.row(if on { CHOSEN_HIT } else { HIT }) { ui =>
-        ui.on_click(focus_on_click: false, focus_on_tab: false) { me.take(kind, i) }?
-        match kind {
-            .Files => {
-                ui.role(.Item, me.names[at], selected: .Some(on))
-                file_name(mut ui, me.names[at])
-            }
-            .Commands => {
-                ui.role(.Item, COMMANDS[at].name, selected: .Some(on))
-                ui.text(COMMANDS[at].name, width: .Fill(1.0))
-                ui.text(COMMANDS[at].shortcut(ui.mac_keys), color: QUIET)
-            }
+    let kind = me.kind
+    let title = match kind { .Files => "Go to file", .Commands => "Find a command" }
+    let empty = if kind is .Files && me.listing.waiting() { "Reading the folder" } else { "Nothing fits" }
+    ui.finder(title, mut me.finder, { k => if kind is .Files { me.names[k] } else { COMMANDS[k].name } }, empty: empty, chosen: CHOSEN) { ui, k => match kind {
+        .Files => file_name(mut ui, me.names[k])
+        .Commands => {
+            ui.text(COMMANDS[k].name, width: .Fill(1.0))
+            ui.text(ui.shortcut(COMMANDS[k].act), color: QUIET)
         }
-    }
+    } } catch { done => {
+        me.take()
+        fail done
+    } }
 }
