@@ -273,6 +273,9 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 - **It waits 150 ms for the pointer to rest,** both to open and to close when the pointer is on another entry. The way into a submenu often leads across other entries, and a hand on its way does not rest that long.
 - **A click on its entry never closes it.** A pointer that comes to click has often rested there already, so the click would close what had just opened.
 - **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
+- **The last thing the user did decides.** A key that moves the focus, or opens or closes a menu, ends the wait of the pointer. It begins again when the pointer moves. So a pointer that only lies on "Turn" does not close a "Move" that was opened by key.
+- **A menu has one submenu open at a time,** and it shows. When its entry is out of sight, a key or a screen reader first scrolls there. When the user or the program moves the entry of an open one out of sight, it closes. `ui.menu` and `ui.select` scroll to their button in the same way before they open.
+- **A press does what the user saw.** When it closes a submenu, the focus goes back to the entry, but the menu does not scroll to that entry first, or something else would be under the pointer.
 - **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
 
 ## Letters typed in a menu go to an entry
