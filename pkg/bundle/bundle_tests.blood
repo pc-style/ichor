@@ -1,0 +1,182 @@
+namespace ichor.bundle.tests
+
+struct Seen { commands: Vec<str>, breaks: str }
+
+/// Notes every command, and can make one tool fail.
+shareable service Tape { fn commands() -> Vec<str>; fn break_tool(tool: str); fn note(line: str, tool: str) -> bool }
+
+layer Noted: Tape {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { commands: [], breaks: "" })
+    fn commands() -> Vec<str> { std.sync.Shared.with_mutex(seen, { mut s => s.commands.clone() }) }
+    fn break_tool(tool: str) { std.sync.Shared.with_mutex(seen, { mut s => s.breaks = tool.clone() }) }
+    fn note(line: str, tool: str) -> bool {
+        std.sync.Shared.with_mutex(seen) { mut s =>
+            s.commands.push(line.clone())
+            s.breaks == tool
+        }
+    }
+}
+
+/// Runs no tool. It writes the file that the tool would write, so that a missing folder shows.
+layer Tools: std.sys.Process needs { Tape, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // A bar between arguments, so that one with a space in it differs from two.
+        let broken = Tape.note("${cmd.program}|${std.text.join(cmd.args, "|")}", cmd.program)
+        if broken { return std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "it broke\n" } }
+        let last = cmd.args[cmd.args.len() - 1].clone()
+        std.sys.Fs.write(if cmd.program == "codesign" { "$last/Contents/signed" } else { last }, std.bytes.of_str("by ${cmd.program}"))?
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+const ALL: str = "{ \"name\": \"Tom & Ann's <Books>\", \"id\": \"com.example.books\", \"version\": \"1.0.2\", \"entry\": \"books.main\", \"icon\": \"art/icon one.png\", \"files\": [\"fonts/Inter.ttf\", \"LICENSE\"] }"
+
+/// The folder of a program with an icon, a font and a license.
+fn project(json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["app", "art", "fonts"] { std.sys.Fs.make_dir_all(folder)? }
+    for (path, text) in [("app/bundle.json", json.clone()), ("art/icon one.png", "picture"), ("fonts/Inter.ttf", "font"), ("LICENSE", "free")] {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}
+
+/// What the command says when it makes no app, or "" if it made one.
+fn why_not(json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    project(json)?
+    try {
+        let _ = ichor.bundle.build(ichor.bundle.read("app/bundle.json")?)?
+        ""
+    } catch { ichor.bundle.Stopped { why } => why }
+}
+
+fn names(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+    all.sort()
+    std.text.join(all, " ")
+}
+
+/// What `why_not` answers when one field says `text` instead.
+fn with(field: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let parts: Vec<str> = []
+    for (name, value) in [("name", "\"Books\""), ("id", "\"com.example.books\""), ("version", "\"1.0\""), ("entry", "\"books.main\""), ("icon", "null"), ("files", "[]")] {
+        parts.push("\"$name\": ${if name == field { text } else { value }}")
+    }
+    why_not("{ ${std.text.join(parts, ", ")} }")?
+}
+
+test "an app holds the program, its files, its icon and what macOS wants to know" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert why_not(ALL)? == ""
+        let app = "Tom & Ann's <Books>.app"
+        let new = "./.$app.new"
+        ichor.testing.golden(std.text.join(Tape.commands(), "\n"), """
+            sips|-z|16|16|./art/icon one.png|--out|$new/Icon.iconset/icon_16x16.png
+            sips|-z|32|32|./art/icon one.png|--out|$new/Icon.iconset/icon_16x16@2x.png
+            sips|-z|32|32|./art/icon one.png|--out|$new/Icon.iconset/icon_32x32.png
+            sips|-z|64|64|./art/icon one.png|--out|$new/Icon.iconset/icon_32x32@2x.png
+            sips|-z|128|128|./art/icon one.png|--out|$new/Icon.iconset/icon_128x128.png
+            sips|-z|256|256|./art/icon one.png|--out|$new/Icon.iconset/icon_128x128@2x.png
+            sips|-z|256|256|./art/icon one.png|--out|$new/Icon.iconset/icon_256x256.png
+            sips|-z|512|512|./art/icon one.png|--out|$new/Icon.iconset/icon_256x256@2x.png
+            sips|-z|512|512|./art/icon one.png|--out|$new/Icon.iconset/icon_512x512.png
+            sips|-z|1024|1024|./art/icon one.png|--out|$new/Icon.iconset/icon_512x512@2x.png
+            iconutil|--convert|icns|$new/Icon.iconset|--output|$new/Contents/Resources/Icon.icns
+            blood|build|--release|--lto|full|books.main|-o|$new/Contents/MacOS/Tom & Ann's <Books>
+            codesign|--force|--sign|-|$new
+            """)
+        assert names(".")? == "LICENSE $app app art fonts"
+        assert names(app)? == "Contents"
+        assert names("$app/Contents")? == "Info.plist MacOS Resources signed"
+        assert names("$app/Contents/Resources")? == "Icon.icns LICENSE fonts"
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/Tom & Ann's <Books>")? == "by blood"
+        assert std.sys.Fs.read_text("$app/Contents/Resources/fonts/Inter.ttf")? == "font"
+        ichor.testing.golden(std.sys.Fs.read_text("$app/Contents/Info.plist")?, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+                <key>CFBundlePackageType</key><string>APPL</string>
+                <key>CFBundleDevelopmentRegion</key><string>en</string>
+                <key>CFBundleName</key><string>Tom &amp; Ann's &lt;Books&gt;</string>
+                <key>CFBundleDisplayName</key><string>Tom &amp; Ann's &lt;Books&gt;</string>
+                <key>CFBundleExecutable</key><string>Tom &amp; Ann's &lt;Books&gt;</string>
+                <key>CFBundleIdentifier</key><string>com.example.books</string>
+                <key>CFBundleShortVersionString</key><string>1.0.2</string>
+                <key>CFBundleVersion</key><string>1.0.2</string>
+                <key>LSMinimumSystemVersion</key><string>15.0</string>
+                <key>CFBundleIconFile</key><string>Icon</string>
+                <key>NSHighResolutionCapable</key><true/>
+                <key>IchorBundle</key><true/>
+            </dict>
+            </plist>
+            """)
+    }
+}
+
+test "a new app takes the place of the one before, and one that fails leaves it whole" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert with("version", "\"1.0\"")? == ""
+        assert with("version", "\"2.0\"")? == ""
+        assert std.sys.Fs.read_text("Books.app/Contents/Info.plist")?.contains("<string>2.0</string>")
+        for tool in ["blood", "codesign"] {
+            Tape.break_tool(tool)
+            assert with("version", "\"3.0\"")? == "$tool failed: it broke"
+            assert std.sys.Fs.read_text("Books.app/Contents/Info.plist")?.contains("<string>2.0</string>")
+            assert names(".")? == "Books.app LICENSE app art fonts"
+        }
+        // As a run leaves it that was stopped from outside.
+        std.sys.Fs.make_dir_all("./.Books.app.new/Contents/old")?
+        std.sys.Fs.write("./.Books.app.new/Contents/Info.plist", std.sys.Fs.read("Books.app/Contents/Info.plist")?)?
+        Tape.break_tool("")
+        assert with("version", "\"3.0\"")? == ""
+        assert names("Books.app/Contents")? == "Info.plist MacOS Resources signed"
+        assert names(".")? == "Books.app LICENSE app art fonts"
+    }
+}
+
+test "an app that somebody else put there stays" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        std.sys.Fs.make_dir_all("Books.app/Contents")?
+        std.sys.Fs.write("Books.app/Contents/Info.plist", std.bytes.of_str("<plist/>"))?
+        assert with("version", "\"1.0\"")? == "./Books.app is there and this command did not make it. Move it away first"
+        assert std.sys.Fs.read_text("Books.app/Contents/Info.plist")? == "<plist/>"
+        assert Tape.commands().is_empty()
+    }
+}
+
+test "what macOS would not take, and what leads out of the folder, is refused before anything runs" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        let refused: Vec<(str, Vec<str>)> = [
+            ("name", ["", " Books", "Books ", ".Books", "a/b", "a:b", "a\\nb"])
+            ("id", ["books", "com..books", "com.exa mple", ".com", "com.b_c"])
+            ("version", ["", "1.", "1.0.0.0", "1.0b", "-1"])
+            ("entry", ["", "books main", "--help", "books..main"])
+            ("icon", ["", "/icon.png", "../icon.png", "art/../../icon.png"])
+        ]
+        for (field, bad) in refused {
+            for text in bad {
+                let why = with(field, "\"$text\"")?
+                if !why.starts_with("app/bundle.json: the ") || !why.contains(if field == "icon" { "path" } else { field }) { ichor.testing.golden("$field $text: $why", "refused") }
+            }
+        }
+        assert with("files", "[\"LICENSE\", \"../secret\"]")?.contains("\"../secret\"")
+        assert with("files", "[\"fonts\"]")? == "bundle.json names the folder fonts. Name each file in it instead"
+        assert with("files", "[\"fonts/inter.ttf\"]")? == "bundle.json names fonts/inter.ttf, and there is no such file"
+        assert with("icon", "\"icon.png\"")? == "bundle.json names icon.png, and there is no such file"
+        assert Tape.commands().is_empty()
+        assert names(".")? == "LICENSE app art fonts"
+    }
+}
+
+test "a mistake in bundle.json is told with its line" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert why_not("{\n  \"name\": \"Books\",\n  \"fonts\": []\n}")? == "app/bundle.json, line 3: field `fonts`: expected a known field"
+        assert why_not("{\n  \"name\": \"Books\",\n")? == "app/bundle.json, line 3: expected str"
+        assert why_not("{ \"name\": \"Books\" }")? == "app/bundle.json, line 1: field `id`: expected str"
+    }
+}

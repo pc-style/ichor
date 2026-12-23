@@ -19,6 +19,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select and copy text only in a text field or an editor.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
+- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has read three small programs aloud, and no whole app. It takes a tree for a table, so it does not say how deep a row is. Nobody has tried full screen, several displays or 120 Hz.
@@ -1080,18 +1081,18 @@ From top to bottom, the sheet shows:
 **An app that you ship does not contain the inspector**, because the inspector comes with a `main` of its own. Move what `main` does into a function that both can call:
 
 ```blood lab/guide/books.blood
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     provide { std.tasks.PoolTasks, ichor.desktop.Mac } { start()? }
 }
 
 /// Opens the window. `lab.guide_inspect` calls it too.
-pub fn start() needs { std.sys.Fs, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn start() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
 ```
 
 The other `main` provides `ichor.inspect.Mac`, and that is the only difference:
 
 ```blood lab/guide_inspect/main.blood
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     provide { std.tasks.PoolTasks, ichor.inspect.Mac } { guide.books.start()? }
 }
 ```
@@ -1120,7 +1121,51 @@ blood build --release --lto full guide.books.main -o books
 
 On a Mac, `--lto full` made the CPU part of a picture 7% to 17% faster in [eight test screens](../research/12-performance.md), and the finished app of this guide a little smaller. From an empty cache its build took 9 seconds instead of 4.
 
-The program still reads its font from the path in `main`, starting at the folder it is run in. So give the font along with it.
+### Make a .app
+
+A `.app` opens with a double click and has a name and an icon in the Dock. Describe it in a `bundle.json`. The finished app of this guide has this one:
+
+```json lab/guide/bundle.json
+{
+  "name": "Books",
+  "id": "com.example.books",
+  "version": "1.0",
+  "entry": "guide.books.main",
+  "icon": "lab/guide/icon.png",
+  "files": ["pkg/text/fonts/Inter-Regular.ttf", "pkg/text/fonts/Inter-LICENSE.txt"]
+}
+```
+
+`id` tells macOS which app this is, so keep it the same in later versions. `icon` is a square PNG, best with 1024 pixels on each side. All paths start at the root of your repository. Then name the folder with the `bundle.json`, on a Mac:
+
+```sh
+blood run ichor.bundle.main -- lab/guide    # makes Books.app in this folder
+```
+
+It builds the program with the flags above. Run it again for a new version: the `Books.app` that is there stays whole until the new one is ready.
+
+**A `.app` does not run in your repository, so a plain path finds nothing there.** List each file that the program reads in `files`, and ask `ichor.app.resource` where it is. In the app it is inside the `.app`, and with `blood run` it is the path as you wrote it:
+
+```blood lab/guide/books.blood
+let font = ichor.app.resource("pkg/text/fonts/Inter-Regular.ttf")?
+let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read(font)? }] }
+```
+
+If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a terminal and read why. It names a file that is missing.
+
+If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
+
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+
+### What people see who download it
+
+**macOS does not open a downloaded copy with a double click.** It says that Apple could not verify that the app is free of malware, and offers to move it to the Trash. Whoever trusts you gets around that once:
+
+1. Close the message with Done.
+2. Open System Settings, then Privacy & Security, and press Open Anyway next to the name of the app.
+3. Press Open Anyway again, and enter the password of an administrator.
+
+The message goes away only if you sign the app with a certificate of the Apple Developer Program, which costs money, and send it to Apple to be checked. `ichor.bundle.main` does neither. The app that you built yourself opens on your Mac without any of this.
 
 ## Mistakes that the compiler does not catch
 
