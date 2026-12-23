@@ -72,7 +72,16 @@ ichor.testing.prove(app, app.start(state), rules)     // also fails when it coul
 | Work after a handler that never runs, because the handler ends the pass | `tasks_tests.blood` |
 | A view that changes something when it is only drawn again | `draws_tests.blood` |
 | Two rows with one key | `parts_tests.blood` |
+| State or focus that goes to the next row, or to the second call of a helper, when the first one goes | `rows_tests.blood` |
 | The picture changed and nobody asked for a new one. Not checked while exploring | No test. With every redraw request taken out of `ichor`, 22 of 38 tests failed with this message |
+
+**The last but one knows a row by its texts.** It compares the boxes that one call draws in one container, before and after the step. If the texts of one now stand in another, and the state or the focus stayed, it names both: `the focus went from "Ada" to "Bob"`. It finds a row number as the key, a loop without `keyed`, and a helper called twice, each in 2 steps.
+
+- It was silent over 3.2 million steps in 24 setups of `lab/testing_hunt`, whose rows have ids. With row numbers as keys in 20 of them, 15 fail. In three of the others no row goes. In the last two it goes through its own menu, and the focus comes back from there.
+- To count the boxes is not enough. That blames a view that always calls the helper once and sometimes a second time after it, which is right.
+- It says nothing if two of the rows read the same, if a number in a text of its own counts them, if a helper shows A or B in one place, if a plain loop is only sorted, or about how far a row is scrolled.
+- It can be wrong in a list of two rows whose texts say only what state they are in, such as "More" and "Less".
+- It costs 0 to 2 percent of the time to explore, and up to 23 percent where rows open in place.
 
 `basics()` holds five rules for every app: controls have names, focus is never lost, Escape closes the top dialog, a dialog blocks what is behind it, and nothing overflows. An app adds its own as a function of the screen before, the step, and the screen after.
 
@@ -226,6 +235,7 @@ GPUI runs a test under many seeds (`gpui/crates/gpui_macros/src/test.rs:48`), wh
 - Positions of a running move or enter animation are not compared, nor the pointer, a held key, or an unfinished wheel gesture.
 - Two equal jobs that wait at the same time can be confused. Exploring notices this and says "passed".
 - A copy of a target that `targets` does not name can hide a screen. So can a list that goes to another target and back within one event.
+- **A handler that does half of the work, with the rest after it, is not noticed.** To run the view on past the handler and compare finds it, but also ends the test of correct apps: the handler removes a row, and the view goes on with the old count (`files.blood`, `books.blood`, `menu.blood`). If steps that remove something are left out, a view that picks its rows before the button that hides some still stops. A trap cannot be caught in a test, so there is no check.
 - A trap in the app ends the test before anything is printed. Set `trace: true`, and the last line shows the way.
 - "Escape closes the top dialog" does not fit a dialog that has to be answered. Leave that rule out there.
 

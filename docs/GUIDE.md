@@ -405,7 +405,7 @@ It also answers jobs late, or with an error. You can add rules of your own for w
 
 ## Mistakes that the compiler does not catch
 
-These compile. For the first three, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
+These compile. For the first five, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
 
 ### Work after a handler
 
@@ -451,7 +451,13 @@ rows have keys of their own: two rows of one loop have the key Dune
 ui.list(mut me, me.titles.len(), { _, i => i }) { ui, me, i => row(mut ui, mut me, i)? }
 ```
 
-**No test finds this one.** The keys differ, but when the first book is removed, the second takes over its key. If a menu was open in the first row, it is now open in the second.
+The keys differ, but when the first book is removed, the second takes over its key. If a menu was open in the first row, it is now open in the second. A test says:
+
+```text lab/guide/mistakes.blood
+because it stayed in its place when they moved: give each row, or each call of a helper, a key that goes with it, such as an id
+```
+
+A test knows rows by their texts, so it says nothing where two of them read the same.
 
 ### A component twice in one container
 
@@ -460,7 +466,7 @@ if !me.titles.is_empty() { folder(mut ui, "New")? }
 folder(mut ui, "Old")?
 ```
 
-**No test finds this one either.** Both calls run the same lines, so Ichor tells what they draw apart only by its order. When the first folder goes away, the second takes its place: if "New" was open, "Old" is open now. With fields in them, the focus and the next letter go to the wrong one. Give each call a key:
+Both calls run the same lines, so Ichor tells what they draw apart only by its order. When the first folder goes away, the second takes its place: if "New" was open, "Old" is open now. With fields in them, the focus and the next letter go to the wrong one. A test says the same as about the key above. Give each call a key:
 
 ```blood lab/guide/mistakes.blood
 if !me.titles.is_empty() { ui.keyed("new") { ui => folder(mut ui, "New")? } }
