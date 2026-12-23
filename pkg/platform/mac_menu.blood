@@ -1,12 +1,13 @@
-/// The menu bar. The first menu, with the name of the program, is ours. The others are those of the window that
-/// has the keyboard, or had it last.
+/// The menu bar. The first menu, with the name of the program, and the last one, Window, are ours. Those between
+/// them belong to the window that has the keyboard, or had it last.
 ///
 /// Every entry has its action as the tag, so a choice never goes by a place in a bar that has changed since.
 /// The Edit entries send AppKit's own messages instead, such as `copy:`. Whatever has the keyboard answers
 /// those: our view, or the name field of a dialog to save.
 ///
 /// A key that an entry shows goes to the view first, which hands it to the program like any other key. AppKit
-/// would run the entry itself, and swallow the key while the entry is disabled.
+/// would run the entry itself, and swallow the key while the entry is disabled. The keys of the Window menu go to the
+/// program first too, but AppKit gets those that it leaves.
 namespace ichor.platform
 
 /// What the menu bar shows.
@@ -16,6 +17,8 @@ priv struct MacMenu {
     parts: Vec<ichor.input.MenuPart> = []
     /// The menu item for each part, `.None` for a `Close`. The menus own them.
     items: Vec<Option<Obj>> = []
+    /// The items for `WINDOW_KEYS`, which the Window menu owns.
+    window_items: Vec<Obj> = []
     /// The menus have to be built again. That waits for the top of `pump`, because AppKit may have one open.
     late: bool = false
 }
@@ -46,27 +49,52 @@ priv fn mac_menu_delegate_methods(mut b: objc.ClassBuilder) needs { MenuMethods,
     mac_method(mut b, c"validateMenuItem:", MenuMethods.validate(), "B@:@")
 }
 
-/// The menu that macOS expects of every program: Command-H hides it, and Command-Q asks it to quit, which
-/// arrives as `QuitRequested`.
-priv fn mac_menu_start(app: Obj) needs { Cocoa } {
+/// The letters that close a window and put it in the Dock, with Command.
+priv const WINDOW_KEYS: [str; 2] = ["w", "m"]
+
+/// The menus that macOS expects of every program. In the first one, Command-H hides it, and Command-Q asks it to
+/// quit, which arrives as `QuitRequested`.
+///
+/// "Close" presses the close button, so it arrives as `CloseRequested`. It is in the Window menu and not under File,
+/// because only the program knows which of its menus that is, if any.
+priv fn mac_menu_start(slot: u64, app: Obj) needs { Cocoa } {
     let name = read_text(.Some(Cocoa.process_name(Cocoa.process_info(Cocoa.ns_process_info()))))
     let bar = Cocoa.new(Cocoa.ns_menu())
-    let item = Cocoa.new(Cocoa.ns_menu_item())
-    let menu = Cocoa.new(Cocoa.ns_menu())
-    mac_command_item(menu, "Hide $name", c"hide:", "h")
-    mac_command_item(menu, "Quit $name", c"terminate:", "q")
-    Cocoa.set_submenu(item, menu)
-    Cocoa.add_item(bar, item)
+    let first = mac_own_menu(bar, name)
+    let _ = mac_command_item(first, "Hide $name", c"hide:", "h")
+    let _ = mac_command_item(first, "Quit $name", c"terminate:", "q")
+    let windows = mac_own_menu(bar, "Window")
+    let close = mac_command_item(windows, "Close", c"performClose:", WINDOW_KEYS[0])
+    let minimize = mac_command_item(windows, "Minimize", c"performMiniaturize:", WINDOW_KEYS[1])
+    let _ = mac_command_item(windows, "Zoom", c"performZoom:", "")
+    Cocoa.add_item(windows, Cocoa.separator(Cocoa.ns_menu_item()))
+    let _ = mac_command_item(windows, "Bring All to Front", c"arrangeInFront:", "")
+    mac_with(slot) { mut s => s.menu.window_items = [close, minimize] }
     Cocoa.set_main_menu(app, .Some(bar))
-    for o in [menu, item, bar] { Cocoa.release(o) }
+    Cocoa.set_windows_menu(app, .Some(windows))
+    Cocoa.release(bar)
 }
 
-priv fn mac_command_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) needs { Cocoa } {
+/// Adds a menu to the bar, which owns it.
+priv fn mac_own_menu(bar: Obj, title: str) -> Obj needs { Cocoa } {
+    let item = Cocoa.new(Cocoa.ns_menu_item())
+    let menu = Cocoa.new(Cocoa.ns_menu())
+    let text = ns_text(title)
+    Cocoa.set_title(menu, text)
+    Cocoa.set_submenu(item, menu)
+    Cocoa.add_item(bar, item)
+    for o in [text, menu, item] { Cocoa.release(o) }
+    menu
+}
+
+/// Adds an entry to a menu, which owns it. It goes to whatever has the keyboard and knows `action`.
+priv fn mac_command_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) -> Obj needs { Cocoa } {
     let label = ns_text(title)
     let letter = ns_text(key)
-    let _ = Cocoa.add_command(menu, label, Cocoa.selector(action), letter)
+    let item = Cocoa.add_command(menu, label, Cocoa.selector(action), letter)
     Cocoa.release(label)
     Cocoa.release(letter)
+    item
 }
 
 /// Keeps what a window wants in the menu bar, and shows it if it is that window's turn.
@@ -104,8 +132,14 @@ priv fn mac_menu_show(slot: u64) needs { Cocoa } {
     mac_menu_keep(slot, move want, move items)
 }
 
-/// Notes what the menu bar shows now.
-priv fn mac_menu_keep(slot: u64, move parts: Vec<ichor.input.MenuPart>, move items: Vec<Option<Obj>>) {
+/// Notes what the menu bar shows now. A key that one of the program's entries shows is gone from the Window menu.
+priv fn mac_menu_keep(slot: u64, move parts: Vec<ichor.input.MenuPart>, move items: Vec<Option<Obj>>) needs { Cocoa } {
+    let own = mac_with(slot) { mut s => s.menu.window_items.clone() }
+    for i in 0..own.len() {
+        let key = ns_text(if mac_shows_key(parts, window_key(WINDOW_KEYS[i])) { "" } else { WINDOW_KEYS[i] })
+        Cocoa.set_key(own[i], key)
+        Cocoa.release(key)
+    }
     let s = std.hot.box_take<MacState>(slot)
     s.menu.parts = parts
     s.menu.items = items
@@ -133,7 +167,7 @@ priv fn mac_menu_rebuild(slot: u64) needs { Cocoa } {
     }
     let .Some((parts, app, delegate)) = move todo else { return }
     let .Some(bar) = Cocoa.main_menu(app) else { return }
-    while Cocoa.item_count(bar) > 1 { Cocoa.remove_item(bar, 1) }
+    while Cocoa.item_count(bar) > 2 { Cocoa.remove_item(bar, 1) }
     let menus: Vec<Obj> = [bar]
     let items: Vec<Option<Obj>> = []
     for part in parts {
@@ -143,7 +177,7 @@ priv fn mac_menu_rebuild(slot: u64) needs { Cocoa } {
             continue
         }
         let item = if part is .Line { Cocoa.retain(Cocoa.separator(Cocoa.ns_menu_item())) } else { Cocoa.new(Cocoa.ns_menu_item()) }
-        Cocoa.add_item(menus[menus.len() - 1], item)
+        if menus.len() == 1 { Cocoa.insert_item(bar, item, Cocoa.item_count(bar) - 1) } else { Cocoa.add_item(menus[menus.len() - 1], item) }
         if part is .Open(_) {
             let menu = Cocoa.new(Cocoa.ns_menu())
             Cocoa.set_submenu(item, menu)
@@ -237,20 +271,42 @@ pub fn mac_edit(this: Obj, cmd: objc.ObjcSel, sender: Obj) {
 }
 
 /// AppKit offers a key that may be a shortcut before anything else has it. The view takes what an entry shows,
-/// and leaves the rest: Command-H and Command-Q are in our own menu, and Command-` goes on to the next window.
+/// and those of the Window menu unless the program leaves them. The rest is not for it: Command-H and Command-Q are
+/// in our first menu, and Command-` goes on to the next window.
 @c_fn("ichor_mac_key_equivalent")
 pub fn mac_key_equivalent(this: Obj, cmd: objc.ObjcSel, e: Obj) -> bool {
     provide { Cocoa } {
         let slot = mac_slot(this)
         if slot == 0 || Cocoa.kind(e) != EVENT_KEY_DOWN { return false }
         let key = mac_key(e, true)
-        let ours = mac_with(slot) { mut s =>
+        let (shown, own): (bool, Option<u64>) = mac_with(slot) { mut s =>
             // AppKit also asks a window behind a dialog.
-            if mac_find(s, this) is .Some(i) && s.windows[i].keyed { mac_shows_key(s.windows[i].menu_bar, key) } else { false }
+            let .Some(i) = mac_find(s, this) else { return (false, .None) }
+            if !s.windows[i].keyed { return (false, .None) }
+            s.windows[i].left_key = .None
+            (mac_shows_key(s.windows[i].menu_bar, key), window_key_at(key))
         }
-        if ours { mac_key_down(this, cmd, e) }
-        ours
+        if shown { mac_key_down(this, cmd, e) }
+        if shown || own is .None { return shown }
+        // Past the input method, because AppKit's own menus do not wait for the end of a composition either.
+        let code = Cocoa.key_code(e)
+        mac_with(slot) { mut s => held_set(mut s.held, code, true) }
+        mac_tell(slot, this, mac_event_time(e), .Key(move key))
+        // AppKit wants the answer at once, as for files over the view, so the program hears of the key before this
+        // returns. It can close the window meanwhile.
+        Cocoa.deliver(slot)
+        let left: Option<bool> = mac_with(slot) { mut s => if mac_find(s, this) is .Some(i) { s.windows[i].left_key } else { .None } }
+        !(left is .Some(modal) && !(modal && own == .Some(0)))
     }
+}
+
+/// The press that one of `WINDOW_KEYS` stands for.
+priv fn window_key(letter: str) -> ichor.event.Key { ichor.event.Key { down: true, name: .Char, base: letter.clone(), mods: ichor.event.Mods { meta: true } } }
+
+/// Which of `WINDOW_KEYS` the press is.
+priv fn window_key_at(key: ichor.event.Key) -> Option<u64> {
+    for i in 0..WINDOW_KEYS.len() { if (ichor.input.Stroke { key: .Char(WINDOW_KEYS[i].byte(0).to_u32()), mods: ichor.event.Mods { meta: true } }).fits(key) { return .Some(i) } }
+    .None
 }
 
 priv fn mac_shows_key(parts: Vec<ichor.input.MenuPart>, key: ichor.event.Key) -> bool {
