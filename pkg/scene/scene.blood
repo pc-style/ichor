@@ -40,6 +40,9 @@ priv const HIDDEN: u32 = 0xffff_fffe
 /// A primitive is drawn under a scope, which holds a transform and a clip. Scopes are values: make one
 /// from its parent, pass it to whatever is drawn inside, and there is nothing to pop. `begin` keeps the
 /// arrays' memory, so a scene that is filled again allocates nothing once it has grown.
+///
+/// Two scenes are equal when they were filled in the same way.
+@derive(Eq)
 pub struct Scene {
     pub size: ichor.core.Size = ichor.core.Size {}
     pub items: Vec<Item> = []
@@ -105,12 +108,7 @@ pub fn Scene.clipped(mut s: Scene, parent: ScopeId, r: ichor.core.Rect, radii: C
     let fitted = radii.fit(r.w, r.h)
     let row = Clip { x: r.x, y: r.y, w: r.w, h: r.h, radii: fitted, to_local: Transform {}, parent: at.clip }
     if is_uniform(t) {
-        row.x = t.a * r.x + t.tx
-        row.y = t.a * r.y + t.ty
-        row.w = t.a * r.w
-        row.h = t.a * r.h
-        row.radii = Corners { tl: fitted.tl * t.a, tr: fitted.tr * t.a, br: fitted.br * t.a, bl: fitted.bl * t.a }
-        row = s.simplify(row)
+        row = s.simplify(row.moved(t))
     } else if t.inverse() is .Some(back) {
         row.to_local = back
     }
@@ -118,6 +116,15 @@ pub fn Scene.clipped(mut s: Scene, parent: ScopeId, r: ichor.core.Rect, radii: C
     s.clips.push(row)
     s.clip_bounds.push(bounds)
     s.add_scope(Scope { transform: t, clip: id })
+}
+
+/// The clip after `t`, which must keep it upright.
+priv fn Clip.moved(c: Clip, t: Transform) -> Clip {
+    Clip {
+        x: t.a * c.x + t.tx, y: t.a * c.y + t.ty, w: t.a * c.w, h: t.a * c.h
+        radii: Corners { tl: c.radii.tl * t.a, tr: c.radii.tr * t.a, br: c.radii.br * t.a, bl: c.radii.bl * t.a }
+        ..c
+    }
 }
 
 /// Drops the clips above a window-aligned `row` that it makes redundant, and folds plain rectangles
@@ -235,6 +242,67 @@ pub fn Scene.glyph_run(mut s: Scene, scope: ScopeId, at: ichor.core.Point, run: 
         s.glyphs.push(Glyph { x, y, scope, ..g })
     }
     if s.glyphs.len() > first { s.record_many(.Glyphs(texture), first, bounds) }
+}
+
+/// Draws what `piece` holds, with the corner of its window at the origin of `scope`. Its window cuts it
+/// off here as it would have there.
+pub fn Scene.place(mut s: Scene, scope: ScopeId, piece: Scene) requires piece.open.len() == 0 {
+    if s.hidden > 0 { return }
+    // Row 0 of the piece's scopes and clips becomes this scope and its clip, and the others follow it.
+    let at = s.clipped(scope, ichor.core.Rect { w: piece.size.w, h: piece.size.h }, Corners {})
+    let t = s.scopes[at.raw].transform
+    let clip = s.scopes[at.raw].clip
+    let shown = s.clip_bounds[clip.raw]
+    let .Some(back) = t.inverse() else { return }
+    if shown.is_empty() { return }
+    for i in 1..piece.clips.len() {
+        let row = piece.clips[i]
+        row.parent.raw += clip.raw
+        if is_uniform(t) && row.to_local == Transform.identity() { row = s.simplify(row.moved(t)) } else { row.to_local = row.to_local.concat(back) }
+        s.clips.push(row)
+        s.clip_bounds.push(piece.clip_bounds[i].under(t).intersect(shown))
+    }
+    for i in 1..piece.scopes.len() {
+        let it = piece.scopes[i]
+        s.scopes.push(Scope { transform: t.concat(it.transform), clip: ClipId { raw: it.clip.raw + clip.raw } })
+    }
+    let quads = s.quads.len().to_u32()
+    let shadows = s.shadows.len().to_u32()
+    let images = s.images.len().to_u32()
+    let glyphs = s.glyphs.len().to_u32()
+    let gradients = s.gradients.len().to_u32()
+    let stops = s.stops.len().to_u32()
+    for it in piece.shadows { s.shadows.push(Shadow { scope: it.scope.after(at), ..it }) }
+    for it in piece.quads { s.quads.push(Quad { scope: it.scope.after(at), fill: it.fill.after(gradients), ..it }) }
+    for it in piece.images { s.images.push(Image { scope: it.scope.after(at), ..it }) }
+    for it in piece.glyphs { s.glyphs.push(Glyph { scope: it.scope.after(at), ..it }) }
+    for it in piece.gradients { s.gradients.push(Gradient { first_stop: it.first_stop + stops, ..it }) }
+    s.stops.append_copy(piece.stops)
+    for it in piece.items {
+        let first = match it.kind {
+            .Shadow => shadows
+            .Quad => quads
+            .Image(_) => images
+            .Glyphs(_) => glyphs
+            .Open => {
+                s.begin_group(piece.groups[it.first].opacity)
+                continue
+            }
+            .Close => {
+                s.end_group()
+                continue
+            }
+        }
+        let bounds = it.bounds.under(t).intersect(shown)
+        if bounds.is_empty() { continue }
+        s.items.push(Item { first: it.first + first, bounds, ..it })
+        s.grow_group(bounds)
+    }
+}
+
+priv fn ScopeId.after(id: ScopeId, at: ScopeId) -> ScopeId { ScopeId { raw: id.raw + at.raw } }
+priv fn Paint.after(p: Paint, gradients: u32) -> Paint {
+    match p { .Solid(_) => p, .Gradient(id) => .Gradient(GradientId { raw: id.raw + gradients }) }
 }
 
 /// The part of a rectangle that shows, or an empty box.

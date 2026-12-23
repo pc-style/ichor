@@ -1,0 +1,134 @@
+namespace ichor.work.tests
+
+@derive(Eq, Hash)
+enum Job { Load(str), Sum(Vec<u64>), Sleep(u64) }
+enum Reply { Body(str), Total(u64) }
+
+shareable service Net { fn get(url: str) -> str from {} }
+layer Net.Fake: Net { fn get(url: str) -> str { "body of $url" } }
+
+/// Counts 1 for a nap that was cut short and 100 for one that ran its full length.
+fn work(move job: Job, stop: std.tasks.CancelSource, naps: std.sync.Atomic<u64>) -> Reply needs { Net, std.tasks.Tasks } {
+    match move job {
+        .Load(url) => .Body(Net.get(url))
+        .Sum(xs) => .Total(xs.fold(0, { a, x => a + x }))
+        .Sleep(ns) => {
+            let _ = naps.fetch_add(if stop.token().wait_timeout(ns) { 1 } else { 100 }, .AcqRel)
+            .Total(0)
+        }
+    }
+}
+
+struct App {
+    asks: ichor.work.Asks<Job>
+    page: ichor.work.Fetch<str> = .Idle
+    sum: ichor.work.Fetch<u64> = .Idle
+}
+fn App.new() -> App { App { asks: ichor.work.Asks.new() } }
+
+impl ichor.work.Program<Job, Reply> for App {
+    fn take_asks(mut me: App) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: App, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Reply) {
+        match move answer {
+            .Body(s) => { let _ = me.page.land(ticket, move s) }
+            .Total(n) => { let _ = me.sum.land(ticket, n) }
+        }
+    }
+}
+
+/// Runs `turn` with the number of the turn, and lands what came in between, until it returns false.
+fn drive(mut me: App, naps: std.sync.Atomic<u64>, turn: fn(mut App, u64) -> bool) needs { std.tasks.Tasks, Net } {
+    provide { ichor.platform.Platform.Headless(10) } {
+        ichor.work.staff<Job, Reply, ()>({ orders, done =>
+            ichor.work.serve(2, orders, done) { move job, stop => work(move job, stop, naps) }
+        }) { desk =>
+            let kept = ichor.state.Locals.new()
+            let n: u64 = 0
+            loop {
+                for a in move desk.answers() { let (t, r) = move a; ichor.work.Program.land(mut me, mut kept, t, move r) }
+                n += 1
+                if !turn(mut me, n) { break }
+                desk.hand_out(me.asks.take(), mut kept, 0)
+            }
+        }
+    }
+}
+
+fn ask_two(mut me: App, n: u64) -> bool {
+    if n == 1 {
+        me.page.ask(mut me.asks, .Load("a"))
+        me.sum.ask(mut me.asks, .Sum([1, 2, 3]))
+    }
+    me.page.waiting() || me.sum.waiting()
+}
+
+test "answers of different types land where they were asked" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } { drive(mut me, naps, ask_two) }
+    assert me.page == .Ready("body of a") && me.sum == .Ready(6)
+}
+
+fn ask_again(mut me: App, n: u64) -> bool {
+    if n == 1 { me.sum.ask(mut me.asks, .Sleep(20_000_000_000)) }
+    if n == 1000 { me.sum.ask(mut me.asks, .Sum([4])) }
+    me.sum.waiting()
+}
+
+test "a new question cancels the old one, and only the new answer lands" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } { drive(mut me, naps, ask_again) }
+    assert me.sum == .Ready(4) && naps.load(.Acquire) <= 1
+}
+
+fn ask_often(mut me: App, n: u64) -> bool {
+    if n == 1 {
+        for _ in 0..3u64 { me.sum.ask(mut me.asks, .Sleep(500_000_000)) }
+        me.sum.ask(mut me.asks, .Sum([4]))
+    }
+    me.sum.waiting()
+}
+
+test "a question replaced in the same pass does not hold a worker" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } { drive(mut me, naps, ask_often) }
+    assert me.sum == .Ready(4) && naps.load(.Acquire) < 100
+}
+
+fn ask_and_leave(mut me: App, n: u64) -> bool {
+    if n == 1 {
+        me.sum.ask(mut me.asks, .Sleep(20_000_000_000))
+        me.page.ask(mut me.asks, .Load("b"))
+    }
+    me.page.waiting()
+}
+
+test "leaving the desk cancels what is still open" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake } { drive(mut me, naps, ask_and_leave) }
+    assert me.sum.waiting() && naps.load(.Acquire) == 1
+}
+
+test "a delayed job goes to a worker when it is due, and not before" {
+    let me = App.new()
+    let naps = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, Net.Fake, ichor.platform.Platform.Headless(10) } {
+        ichor.work.staff<Job, Reply, ()>({ orders, done =>
+            ichor.work.serve(2, orders, done) { move job, stop => work(move job, stop, naps) }
+        }) { desk =>
+            let kept = ichor.state.Locals.new()
+            assert desk.wait_until(0, 7) == ichor.platform.NEVER
+            me.page.ask(mut me.asks, Job.Load("a"), after: 5)
+            desk.hand_out(me.asks.take(), mut kept, 0)
+            assert desk.wait_until(0, 7) == 5_000_000
+            desk.hand_out(me.asks.take(), mut kept, 4_999_999)
+            assert desk.wait_until(4_999_999, 7) == 5_000_000
+            // From here on a worker has it, so the wait is for its answer.
+            desk.hand_out(me.asks.take(), mut kept, 5_000_000)
+            assert desk.wait_until(5_000_000, 7) != ichor.platform.NEVER
+        }
+    }
+}

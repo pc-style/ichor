@@ -1,0 +1,229 @@
+namespace ichor.tests
+
+/// Paints a bar across half the canvas, whose height follows the state.
+struct Meter { tall: f32 = 20.0, more: bool = false, color: u32 = 0x3366cc, runs: u64 = 0, paints: u64 = 0 }
+
+fn meter(mut ui: ichor.Ui, mut me: Meter) {
+    me.runs += 1
+    try {
+        ui.column(width: .Fill(1.0)) { ui =>
+            ui.canvas(width: .Fill(1.0), height: .Fixed(me.tall), pad: ichor.layout.Edges.all(2.0)) { s =>
+                me.paints += 1
+                s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(me.color)), ..ichor.scene.Quad.at(ichor.core.Rect { w: s.size.w * 0.5, h: s.size.h }) })
+            }
+            ui.button("Grow") {
+                me.tall += 10.0
+                me.more = true
+            }?
+            ui.button("Same") {}?
+            ui.text("${me.tall} points")
+            if me.more { ui.text("grown") }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// Where the bar shows in the window.
+priv fn shown_bar(mut ui: ichor.Ui) -> ichor.core.Rect {
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    for it in scene.items {
+        let q = scene.quads[it.first]
+        if it.kind is .Quad && q.fill is .Solid(c) && c == ichor.scene.Color.hex(0x3366cc) {
+            return ichor.core.Rect { x: it.bounds.x0, y: it.bounds.y0, w: it.bounds.x1 - it.bounds.x0, h: it.bounds.y1 - it.bounds.y0 }
+        }
+    }
+    ichor.core.Rect {}
+}
+
+test "a canvas paints for the size it has, from the first build on" {
+    let ui = ichor.Ui.new(ichor.core.Size { w: 200.0, h: 400.0 })
+    let me = Meter {}
+    ui.build(mut me, meter)
+    // The first run finds no box yet, and does not paint for one.
+    assert me.runs == 2 && me.paints == 1
+    assert shown_bar(mut ui) == ichor.core.Rect { x: 2.0, y: 2.0, w: 98.0, h: 16.0 }
+    ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 100.0, h: 400.0 } }), meter)
+    assert me.runs == 3 && shown_bar(mut ui).w == 48.0
+    // The width did not change, so nothing has to run.
+    ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 100.0, h: 300.0 } }), meter)
+    assert me.runs == 3
+}
+
+test "a build says whether a canvas painted something else" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Meter {}
+    ui.build(mut me, meter)
+    let _ = shown_bar(mut ui)
+    ui.build(mut me, meter)
+    assert !ui.dirty && ui.changed.is_empty()
+    me.color = 0xcc3355
+    ui.build(mut me, meter)
+    assert ui.dirty && ui.changed.len() == 1
+}
+
+test "a click paints only in the build after it, and the extra run hides no change" {
+    let ui = ichor.Ui.new(ichor.core.Size { w: 200.0, h: 400.0 })
+    let me = Meter {}
+    ui.build(mut me, meter)
+    me.paints = 0
+    me.runs = 0
+    assert ui.click(mut me, ui.find(.Button, "Same") ?? ui.tree.root(), meter)
+    assert me.runs == 2 && me.paints == 1 && ui.changed.is_empty()
+    // The first run adds the text and changes the canvas's style. The second one only paints again.
+    assert ui.click(mut me, ui.find(.Button, "Grow") ?? ui.tree.root(), meter)
+    assert me.runs == 5 && me.paints == 3
+    assert ui.tree.added.is_empty() && ui.changed.contains((ui.find(.Text, "${me.tall} points") ?? ui.tree.root()).slot)
+    assert shown_bar(mut ui).h == 26.0
+}
+
+/// Its canvas is narrower in every run.
+fn restless(mut ui: ichor.Ui, mut me: Meter) {
+    me.runs += 1
+    try { ui.button("Same") {}? } catch { ichor.Done {} => {} }
+    ui.canvas(width: .Fixed(90.0 - me.runs.to_f32()), height: .Fixed(10.0)) { s =>
+        s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(0x3366cc)), ..ichor.scene.Quad.at(ichor.core.Rect { w: s.size.w, h: 10.0 }) })
+    }
+}
+
+test "a canvas that never settles runs the view once more for each event, and is cut off at its box" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Meter {}
+    ui.build(mut me, restless)
+    let mouse = ichor.event.Pointer { kind: .Move, at: ichor.core.Point { x: 5.0, y: 5.0 } }
+    for _ in 0..6 {
+        let before = me.runs
+        ui.handle(mut me, 0, .Pointer(mouse), restless)
+        assert me.runs - before == 1
+        assert shown_bar(mut ui).w == 90.0 - me.runs.to_f32()
+        before = me.runs
+        ui.build(mut me, restless)
+        assert me.runs - before == 2
+    }
+    // A click runs the view to find its handler, builds, and paints once more.
+    let on = ui.rect(ui.find(.Button, "Same") ?? ui.tree.root())
+    let at = ichor.core.Point { x: on.x + 2.0, y: on.y + 2.0 }
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), restless)
+    let before = me.runs
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }), restless)
+    assert me.runs - before == 3
+}
+
+/// One canvas for each color, and an empty text for 0.
+fn swatches(mut ui: ichor.Ui, mut colors: Vec<u32>) {
+    for i in 0..colors.len() {
+        if colors[i] == 0 {
+            ui.text("", width: .Fixed(10.0))
+            continue
+        }
+        ui.keyed(colors[i]) { ui =>
+            ui.canvas(width: .Fixed(10.0), height: .Fixed(10.0)) { s =>
+                s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(colors[i])), ..ichor.scene.Quad.at(ichor.core.Rect { w: 10.0, h: 10.0 }) })
+            }
+        }
+    }
+}
+
+test "a canvas keeps its painting when others come and go" {
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    for step in [[1u32, 2, 3], [3u32, 1, 4], [0u32, 4, 3], [5u32, 4, 6], [1u32, 6, 0]] {
+        let colors: Vec<u32> = []
+        for c in step { colors.push(c) }
+        ui.build(mut colors, swatches)
+        ui.paint(mut scene)
+        let n: u64 = 0
+        for c in colors {
+            if c == 0 { continue }
+            assert scene.quads[n].fill == ichor.scene.Paint.Solid(ichor.scene.Color.hex(c))
+            n += 1
+        }
+        assert scene.quads.len() == n
+    }
+    // Other nodes that take the places of canvases show nothing of them.
+    let none: Vec<u32> = []
+    ui.build(mut none, swatches)
+    let plain: Vec<u32> = [0, 0, 0, 0]
+    ui.build(mut plain, swatches)
+    ui.paint(mut scene)
+    assert scene.quads.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repaint(mut ui: ichor.Ui, mut me: Meter, mut scene: ichor.scene.Scene) {
+    ui.build(mut me, meter)
+    ui.paint(mut scene)
+}
+
+test "a warm canvas allocates nothing, also when it paints something else" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Meter {}
+    let scene = ichor.scene.Scene.new(WINDOW)
+    for c in [1u32, 2, 3] {
+        me.color = c
+        ui.build(mut me, meter)
+        ui.paint(mut scene)
+    }
+    me.color = 4
+    repaint(mut ui, mut me, mut scene)
+    assert ui.changed.len() == 1
+    repaint(mut ui, mut me, mut scene)
+    assert ui.changed.is_empty()
+}
+
+/// A box that fades out with its canvas, which is narrower in every run.
+fn parting(mut ui: ichor.Ui, mut me: Meter) {
+    me.runs += 1
+    if me.more { return }
+    ui.column() { ui =>
+        ui.animate(exit: .Some(ichor.motion.Look { offset: ichor.core.Point { y: 50.0 } }))
+        ui.canvas(width: .Fixed(90.0 - me.runs.to_f32()), height: .Fixed(10.0)) { s =>
+            s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(0x3366cc)), ..ichor.scene.Quad.at(ichor.core.Rect { w: 90.0, h: 10.0 }) })
+        }
+    }
+}
+
+test "a canvas that is leaving still shows, and does not run the view for its size" {
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let me = Meter {}
+    ui.build(mut me, parting)
+    ui.paint(mut scene, .Some(T0))
+    me.more = true
+    let before = me.runs
+    ui.build(mut me, parting)
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.core.Point { x: 5.0, y: 5.0 } }), parting)
+    assert me.runs == before + 1
+    ui.paint(mut scene, .Some(T0))
+    ui.paint(mut scene, .Some(T0 + 8 * TICK))
+    assert ui.dirty && scene.quads.len() == 1
+    assert scene.items[0].bounds.y0 > 1.0 && scene.items[0].bounds.y0 < 49.0
+    ui.paint(mut scene)
+    assert scene.quads.is_empty()
+}
+
+/// A canvas that fills a box which travels to its width.
+fn growing(mut ui: ichor.Ui, mut me: Bar) {
+    ui.row(width: .Fixed(me.w), fill: GRAY) { ui =>
+        ui.animate(moves: true)
+        ui.canvas(width: .Fill(1.0), height: .Fixed(10.0)) { s =>
+            s.quad(.window(), ichor.scene.Quad { fill: .Solid(RED), ..ichor.scene.Quad.at(ichor.core.Rect { w: s.size.w, h: 10.0 }) })
+        }
+    }
+}
+
+test "a canvas that grows slowly is cut off where its box is by now" {
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let me = Bar { w: 30.0 }
+    ui.build(mut me, growing)
+    // A box inside one that travels follows it from its second picture on.
+    ui.paint(mut scene, .Some(T0))
+    ui.paint(mut scene, .Some(T0))
+    me.w = 150.0
+    ui.build(mut me, growing)
+    ui.paint(mut scene, .Some(T0))
+    ui.paint(mut scene, .Some(T0 + 8 * TICK))
+    let half = seen(scene, GRAY) ?? box(0.0, 0.0, 0.0, 0.0)
+    assert half.w > 31.0 && half.w < 149.0
+    assert scene.items.len() == 2 && (scene.items[1].bounds.x1 - half.w).abs() < 0.001
+}

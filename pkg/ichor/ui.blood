@@ -44,7 +44,7 @@ pub struct Ui {
     /// By slot. An entry whose slot is not in use is stale.
     priv nodes: Vec<Node>
     priv labels: Vec<str>
-    /// Slots whose style or label changed in the last build. A new node is not in here.
+    /// Slots whose style, label or painting changed in the last build. A new node is not in here.
     pub changed: Vec<u32>
     /// The interface looks different from what `paint` drew last. `paint` clears it.
     pub dirty: bool
@@ -68,6 +68,7 @@ pub struct Ui {
     /// By slot: the text color in the last picture.
     priv inks: Vec<Ink>
     priv letters: Typesetter
+    priv canvases: Canvases
     priv mover: Mover
     /// The controls have to be listed again: one came, went, moved or was disabled.
     priv relist: bool
@@ -82,6 +83,8 @@ pub struct Ui {
     priv action: Option<ActionCode>
     /// A handler ran in this pass.
     priv handled: bool
+    /// `run` at the end of the last event.
+    priv fitted: u32
     /// Handlers do not end the pass. Only `probe` sets this.
     priv through: bool
     /// By slot: the last build in which a click on the node had a handler, or 0.
@@ -123,6 +126,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         scopes: [ichor.scene.ScopeId.window()]
         inks: [Ink {}]
         letters: new_typesetter(scale)
+        canvases: new_canvases()
         mover: new_mover()
         relist: false
         pass: .Idle
@@ -132,6 +136,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         answers: []
         action: .None
         handled: false
+        fitted: 0
         through: false
         clicks: [0]
         run: 0
@@ -151,6 +156,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
 pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.describe(mut state, view)
     ui.settle()
+    ui.fit(mut state, view)
 }
 
 /// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
@@ -195,6 +201,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, wheel: Option<ichor.even
             }
         }
     }
+    ui.fit(mut state, view)
 }
 
 /// Clicks `target`, as a pointer, a key or an assistive tool would, and builds again. Returns whether
@@ -202,6 +209,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, wheel: Option<ichor.even
 pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     let took = ui.activate(mut state, target, view)
     ui.settle()
+    ui.fit(mut state, view)
     took
 }
 
@@ -243,8 +251,29 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
 }
 
 priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
-    ui.pass = .Build
     ui.changed.clear()
+    ui.run_build(mut state, view)
+}
+
+/// Ends an event or a build. If a canvas painted for another size than the one it has now, the view runs
+/// once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
+/// canvas shows what it painted, cut off at its box, until the next event.
+///
+/// This run adds to `changed` what the build before it left there. The lists of `ui.tree` hold one run
+/// each, but the canvas is then always in `changed`, so looking at both never misses that something
+/// changed.
+priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    if ui.has_misfit() {
+        // Without a build in this event, `changed` still tells of an earlier one.
+        if ui.run == ui.fitted { ui.changed.clear() }
+        ui.run_build(mut state, view)
+        ui.settle()
+    }
+    ui.fitted = ui.run
+}
+
+priv fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.pass = .Build
     ui.answers.clear()
     ui.targets.begin_tags()
     if ui.checks_keys {
@@ -274,6 +303,7 @@ fn Ui.tell_followers(mut ui: Ui) {
     for id in ui.tree.removed {
         ui.targets.unlink(id)
         ui.locals.remove(id)
+        ui.canvases.remove(id)
         forget_motion(mut ui.mover, id)
     }
     // What leaves takes no more input, and neither does anything in it.
@@ -482,7 +512,7 @@ priv fn Ui.settle_clicks(mut ui: Ui, node: ichor.core.NodeId) {
     if ui.clicks[node.slot.to_u64()] != ui.run { ui.set_clickable(node, false) }
 }
 
-priv fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
     let id = ui.enter(site, node, label)
     ui.tree.close()
     id
