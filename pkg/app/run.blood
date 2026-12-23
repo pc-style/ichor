@@ -83,6 +83,8 @@ linear struct Shell {
     rest_until: u64
     /// The user has not closed the window.
     open: bool
+    /// The user quits, and the window waits for a save. If it asks after all, they may be elsewhere.
+    quits: bool = false
     /// Where typed text goes, as the platform was last told.
     typing: Option<ichor.TextPlace>
     secret: bool
@@ -92,6 +94,8 @@ linear struct Shell {
     look: Option<ichor.event.Appearance>
     /// The number of the dialog about files that the platform was last asked to show, 0 for none.
     dialog: u64
+    /// The window takes the files that are held over it, as the platform was last told.
+    takes_files: bool
 }
 
 fn open<S: std.Storable>(
@@ -116,7 +120,7 @@ fn open<S: std.Storable>(
     let at = ichor.platform.Platform.now()
     ui.handle(mut state, at, .Resized(metrics), view)
     ui.build(mut state, view)
-    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, again: .None, pause: 0, rest_until: 0, open: true, typing: .None, secret: false, cursor: .Arrow, opened: options.appearance, look: options.appearance, dialog: 0 }
+    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, again: .None, pause: 0, rest_until: 0, open: true, typing: .None, secret: false, cursor: .Arrow, opened: options.appearance, look: options.appearance, dialog: 0, takes_files: false }
     // Before the first event, because a field can have the focus from the start.
     shell.serve(mut state, at, view)
     shell
@@ -140,7 +144,10 @@ fn Shell.turn<S: std.Storable>(
         if !sh.open { return }
         match e {
             .App { what, at } => {
-                if what is .QuitRequested { sh.ask_to_close(mut state, at, view) }
+                if what is .QuitRequested {
+                    sh.ask_to_close(mut state, at, view)
+                    sh.quits = sh.ui.leave is .Saves
+                }
                 if what is .ReduceMotion(on) { sh.ui.reduce_motion(on) }
                 if what is .Appearance(look) { sh.system_look(mut state, at, look, view) }
                 if what is .Wake {
@@ -176,7 +183,8 @@ fn Shell.system_look<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, look
 /// Carries out what came of the wish to close the window.
 priv fn Shell.settle_leave(mut sh: Shell) needs { ichor.platform.Platform } {
     match sh.ui.take_leave() {
-        .None | .Waits => {}
+        .None | .Saves => {}
+        .Waits => if std.mem.replace(mut sh.quits, false) { ichor.platform.Platform.raise(sh.window) }
         .Agreed => { sh.open = false }
         .Refused => ichor.platform.Platform.refuse_quit()
     }
@@ -285,12 +293,16 @@ fn Shell.serve<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(m
     sh.typing = place
 }
 
-/// Shows the title bar, the menu bar and the dialog that the view describes.
+/// Shows the title bar, the menu bar and the dialog that the view describes, and says whether it takes files.
 priv fn Shell.serve_system(mut sh: Shell) needs { ichor.platform.Platform } {
     let look = sh.ui.title_look(sh.opened)
     if look != sh.look {
         ichor.platform.Platform.set_title_bar(sh.window, look)
         sh.look = look
+    }
+    if sh.ui.takes_files() != sh.takes_files {
+        sh.takes_files = !sh.takes_files
+        ichor.platform.Platform.set_takes_files(sh.window, sh.takes_files)
     }
     if sh.ui.take_menu_bar() { ichor.platform.Platform.set_menu_bar(sh.window, sh.ui.menu_parts()) }
     let number: u64 = if sh.ui.file_dialog() is .Some((n, _)) { n } else { 0 }

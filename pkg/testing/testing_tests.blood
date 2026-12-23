@@ -32,7 +32,7 @@ impl ichor.work.Program<u8, bool> for Draft {
 
 fn draft(mut ui: ichor.Ui, mut me: Draft) {
     try {
-        ui.before_close(mut me.leaving, me.unsaved, 0u64)
+        ui.before_close(mut me.leaving, me.unsaved, 0u64, match me.saving { .Waiting(_) => .Running, .Ready(false) => .Failed, _ => .Idle })
         if me.leaving is .Asks { ui.modal("Save?") { ui => ui.button("Save") { me.saving.ask(mut me.asks, 0) }? } }
     } catch { ichor.Done {} => {} }
 }
@@ -116,6 +116,52 @@ test "exploring goes through menus and dialogs, and finds the short way to a fau
     prove(app, app.start(Loader { many: true }), basics(), menus: true, files: ["/a", "/b"])
     let .Broken(b) = try_explore(app, app.start(Loader { stuck: true }), basics(), Explore { menus: true }) else { return assert false }
     assert b.rule == DIALOGS && b.steps == [Step.Choose { title: "Load…", within: "" }, Step.Pick([])]
+}
+
+/// An album over the whole window with a cover in its middle, and a question in front of both.
+@derive(Eq, Hash)
+struct Album { cover: str = "", photos: Vec<str> = [], asks: bool = false }
+
+fn album(mut ui: ichor.Ui, mut me: Album) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), align_x: .Center, align_y: .Center) { ui =>
+            ui.on_drop() { d => if me.photos.is_empty() { me.photos = d.paths.clone() } }?
+            ui.text("Photos: ${me.photos.len()}")
+            ui.row(width: .Fixed(200.0), height: .Fixed(200.0)) { ui =>
+                ui.role(.Group, "Cover")
+                ui.on_drop() { d => me.cover = d.paths[0].clone() }?
+                ui.text("Cover: ${me.cover}")
+            }
+            ui.button("Ask") { me.asks = true }?
+        }
+        if me.asks { ui.modal("Sure?") { ui => ui.on_dismiss() { me.asks = false }?; ui.button("Yes") { me.asks = false }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a test drops files where they are taken, and hears why nothing takes them" {
+    let s = show(album, Album {})
+    assert Step.DropFiles { target: Target { role: .Text, name: "a", within: "b" }, paths: ["/c", "/d"] }.code() == "s.drop_files(.Text, \"a\", [\"/c\", \"/d\"], within: \"b\")"
+    s.drop_files(.Text, "Photos: 0", ["/a", "/b"])
+    s.drop_files(.Group, "Cover", ["/folder"])
+    assert s.state().app == Album { photos: ["/a", "/b"], cover: "/folder" }
+    s.click(.Button, "Ask")
+    let .Some(why) = s.try_step(.DropFiles { target: Target { role: .Group, name: "Cover" }, paths: ["/x"] }) else { return assert false }
+    assert why.contains("is behind")
+    // In front of everything, but it takes none.
+    let .Some(why) = s.try_step(.DropFiles { target: Target { role: .Button, name: "Yes" }, paths: ["/x"] }) else { return assert false }
+    assert why.starts_with("nothing takes files at")
+    assert s.state().app.cover == "/folder"
+}
+
+fn is_not_full(_before: Snapshot, _step: Step, now: Snapshot) -> Option<str> {
+    if now.find(Target { role: .Text, name: "Photos: 1" }).is_some() && now.find(Target { role: .Text, name: "Cover: /a.txt" }).is_some() { .Some("full") } else { .None }
+}
+
+test "exploring drops files on every place that takes them, also around another one" {
+    let app = app(album)
+    prove(app, app.start(Album {}), basics(), files: ["/a", "/b"])
+    let .Broken(b) = try_explore(app, app.start(Album {}), [Rule { name: "not full", check: is_not_full }]) else { return assert false }
+    assert b.steps.len() == 2 && b.steps.all({ step => step is .DropFiles { .. } }) && b.steps[0] != b.steps[1]
 }
 
 /// Breaks a rule only in the dark, and only after a click.
