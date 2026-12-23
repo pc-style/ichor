@@ -1,0 +1,429 @@
+/// Tables, seen from outside: what the user finds in them, and what a tool hears.
+namespace ichor.table_tests
+
+@derive(Copy, Eq, Hash, std.Json)
+enum By { Mark, Name, Note, Count, Place }
+
+const COLUMNS: [ichor.Column<By>; 5] = [
+    ichor.Column { id: .Mark, name: "Mark", width: 50.0, sorts: false }
+    ichor.Column { id: .Name, name: "Name", least: 120.0 }
+    ichor.Column { id: .Note, name: "Note", width: 200.0, sorts: false }
+    ichor.Column { id: .Count, name: "Count", width: 90.0, align: .End }
+    ichor.Column { id: .Place, name: "Place", width: 300.0 }
+]
+
+/// Things with the keys 0, 1, .., each named by its key.
+struct Shop {
+    names: Vec<str>
+    rows: Vec<u64>
+    columns: ichor.Columns<By> = ichor.Columns.new()
+    chosen: ichor.Chosen = ichor.Chosen.new()
+    query: str = ""
+    /// Whether a search field keeps the focus.
+    keeps: bool = false
+    opened: u64 = 0
+    bought: u64 = 0
+}
+
+priv fn count_of(key: u64) -> u64 { key * 7919 % 1000 }
+
+fn Shop.sort(mut me: Shop) {
+    if me.columns.sort is .Some(.Count) { me.rows.sort_by({ a, b => Ord.cmp(count_of(a), count_of(b)) }) } else { me.rows.sort() }
+    if me.columns.down { me.rows.reverse() }
+}
+
+fn Shop.pick(mut me: Shop, p: ichor.Pick) {
+    if p is .Open { me.opened += 1 }
+    me.chosen.pick(p, me.rows.len()) { i => me.rows[i] }
+}
+
+const LINE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(20.0) }
+const CHOSEN: ichor.Style = ichor.Style { fill: ichor.Color { rgba: 0xff123456 }, ..LINE }
+const BUY: ichor.Style = ichor.Style { width: .Fixed(20.0), height: .Fixed(20.0) }
+
+fn shop(mut ui: ichor.Ui, mut me: Shop) {
+    let cells = ui.cells(me.columns, COLUMNS)
+    try {
+        ui.field("Search", mut me.query, focus: me.keeps)?
+        ui.table("Things", focus_on_click: !me.keeps) { ui =>
+            ui.heads(mut me.columns, COLUMNS, cells) catch { done => {
+                me.sort()
+                fail done
+            } }
+            ui.on_pick() { p => me.pick(p) }?
+            ui.list(mut me, me.rows.len(), { me, i => me.rows[i] }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
+                let key = me.rows[i]
+                ui.row(if me.chosen.has(key) { CHOSEN } else { LINE }) { ui =>
+                    ui.role(.Row, me.names[key], selected: .Some(me.chosen.has(key)))
+                    ui.cell_box(cells, 0) { ui => ui.button("Buy", style: BUY) { me.bought += 1 }? }
+                    ui.cell(cells, 1, me.names[key])
+                    ui.cell(cells, 2, "none")
+                    ui.write_cell(cells, 3) { out => out.push_u64(count_of(key)) }
+                    ui.cell(cells, 4, "The shelf at the back")
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Till { ui: ichor.Ui, me: Shop }
+
+priv fn stock(n: u64) -> Shop { Shop { names: ["Thing $i" for i in 0..n], rows: [i for i in 0..n] } }
+
+priv fn till(move me: Shop, w: f32 = 640.0, mac: bool = false) -> Till {
+    let t = Till { ui: ichor.Ui.new(ichor.Size { w, h: 300.0 }, 1.0, mac), me }
+    t.ui.build(mut t.me, shop)
+    t
+}
+
+fn Till.send(mut t: Till, what: ichor.event.WindowEvent) { t.ui.handle(mut t.me, 0, what, shop) }
+
+fn Till.press(mut t: Till, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}, base: str = "", repeat: bool = false) {
+    t.send(.Key(ichor.event.Key { down: true, name, base: base.clone(), mods, repeat }))
+}
+
+fn Till.wheel(mut t: Till, dx: f32, dy: f32) {
+    t.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 100.0, y: 200.0 }, dx, dy, unit: .Points, phase: .Notch }))
+}
+
+fn Till.point(mut t: Till, kind: ichor.event.PointerKind, x: f32, y: f32, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    t.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y }, mods }))
+}
+
+fn Till.click(mut t: Till, x: f32, y: f32, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    t.point(.Down { button: .Left, clicks }, x, y, mods)
+    t.point(.Up { button: .Left }, x, y, mods)
+}
+
+fn Till.id(t: Till, role: ichor.access.Role, name: str) -> ichor.core.NodeId needs { std.test.Asserts } {
+    let found = t.ui.find(role, name)
+    assert found.is_some()
+    found ?? t.ui.tree.root()
+}
+
+fn Till.box(t: Till, role: ichor.access.Role, name: str) -> ichor.Rect needs { std.test.Asserts } { t.ui.rect(t.id(role, name)) }
+
+fn Till.click_head(mut t: Till, name: str) needs { std.test.Asserts } {
+    let r = t.box(.ColumnHeader, name)
+    t.click(r.x + 10.0, r.y + 5.0)
+}
+
+fn Till.click_row(mut t: Till, name: str, clicks: u8 = 1, mods: ichor.event.Mods = ichor.event.Mods {}) needs { std.test.Asserts } {
+    t.click(100.0, t.box(.Row, name).y + 5.0, clicks, mods)
+}
+
+fn Till.holder(t: Till) -> str { match t.ui.focused() { .Some(id) => t.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// The keys of the chosen rows, and the current one.
+fn Till.says(t: Till) -> str {
+    let out = ""
+    for k in t.me.chosen.keys() { out.push("$k ") }
+    if t.me.chosen.current() is .Some(k) { out.push("at $k") }
+    out
+}
+
+/// The top row in view.
+fn Till.top(t: Till) -> str needs { std.test.Asserts } {
+    let from = t.box(.ColumnHeader, "Name")
+    let at = t.ui.after(0)
+    while at != ichor.tree.NONE {
+        if t.ui.role_of(at) is .Row && t.ui.rect(t.ui.tree.id_at(at)).y >= from.y + from.h - 0.5 { return t.ui.label(at).to_owned() }
+        at = t.ui.after(at)
+    }
+    ""
+}
+
+/// Whether each name stands above its cells.
+fn Till.lines_up(t: Till) -> bool needs { std.test.Asserts } {
+    let at = t.ui.tree.first_child(t.id(.Row, t.top()).slot)
+    for c in COLUMNS {
+        let (cell, head) = (t.ui.rect(t.ui.tree.id_at(at)), t.box(.ColumnHeader, c.name))
+        if cell.x != head.x || cell.w != head.w { return false }
+        at = t.ui.tree.next_sibling(at)
+    }
+    at == ichor.tree.NONE
+}
+
+test "the header stays while the rows scroll, goes along sideways, and the columns keep their width" {
+    for w in [600.0f32, 1400.0] {
+        let t = till(stock(1000), w)
+        let head = t.box(.ColumnHeader, "Name")
+        assert t.lines_up() && head.w == (if w < 760.0 { 120.0 } else { w - 640.0 })
+        for _ in 0..40 { t.wheel(0.0, -100.0) }
+        assert t.top() == "Thing 200" && t.lines_up() && t.box(.ColumnHeader, "Name") == head
+        t.wheel(-90.0, 0.0)
+        assert t.lines_up() && t.box(.ColumnHeader, "Name").x == if w < 760.0 { head.x - 90.0 } else { head.x }
+    }
+}
+
+test "the edge of a column stays under the pointer down to its least width, and an application can save it" {
+    let t = till(stock(100), 1400.0)
+    let r = t.box(.ColumnHeader, "Note")
+    let (x, y) = (r.x + r.w - 3.0, r.y + 5.0)
+    t.point(.Down { button: .Left, clicks: 1 }, x, y)
+    for (by, wide) in [(20.0f32, 220.0_f32), (55.0, 255.0), (-300.0, 40.0), (-20.0, 180.0)] {
+        t.point(.Move, x + by, y)
+        assert t.box(.ColumnHeader, "Note").w == wide && t.box(.ColumnHeader, "Note").x == r.x && t.lines_up()
+    }
+    t.point(.Up { button: .Left }, x - 20.0, y)
+    t.point(.Move, x + 80.0, y)
+    assert t.box(.ColumnHeader, "Note").w == 180.0 && t.me.columns.sort is .None
+    let again = till(stock(100), 1400.0)
+    again.me.columns = std.json.decode<ichor.Columns<By>>(std.json.encode(t.me.columns)) catch { std.json.Bad { .. } => ichor.Columns.new() }
+    again.ui.build(mut again.me, shop)
+    for c in COLUMNS { assert again.box(.ColumnHeader, c.name) == t.box(.ColumnHeader, c.name) }
+}
+
+test "a drag of an edge that is broken off gives the column its width back" {
+    let t = till(stock(10), 1400.0)
+    let r = t.box(.ColumnHeader, "Count")
+    t.point(.Down { button: .Left, clicks: 1 }, r.x + r.w - 3.0, r.y + 5.0)
+    t.point(.Move, r.x + r.w + 60.0, r.y + 5.0)
+    assert t.box(.ColumnHeader, "Count").w == 153.0
+    t.point(.Cancel, 0.0, 0.0)
+    assert t.box(.ColumnHeader, "Count").w == 90.0
+}
+
+test "a click on a name sorts and another one turns the order around, and the focus stays in the rows" {
+    let t = till(stock(100))
+    t.click_row("Thing 3")
+    t.click_head("Count")
+    assert t.me.columns.sort is .Some(.Count) && !t.me.columns.down && t.top() == "Thing 0" && t.holder() == "Things"
+    t.click_head("Count")
+    assert t.me.columns.down && t.me.rows[99] == 0
+    t.click_head("Name")
+    assert t.me.columns.sort is .Some(.Name) && !t.me.columns.down
+    // This one sorts nothing, and neither does the room behind the last name or what is chosen change.
+    t.click_head("Note")
+    let wide = till(stock(5), 1400.0)
+    wide.click_row("Thing 3")
+    wide.click_head("Note")
+    assert t.me.columns.sort is .Some(.Name) && t.says() == "3 at 3" && wide.says() == "3 at 3"
+}
+
+test "Tab stops once in the header and once in the rows, and Left and Right pass over names that sort nothing" {
+    let t = till(stock(100))
+    let seen = ""
+    let shift = ichor.event.Mods { shift: true }
+    for _ in 0..4 {
+        t.press(.Tab)
+        seen.push("${t.holder()}, ")
+    }
+    assert seen == "Search, Things, Name, Buy, "
+    t.press(.Tab, shift)
+    seen = ""
+    for k in [ichor.event.KeyName.Left, .Right, .Right, .Right, .Left] {
+        t.press(k)
+        seen.push("${t.holder()}, ")
+    }
+    assert seen == "Name, Count, Place, Place, Count, "
+    t.press(.Enter)
+    assert t.me.columns.sort is .Some(.Count) && t.holder() == "Count" && t.me.opened == 0
+    // Coming back, it stops where the rows are sorted by.
+    t.press(.Right)
+    t.press(.Tab)
+    assert t.holder() == "Buy"
+    t.press(.Tab, shift)
+    assert t.holder() == "Count"
+}
+
+test "off macOS, Home, End and the page keys choose rows, and Shift takes those in between along" {
+    let t = till(stock(100))
+    let shift = ichor.event.Mods { shift: true }
+    t.click_row("Thing 3")
+    t.press(.PageDown)
+    let edge = t.says()
+    // It is the last one that was wholly in view, so nothing scrolled.
+    assert t.me.chosen.len() == 1 && edge != "3 at 3" && t.top() == "Thing 0"
+    t.press(.PageDown)
+    assert t.says() != edge && t.top() != "Thing 0"
+    t.press(.End)
+    assert t.says() == "99 at 99"
+    let _ = t.box(.Row, "Thing 99")
+    t.press(.Home, shift)
+    assert t.me.chosen.len() == 100 && t.me.chosen.current() == .Some(0) && t.top() == "Thing 0"
+    t.press(.End, ichor.event.Mods { ctrl: true })
+    assert t.me.chosen.current() == .Some(0)
+}
+
+test "on macOS, Home, End and the page keys only scroll" {
+    let t = till(stock(100), 640.0, true)
+    t.click_row("Thing 3")
+    t.press(.End)
+    let list = t.ui.rect(t.ui.lists[0].id)
+    let last = t.box(.Row, "Thing 99")
+    assert last.y + last.h == list.y + list.h && t.says() == "3 at 3"
+    t.press(.Home)
+    assert t.top() == "Thing 0"
+    // One row stays in view.
+    t.press(.PageDown)
+    let r = t.ui.lists[0].rows[0]
+    assert r.index.to_f32() * 20.0 - t.ui.rect(r.id).y + list.y == list.h - 20.0
+    t.press(.PageUp)
+    assert t.top() == "Thing 0" && t.says() == "3 at 3"
+    // Shift makes no difference to these keys.
+    let shift = ichor.event.Mods { shift: true }
+    t.press(.PageDown, shift)
+    assert t.top() != "Thing 0" && t.says() == "3 at 3"
+    t.press(.End, shift)
+    assert t.box(.Row, "Thing 99") == last && t.says() == "3 at 3"
+    // The arrow goes on from the row that is chosen, and brings it back into view.
+    t.press(.End)
+    t.press(.Down)
+    assert t.says() == "4 at 4" && t.box(.Row, "Thing 4").y >= list.y
+}
+
+test "Shift with an arrow moves one end of the range, also past the first row, and an arrow goes on from there" {
+    // As Finder in macOS 27 does it in its list view.
+    let t = till(stock(100), 640.0, true)
+    let shift = ichor.event.Mods { shift: true }
+    t.click_row("Thing 5")
+    for _ in 0..2 { t.press(.Down, shift) }
+    assert t.says() == "5 6 7 at 7"
+    for _ in 0..3 { t.press(.Up, shift) }
+    assert t.says() == "4 5 at 4"
+    t.press(.Down)
+    assert t.says() == "5 at 5"
+}
+
+test "Enter, a double click and Command with Down open, once for each press" {
+    for mac in [false, true] {
+        let t = till(stock(100), 640.0, mac)
+        let command = ichor.event.Mods { meta: mac, ctrl: !mac }
+        t.click_row("Thing 2")
+        t.click_row("Thing 2", 2)
+        t.press(.Enter)
+        t.press(.Enter, ichor.event.Mods {}, "", true)
+        assert t.me.opened == 2 && t.says() == "2 at 2"
+        t.press(.Down, command)
+        assert t.me.opened == (if mac { 3 } else { 2 }) && t.says() == "2 at 2"
+        t.press(.Char, command, "a")
+        assert t.me.chosen.len() == 100
+    }
+}
+
+test "a press on a control in a row is for the control, and one below the rows chooses nothing" {
+    let t = till(stock(4))
+    t.click_row("Thing 2")
+    let row = t.box(.Row, "Thing 1")
+    t.click(row.x + 12.0, row.y + 10.0)
+    assert t.me.bought == 1 && t.says() == "2 at 2"
+    // The header is no place to let go of the rows, also not beside a name.
+    let name = t.box(.ColumnHeader, "Name")
+    t.point(.Down { button: .Right, clicks: 1 }, name.x + 5.0, row.y + 5.0)
+    t.click_head("Mark")
+    assert t.says() == "2 at 2"
+    t.click(100.0, 280.0)
+    assert t.says() == ""
+}
+
+test "a search field can keep the focus while the pointer chooses rows" {
+    let t = till(Shop { keeps: true, ..stock(100) })
+    t.click_row("Thing 2")
+    assert t.holder() == "Search" && t.says() == "2 at 2"
+}
+
+test "a tool learns how large a table is, where a row is in it and how it is sorted, and selects rows" {
+    let t = till(stock(1000))
+    let tool = ichor.access.Mirror.new()
+    t.send(.Access(.Listen))
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    let (table, row, head) = (t.id(.Table, "Things"), t.id(.Row, "Thing 3"), t.id(.ColumnHeader, "Count"))
+    assert tool.entry(table).grid == .Size { rows: 1000, columns: 5 } && tool.entry(table).can.focus
+    assert tool.entry(row).grid == .Row(3) && tool.entry(row).can.select && tool.entry(row).state.selected == .Some(false)
+    assert tool.entry(head).grid == .Column(3) && tool.entry(head).can.press && tool.entry(head).sorted is .None
+    assert !tool.entry(t.id(.ColumnHeader, "Note")).can.press
+    let seen: Vec<ichor.core.NodeId> = []
+    tool.children(row, mut seen)
+    assert seen.len() == 5
+    for i in 0..5u64 { assert tool.entry(seen[i]).role is .Cell && tool.entry(seen[i]).grid == .Column(i) }
+    // Each selects or lets go, and says so once for the table.
+    let other = t.id(.Row, "Thing 5")
+    for (node, how, then) in [(row, ichor.access.Selecting.Only, "3 at 3"), (other, .Add, "3 5 at 5"), (other, .Add, "3 5 at 5"), (row, .Remove, "5 at 3"), (row, .Only, "3 at 3")] {
+        let was = t.says()
+        let .Some(ask) = tool.act(node, .Select(how)) else { return assert false }
+        t.send(.Access(ask))
+        let _ = ichor.tests.hear(mut t.ui, mut tool)
+        assert t.says() == then && t.ui.focused() is .None
+        assert tool.notices == if was == then { [] } else { [ichor.access.Notice.RowsSelected(table)] }
+    }
+    // A header says how the rows go.
+    let .Some(ask) = tool.act(head, .Press) else { return assert false }
+    t.send(.Access(ask))
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    assert tool.entry(head).sorted == .Some(.Ascending) && tool.notices.contains(.Sorted(head)) && t.says() == "3 at 3"
+    // A row that is still there has another index, and the table another size.
+    t.me.rows = [k for k in t.me.rows if k != 0]
+    t.ui.build(mut t.me, shop)
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    assert tool.entry(table).grid == .Size { rows: 999, columns: 5 } && tool.notices.contains(.Counted(table))
+    for r in t.ui.lists[0].rows {
+        let at = t.ui.tree.id_at(t.ui.tree.first_child(r.id.slot))
+        assert tool.contains(at) && tool.entry(at).grid == .Row(r.index)
+    }
+}
+
+test "a tool hears that other rows are selected when a key goes to rows that were not drawn" {
+    let t = till(stock(1000))
+    let tool = ichor.access.Mirror.new()
+    t.send(.Access(.Listen))
+    t.click_row("Thing 3")
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    t.press(.End)
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    assert t.says() == "999 at 999" && tool.notices.contains(.RowsSelected(t.id(.Table, "Things")))
+}
+
+test "a chosen row does not cover the outline of a table that has the focus" {
+    let t = till(stock(100), 1400.0)
+    let scene = ichor.scene.Scene.new(ichor.Size { w: 1400.0, h: 300.0 })
+    // How far the row is drawn: to the edge of the table with the pointer, and up to the outline with the keyboard.
+    for by in [0.0f32, 2.0] {
+        if by == 0.0 { t.click_row("Thing 2") } else { t.press(.Down) }
+        t.ui.paint(mut scene)
+        let r = t.box(.Table, "Things")
+        let rows = [q for q in scene.quads if q.fill == .Solid(CHOSEN.fill)]
+        let rings = [q for q in scene.quads if q.border_color == ichor.Style {}.ring && q.border.left > 0.0]
+        assert rows.len() == 1 && rings.len() == (if by == 0.0 { 0 } else { 1 })
+        let clip = scene.clip_bounds[scene.scopes[rows[0].scope.raw].clip.raw]
+        assert clip.x0 == r.x + by && clip.x1 == r.x + r.w - by
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn warm_steps(mut t: Till, mut scene: ichor.scene.Scene) {
+    for d in STEPS {
+        t.wheel(0.0, d)
+        t.ui.paint(mut scene)
+    }
+    for k in KEYS {
+        t.press(k, ichor.event.Mods { shift: true })
+        t.ui.paint(mut scene)
+    }
+    t.press(.Up)
+    t.ui.paint(mut scene)
+}
+
+const STEPS: [f32; 8] = [-25.0, -100.0, -100.0, 25.0, 100.0, 100.0, -900.0, 900.0]
+const KEYS: [ichor.event.KeyName; 8] = [.Down, .Down, .Down, .Down, .Down, .Up, .Up, .Down]
+
+test "a wheel notch and Shift with an arrow allocate nothing once warm" {
+    let t = till(stock(10_000))
+    let scene = ichor.scene.Scene.new(ichor.Size { w: 640.0, h: 300.0 })
+    t.click_row("Thing 8")
+    for _ in 0..6 {
+        for d in STEPS {
+            t.wheel(0.0, d)
+            t.ui.paint(mut scene)
+        }
+        for k in KEYS {
+            t.press(k, ichor.event.Mods { shift: true })
+            t.ui.paint(mut scene)
+        }
+        t.press(.Up)
+        t.ui.paint(mut scene)
+    }
+    let was = t.says()
+    warm_steps(mut t, mut scene)
+    assert t.says() != was && t.me.chosen.len() == 1
+}

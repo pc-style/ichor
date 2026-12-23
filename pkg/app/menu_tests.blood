@@ -1,0 +1,138 @@
+/// The menu bar and dialogs about files, from the view to the platform and back. The user acts at set times,
+/// in thousands on the clock of the headless platform.
+namespace ichor.app.tests
+
+@derive(Copy, ichor.Action)
+enum Act2 { Name, Forget }
+
+struct Plan { id: u64, unsaved: bool = true, path: Option<str> = .None, naming: bool = false, leaving: ichor.Leaving = .No }
+
+struct Plans { plans: Vec<Plan>, log: str = "" }
+
+fn Plans.of(unsaved: [bool]) -> Plans { Plans { plans: [Plan { id: i + 1, unsaved: unsaved[i] } for i in 0..unsaved.len()] } }
+
+fn plan(mut ui: ichor.Ui, mut d: Plans, i: u64) {
+    let id = d.plans[i].id
+    ui.menu_bar() { bar =>
+        bar.menu("File $id") { bar => bar.entry("Save As…", Act2.Name) }
+        bar.edit()
+    }
+    try {
+        // Ends every dialog of the program, in whichever window it was chosen.
+        ui.on_action(Act2.Forget) { for j in 0..d.plans.len() { d.plans[j].naming = false } }?
+        ui.on_action(Act2.Name) { d.plans[i].naming = true }?
+        ui.before_close(mut d.plans[i].leaving, d.plans[i].unsaved)
+        ui.text(d.plans[i].path ?? "none")
+        if d.plans[i].naming {
+            ui.save_file("Plan.txt") { path =>
+                d.plans[i].naming = false
+                d.log.push("$id=${path ?? "none"} ")
+                if path is .Some(p) { d.plans[i].path = .Some(p.clone()); d.plans[i].unsaved = false }
+            }?
+        }
+        if d.plans[i].leaving is .Asks { ui.modal("Save changes?") { ui => ui.button("Don't Save") { d.plans[i].leaving = .Yes }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+fn first_plan(mut ui: ichor.Ui, mut d: Plans) { plan(mut ui, mut d, 0) }
+
+impl ichor.app.Windows<u64> for Plans {
+    fn list_windows(me: Plans, mut out: Vec<ichor.app.OpenWindow<u64>>) { for p in me.plans { out.push(ichor.app.OpenWindow { at: p.id, options: PAPER }) } }
+    fn view_window(mut me: Plans, mut ui: ichor.Ui, at: u64) { for i in 0..me.plans.len() { if me.plans[i].id == at { return plan(mut ui, mut me, i) } } }
+    fn close_window(mut me: Plans, at: u64) { me.log.push("close$at "); me.plans.retain { p => p.id != at } }
+}
+
+/// The user does something at `at` thousand in window `n`, from 1.
+priv fn user(at: u64, n: u32, what: ichor.event.WindowEvent) needs { ichor.platform.HeadlessControl } {
+    ichor.platform.HeadlessControl.send(.Window { id: ichor.event.WindowId { slot: n - 1, gen: 1 }, at: at * 1_000, what: what.clone() })
+}
+
+priv fn quits(at: u64) needs { ichor.platform.HeadlessControl } { ichor.platform.HeadlessControl.send(.App { at: at * 1_000, what: .QuitRequested }) }
+
+/// Which windows have a dialog now, by number, and the name it suggests.
+priv fn dialogs() -> str needs { ichor.platform.HeadlessControl } {
+    let out: str = ""
+    for slot in 0u32..3 {
+        if ichor.platform.HeadlessControl.window(ichor.event.WindowId { slot, gen: 1 }) is .Some(w) && w.file_dialog is .Some(.Save { suggest }) { out.push("${slot + 1}:$suggest") }
+    }
+    out
+}
+
+/// Runs the plans, and what the log and the dialogs said at each picture that differed.
+priv fn run_plans(move start: Plans) -> (str, str, u64) needs { ichor.platform.Platform, ichor.platform.HeadlessControl, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let seen: Vec<str> = [""]
+    let end = ichor.app.run_windows<Plans, u64>(move start, ichor.app.Setup {}) { _, _, _, _, _ =>
+        let now = dialogs()
+        if seen[seen.len() - 1] != now { seen.push(now) }
+        .Shown
+    }?
+    (end.log.clone(), std.text.join(seen, " "), ichor.platform.HeadlessControl.refusals())
+}
+
+test "an entry opens a dialog, and what the user chooses there comes back once" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Action(ichor.Action.code(Act2.Name)))
+        user(2, 1, .Files(["/plan"]))
+        // Nothing is open any more.
+        user(3, 1, .Files(["/late"]))
+        user(4, 1, .CloseRequested)
+        let bar: str = ""
+        let end = ichor.app.run(PAPER, Plans.of([true]), first_plan, ichor.app.Setup {}) { _, _, _, _, _ =>
+            if ichor.platform.HeadlessControl.window(FIRST) is .Some(w) {
+                bar = ""
+                for p in w.menu_bar { if p is .Open(t) { bar.push("$t ") }; if p is .Entry(e) && e.enabled { bar.push("(${e.title}) ") } }
+            }
+            .Shown
+        }?
+        assert end.log == "1=/plan " && end.plans[0].path == .Some("/plan")
+        assert bar == "File 1 (Save As…) Edit "
+    }
+}
+
+test "quitting asks under the dialog, which stays and gives its answer" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Action(ichor.Action.code(Act2.Name)))
+        quits(2)
+        user(3, 1, .Files(["/plan"]))
+        let (log, seen, refusals) = run_plans(Plans.of([true]))?
+        assert log == "1=/plan " && seen == " 1:Plan.txt" && refusals == 0
+        // The answer saved the plan, and that is what the question waited for.
+        assert ichor.platform.Platform.now() == 3_000
+    }
+}
+
+test "a cancelled dialog leaves the question open" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Action(ichor.Action.code(Act2.Name)))
+        quits(2)
+        user(3, 1, .Files([]))
+        for down in [true, false] { user(4, 1, .Key(ichor.event.Key { down, name: .Enter })) }
+        let (log, seen, _) = run_plans(Plans.of([true]))?
+        assert log == "1=none " && seen == " 1:Plan.txt" && ichor.platform.Platform.now() == 4_000
+    }
+}
+
+test "a window that closes takes its dialog along, and those of the others stay" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Action(ichor.Action.code(Act2.Name)))
+        user(2, 2, .Action(ichor.Action.code(Act2.Name)))
+        user(3, 1, .CloseRequested)
+        // The window is gone, and with it whoever asked.
+        user(4, 1, .Files(["/gone"]))
+        user(5, 2, .Files(["/two"]))
+        let (log, _, _) = run_plans(Plans.of([false, true]))?
+        assert log == "close1 2=/two "
+    }
+}
+
+test "a handler in one window can end the dialog of another" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Action(ichor.Action.code(Act2.Name)))
+        user(2, 2, .Action(ichor.Action.code(Act2.Forget)))
+        user(3, 1, .Files(["/late"]))
+        user(4, 1, .Action(ichor.Action.code(Act2.Name)))
+        user(5, 1, .Files(["/one"]))
+        let (log, _, _) = run_plans(Plans.of([true, false]))?
+        assert log == "1=/one "
+    }
+}

@@ -1,0 +1,109 @@
+/// The dialogs of the system about files, as sheets on a window. A Blood block hears the answer.
+namespace ichor.platform
+
+/// Takes the dialog of a window away if it has one, and notes the new one. That opens at the top of `pump`,
+/// so that it never begins inside a loop of AppKit's own, such as that of an open menu.
+priv fn mac_set_file_dialog(slot: u64, id: ichor.event.WindowId, dialog: Option<ichor.event.FileDialog>) needs { Cocoa } {
+    let panel = mac_with(slot) { mut s =>
+        s.windows[id.slot].answered = false
+        s.windows[id.slot].asks = dialog.clone()
+        if dialog is .Some(_) { s.opens = true }
+        // Out of the state first, so that its block finds no window to answer.
+        std.mem.take(mut s.windows[id.slot].panel)
+    }
+    if panel is .Some(p) {
+        Cocoa.cancel(p, .None)
+        Cocoa.release(p)
+    }
+}
+
+/// Opens the dialogs that windows wait for.
+priv fn mac_open_dialogs(slot: u64) needs { Cocoa } {
+    if !mac_with(slot, { mut s => std.mem.replace(mut s.opens, false) }) { return }
+    let n = mac_with(slot) { mut s => s.windows.len() }
+    for i in 0..n {
+        let asks: Option<(ichor.event.FileDialog, Obj)> = mac_with(slot) { mut s =>
+            if s.slots.open[i] && std.mem.take(mut s.windows[i].asks) is .Some(d) { .Some((d.clone(), s.windows[i].window)) } else { .None }
+        }
+        let .Some((dialog, window)) = move asks else { continue }
+        // AppKit owns it otherwise only while it shows.
+        let panel = Cocoa.retain(mac_panel(dialog))
+        mac_with(slot) { mut s => s.windows[i].panel = .Some(panel) }
+        Cocoa.show_sheet(panel, window)
+    }
+}
+
+priv fn mac_panel(dialog: ichor.event.FileDialog) -> Obj needs { Cocoa } {
+    match dialog {
+        .Open { many, folders } => {
+            let panel = Cocoa.open_panel(Cocoa.ns_open_panel())
+            Cocoa.choose_many(panel, many)
+            Cocoa.choose_files(panel, !folders)
+            Cocoa.choose_folders(panel, folders)
+            panel
+        }
+        .Save { suggest } => {
+            let panel = Cocoa.save_panel(Cocoa.ns_save_panel())
+            let (folder, name) = split_path(suggest)
+            if folder != "" {
+                let text = ns_text(folder)
+                Cocoa.set_folder(panel, Cocoa.file_url(Cocoa.ns_url(), text, true))
+                Cocoa.release(text)
+            }
+            let text = ns_text(name)
+            Cocoa.set_name(panel, text)
+            Cocoa.release(text)
+            panel
+        }
+    }
+}
+
+/// A C function, because only those may provide what a block needs.
+@c_fn("ichor_mac_show_sheet")
+pub fn mac_show_sheet(panel: Obj, window: Obj) {
+    provide { Cocoa, objc.BlockSys } { provide { objc.DarwinBlockRuntime } {
+        let done = Cocoa.on_answer({ answer => Cocoa.file_answer(panel, answer) })
+        // AppKit copies the block.
+        Cocoa.begin_sheet(panel, window, done)
+        objc.once_block_release(move done)
+    } }
+}
+
+/// The user is done with a dialog. `answer` is 1 when they chose something. AppKit has a path in any case.
+@c_fn("ichor_mac_file_answer")
+pub fn mac_file_answer(panel: Obj, answer: i64) {
+    provide { Cocoa } {
+        // The platform may be gone by now, as in `mac_on_wake`.
+        let .Some(delegate) = Cocoa.delegate(Cocoa.shared_app(Cocoa.ns_application())) else { return }
+        let slot = mac_slot(delegate)
+        if slot == 0 { return }
+        let id: Option<ichor.event.WindowId> = mac_with(slot) { mut s =>
+            for i in 0..s.windows.len() {
+                if !s.slots.open[i] || s.windows[i].panel != .Some(panel) { continue }
+                s.windows[i].panel = .None
+                s.windows[i].answered = true
+                return .Some(mac_id(s, i))
+            }
+            .None
+        }
+        // The program took it away.
+        let .Some(id) = id else { return }
+        let paths: Vec<str> = []
+        if answer == 1 {
+            if Cocoa.is_kind(panel, Cocoa.ns_open_panel()) {
+                let urls = Cocoa.urls(panel)
+                for i in 0..Cocoa.array_count(urls) { paths.push(read_text(Cocoa.path(Cocoa.array_at(urls, i)))) }
+            } else if Cocoa.url(panel) is .Some(url) { paths.push(read_text(Cocoa.path(url))) }
+        }
+        Cocoa.release(panel)
+        mac_push(slot, .Window { id, at: mac_now(), what: .Files(move paths) })
+    }
+}
+
+/// A dialog is gone. AppKit gives the keyboard to no window after that, and the user would have to click first.
+@c_fn("ichor_mac_sheet_ended")
+pub fn mac_sheet_ended(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
+    provide { Cocoa } {
+        if Cocoa.key_window(Cocoa.shared_app(Cocoa.ns_application())) is .None { Cocoa.make_key(Cocoa.notice_object(notice)) }
+    }
+}

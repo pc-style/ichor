@@ -1,0 +1,158 @@
+/// A note that is kept in a file, with entries in the menu bar.
+namespace guide.files
+
+/// What the user can ask for from the menu bar.
+@derive(Copy, ichor.Action)
+enum Act { Save, SaveAs }
+
+/// What a worker has to do. It answers with the same when it is done, and otherwise with the reason.
+@derive(Eq, Hash)
+struct Write { path: str, text: str }
+
+@derive(Eq, Hash)
+struct Note {
+    text: str = ""
+    saved: str = ""
+    /// The file, once something is in it.
+    path: Option<str> = .None
+    /// The user is choosing where to save.
+    naming: bool = false
+    leaving: ichor.Leaving = .No
+    saving: ichor.work.Fetch<Result<Write, str>> = .Idle
+    problem: str = ""
+    asks: ichor.work.Asks<Write>
+}
+
+fn Note.new() -> Note { Note { asks: ichor.work.Asks.new() } }
+
+fn Note.save(mut me: Note) { if me.path is .Some(path) { me.write(path.clone()) } else { me.naming = true } }
+
+fn Note.write(mut me: Note, path: str) { me.saving.ask(mut me.asks, Write { path: path.clone(), text: me.text.clone() }) }
+
+impl ichor.work.Program<Write, Result<Write, str>> for Note {
+    fn take_asks(mut me: Note) -> ichor.work.Asks<Write> { me.asks.take() }
+    fn land(mut me: Note, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Result<Write, str>) {
+        if !me.saving.land(ticket, answer.clone()) { return }
+        match answer {
+            // The user can have written more since, so this is what was written, and not `me.text`.
+            .Ok(done) => { me.path = .Some(done.path.clone()); me.saved = done.text.clone(); me.problem = "" }
+            .Err(why) => { me.problem = why.clone() }
+        }
+    }
+}
+
+fn note(mut ui: ichor.Ui, mut me: Note) {
+    ui.menu_bar() { bar =>
+        bar.menu("File") { bar =>
+            bar.entry("Save", Act.Save)
+            bar.entry("Save As…", Act.SaveAs)
+        }
+        bar.edit()
+    }
+    try {
+        if me.text != me.saved { ui.on_action(Act.Save) { me.save() }? }
+        ui.on_action(Act.SaveAs) { me.naming = true }?
+        ui.column(width: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
+            ui.field("Note", mut me.text, focus: true)?
+            if !me.problem.is_empty() { ui.text(me.problem) }
+        }
+        if me.naming {
+            ui.save_file(me.path ?? "Note.txt") { path =>
+                me.naming = false
+                if path is .Some(p) { me.write(p) }
+            }?
+        }
+        ui.before_close(mut me.leaving, me.text != me.saved)
+        if me.leaving is .Asks { ask(mut ui, mut me)? }
+    } catch { ichor.Done {} => {} }
+}
+
+fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
+    ui.modal("Save changes?") { ui =>
+        ui.on_dismiss() { me.leaving = .No }?
+        ui.text("Your changes are lost if you don't save them.")
+        ui.row(gap: 8.0) { ui =>
+            ui.button("Save") { me.save() }?
+            ui.button("Don't Save") { me.leaving = .Yes }?
+            ui.button("Cancel") { me.leaving = .No }?
+        }
+    }
+}
+
+/// Ties keys to the actions, with Cmd on a Mac and Ctrl elsewhere.
+fn keys(mut ui: ichor.Ui) {
+    let main = ichor.event.Mods { meta: ui.mac_keys, ctrl: !ui.mac_keys }
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: main }], Act.Save)
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: ichor.event.Mods { shift: true, ..main } }], Act.SaveAs)
+}
+
+/// Runs on a worker. If it fails, the file still has its old content.
+fn write(move job: Write) -> Result<Write, str> needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(job.path, job.text) catch { std.sys.IoError { .. } => return .Err("Could not write ${job.path}") }
+    .Ok(job)
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }], start: keys }
+    let options = ichor.platform.WindowOptions { title: "Note", appearance: .Some(.Dark), size: SIZE }
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        // One worker, so that an older text never overwrites a newer one.
+        let _ = ichor.work.staff<Write, Result<Write, str>, Note>({ orders, done =>
+            ichor.work.serve(1, orders, done) { move job, _ => write(move job) }
+        }) { desk => ichor.desktop.run_jobs(options, Note.new(), note, move setup, mut desk)? }
+    }
+}
+
+const SIZE: ichor.Size = ichor.Size { w: 420.0, h: 240.0 }
+
+fn job_name(job: Write) -> str { "write ${job.path}" }
+
+fn answer(move job: Write, move reply: ichor.testing.Reply) -> Result<Write, str> {
+    match move reply { .Done(_) => .Ok(job), .Failed(why) => .Err(why) }
+}
+
+test "a new note asks for its file, and keeps it once something is in it" {
+    let s = ichor.testing.show_jobs(note, Note.new(), job_name, answer, SIZE, keys)
+    s.type_text("Milk")
+    s.choose("Save")
+    s.pick(["/notes/shopping.txt"])
+    s.finish("write /notes/shopping.txt", .Failed("The disk is full."))
+    s.see(.Text, "The disk is full.")
+    // Nothing is in that file, so the note asks again.
+    s.choose("Save")
+    s.pick(["/notes/shopping.txt"])
+    s.finish("write /notes/shopping.txt", .Done(""))
+    assert !s.entry("Save").enabled
+    s.type_text(", eggs")
+    s.press("Main+s")
+    s.finish("write /notes/shopping.txt", .Done(""))
+    assert s.state().live.app.saved == "Milk, eggs"
+}
+
+test "what the user writes during a save is not saved" {
+    let s = ichor.testing.show_jobs(note, Note { path: .Some("/a.txt"), ..Note.new() }, job_name, answer, SIZE, keys)
+    s.type_text("Milk")
+    s.choose("Save")
+    s.type_text(", eggs")
+    s.finish("write /a.txt", .Done(""))
+    assert s.state().live.app.saved == "Milk" && s.entry("Save").enabled
+}
+
+test "a window that closes first saves where the user says" {
+    let s = ichor.testing.show_jobs(note, Note.new(), job_name, answer, SIZE, keys)
+    s.type_text("Milk")
+    s.close()
+    s.click(.Button, "Save", within: "Save changes?")
+    s.cancel_dialog()
+    s.see(.Dialog, "Save changes?")
+    s.click(.Button, "Save", within: "Save changes?")
+    s.pick(["/a.txt"])
+    assert !s.closed()
+    s.finish("write /a.txt", .Done(""))
+    assert s.closed()
+}
+
+test "no order of clicks, keys, entries and answers breaks a rule" {
+    let app = ichor.testing.job_app(note, job_name, answer, SIZE, "Note", keys)
+    ichor.testing.prove(app, app.start(Note.new()), ichor.testing.basics(), menus: true, longest: 1)
+}
