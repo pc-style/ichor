@@ -169,7 +169,7 @@ A table is a header above a `ui.list`, both in a container that scrolls sideways
 
 **One handler takes presses, keys and tools.** `ui.on_pick() { p => me.pick(p) }?` gets a `Pick`, and `Chosen.pick` applies it. A test compares that with a simple model over random picks while rows are sorted, filtered, moved and added. It found one bug that no example had: after "choose all" in a new order, the keys went on from another row.
 
-**A container with `on_pick` can have the focus.** That is a delivery of its own (`Delivery.Pick`), so `slides` stays with sliders. The rows are one Tab stop and the header is another, with Left and Right inside it. Home, End, Page Up and Page Down only scroll on macOS and choose a row elsewhere. **Finder has not confirmed that yet.**
+**A container with `on_pick` can have the focus.** That is a delivery of its own (`Delivery.Pick`), so `slides` stays with sliders. The rows are one Tab stop and the header is another, with Left and Right inside it. Home, End, Page Up and Page Down only scroll on macOS, also with Shift, and choose a row elsewhere. Thread 10 measured the same in the list view of Finder on macOS 27, and the same rows for Shift with Up and Down.
 
 What Blood refuses, and so shaped this:
 
@@ -215,6 +215,6 @@ What goes through every row, once for each such action in 100,000 rows: choose a
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
 - What VoiceOver says about a table of which only some rows exist. The roles and notices are tested through `Mirror`, not on a Mac.
-- Home, End, Page Up and Page Down in a list of Finder. Letters typed to find a row are not built.
+- Whether a range in Finder begins the same way after a click. Thread 10 chose the first row by typing its name. Letters typed to find a row are not built here.
 - Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
 - Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.
