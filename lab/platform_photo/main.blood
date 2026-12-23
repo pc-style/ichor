@@ -1,0 +1,64 @@
+namespace lab.platform_photo
+
+@derive(Eq, Hash)
+struct Load { path: str }
+
+@derive(Eq, Hash)
+enum Loaded { Photo(ichor.Picture), Nothing(str) }
+
+struct Viewer { photo: ichor.work.Fetch<Loaded> = .Idle, asks: ichor.work.Asks<Load> }
+
+impl ichor.work.Program<Load, Loaded> for Viewer {
+    fn take_asks(mut me: Viewer) -> ichor.work.Asks<Load> { me.asks.take() }
+    fn land(mut me: Viewer, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Loaded) { let _ = me.photo.land(ticket, move answer) }
+}
+
+const FRAME: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), align_x: .Center, align_y: .Center }
+
+fn viewer(mut ui: ichor.Ui, mut me: Viewer) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 12.0, fill: ichor.Color.hex(0x18181b)) { ui =>
+        ui.column(FRAME) { ui =>
+            match me.photo {
+                .Ready(.Photo(p)) => ui.image(p, "Holiday photo", width: .Fill(1.0), height: .Fill(1.0))
+                .Ready(.Nothing(why)) => ui.text(why)
+                .Idle | .Waiting(_) => ui.text("Loading")
+            }
+        }
+        if me.photo is .Ready(.Photo(p)) {
+            ui.row(gap: 12.0, align_y: .Center) { ui =>
+                // The same photo again, as decoration. A tool must not find this one.
+                ui.image(p, "", width: .Fixed(48.0), height: .Fixed(48.0), radius: 24.0, fit: .Cover)
+                ui.text("On the beach")
+            }
+        }
+    }
+}
+
+/// In its full size, so that it reaches the renderer in several strips.
+fn load(job: Load) -> Loaded needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let begun = std.sys.Clock.now()
+    try {
+        let p = ichor.image.decode(std.sys.Fs.read(job.path)?)?
+        std.sys.Stdio.eprintln("${p.width()} by ${p.height()} pixels in ${(std.sys.Clock.now() - begun) / 1_000_000} ms, hash ${Hash.hash(p)}")
+        .Photo(move p)
+    } catch {
+        ichor.image.Error.TooLarge { .. } => .Nothing("This photo is too large.")
+        ichor.image.Error.Damaged | ichor.image.Error.Unsupported => .Nothing("This file is damaged, or it is no PNG or JPEG.")
+        std.sys.IoError { .. } => .Nothing("This file cannot be read.")
+    }
+}
+
+/// Give it the path of a photo. Start it in the repository, where it finds the font.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    let options = ichor.platform.WindowOptions { title: "Photo", size: ichor.Size { w: 640.0, h: 560.0 } }
+    let me = Viewer { asks: ichor.work.Asks.new() }
+    let args = std.os.args()
+    let path = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    me.photo.ask(mut me.asks, Load { path })
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let _ = ichor.work.staff<Load, Loaded, Viewer>({ orders, done =>
+            ichor.work.serve(2, orders, done) { move job, _stop => load(job) }
+        }) { desk => ichor.desktop.run_jobs(options, move me, viewer, move setup, mut desk)? }
+    }
+}
