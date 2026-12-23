@@ -15,7 +15,7 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - There is no multi-line text editor. `ui.field` holds one line.
-- Few controls are ready: text, buttons, text fields, lists, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
+- Few controls are ready: text, buttons, text fields, lists, menus, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
 - An app cannot add entries to the menu bar, open a file dialog, or choose between a light and a dark window.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
@@ -34,7 +34,7 @@ blood test app
 
 The `Workspace` line makes Ichor's packages part of your project, next to your own in `app`. Commit `package.lock`, and put `.blood/` into `.gitignore`. Whoever clones your app needs `git clone --recurse-submodules`.
 
-Always name the folder in `blood test app`. A bare `blood test` also runs Ichor's own tests, and 32 of them then fail because they look for their fonts in `pkg/text/fonts` of your repository.
+Always name the folder in `blood test app`. A bare `blood test` also runs Ichor's own tests, and about 40 of them then fail because they look for their files in `pkg` of your repository.
 
 The finished app of this guide comes with the submodule. Run these in the folder `ichor`:
 
@@ -236,27 +236,18 @@ Two buttons in every row are a lot. The row now ends in one button that opens a 
 /// A button, and the menu it opens.
 fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
     let read = me.all[i].read
-    ui.row() { ui =>
-        ui.local<bool>() { ui, open =>
-            ui.button("More") { open = !open }?
-            if open {
-                ui.popover(align: .End, focus: true) { ui =>
-                    ui.on_dismiss() { open = false }?
-                    ui.button(if read { "Mark as unread" } else { "Mark as read" }) {
-                        me.all[i].read = !read
-                        open = false
-                    }?
-                    ui.button("Remove") { let _ = me.all.try_remove(i) }?
-                }
-            }
-        }
+    ui.menu("More", align: .End) { ui =>
+        ui.entry(if read { "Mark as unread" } else { "Mark as read" }) { me.all[i].read = !read }?
+        ui.entry("Remove") { let _ = me.all.try_remove(i) }?
     }
 }
 ```
 
-`ui.local<bool>` keeps a value for this place in the view, so each row has its own `open`. Use it for what only the screen cares about. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
+`ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
 
-A popover is open for as long as the view calls `ui.popover`. It appears next to the container around the call. That is why the button has a `ui.row` to itself. `ui.on_dismiss` runs when the user presses Escape or clicks outside. `focus: true` moves the keyboard into the menu, where the arrow keys work, and back to "More" when the menu closes. For a question that blocks the whole window, use `ui.modal`.
+Each row remembers for itself whether its menu is open. `Books` does not have to know, because only the screen cares. For such a value of your own there is `ui.local<bool>() { ui, open => .. }`. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
+
+A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`.
 
 The program for this section leaves out the text field, and is then small enough to check completely:
 

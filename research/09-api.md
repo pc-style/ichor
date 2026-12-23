@@ -221,6 +221,22 @@ A `Tint` has the names `fill`, `color` and `border_color` of the style, and what
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
+## A menu closes when an entry is picked
+
+```blood
+ui.menu("More", align: .End) { ui =>
+    ui.entry("Mark as read") { me.all[i].read = true }?
+    ui.entry("Remove") { me.remove(i) }?
+}
+```
+
+This took 17 lines with `ui.local`, `ui.popover` and `ui.on_dismiss`, and every handler had to say `open = false`.
+
+- **`ui.entry` is a button that then dismisses the popover around it,** through that popover's `on_dismiss`. So entries also work in a popover that the application opens, such as a menu for the right mouse button.
+- **It goes on to the popovers further out that have entries of their own.** That tells a menu in a menu from a menu in a panel of settings, without an option.
+- **The handler runs before the menu closes,** because without the menu the view would not come to the handler. If it removes the row of the menu, `on_dismiss` does not run.
+- **`ui.menu` takes no `?`,** because a click on its button changes only what `menu` keeps, and the rest of the view may run on.
+
 ## Page Up and Page Down ask the list for a row
 
 **`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
