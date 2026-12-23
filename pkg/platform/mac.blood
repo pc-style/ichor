@@ -37,6 +37,12 @@ priv struct MacWindow {
     marked_to: u32 = 0
     part_from: u32 = 0
     part_to: u32 = 0
+    menu_bar: Vec<ichor.input.MenuPart> = []
+    /// The dialog that shows on the window, which we own, and one that has yet to open.
+    panel: Option<Obj> = .None
+    asks: Option<ichor.event.FileDialog> = .None
+    /// The user answered a dialog, and the program has not heard of it.
+    answered: bool = false
 }
 
 /// The key press the input method is looking at, and what it did with it.
@@ -64,6 +70,9 @@ priv struct MacState {
     nudge: Obj
     slots: Slots
     windows: Vec<MacWindow>
+    menu: MacMenu = MacMenu {}
+    /// A window has a dialog that has yet to open.
+    opens: bool = false
     queue: Queue
     /// Objects of closed windows, released once no AppKit call can still be using them.
     dead: Vec<Obj>
@@ -115,7 +124,8 @@ priv fn mac_needs_nudge(mut s: MacState) -> Option<(Obj, Obj)> {
     .Some((s.app, s.nudge))
 }
 
-/// The next event for the program. Events of a window that closed meanwhile are dropped.
+/// The next event for the program. Events of a window that closed meanwhile are dropped, and so is the answer
+/// to a dialog that the program no longer waits for.
 priv fn mac_take(slot: u64) -> Option<ichor.event.Event> {
     mac_with(slot) { mut s => mac_pop(mut s) }
 }
@@ -126,6 +136,7 @@ priv fn mac_pop(mut s: MacState) -> Option<ichor.event.Event> {
             if !slots_has(s.slots, id) { continue }
             // This frame answers every request made before it, also one made since it was queued.
             if what is .Frame(_) { s.windows[id.slot].wants_frame = false }
+            if what is .Files(_) && !std.mem.replace(mut s.windows[id.slot].answered, false) { continue }
         }
         s.delivered += 1
         return .Some(e)
@@ -169,6 +180,9 @@ pub fn mac_pump(slot: u64, until: u64, on: std.ffi.CFn<fn(u64) -> ()>, ctx: u64)
         }
         loop {
             let pool = Cocoa.pool_push()
+            // No loop of AppKit's own runs here, so no menu is open.
+            mac_menu_rebuild(slot)
+            mac_open_dialogs(slot)
             let idle = mac_with(slot) { mut s =>
                 s.waiting = s.delivered == before && s.queue.events.len() == 0
                 s.waiting
@@ -199,6 +213,7 @@ priv fn mac_date(until: u64) -> Obj needs { Cocoa } {
     Cocoa.date_in(Cocoa.ns_date(), (until - now).to_f64() / 1.0e9)
 }
 
+priv const EVENT_KEY_DOWN: u64 = 10
 priv const EVENT_KEY_UP: u64 = 11
 priv const EVENT_OURS: u64 = 15
 
@@ -234,6 +249,7 @@ pub fn mac_on_wake(unused: u64) {
 
 priv fn mac_start() -> u64 needs { Cocoa } {
     // Reading these addresses is also what makes the linker keep the functions.
+    platform_check(!Cocoa.show_sheet_addr().is_null() && !Cocoa.file_answer_addr().is_null())
     platform_check(!Cocoa.register_addr().is_null() && !Cocoa.pump_addr().is_null() && !Cocoa.deliver_addr().is_null() && !Cocoa.common_modes_addr().is_null() && !Cocoa.type_key_addr().is_null())
     let pool = Cocoa.pool_push()
     let app = Cocoa.shared_app(Cocoa.ns_application())
@@ -250,7 +266,7 @@ priv fn mac_start() -> u64 needs { Cocoa } {
     let _ = Cocoa.set_policy(app, 0)
     Cocoa.set_delegate(app, .Some(delegate))
     Cocoa.allow_tabs(Cocoa.ns_window(), false)
-    mac_menu_bar(app)
+    mac_menu_start(app)
     Cocoa.finish_launching(app)
     mac_quit_start(delegate)
     let path = ns_text(APPEARANCE)
@@ -261,29 +277,6 @@ priv fn mac_start() -> u64 needs { Cocoa } {
     slot
 }
 
-/// The commands macOS expects of every program: Command-H hides it, and Command-Q asks it to quit, which
-/// arrives as `QuitRequested`.
-priv fn mac_menu_bar(app: Obj) needs { Cocoa } {
-    let name = read_text(.Some(Cocoa.process_name(Cocoa.process_info(Cocoa.ns_process_info()))))
-    let bar = Cocoa.new(Cocoa.ns_menu())
-    let item = Cocoa.new(Cocoa.ns_menu_item())
-    let menu = Cocoa.new(Cocoa.ns_menu())
-    mac_command_item(menu, "Hide $name", c"hide:", "h")
-    mac_command_item(menu, "Quit $name", c"terminate:", "q")
-    Cocoa.set_submenu(item, menu)
-    Cocoa.add_item(bar, item)
-    Cocoa.set_main_menu(app, bar)
-    for o in [menu, item, bar] { Cocoa.release(o) }
-}
-
-priv fn mac_command_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) needs { Cocoa } {
-    let label = ns_text(title)
-    let letter = ns_text(key)
-    let _ = Cocoa.add_command(menu, label, Cocoa.selector(action), letter)
-    Cocoa.release(label)
-    Cocoa.release(letter)
-}
-
 priv fn mac_stop(slot: u64) needs { Cocoa } {
     mac_bury(slot)
     let s = std.hot.box_into_inner<MacState>(slot)
@@ -292,6 +285,8 @@ priv fn mac_stop(slot: u64) needs { Cocoa } {
     Cocoa.stop_observing_key(s.app, s.delegate, path)
     Cocoa.release(path)
     Cocoa.set_delegate(s.app, .None)
+    // Its entries name the delegate.
+    Cocoa.set_main_menu(s.app, .None)
     Cocoa.stop_observing(Cocoa.notices(Cocoa.shared_workspace(Cocoa.ns_workspace())), s.delegate)
     let _ = Cocoa.set_word(s.delegate, c"ichor", 0)
     for o in [s.delegate, s.default_mode, s.text_type, s.nudge] { Cocoa.release(o) }
