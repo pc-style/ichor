@@ -177,28 +177,28 @@ What Blood refuses, and so shaped this:
 - `me.chosen.pick(p, count) { i => me.all[me.found[i]].id }` is refused with `call_aliases` unless `pick` is `@inline`.
 - A field default cannot call a function that has default parameters. So there are `Columns.new()` and `Columns.by(.Name)`.
 
-### A cell in view costs 3,200 instructions per frame, and a new one 34,000
+### A cell in view costs 3,000 instructions per frame, and a new one 34,000
 
 One wheel notch of 60 points in 100,000 rows, always into rows not seen before, in a window of 1,200 × 1,000 points at scale 2, with a picture each step. That is about 40 rows in view and 2.5 new ones. Built with `--release --lto full`; the times are from our machines and only good for a rough order:
 
 | | Median | 95th percentile | Event alone | Instructions |
 |---|---:|---:|---:|---:|
-| `ui.list`, a row is one text | 30 µs | 83 µs | 2.7 µs | 0.43 M |
-| 2 columns | 59 µs | 104 µs | 4.8 µs | 0.74 M |
-| 8 columns, a cell is a text | 173 µs | 278 µs | 9.9 µs | 2.03 M |
-| 8 columns, a cell is a box with a text | 197 µs | 531 µs | 17.7 µs | 2.69 M |
+| `ui.list`, a row is one text | 29 µs | 83 µs | 2.8 µs | 0.42 M |
+| 2 columns | 58 µs | 103 µs | 4.8 µs | 0.71 M |
+| 8 columns, a cell is a text | 170 µs | 279 µs | 10.3 µs | 1.93 M |
+| 8 columns, a cell is a box with a text | 192 µs | 533 µs | 18.3 µs | 2.57 M |
 
-The costs of a cell come from four of these runs: 2 and 8 columns, each with steps of 60 and of 8 points. Of the 2.03 M for eight columns, about 1.05 M go to cells that were in view already, 0.67 M to 20 new cells, and 0.31 M to everything else. By where the time goes (callgrind):
+The costs of a cell come from four of these runs: 2 and 8 columns, each with steps of 60 and of 8 points. Of the 1.93 M for eight columns, about 0.96 M go to cells that were in view already, 0.67 M to 20 new cells, and 0.30 M to everything else. By where the time goes (callgrind):
 
 | Part of a notch, 8 columns | Instructions | Share |
 |---|---:|---:|
-| Sorting the picture into draw calls (`scene.place`, `scene.emit`) | 0.67 M | 33% |
-| Shaping new texts | 0.45 M | 22% |
-| The rest of `Ui.paint` | 0.54 M | 27% |
-| Running the view and its layout, spread over all notches | 0.23 M | 11% |
-| Moving boxes (`Ui.place`) | 0.14 M | 7% |
+| Sorting the picture into draw calls (`scene.place`, `scene.emit`) | 0.62 M | 32% |
+| Shaping new texts | 0.45 M | 23% |
+| The rest of `Ui.paint` | 0.50 M | 26% |
+| Running the view and its layout, spread over all notches | 0.23 M | 12% |
+| Moving boxes by the scroll | 0.13 M | 7% |
 
-**A text with `max_lines: 1` is no longer shaped to learn its height.** The font alone gives it. A list draws rows ahead, about one notch in five, and all their texts used to be shaped in that step. This brought the 95th percentile down from 454 to 278 µs. Another rule keeps a column that fills from growing with its longest name: a text with `max_lines: 1`, a `min_width` and a `Fill` width claims only that `min_width`. A test compares the boxes with those of the text engine, for five texts in three sizes, with letters of other fonts among them.
+**A text with `max_lines: 1` is no longer shaped to learn its height.** The font alone gives it. A list draws rows ahead, about one notch in five, and all their texts used to be shaped in that step. This brought the 95th percentile down from 454 to 279 µs. Another rule keeps a column that fills from growing with its longest name: a text with `max_lines: 1`, a `min_width` and a `Fill` width claims only that `min_width`. A test compares the boxes with those of the text engine, for five texts in three sizes, with letters of other fonts among them.
 
 **A notch, a step on a trackpad and Shift with an arrow allocate nothing once warm.** Over 6,000 steps, eight columns stop after 1,000 notches, 2,000 trackpad steps or 1,000 arrows. Until then the text buffers of reused cells grow to the longest text that they hold. Shift with an arrow makes 3 more in two of the later blocks of 500, probably where the list of chosen keys grows. Cells made of boxes stop after 4,000.
 
