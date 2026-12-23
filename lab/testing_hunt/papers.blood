@@ -1,0 +1,183 @@
+/// Papers in a list, each with entries in the menu bar and a dialog of its own, while news add, remove and lock
+/// them and the user closes the window.
+namespace lab.testing_hunt
+
+@derive(Copy, ichor.Action)
+enum PaperAct { Name, Tear, Open, Wrap }
+
+@derive(Eq, Hash)
+pub struct Paper { pub id: u64, pub unsaved: bool = true, pub naming: bool = false, pub leaving: ichor.Leaving = .No }
+
+@derive(Eq, Hash)
+pub struct Papers {
+    pub asks: ichor.work.Asks<News>
+    pub news: Vec<ichor.work.Fetch<u64>> = []
+    pub papers: Vec<Paper>
+    pub opening: bool = false
+    pub wraps: bool = false
+    pub locked: bool = false
+    /// Turns with every handler.
+    pub did: bool = false
+    /// The call for the dialog of a paper is in its row, and not below the list.
+    pub inside: bool = false
+    pub fades: bool = false
+}
+
+pub fn papers_case(which: u64, fades: bool) -> Papers {
+    let news: Vec<News> = match which / 2 {
+        0 => [.Remove(10), .Insert(5)]
+        1 => [.Lock, .Unlock]
+        2 => [.Insert(15), .Set(20, "save")]
+        _ => [.Set(10, "name"), .Remove(20)]
+    }
+    let me = Papers { asks: ichor.work.Asks.new(), papers: [Paper { id: 10 }, Paper { id: 20 }], inside: which % 2 == 1, fades }
+    for one in news {
+        let f: ichor.work.Fetch<u64> = .Idle
+        f.ask(mut me.asks, one.clone())
+        me.news.push(f)
+    }
+    me
+}
+
+impl ichor.work.Program<News, News> for Papers {
+    fn take_asks(mut me: Papers) -> ichor.work.Asks<News> { me.asks.take() }
+    fn land(mut me: Papers, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: News) {
+        for f in mut me.news { let _ = f.land(ticket, 0) }
+        match answer {
+            .Remove(id) => me.papers.retain({ p => p.id != id })
+            .Insert(id) => {
+                let at: u64 = 0
+                while at < me.papers.len() && me.papers[at].id < id { at += 1 }
+                me.papers.insert(at, Paper { id }) ?? ()
+            }
+            .Set(id, "save") => for p in mut me.papers { if p.id == id { p.unsaved = false } }
+            .Set(id, _) => for p in mut me.papers { if p.id == id { p.naming = true } }
+            .Lock => { me.locked = true }
+            .Unlock => { me.locked = false }
+        }
+    }
+}
+
+priv fn Papers.named(mut me: Papers, i: u64, path: Option<str>) {
+    me.did = !me.did
+    me.papers[i].naming = false
+    if path.is_some() { me.papers[i].unsaved = false }
+}
+
+pub fn papers(mut ui: ichor.Ui, mut me: Papers) {
+    ui.menu_bar() { bar =>
+        bar.menu("File") { bar => bar.entry("Open", PaperAct.Open); bar.line(); bar.entry("Name", PaperAct.Name); bar.entry("Tear", PaperAct.Tear) }
+        bar.edit()
+        bar.menu("View") { bar => bar.entry("Wrap", PaperAct.Wrap, checked: me.wraps) }
+    }
+    try {
+        ui.on_action(PaperAct.Open) { me.did = !me.did; me.opening = true }?
+        ui.on_action(PaperAct.Wrap) { me.did = !me.did; me.wraps = !me.wraps }?
+        for i in 0..me.papers.len() {
+            let p = me.papers[i]
+            ui.keyed(p.id) { ui =>
+                ui.before_close(mut me.papers[i].leaving, p.unsaved, p.id)
+                if me.papers[i].leaving is .Asks {
+                    ui.modal("Keep ${p.id}?") { ui =>
+                        if me.fades { fade(mut ui) }
+                        ui.on_dismiss() { me.papers[i].leaving = .No }?
+                        ui.button("Save") { me.papers[i].naming = true }?
+                        ui.button("Drop") { me.papers[i].leaving = .Yes }?
+                    }
+                }
+            }
+        }
+        ui.list(mut me, me.papers.len(), { me, i => me.papers[i].id }, style: ichor.Style { width: .Fill(1.0), height: .Fixed(50.0) }) { ui, me, i =>
+            let id = me.papers[i].id
+            ui.row(width: .Fill(1.0), height: .Fixed(30.0)) { ui =>
+                ui.role(.Item, "Row $id")
+                if !me.locked { ui.on_action(PaperAct.Name) { me.did = !me.did; me.papers[i].naming = true }? }
+                ui.on_action(PaperAct.Tear) { me.did = !me.did; let _ = try me.papers.remove(i) }?
+                ui.button("Paper $id") {}?
+                if me.inside && me.papers[i].naming { ui.save_file("$id") { path => me.named(i, path) }? }
+            }
+        }
+        for i in 0..me.papers.len() {
+            if me.inside || !me.papers[i].naming { continue }
+            ui.keyed(me.papers[i].id) { ui => ui.save_file("${me.papers[i].id}") { path => me.named(i, path) }? }
+        }
+        if me.opening { ui.open_files() { _ => me.did = !me.did; me.opening = false }? }
+        let calls: str = if me.opening { "open " } else { "" }
+        for p in me.papers { if p.naming { calls.push("${p.id} ") } }
+        ui.text("calls for $calls")
+        if me.inside { ui.text("in rows ") }
+        ui.text("did ${me.did}, locked ${me.locked}")
+        ui.button("Below") {}?
+    } catch { ichor.Done {} => {} }
+}
+
+/// The dialog of the system, as `papers` writes it.
+priv fn dialog_text(s: ichor.testing.Snapshot) -> str {
+    match s.dialog { .Some(.Save { suggest }) => "$suggest ", .Some(.Open { .. }) => "open ", .None => "" }
+}
+
+priv fn text_of(s: ichor.testing.Snapshot, start: str) -> str {
+    for n in s.nodes { if n.role is .Text && n.name.starts_with(start) { return n.name.clone() } }
+    ""
+}
+
+priv fn calls_for(s: ichor.testing.Snapshot, what: str) -> bool { text_of(s, "calls for ").contains(what) }
+
+fn each_dialog_has_its_call(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    let now = dialog_text(s)
+    if now == "" {
+        let calls = text_of(s, "calls for ")
+        for what in calls.split(" ") {
+            // A call in a row counts once that row is in view.
+            if what != "" && what != "calls" && what != "for" && !(text_of(s, "in rows ") != "" && !s.nodes.any({ n => n.role is .Item && n.name == "Row $what" })) { return .Some("the view calls for $what and no dialog shows") }
+        }
+        return .None
+    }
+    if !calls_for(s, now) { return .Some("a dialog $now shows, and the view ${text_of(s, "calls for ")}") }
+    let was = dialog_text(b)
+    if was != "" && was != now && !(step is .Pick(_)) && calls_for(s, was) { return .Some("the dialog $was went away for $now") }
+    .None
+}
+
+fn a_choice_does_something(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    let own = match step { .Pick(_) => true, .Choose { title, .. } => title == "Open" || title == "Name" || title == "Tear" || title == "Wrap", _ => false }
+    if own && text_of(b, "did ")[0..8] == text_of(s, "did ")[0..8] { .Some("no handler ran") } else { .None }
+}
+
+/// An entry is enabled where its handler hears of it.
+fn entries_say_what_works(_b: ichor.testing.Snapshot, _step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    let rests = s.dialog.is_some() || s.top_modal().is_some()
+    let in_row = false
+    if s.focus() is .Some(i) {
+        let at = i
+        while at != 0 {
+            if s.nodes[at].role is .Item { in_row = true }
+            at = s.nodes[at].parent
+        }
+    }
+    for (title, works) in [("Open", !rests), ("Wrap", !rests), ("Tear", !rests && in_row), ("Name", !rests && in_row && text_of(s, "did ").ends_with("false"))] {
+        if s.entry(title) is .Ok(e) && e.enabled != works { return .Some("$title is ${if e.enabled { "enabled" } else { "disabled" }}") }
+    }
+    .None
+}
+
+pub fn papering() -> Vec<ichor.testing.Rule> {
+    let all = ichor.testing.basics()
+    all.push(ichor.testing.Rule { name: "each dialog has its call", check: each_dialog_has_its_call })
+    all.push(ichor.testing.Rule { name: "a choice does something", check: a_choice_does_something })
+    all.push(ichor.testing.Rule { name: "entries say what works", check: entries_say_what_works })
+    all
+}
+
+/// Explores case `which` of `papers_case`.
+pub fn explore_papers(which: u64, fades: bool, states: u32, walks: u32) -> ichor.testing.Outcome {
+    let app = ichor.testing.job_app(papers, news_name, bring, WINDOW, "Papers")
+    ichor.testing.try_explore(app, app.start(papers_case(which, fades)), papering(), papers_steps(states, walks))
+}
+
+pub fn papers_steps(states: u32, walks: u32) -> ichor.testing.Explore {
+    ichor.testing.Explore {
+        states, walks, keys: ["Tab", "Enter", "Escape"], wheel: [-40, 40], menus: true, closes: true
+        answers: { what => [ichor.testing.Reply.Done(what.clone())] }
+    }
+}
