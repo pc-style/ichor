@@ -2,12 +2,14 @@
 namespace ichor
 
 /// What the interface carries from one event to the next and the application's state does not decide.
-/// When the state and this are equal, the same view goes on the same way. Four things are left out: the
-/// pointer, which a test moves out of the window first, a key that is held down, a wheel gesture that has
-/// not ended, and boxes that are still leaving, which `paint` without a time lets go of.
+/// When the state and this are equal, the same view goes on the same way. Three things are left out: the
+/// pointer, which a test moves out of the window first, a key that is held down, and a wheel gesture that
+/// has not ended.
 ///
 /// Nodes are named by their place in reading order, from 0 at the root, because the same screen has
-/// other ids when it came about in another way. Offsets are kept as bits, so that they can be hashed.
+/// other ids when it came about in another way. Boxes that are leaving still count there, at the place
+/// where they are drawn. Offsets are kept as bits, so that they can be hashed, and times count from the
+/// moment given to `Ui.kept`.
 @derive(Eq, Hash)
 pub struct Kept {
     /// Width and height of the window.
@@ -19,15 +21,28 @@ pub struct Kept {
     pub tab: u64
     /// The keyboard was used last, so the focus is shown.
     pub keyboard: bool
-    /// Keys that wait for the rest of a chord, and when they stop. `rebase` first, or the same wait at
-    /// another time counts as different.
+    /// Keys that wait for the rest of a chord, and when they stop.
     pub waiting: Vec<ichor.event.Key>
     pub deadline: Option<u64>
     /// Modals that hold the focus, oldest first, each with where its part of `behind` begins. `behind`
     /// has the nodes that get the focus back.
     pub modals: Vec<(u32, u32)>
     pub behind: Vec<u32>
+    /// Boxes that will take their time to leave. A view may have said so in an earlier state.
+    pub lingers: Vec<u32>
+    pub leaving: Vec<KeptLeaving>
     pub locals: Vec<KeptLocal>
+}
+
+/// A box that is leaving, or something inside one. A view that describes it again in time gets it back
+/// with all it keeps.
+@derive(Copy, Eq, Hash)
+pub struct KeptLeaving {
+    pub place: u32
+    pub parent: u32
+    pub key: u64
+    /// When the box is gone. 0 for what is inside one.
+    pub gone: u64
 }
 
 @derive(Copy, Eq, Hash)
@@ -42,7 +57,8 @@ pub struct KeptLocal {
     pub cells: Vec<ichor.state.Cell>
 }
 
-pub fn Ui.kept(ui: Ui) -> Kept {
+/// `now` is on the clock of the events.
+pub fn Ui.kept(ui: Ui, now: u64) -> Kept {
     let out = Kept {
         size: (ui.size.w.to_bits(), ui.size.h.to_bits())
         scrolls: []
@@ -50,9 +66,11 @@ pub fn Ui.kept(ui: Ui) -> Kept {
         tab: ui.input.state.place
         keyboard: ui.input.state.keyboard
         waiting: ui.input.state.waiting.clone()
-        deadline: ui.input.state.deadline
+        deadline: ui.input.state.deadline.map { move at => at.saturating_sub(now) }
         modals: []
         behind: []
+        lingers: []
+        leaving: []
         locals: []
     }
     let places: Vec<u32> = Vec.filled(ui.tree.slots(), ichor.tree.NONE)
@@ -64,8 +82,15 @@ pub fn Ui.kept(ui: Ui) -> Kept {
         if at.x != 0.0 || at.y != 0.0 { out.scrolls.push(KeptScroll { place, x: at.x.to_bits(), y: at.y.to_bits() }) }
         places[slot] = place
         ui.push_locals(id, place, mut out.locals)
+        if ui.lingers(slot) { out.lingers.push(place) }
+        if ui.tree.has_leaving() && slot != 0 {
+            let up = places[ui.tree.parent_of(slot)]
+            if ui.tree.is_leaving(slot) || out.leaving.any({ it => it.place == up }) {
+                out.leaving.push(KeptLeaving { place, parent: up, key: ui.tree.key[slot], gone: ui.gone_at(id).saturating_sub(now) })
+            }
+        }
         place += 1
-        slot = ui.after(slot)
+        slot = ui.after_drawn(slot)
     }
     if ui.focused() is .Some(id) { out.focus = .Some(ui.place_of(places, id)) }
     for trap in ui.input.state.traps { out.modals.push((ui.place_of(places, trap.node), trap.from)) }
@@ -76,6 +101,43 @@ pub fn Ui.kept(ui: Ui) -> Kept {
 /// The place of a node, or `NONE` when it is gone.
 priv fn Ui.place_of(ui: Ui, places: Vec<u32>, id: ichor.core.NodeId) -> u32 {
     if ui.tree.contains(id) { places[id.slot] } else { ichor.tree.NONE }
+}
+
+/// `Ui.after`, with what is leaving still in its place.
+priv fn Ui.after_drawn(ui: Ui, slot: u32) -> u32 {
+    let next = ui.tree.first_drawn(slot)
+    let at = slot
+    while next == ichor.tree.NONE && at != ichor.tree.NONE {
+        next = ui.tree.next_drawn(at)
+        at = ui.tree.parent_of(at)
+    }
+    next
+}
+
+priv fn Ui.lingers(ui: Ui, slot: u32) -> bool {
+    if slot.to_u64() >= ui.mover.of.len() || ui.mover.of[slot] == ichor.tree.NONE { return false }
+    ui.mover.items[ui.mover.of[slot]].how.exit.is_some()
+}
+
+/// When a box that is leaving is gone, or 0 for any other node.
+priv fn Ui.gone_at(ui: Ui, id: ichor.core.NodeId) -> u64 {
+    for e in ui.mover.tracks.exits { if e.node == id { return e.end } }
+    0
+}
+
+/// When the next box that is leaving is gone, or none while nothing leaves.
+pub fn Ui.leaves_at(ui: Ui) -> Option<u64> {
+    let first: Option<u64> = .None
+    for e in ui.mover.tracks.exits { first = .Some(std.num.min(e.end, first ?? e.end)) }
+    first
+}
+
+/// Does what a picture for `at` does beside drawing: boxes that have to leave start to, and those that
+/// have left by then go. For tests, which look at more moments than they draw.
+pub fn Ui.pass_time(mut ui: Ui, at: u64) {
+    ui.advance(.Some(at))
+    // Fades compare one picture with the next, and this was none.
+    ui.mover.picture -= 1
 }
 
 /// Appends what the components right inside `id` keep.
