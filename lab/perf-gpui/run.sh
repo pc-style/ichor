@@ -1,9 +1,11 @@
 #!/bin/sh
 # Measures the screens of main.blood in Ichor and in GPUI, for research/12-performance.md. From the repository:
 #
-#   lab/perf-gpui/run.sh build    builds both into /tmp/ichor-gpui, from empty caches
+#   lab/perf-gpui/run.sh build    builds both into /tmp/ichor-gpui, from empty caches. LTO=full in front
+#                                 builds Ichor with full link-time optimization
 #   lab/perf-gpui/run.sh time     times every case, one program after the other
 #   lab/perf-gpui/run.sh count    counts instructions with callgrind and prints a table
+#   lab/perf-gpui/run.sh pack     puts GPUI with our screens into /tmp/ichor-gpui/gpui.tgz, for mac.sh
 #
 # Needs ~/ref/gpui at 3a887c8, cargo, blood and valgrind. Leave the machine alone while it times.
 set -eu
@@ -11,14 +13,14 @@ out=/tmp/ichor-gpui
 here=lab/perf-gpui
 cases="wheel back jump type hover cells tints one"
 
-build() {
+# A copy of GPUI that holds our screens.
+copy_gpui() {
     rm -rf "$out"
     mkdir -p "$out"
-    blood --db "$out/db" build --release --symbols lab.perf_gpui.main -o "$out/ichor"
-
     cp -r "$HOME/ref/gpui" "$out/gpui"
     benches="$out/gpui/crates/gpui_platform/benches"
     cp "$here/gpui.rs" "$benches/ichor_compare.rs"
+    cp "$here/mac.rs" "$benches/"
     cp pkg/text/fonts/Inter-Regular.ttf "$benches/"
     # The field from GPUI's example, in the text size of the rest of the screen.
     sed -n '/^actions!(/,/^struct InputExample/p' "$out/gpui/crates/gpui/examples/input.rs" | sed '$d' |
@@ -29,6 +31,11 @@ build() {
     manifest="$out/gpui/crates/gpui_platform/Cargo.toml"
     sed -i 's|^\[dev-dependencies\]|&\nunicode-segmentation.workspace = true|' "$manifest"
     printf '\n[[bench]]\nname = "ichor_compare"\nharness = false\nrequired-features = ["test-support"]\n' >>"$manifest"
+}
+
+build() {
+    copy_gpui
+    blood --db "$out/db" build --release ${LTO+--lto "$LTO"} --symbols lab.perf_gpui.main -o "$out/ichor"
     # The release profile of GPUI: optimized, thin LTO, one codegen unit. Blood also compiles for x86-64-v3.
     (cd "$out/gpui" && RUSTFLAGS="${RUSTFLAGS--C target-cpu=x86-64-v3}" cargo bench -p gpui_platform --features test-support --bench ichor_compare --no-run)
     find "$out/gpui/target/release" -name 'ichor_compare-*' -type f -perm -u+x -exec cp {} "$out/gpui-bench" \;
@@ -75,5 +82,10 @@ time)
     "$out/gpui-bench" cached
     ;;
 count) count ;;
-*) sed -n '2,9p' "$0" ;;
+pack)
+    copy_gpui
+    tar czf "$out/gpui.tgz" -C "$out" --exclude=.git --exclude=target gpui
+    ls -l "$out/gpui.tgz"
+    ;;
+*) sed -n '2,11p' "$0" ;;
 esac
