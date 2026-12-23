@@ -90,8 +90,9 @@ fn is_shut(s: Screen, layer: u64) -> bool {
     shut
 }
 
-/// `named` says that the control around `slot` has a name, which a tool reads in place of the text inside.
-fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool, x: f32, y: f32, clip: ichor.Rect, mut out: Vec<Found>) {
+/// `named` says that the control around `slot` has a name, which a tool reads in place of the text inside, and
+/// `table` that a part that scrolls would hold the rows of a table.
+fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool, table: bool, x: f32, y: f32, clip: ichor.Rect, mut out: Vec<Found>) {
     let at = s.tree.first_child(slot)
     while at != ichor.tree.NONE {
         let e = s.entries[at].clone()
@@ -104,12 +105,14 @@ fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool
         let around = if own > 0 { s.places[0].box } else { clip }
         let told = named && own == 0
         let plain = !e.can.press && !e.can.focus
-        let left_out = if e.role is .Group { e.name == "" && !e.clips } else { e.role is .Text | .Image && told }
+        let left_out = if e.role is .Group { e.name == "" && (!e.clips || told || table && own == 0) } else { e.role is .Text | .Image && told }
         let shut = is_shut(s, mine)
         let listed = !shut && !(plain && left_out)
         out.push(Found { id, parent, frame, clip: around, layer: mine, outermost: own > 0, shut, listed })
-        let names = if e.role is .Button | .Checkbox | .Switch | .Slider | .Cell | .ColumnHeader { e.name != "" } else { told && plain }
-        walk(s, at, if listed { id } else { parent }, mine, names, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut out)
+        let control = e.role is .Button | .Checkbox | .Switch | .Slider | .Cell | .ColumnHeader
+        let names = if control { e.name != "" } else { told && plain }
+        let rows = e.role is .Table || !control && plain && !(e.role is .Row) && table && own == 0
+        walk(s, at, if listed { id } else { parent }, mine, names, rows, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut out)
         at = s.tree.next_sibling(at)
     }
 }
@@ -117,7 +120,7 @@ fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool
 /// Every node below the root in reading order.
 fn all_nodes(s: Screen) -> Vec<Found> {
     let out: Vec<Found> = []
-    walk(s, 0, s.tree.root(), 0, false, 0.0, 0.0, s.places[0].box, mut out)
+    walk(s, 0, s.tree.root(), 0, false, false, 0.0, 0.0, s.places[0].box, mut out)
     out
 }
 
@@ -168,7 +171,7 @@ fn agrees(s: Screen, at: ichor.Point) -> bool {
 /// A group that may take a press, or something with a role that may have no name.
 fn any_control(group: bool, mut t: std.Tape) -> ichor.access.Entry {
     let can = ichor.access.Can { press: t.pick(3) == 0 }
-    if group { return ichor.access.Entry { can } }
+    if group { return ichor.access.Entry { can, clips: t.pick(2) == 0 } }
     let roles = [ichor.access.Role.Button, .Checkbox, .Switch, .Slider, .Item, .Row, .Cell, .ColumnHeader]
     let n = t.pick(4)
     ichor.access.Entry { role: roles[t.pick(8)], name: if n == 0 { "" } else { "row $n" }, can }
@@ -213,7 +216,7 @@ fn run_any(mut s: Screen, mut t: std.Tape) {
         let place = box(t.pick(3).to_i32() * 50, key.to_i32() * 40, 200, 60)
         let role = ichor.access.Role.Group
         let name = ""
-        if key == 1 { role = .List } else if key == 2 { name = "tools" } else if key == 3 {
+        if key == 1 { role = .List } else if key == 2 { name = "tools"; if t.pick(3) > 0 { role = .Table } } else if key == 3 {
             place.scroll.y = t.pick(4).to_f32() * 10.0
         }
         let fresh = s.open(key, ichor.access.Entry { role, name, clips: key == 3 && t.pick(4) > 0 }, place)
@@ -445,6 +448,23 @@ test "a tool hears once that other rows are selected, also when none of them was
     assert s.mirror.notices.is_empty()
     run_sheet(mut s, Sheet { first: 30, chosen: [32] })
     assert s.mirror.notices == [ichor.access.Notice.Arranged]
+}
+
+test "the part of a table that scrolls is not found, and one that scrolls in a row is" {
+    let s = new_screen()
+    s.listen()
+    s.tree.begin()
+    let part = ichor.access.Entry { clips: true }
+    // A table can have the focus.
+    for e in [ichor.access.Entry { role: .Table, name: "Files", can: ichor.access.Can { focus: true } }, part.clone(), ichor.access.Entry { role: .Row, name: "row" }, part, ichor.access.Entry { role: .Text, name: "text" }] {
+        let _ = s.open(1, e, box(0, 0, 100, 100))
+    }
+    for _ in 0..5 { s.tree.close() }
+    s.finish()
+    s.report()
+    let found: Vec<ichor.core.NodeId> = []
+    collect(s.mirror, s.mirror.root(), mut found)
+    assert [(s.mirror.entry(id).role, s.mirror.entry(id).name.clone()) for id in found] == [(ichor.access.Role.Table, "Files"), (.Row, "row"), (.Group, ""), (.Text, "text")]
 }
 
 test "a tool hears that a table has more rows and that a header sorts them" {
