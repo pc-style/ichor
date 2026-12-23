@@ -1,0 +1,140 @@
+/// The dialogs of the system to open and to save files.
+namespace ichor
+
+pub struct OpenOptions {
+    /// The user can choose several.
+    pub many: bool = false
+    /// The user chooses folders, and not files.
+    pub folders: bool = false
+}
+
+/// A call of the view that shows a dialog.
+priv struct FileCall {
+    node: ichor.core.NodeId
+    key: u64
+    dialog: ichor.event.FileDialog
+}
+
+/// The dialogs that the view asks for. One is open at a time.
+struct FileCalls {
+    priv open: Option<FileCall> = .None
+    /// The build that runs has called for the open one.
+    priv kept: bool = false
+    /// The first other call in this build. It waits.
+    priv next: Option<FileCall> = .None
+    /// How many dialogs were opened.
+    priv count: u64 = 0
+    /// Whose answer came last, and the answer.
+    priv answered: Option<(ichor.core.NodeId, u64)> = .None
+    priv paths: Vec<str> = []
+}
+
+/// What a call has to do in this pass.
+priv enum FileStep { Rest, Ask, Hear }
+
+/// Shows the system's dialog to choose files, for as long as the view calls this. `act` gets the paths that the
+/// user chose, or none when they cancelled, and has to end the calls:
+///
+/// ```text
+/// if me.opening {
+///     ui.open_files(many: true) { paths =>
+///         me.opening = false
+///         for path in paths { me.load(path) }
+///     }?
+/// }
+/// ```
+///
+/// Nothing else in the window takes input meanwhile, but answers to jobs still arrive. A window shows one
+/// dialog at a time, and a second call waits for the first. When the calls end without an answer, because the
+/// view changed or the window closed, the dialog goes away and `act` does not run.
+///
+/// A file on a slow disk takes its time, so read it in a job.
+@inline
+pub fn Ui.open_files(mut ui: Ui, options: OpenOptions = OpenOptions {}, act: ([str]) -> (), @caller site: std.Site) fails { Done } {
+    let key = ichor.tree.key_of(site.raw, ui.salt)
+    match ui.file_step(key) {
+        .Rest => {}
+        .Ask => ui.ask_file(key, .Open { many: options.many, folders: options.folders })
+        .Hear => {
+            act(ui.files.paths)
+            ui.done()?
+        }
+    }
+}
+
+/// Shows the system's dialog to choose where to save, for as long as the view calls this. `suggest` is a name,
+/// or a path, and then the dialog begins in its folder. It counts when the dialog opens. `act` gets `.None`
+/// when the user cancelled. If a file is there already, the system has asked whether to replace it. See
+/// `open_files`.
+///
+/// ```text
+/// if me.naming {
+///     ui.save_file("Untitled.txt") { path =>
+///         me.naming = false
+///         if path is .Some(p) { me.write(p) }
+///     }?
+/// }
+/// ```
+@inline
+pub fn Ui.save_file(mut ui: Ui, suggest: str, act: (Option<str>) -> (), @caller site: std.Site) fails { Done } {
+    let key = ichor.tree.key_of(site.raw, ui.salt)
+    match ui.file_step(key) {
+        .Rest => {}
+        .Ask => ui.ask_file(key, .Save { suggest: suggest.clone() })
+        .Hear => {
+            act(if ui.files.paths.is_empty() { .None } else { .Some(ui.files.paths[0].clone()) })
+            ui.done()?
+        }
+    }
+}
+
+fn Ui.file_step(mut ui: Ui, key: u64) -> FileStep {
+    let node = ui.tree.current()
+    if !(ui.pass is .Build) { return if ui.hears(node, .Files) && ui.files.answered == .Some((node, key)) { .Hear } else { .Rest } }
+    if ui.files.open is .Some(c) && c.node == node && c.key == key {
+        ui.files.kept = true
+        return .Rest
+    }
+    if ui.files.next is .None { .Ask } else { .Rest }
+}
+
+fn Ui.ask_file(mut ui: Ui, key: u64, move dialog: ichor.event.FileDialog) {
+    ui.files.next = .Some(FileCall { node: ui.tree.current(), key, dialog })
+}
+
+/// Before a run of the view.
+fn FileCalls.begin(mut f: FileCalls) {
+    f.kept = false
+    f.next = .None
+}
+
+/// After it. The next dialog opens once nobody calls for the open one.
+fn FileCalls.finish(mut f: FileCalls) {
+    if f.open is .Some(_) && f.kept { return }
+    f.open = std.mem.take(mut f.next)
+    if f.open is .Some(_) { f.count += 1 }
+}
+
+/// The dialog that the system should show on the window. Its number differs from that of every one before it.
+pub fn Ui.file_dialog(ui: Ui) -> Option<(u64, view ichor.event.FileDialog)> {
+    if ui.files.open is .Some(c) { .Some((ui.files.count, c.dialog)) } else { .None }
+}
+
+/// Whether the call that got the last answer shows its dialog again. Its handler then has not ended the calls,
+/// and the user cannot get out of the dialog.
+pub fn Ui.asks_again(ui: Ui) -> bool { ui.files.open is .Some(c) && ui.files.answered == .Some((c.node, c.key)) }
+
+/// Hands the user's choice to the call that asked for it, whatever the view shows in front of that by now. No
+/// other key or click comes through while the dialog is open, but a question about unsaved work can.
+fn Ui.answer_files<S: std.Storable>(mut ui: Ui, mut state: S, paths: Vec<str>, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(c) = std.mem.take(mut ui.files.open) else { return }
+    ui.files.answered = .Some((c.node, c.key))
+    ui.files.paths = paths.clone()
+    ui.menus.stale = true
+    let _ = ui.deliver(mut state, c.node, .Files, view)
+}
+
+/// The open dialog for `Ui.kept`: its call and what it asks. `place` finds a node.
+fn Ui.kept_dialog(ui: Ui, places: Vec<u32>) -> Option<(u32, u64, ichor.event.FileDialog)> {
+    if ui.files.open is .Some(c) { .Some((ui.place_of(places, c.node), c.key, c.dialog.clone())) } else { .None }
+}

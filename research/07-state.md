@@ -161,6 +161,51 @@ Instructions per frame, callgrind, `--release --lto full`. For `ui.list`, "witho
 
 **To show the bars all the time**, as a setting of macOS does, three things are missing. `ichor.platform` has to report the setting, as it does for less motion. `Ui.place` has to list every node that has something to scroll to, since nothing lists those now, and those bars must not go. Such a bar takes room from the content on a Mac, so layout has to add its width to the padding of the node, and a node whose content only just fits must not switch back and forth. Where the thumb is, how it is drawn, and how the pointer moves it stay as they are.
 
+## Tables: `ui.table`
+
+A table is a header above a `ui.list`, both in a container that scrolls sideways. So the header stays while the rows scroll, goes along sideways, and any number of rows works. `pkg/ichor/table.blood` has the control, `pkg/ichor/chosen.blood` the rules for choosing rows, and `lab/state_table/search.blood` an application with one.
+
+**The application owns two plain values.** `Columns<By>` has the widths that the user changed, the column to sort by and the direction, and it can be saved as JSON. A drag on an edge first fixes the width of every column to its left, or the edge would not stay under the pointer. `Chosen` has the **keys** of the chosen rows, so another order or a filter cannot choose others. After a sort the arrow keys go on from the new place of the row. A row that is filtered out stays chosen.
+
+**One handler takes presses, keys and tools.** `ui.on_pick() { p => me.pick(p) }?` gets a `Pick`, and `Chosen.pick` applies it. A test compares that with a simple model over random picks while rows are sorted, filtered, moved and added. It found one bug that no example had: after "choose all" in a new order, the keys went on from another row.
+
+**A container with `on_pick` can have the focus.** That is a delivery of its own (`Delivery.Pick`), so `slides` stays with sliders. The rows are one Tab stop and the header is another, with Left and Right inside it. Home, End, Page Up and Page Down only scroll on macOS, also with Shift, and choose a row elsewhere. Thread 10 measured the same in the list view of Finder on macOS 27, and the same rows for Shift with Up and Down.
+
+What Blood refuses, and so shaped this:
+
+- A call that takes `mut me.columns` and a block that uses `me` is refused with `call_aliases`, also when it is `@inline`. So the header is a call of its own and not an argument of the table.
+- `me.chosen.pick(p, count) { i => me.all[me.found[i]].id }` is refused with `call_aliases` unless `pick` is `@inline`.
+- A field default cannot call a function that has default parameters. So there are `Columns.new()` and `Columns.by(.Name)`.
+
+### A cell in view costs 3,000 instructions per frame, and a new one 34,000
+
+One wheel notch of 60 points in 100,000 rows, always into rows not seen before, in a window of 1,200 × 1,000 points at scale 2, with a picture each step. That is about 40 rows in view and 2.5 new ones. Built with `--release --lto full`; the times are from our machines and only good for a rough order:
+
+| | Median | 95th percentile | Event alone | Instructions |
+|---|---:|---:|---:|---:|
+| `ui.list`, a row is one text | 29 µs | 83 µs | 2.8 µs | 0.42 M |
+| 2 columns | 58 µs | 103 µs | 4.8 µs | 0.71 M |
+| 8 columns, a cell is a text | 170 µs | 279 µs | 10.3 µs | 1.93 M |
+| 8 columns, a cell is a box with a text | 192 µs | 533 µs | 18.3 µs | 2.57 M |
+
+The costs of a cell come from four of these runs: 2 and 8 columns, each with steps of 60 and of 8 points. Of the 1.93 M for eight columns, about 0.96 M go to cells that were in view already, 0.67 M to 20 new cells, and 0.30 M to everything else. By where the time goes (callgrind):
+
+| Part of a notch, 8 columns | Instructions | Share |
+|---|---:|---:|
+| Sorting the picture into draw calls (`scene.place`, `scene.emit`) | 0.62 M | 32% |
+| Shaping new texts | 0.45 M | 23% |
+| The rest of `Ui.paint` | 0.50 M | 26% |
+| Running the view and its layout, spread over all notches | 0.23 M | 12% |
+| Moving boxes by the scroll | 0.13 M | 7% |
+
+**A text with `max_lines: 1` is no longer shaped to learn its height.** The font alone gives it. A list draws rows ahead, about one notch in five, and all their texts used to be shaped in that step. This brought the 95th percentile down from 454 to 279 µs. Another rule keeps a column that fills from growing with its longest name: a text with `max_lines: 1`, a `min_width` and a `Fill` width claims only that `min_width`. A test compares the boxes with those of the text engine, for five texts in three sizes, with letters of other fonts among them.
+
+**A notch, a step on a trackpad and Shift with an arrow allocate nothing once warm.** Over 6,000 steps, eight columns stop after 1,000 notches, 2,000 trackpad steps or 1,000 arrows. Until then the text buffers of reused cells grow to the longest text that they hold. Shift with an arrow makes 3 more in two of the later blocks of 500, probably where the list of chosen keys grows. Cells made of boxes stop after 4,000.
+
+**An application without a table pays nothing per frame.** All twelve workloads of `bench` take between 0.5% less and 0.1% more instructions than `main` at 310251e. `lab/api_examples` grows by 10.8 KB, or 0.7%, because `Ui.handle` and `Ui.access` reach the code for tables.
+
+What goes through every row, once for each such action in 100,000 rows: choose all 3.1 ms, half of them with Shift 1.6 ms, sort by size 20 ms, choose all in that order 10 ms. The first arrow key after the order turned around takes 4.2 ms, because it has to find the row again.
+
 ## Known gap: a modal whose list has no control in view
 
 **A modal opens with nothing focused when the rows that its list draws have no control.** In a column the first control gets the focus, because the column draws every row. The list does not look further when the modal opens. The first Tab does look, and goes to the first control of the list. It needs a modal with a list of more rows than fit, whose first ones are plain text. Give such a modal a control outside the list.
@@ -169,5 +214,7 @@ Instructions per frame, callgrind, `--release --lto full`. For `ui.list`, "witho
 
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
+- What VoiceOver says about a table of which only some rows exist. The roles and notices are tested through `Mirror`, not on a Mac.
+- Whether a range in Finder begins the same way after a click. Thread 10 chose the first row by typing its name. Letters typed to find a row are not built here.
 - Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
 - Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.
