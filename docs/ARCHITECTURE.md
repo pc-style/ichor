@@ -68,7 +68,7 @@ Input is routed by `NodeId`, along the ancestors of the topmost region under the
 | A view passed to the runtime | Only as a closure written inside `provide` | An ordinary function |
 | Purity | A view can use any service | The compiler refuses a view that uses one |
 
-The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
+The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads a file, the network or `std.sys.Clock` does not compile, even inside a closure. There is one known hole: `std.perf.now_ns()` is an ordinary function, so a view can call it and differ from one build to the next. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
 **A handler is a block that ends the input pass.** `ui.button("Remove") { items.remove(i) }?` runs the block when the button is clicked and then leaves every view by way of `fails { Done }`. The build that follows is the first code to see the changed state, so a list that shrank or an index that went stale cannot stop the program. Thread 09 wrote five small applications in three forms (`lab/api_stop`, `lab/api_ui`):
 
