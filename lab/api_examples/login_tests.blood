@@ -1,0 +1,84 @@
+namespace example.tests
+
+/// How a test names a job. The password stays out of what it prints.
+fn job_name(job: example.SignIn) -> str { "sign in ${job.email}" }
+
+fn answer(move _job: example.SignIn, move reply: ichor.testing.Reply) -> example.Entry {
+    match move reply { .Done(name) => .Welcome(move name), .Failed(why) => if why == "refused" { .Refused } else { .Offline } }
+}
+
+test "Enter sends the form from either field, and the fields wait for the answer" {
+    let s = ichor.testing.show_jobs(example.login, example.Login.new(), job_name, answer, WINDOW)
+    s.always(ichor.testing.basics())
+    // The first field has the focus when the window opens.
+    s.type_text("ada@example.com")
+    s.press("Enter")
+    s.see(.Text, "Enter your password.")
+    assert s.now().pending.is_empty()
+    s.press("Tab")
+    s.type_text("x")
+    s.gone(.Text, "Enter your password.")
+    assert s.find(.TextField, "Password").value == "\u{2022}"
+    s.press("Enter")
+    assert s.find(.TextField, "Email").disabled && s.find(.TextField, "Password").disabled && s.find(.Button, "Signing in").disabled
+    // The same question stays open.
+    let asked = s.now().pending[0].id
+    s.press("Enter")
+    assert s.now().pending.len() == 1 && s.now().pending[0].id == asked
+    s.finish("sign in ada@example.com", .Failed("refused"))
+    s.see(.Text, "The email or the password is wrong.")
+    // The focus is still in the empty password field.
+    s.press("Enter")
+    s.gone(.Text, "The email or the password is wrong.")
+    s.see(.Text, "Enter your password.")
+    s.type_text("y")
+    s.press("Enter")
+    s.finish("sign in ada@example.com", .Done("Ada"))
+    s.see(.Text, "Hello, Ada")
+    s.click(.Button, "Sign out")
+    assert s.find(.TextField, "Email").focused && s.state().live.app.password == ""
+}
+
+test "the form says what is wrong with an address until it is right" {
+    let s = ichor.testing.show_jobs(example.login, example.Login.new(), job_name, answer, WINDOW)
+    s.type_text("@")
+    s.gone(.Text, "This is not an email address.")
+    s.click(.Button, "Sign in")
+    s.see(.Text, "This is not an email address.")
+    s.see(.Text, "Enter your password.")
+    s.click(.TextField, "Email")
+    s.type_text("b")
+    s.see(.Text, "This is not an email address.")
+    s.press("Home")
+    s.type_text("ada")
+    s.gone(.Text, "This is not an email address.")
+    s.press("End")
+    s.press("Backspace")
+    s.see(.Text, "This is not an email address.")
+    s.type_text("b")
+    s.gone(.Text, "This is not an email address.")
+    s.see(.Text, "Enter your password.")
+    s.click(.TextField, "Password")
+    s.type_text("x")
+    s.click(.Button, "Sign in")
+    // A server that does not answer is no reason to type the password again.
+    s.finish("sign in ada@b", .Failed("offline"))
+    s.see(.Text, "The server does not answer. Try again.")
+    assert s.state().live.app.password == "x"
+}
+
+/// While an answer is on its way, nothing can be changed or sent again.
+fn one_at_a_time(before: ichor.testing.Snapshot, step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    if after.pending.is_empty() { return .None }
+    if !before.pending.is_empty() && !(step is .Finish { .. }) && after.pending[0].id != before.pending[0].id { return .Some("it asked again before the answer came") }
+    for n in after.nodes { if n.role.acts() && !n.disabled { return .Some("${n.name} can be used while the answer is on its way") } }
+    .None
+}
+
+test "whatever the user does, the form asks once and keeps the focus" {
+    let app = ichor.testing.job_app(example.login, job_name, answer, WINDOW)
+    let rules = ichor.testing.basics()
+    rules.push(ichor.testing.Rule { name: "one at a time", check: one_at_a_time })
+    let end = ichor.testing.explore(app, app.start(example.Login.new()), rules, ichor.testing.Explore { states: 500, walks: 20, text: "a@b", longest: 3, keys: ["Tab", "Enter", "Space"] })
+    assert !(end is .Broken(_))
+}
