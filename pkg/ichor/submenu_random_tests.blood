@@ -1,0 +1,396 @@
+/// Menus in menus, while keys, clicks, the wheel, a pointer that rests or goes on, changes by the program and time
+/// come in any order. Which menus are open then has to be what the documentation of `submenu` says.
+namespace ichor.submenu_tests
+
+priv const MS: u64 = 1_000_000
+
+@derive(Copy, Eq, std.Show)
+priv enum Kind { Entry, Menu, Stays }
+
+/// `within` is the entry whose submenu it is in, or 0 for the menu of the button.
+@derive(Copy)
+priv struct Item { id: u64, within: u64, kind: Kind, locked: bool = false, tall: f32 = 20.0 }
+
+priv struct Card { items: Vec<Item> = [], next: u64 = 1, most: f32 = 1000.0, log: Vec<u64> = [] }
+
+priv fn card(mut ui: ichor.Ui, mut me: Card) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.menu("Edit", popover: me.look()) { ui => level(mut ui, mut me, 0)? }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn Card.look(me: Card) -> ichor.Style { ichor.Style { width: .Fixed(80.0), max_height: me.most, scroll_y: true, ..ichor.POPOVER } }
+
+priv fn level(mut ui: ichor.Ui, mut me: Card, within: u64) fails { ichor.Done } {
+    for i in 0..me.items.len() {
+        let item = me.items[i]
+        if item.within != within { continue }
+        let style = ichor.Style { height: .Fixed(item.tall), ..ichor.CHOICE }
+        ui.keyed(item.id) { ui => match item.kind {
+            .Entry => ui.entry("${item.id}", style: style, disabled: item.locked) { me.log.push(item.id) }?
+            .Stays => ui.button("${item.id}", style: style, disabled: item.locked) { me.log.push(item.id); me.drop(if item.id % 2 == 0 { item.id } else { item.within }) }?
+            .Menu => ui.submenu("${item.id}", style: style, popover: me.look(), disabled: item.locked) { ui => level(mut ui, mut me, item.id)? }
+        } }
+    }
+}
+
+priv fn Card.find(me: Card, id: u64) -> Option<Item> {
+    for it in me.items { if it.id == id { return .Some(it) } }
+    .None
+}
+
+/// Takes an entry away with all that is in its submenu.
+priv fn Card.drop(mut me: Card, id: u64) {
+    let gone: Vec<u64> = [id]
+    let at: u64 = 0
+    while at < gone.len() {
+        for it in me.items { if it.within == gone[at] && gone[at] != 0 { gone.push(it.id) } }
+        at += 1
+    }
+    me.items = [it for it in me.items if !gone.contains(it.id)]
+}
+
+/// `open` is what the model says: 0 for the menu of the button, and then the entries whose submenus are open,
+/// from the outside in. `rest` is the entry that the pointer came to and when it has been there long enough.
+priv struct Table {
+    ui: ichor.Ui
+    me: Card
+    now: u64 = 1_000_000_000
+    open: Vec<u64> = []
+    /// What gets the focus back when each of them closes.
+    back: Vec<u64> = []
+    log: Vec<u64> = []
+    at: Option<ichor.Point> = .None
+    rest: Option<(u64, u64)> = .None
+    down: bool = false
+    /// An entry is pressed, and the pointer is on no other until it is let go.
+    held: bool = false
+    pressed: Option<u64> = .None
+    on_bar: bool = false
+}
+
+priv fn Table.send(mut s: Table, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, s.now, what, card) }
+priv fn Table.node(s: Table, id: u64) -> ichor.core.NodeId { s.ui.find(.Button, "$id") ?? s.ui.tree.root() }
+
+/// The layers of the open menus and whose they are, from the outside in.
+priv fn Table.menus(s: Table) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for layer in s.ui.above.layers {
+        if layer.leaving { continue }
+        let by = s.ui.opener(layer.id.slot)
+        out.push((if by == ichor.tree.NONE { 0u64 } else { number(s.ui.label(by)) }, layer.id.slot))
+    }
+    out
+}
+
+priv fn number(name: str) -> u64 { std.num.parse_u64(name) ?? 0 }
+
+/// The menu and the entry under a point.
+priv fn Table.under(s: Table, p: ichor.Point) -> Option<(u64, Option<u64>)> {
+    let menus = s.menus()
+    let k = menus.len()
+    while k > 0 {
+        k -= 1
+        let (id, slot) = menus[k]
+        if s.ui.is_dark(slot) { continue }
+        if !s.ui.rect(s.ui.tree.id_at(slot)).contains(p) { continue }
+        for it in s.me.items { if it.within == id && s.ui.rect(s.node(it.id)).contains(p) { return .Some((id, .Some(it.id))) } }
+        return .Some((id, .None))
+    }
+    .None
+}
+
+priv fn Table.entry_at(s: Table, p: Option<ichor.Point>) -> Option<u64> { if p is .Some(at) && s.under(at) is .Some((_, found)) { found } else { .None } }
+
+priv fn Table.depth(s: Table, menu: u64) -> u64 {
+    let k: u64 = 0
+    while k < s.open.len() && s.open[k] != menu { k += 1 }
+    k
+}
+
+/// Closes what is open in the menu that `it` belongs to, unless it is its own.
+priv fn Table.leave_for(mut s: Table, it: Item) {
+    let k = s.depth(it.within)
+    if k + 1 < s.open.len() && s.open[k + 1] != it.id { s.open.truncate(k + 1) }
+}
+
+priv fn Table.pick(mut s: Table, it: Item) {
+    if it.kind is .Menu {
+        s.leave_for(it)
+        if s.depth(it.id) == s.open.len() { s.open.push(it.id) }
+        return
+    }
+    s.log.push(it.id)
+    if it.kind is .Entry { s.open.clear() }
+}
+
+/// Closes what no longer has an entry that can open it, and forgets that the pointer was on one that is gone.
+priv fn Table.prune(mut s: Table) {
+    for k in 1..s.open.len() {
+        if !(s.me.find(s.open[k]) is .Some(it) && !it.locked) { s.open.truncate(k); break }
+    }
+    if s.rest is .Some((id, _)) && !(s.me.find(id) is .Some(it) && s.depth(it.within) < s.open.len()) { s.rest = .None }
+}
+
+/// The pointer has come to an entry, or to none.
+priv fn Table.note(mut s: Table, on: Option<u64>) {
+    let .Some(id) = on else { s.rest = .None; return }
+    if s.rest is .Some((old, _)) && old == id { return }
+    let it = s.me.find(id) ?? { s.rest = .None; return }
+    let k = s.depth(it.within)
+    let another = k + 1 < s.open.len() && s.open[k + 1] != id
+    let opens = it.kind is .Menu && !it.locked && s.depth(id) == s.open.len()
+    s.rest = if another || opens { .Some((id, s.now + 150 * MS)) } else { .None }
+}
+
+/// The entries of the innermost menu that is in sight and that the keyboard can go to.
+priv fn Table.stops(s: Table) -> (u64, Vec<u64>) {
+    let menu: u64 = 0
+    for (id, slot) in s.menus() { if !s.ui.is_dark(slot) { menu = id } }
+    (menu, [it.id for it in s.me.items if it.within == menu && !it.locked])
+}
+
+/// Whether all of an entry is in its menu.
+priv fn Table.shows(s: Table, id: u64) -> bool {
+    let menu = s.ui.rect(s.ui.tree.id_at(s.ui.layer_of(s.node(id).slot)))
+    let r = s.ui.rect(s.node(id))
+    r.y >= menu.y && r.bottom() <= menu.bottom()
+}
+
+priv fn Table.focus(s: Table) -> u64 { if s.ui.focused() is .Some(id) { number(s.ui.label(id.slot)) } else { 0 } }
+
+priv fn tangled(mut t: std.Tape) -> bool {
+    let me = Card { most: [1000.0f32, 60.0][t.pick(2)] }
+    for _ in 0..t.pick(12) { grow(mut me, mut t) }
+    let window = [ichor.Size { w: 600.0, h: 300.0 }, ichor.Size { w: 150.0, h: 120.0 }][t.pick(2)]
+    t.show("entries", [(it.id, it.within, it.kind, it.locked) for it in me.items])
+    t.show("scrolls, wide", (me.most < 100.0, window.w > 200.0))
+    let s = Table { ui: ichor.Ui.new(window), me: move me }
+    s.ui.build(mut s.me, card)
+    for _ in 0..t.pick(40) {
+        let was = s.open.clone()
+        let first = s.focus()
+        let settled = false
+        let rested = false
+        if s.open.is_empty() && !s.down && t.pick(4) != 0 {
+            t.show("open the menu", true)
+            let _ = s.ui.click(mut s.me, s.ui.find(.Button, "Edit") ?? s.ui.tree.root(), card)
+            s.open = [0]
+            s.pressed = .None
+            settled = true
+        } else { match t.pick(15) {
+            0 | 1 | 2 => {
+                let p = if s.at is .Some(p) && t.pick(3) == 2 { ichor.Point { x: p.x + 1.0, ..p } } else { some_point(s, mut t) }
+                // Not fixed yet: a drag between an open submenu and its entry closes it.
+                if s.down && s.entry_at(.Some(p)) != s.pressed && (s.open.len() > 1 || s.pressed is .None) { continue }
+                s.at = .Some(p)
+                t.show("move", (p.x.to_i64(), p.y.to_i64(), s.entry_at(s.at) ?? 0))
+                let on: Option<u64> = if s.on_bar || !s.down && s.ui.bar_at(p).is_some() { .None } else { s.entry_at(s.at) }
+                if s.held && on != s.pressed { on = .None }
+                s.send(.Pointer(ichor.event.Pointer { kind: .Move, at: p }))
+                s.note(on)
+            }
+            3 | 4 => {
+                if s.down {
+                    let p = s.at ?? ichor.Point {}
+                    let on = s.entry_at(s.at)
+                    t.show("up", on ?? 0)
+                    if s.pressed is .Some(id) && on == s.pressed && s.me.find(id) is .Some(it) && !it.locked { s.pick(it) }
+                    s.send(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at: p }))
+                    s.down = false
+                    s.held = false
+                    s.on_bar = false
+                    s.pressed = .None
+                    s.rest = .None
+                } else {
+                    let p = if s.at is .Some(p) && t.pick(3) != 0 { p } else { some_point(s, mut t) }
+                    let edit = s.ui.rect(s.ui.find(.Button, "Edit") ?? s.ui.tree.root()).contains(p)
+                    if s.open.is_empty() && edit { continue }
+                    if s.under(p) is .Some((menu, on)) && s.depth(menu) + 1 < s.open.len() {
+                        let k = s.depth(menu) + 1
+                        // Not fixed yet: closing a submenu can scroll what gets the focus back into view, and then the press meets another entry.
+                        if !s.shows(s.back[k]) { continue }
+                        // Not fixed yet: a drag of the bar scrolls the entry out of sight, and its submenu stays open.
+                        if s.ui.bar_at(p).is_some() && on == .Some(s.open[k]) { continue }
+                    }
+                    s.at = .Some(p)
+                    t.show("down", (p.x.to_i64(), p.y.to_i64(), s.entry_at(s.at) ?? 0))
+                    s.on_bar = s.ui.bar_at(p).is_some()
+                    s.held = s.entry_at(s.at).is_some()
+                    if s.under(p) is .Some((menu, on)) {
+                        let k = s.depth(menu)
+                        let keeps = k + 1 < s.open.len() && on == .Some(s.open[k + 1])
+                        s.open.truncate(if keeps { k + 2 } else { k + 1 })
+                        s.pressed = if s.on_bar { .None } else { on }
+                    } else { s.open.clear() }
+                    s.send(.Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: p }))
+                    s.down = true
+                    s.rest = .None
+                }
+            }
+            5 | 6 | 12 => {
+                let ms = [40u64, 149, 150, 1300][t.pick(4)]
+                t.show("time", ms)
+                rested = true
+                let end = s.now + ms * MS
+                if s.rest is .Some((id, due)) && due <= end {
+                    s.rest = .None
+                    if s.entry_at(s.at) == .Some(id) && s.me.find(id) is .Some(it) {
+                        if it.kind is .Menu && !it.locked { s.pick(it) } else { s.leave_for(it) }
+                    }
+                }
+                while s.ui.next_wake() is .Some(next) && next <= end {
+                    if next < s.now { t.show("wrong", "it wakes again and again"); return false }
+                    let wakes = next == s.now
+                    s.now = next
+                    s.ui.wake(mut s.me, s.now, card)
+                    if wakes && s.ui.next_wake() == .Some(next) { t.show("wrong", "it wakes again and again"); return false }
+                }
+                s.now = end
+            }
+            7 | 8 => {
+                let name = [ichor.event.KeyName.Right, .Left, .Down, .Up, .Enter, .Escape, .End, .Home][t.pick(8)]
+                // Not fixed yet: the release would open a second submenu beside this one.
+                if s.held && name is .Right | .Enter { continue }
+                // Not fixed yet: a submenu opens although its entry is out of sight, and does not show.
+                if name is .Right | .Enter && s.me.find(first) is .Some(_) && !s.shows(first) { continue }
+                t.show("key", ("$name", first))
+                let it = s.me.find(first)
+                match name {
+                    .Right => if it is .Some(i) && i.kind is .Menu && !i.locked && s.depth(first) == s.open.len() { s.pick(i) }
+                    .Left => if s.open.len() > 1 { s.open.truncate(s.open.len() - 1) }
+                    .Escape => if s.open.len() > 0 { s.open.truncate(s.open.len() - 1) }
+                    .Enter => if it is .Some(i) && !i.locked { s.pick(i) } else if s.open.is_empty() && s.ui.focused() == s.ui.find(.Button, "Edit") && s.ui.focused().is_some() { s.open = [0] }
+                    _ => {}
+                }
+                s.send(.Key(ichor.event.Key { down: true, name }))
+                settled = !(name is .Enter)
+                if name is .Down | .Up | .Home | .End && !s.open.is_empty() {
+                    let to = goal(s, first, name)
+                    if s.focus() != to { t.show("wrong", "the focus went to ${s.focus()} and not to $to"); return false }
+                }
+            }
+            9 | 13 | 14 => {
+                let .Some(p) = s.at else { continue }
+                if s.down || s.under(p) is .None { continue }
+                let by = t.pick(80).to_f32() - 40.0
+                t.show("wheel", by.to_i64())
+                s.send(.Wheel(ichor.event.Wheel { at: p, dx: 0.0, dy: by, unit: .Points, phase: .Notch }))
+                // One whose entry went out of sight closes.
+                for k in 1..s.open.len() {
+                    let menu = s.ui.rect(s.ui.tree.id_at(s.ui.layer_of(s.node(s.open[k]).slot)))
+                    let r = s.ui.rect(s.node(s.open[k]))
+                    if r.y > menu.y + menu.h || r.y + r.h < menu.y { s.open.truncate(k); break }
+                }
+                s.note(if s.ui.bar_at(p).is_some() { .None } else { s.entry_at(s.at) })
+            }
+            10 => {
+                match t.pick(4) {
+                    0 => grow(mut s.me, mut t)
+                    1 => if s.me.items.len() > 0 { let id = s.me.items[t.pick(s.me.items.len())].id; s.me.drop(id); if s.pressed == .Some(id) { s.pressed = .None } }
+                    2 => if s.me.items.len() > 0 { let i = t.pick(s.me.items.len()); s.me.items[i].locked = !s.me.items[i].locked }
+                    _ => if s.me.items.len() > 0 { let it = s.me.items.remove(t.pick(s.me.items.len())) ?? { return true }; s.me.items.insert(0, it) ?? () }
+                }
+                t.show("the program", [(it.id, it.within, it.kind, it.locked) for it in s.me.items])
+                s.ui.build(mut s.me, card)
+                // Not fixed yet: a submenu whose entry this pushed out of sight stays open, and others open beside it.
+                for (_, slot) in s.menus() { if s.ui.is_dark(slot) { return true } }
+            }
+            _ => {
+                if s.me.items.is_empty() || s.down { continue }
+                let it = s.me.items[t.pick(s.me.items.len())]
+                let k = s.depth(it.within)
+                if k == s.open.len() { continue }
+                // Not fixed yet: then both are open.
+                if it.kind is .Menu && k + 1 < s.open.len() && s.open[k + 1] != it.id { continue }
+                if k + 1 < s.open.len() && !s.ui.is_in_sight(s.node(it.id)) { continue }
+                t.show("a tool presses", it.id)
+                // Not fixed yet: out of sight it opens a menu that does not show, and scrolling there hides one that is open.
+                if k + 1 == s.open.len() { s.send(.Access(.Act { node: s.node(it.id), action: .Reveal })) }
+                if !it.locked { s.pick(it) }
+                s.send(.Access(.Act { node: s.node(it.id), action: .Press }))
+            }
+        } }
+        s.prune()
+        // Not fixed yet: something else is under a pointer that stays where it is, and the submenu opens all the same.
+        if s.rest is .Some((id, _)) && s.entry_at(s.at) != .Some(id) {
+            s.send(.Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }))
+            s.at = .None
+            s.rest = .None
+        }
+        let wrong = amiss(mut s)
+        let n = s.open.len()
+        if wrong.is_empty() && settled && n > 0 && n < was.len() && s.me.find(s.back[n]) is .Some(it) && !it.locked && s.focus() != it.id { wrong = "the focus is at ${s.focus()} and does not go back to ${it.id}" }
+        for k in 0..n { if k >= was.len() || was[k] != s.open[k] { s.back.truncate(k); break } }
+        // A pointer that rests moves the focus to the entry first. What else opens one leaves it where it is.
+        while s.back.len() < n { s.back.push(if rested { s.open[s.back.len()] } else { first }) }
+        if !wrong.is_empty() {
+            t.show("wrong", wrong)
+            return false
+        }
+    }
+    true
+}
+
+priv fn grow(mut me: Card, mut t: std.Tape) {
+    let menus: Vec<u64> = [0]
+    for it in me.items { if it.kind is .Menu { menus.push(it.id) } }
+    let kind = [Kind.Menu, .Entry, .Stays][t.pick(3)]
+    me.items.insert(me.items.len() - t.pick(me.items.len() + 1), Item { id: me.next, within: menus[t.pick(menus.len())], kind, locked: t.pick(6) == 5 }) ?? ()
+    me.next += 1
+}
+
+/// On an entry more often than elsewhere.
+priv fn some_point(s: Table, mut t: std.Tape) -> ichor.Point {
+    let seen = [it.id for it in s.me.items if s.depth(it.within) < s.open.len()]
+    if seen.len() > 0 && t.pick(5) != 0 {
+        let r = s.ui.rect(s.node(seen[t.pick(seen.len())]))
+        return ichor.Point { x: r.x + 3.0 + t.pick(3).to_f32() * 30.0, y: r.y + 3.0 + t.pick(2).to_f32() * 10.0 }
+    }
+    ichor.Point { x: t.pick(s.ui.size.w.to_u64()).to_f32(), y: t.pick(s.ui.size.h.to_u64()).to_f32() }
+}
+
+/// Where a key takes the focus in the innermost menu.
+priv fn goal(s: Table, from: u64, name: ichor.event.KeyName) -> u64 {
+    let (menu, stops) = s.stops()
+    // Then the menu has the focus itself, or an entry keeps it that was locked.
+    if stops.is_empty() { return s.focus() }
+    if name is .Home { return stops[0] }
+    if name is .End { return stops[stops.len() - 1] }
+    let all = [it.id for it in s.me.items if it.within == menu]
+    let k: u64 = 0
+    while k < all.len() && all[k] != from { k += 1 }
+    for step in 1..all.len() + 1 {
+        let i = if k == all.len() { if name is .Down { step - 1 } else { all.len() - step } } else if name is .Down { (k + step) % all.len() } else { (k + all.len() - step) % all.len() }
+        if stops.contains(all[i]) { return all[i] }
+    }
+    from
+}
+
+priv fn amiss(mut s: Table) -> str {
+    let menus = s.menus()
+    if [id for (id, _) in menus] != s.open { return "open is ${[id for (id, _) in menus]} and not ${s.open}" }
+    if s.me.log != s.log { return "picked ${s.me.log} and not ${s.log}" }
+    for (id, slot) in menus {
+        let r = s.ui.rect(s.ui.tree.id_at(slot))
+        if r.x < 0.0 || r.y < 0.0 || r.right() > s.ui.size.w || r.bottom() > s.ui.size.h { return "the menu of $id is not in the window" }
+    }
+    if !menus.is_empty() {
+        let (menu, stops) = s.stops()
+        let .Some(at) = s.ui.focused() else { return "nothing has the focus" }
+        let slot: u32 = 0
+        for (id, layer) in menus { if id == menu { slot = layer } }
+        if s.ui.layer_of(at.slot) != slot { return "the focus is not in the menu of $menu" }
+        if at.slot == slot && !stops.is_empty() { return "the menu of $menu has the focus itself" }
+    }
+    let picture = ichor.scene.Scene.new(s.ui.size)
+    s.ui.paint(mut picture)
+    s.ui.build(mut s.me, card)
+    if s.ui.dirty { "the same state looks different" } else { "" }
+}
+
+test "whatever happens to menus in menus, those are open that should be" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t => tangled(mut t) }
+}

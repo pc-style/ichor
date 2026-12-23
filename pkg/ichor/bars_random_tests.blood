@@ -1,0 +1,209 @@
+/// Scroll bars of a page, of a list on it and of a menu, while the wheel, the pointer, the program and time do
+/// anything in any order.
+namespace ichor.bars_tests
+
+priv struct Shelf { rows: Vec<(u64, f32)> = [], next: u64 = 0, wide: f32 = 300.0, tall: f32 = 300.0, menu: bool = false, column: bool = false, away: bool = false, hits: u64 = 0 }
+
+priv fn shelf(mut ui: ichor.Ui, mut me: Shelf) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_x: true, scroll_y: true, bar: BAR) { ui =>
+            ui.column(width: .Fixed(me.wide), height: .Fixed(30.0)) { _ => }
+            if !me.away {
+                let style = ichor.Style { width: .Fixed(180.0), height: .Fixed(100.0), pad: ichor.Edges { top: 3.0, bottom: 5.0 }, gap: 2.0, bar: INNER }
+                if me.column {
+                    ui.column(ichor.Style { scroll_y: true, ..style }) { ui => for i in 0..me.rows.len() { ui.keyed(me.rows[i].0) { ui => ui.button("${me.rows[i].0}", style: ichor.Style { width: .Fill(1.0), height: .Fixed(me.rows[i].1) }) { me.hits += 1 }? } } }
+                } else {
+                    ui.list(mut me, me.rows.len(), { me, i => me.rows[i].0 }, style: style) { ui, me, i => ui.button("${me.rows[i].0}", style: ichor.Style { width: .Fill(1.0), height: .Fixed(me.rows[i].1) }) { me.hits += 1 }? }
+                }
+            }
+            if me.menu {
+                ui.popover(style: ichor.Style { width: .Fixed(100.0), height: .Fixed(50.0), scroll_y: true, bar: MENU_BAR }) { ui =>
+                    for i in 0..9u64 { ui.keyed(i) { ui => ui.button("entry $i", style: ichor.Style { height: .Fixed(20.0) }) { me.hits += 1 }? } }
+                }
+            }
+            ui.column(height: .Fixed(me.tall)) { _ => }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// `shown` is what the last picture showed of the bars.
+priv struct Scene { ui: ichor.Ui, me: Shelf, at: u64 = 1_000_000_000, shown: Vec<(ichor.Rect, f32)> = [] }
+
+/// Draws a picture if the interface asks for one, as a program does.
+priv fn draw(mut s: Scene) {
+    if !s.ui.dirty { return }
+    let scene = ichor.scene.Scene.new(VIEW)
+    s.ui.paint(mut scene, .Some(s.at))
+    s.shown = all_thumbs(s.ui, s.at)
+}
+
+priv fn give(mut s: Scene, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, s.at, what, shelf) }
+
+/// What a picture shows, without the bars.
+priv fn content(ui: ichor.Ui, at: u64) -> Vec<ichor.scene.Quad> {
+    let copy = ui.clone()
+    let scene = ichor.scene.Scene.new(VIEW)
+    copy.paint(mut scene, .Some(at));
+    [q for q in scene.quads if !(q.fill is .Solid(c) && (c.with_alpha(1.0) == BAR || c.with_alpha(1.0) == INNER || c.with_alpha(1.0) == MENU_BAR))]
+}
+
+priv fn all_thumbs(ui: ichor.Ui, at: u64) -> Vec<(ichor.Rect, f32)> {
+    let out = thumbs(ui, at, BAR)
+    for color in [INNER, MENU_BAR] { for it in thumbs(ui, at, color) { out.push(it) } }
+    out
+}
+
+/// Scrolling by a part of a pixel does not ask for a picture.
+priv fn alike(a: Vec<(ichor.Rect, f32)>, b: Vec<(ichor.Rect, f32)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].1 != b[i].1 || !near(a[i].0.x, b[i].0.x, 1.0) || !near(a[i].0.y, b[i].0.y, 1.0) || !near(a[i].0.w, b[i].0.w, 1.0) || !near(a[i].0.h, b[i].0.h, 1.0) { return false } }
+    true
+}
+
+/// What is wrong with a window at rest.
+priv fn amiss(s: Scene, mut t: std.Tape) -> str {
+    if !s.ui.dirty {
+        if !alike(all_thumbs(s.ui, s.at), s.shown) { return "a bar changed and nobody asked for a picture" }
+        // Until the next wake nothing changes either.
+        let until = std.num.min(s.ui.next_wake() ?? std.u64.MAX, s.at + 3000 * MS)
+        if !alike(all_thumbs(s.ui, s.at + (until - s.at) * t.pick(8) / 8), s.shown) { return "a bar will change and nobody asks for a picture" }
+    }
+    // Once the pointer has left and some time has gone, no bar shows, and the rest looks the same.
+    let quiet = s.clone()
+    quiet.ui.handle(mut quiet.me, quiet.at, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }), shelf)
+    let held = s.ui.kept().bar.is_some()
+    if content(quiet.ui, quiet.at) != content(s.ui, s.at) { return "a bar changes what else is drawn" }
+    let later = all_thumbs(quiet.ui, s.at + 1300 * MS)
+    if later.len() > 0 && !held { return "${later.len()} bars stay" }
+    let scene = ichor.scene.Scene.new(VIEW)
+    quiet.ui.paint(mut scene, .Some(s.at + 1300 * MS))
+    if quiet.ui.dirty { return "pictures without end" }
+    for (r, solid) in all_thumbs(s.ui, s.at + 150 * MS) { if !(solid > 0.0 && solid <= 1.0 && r.h > 0.0 && r.w > 0.0) { return "a thumb of ${r.w} by ${r.h}" } }
+    // The one of the page, by the sizes that the page has.
+    let page = s.ui.tree.id_at(s.ui.tree.first_child(0))
+    let all = 0.0f32
+    let slot = s.ui.tree.first_child(page.slot)
+    while slot != ichor.tree.NONE {
+        if !s.ui.is_layer(slot) { let r = s.ui.rect(s.ui.tree.id_at(slot)); all = std.f32.max(all, r.y + r.h + s.ui.scroll(page).y) }
+        slot = s.ui.tree.next_sibling(slot)
+    }
+    let to = s.ui.scroll(page)
+    if to.y < 0.0 || to.y > std.f32.max(all - VIEW.h, 0.0) + 0.01 { return "scrolled to ${to.y} of $all" }
+    if !held { for (r, _) in thumbs(s.ui, s.at + 150 * MS, BAR) {
+        if r.w > r.h || r.x < 180.0 { continue }
+        let room = VIEW.h - 4.0 - (if s.me.wide > VIEW.w { 11.0f32 } else { 0.0 })
+        let length = std.f32.clamp(room * VIEW.h / all, 20.0, room)
+        // The boxes are on whole pixels, so `all` is up to half a point off.
+        if !near(r.h, length, 0.6) || !near(r.y, 2.0 + (room - length) * to.y / (all - VIEW.h), 0.1 + (room - length) * 0.6 / (all - VIEW.h)) { return "the thumb of the page is at ${r.y} and ${r.h} long" }
+    } }
+    ""
+}
+
+priv fn any_scrolling(mut t: std.Tape) -> bool {
+    let me = Shelf { column: t.pick(3) == 0, wide: [100.0f32, 300.0][t.pick(2)], tall: [20.0f32, 300.0, 2000.0][t.pick(3)] }
+    for _ in 0..t.pick(40) {
+        me.rows.push((me.next, (t.pick(60) + 1).to_f32()))
+        me.next += 1
+    }
+    t.show("rows", me.rows)
+    t.show("a column", me.column)
+    t.show("page", (me.wide.to_i64(), me.tall.to_i64()))
+    let s = Scene { ui: ichor.Ui.new(VIEW), me: move me }
+    s.ui.build(mut s.me, shelf)
+    draw(mut s)
+    let down = false
+    for _ in 0..t.pick(25) {
+        // At the edges more often than elsewhere.
+        let x = [195.0f32, 175.0, 95.0, t.pick(200).to_f32()][t.pick(4)]
+        let y = if t.pick(5) == 0 { 195.0f32 } else { t.pick(200).to_f32() }
+        let at = ichor.Point { x, y }
+        let hits = s.me.hits
+        let was = s.ui.kept(s.at).bar
+        match t.pick(12) {
+            0 | 1 | 2 => {
+                let by = (t.pick(300).to_f32() - 150.0) / [1.0f32, 8.0, 64.0][t.pick(3)]
+                let across = t.pick(4) == 0
+                t.show("wheel", "$x $y by $by, $across")
+                give(mut s, .Wheel(ichor.event.Wheel { at, dx: if across { by } else { 0.0 }, dy: if across { 0.0 } else { by }, unit: .Points, phase: .Notch }))
+            }
+            3 | 4 | 5 => {
+                if down {
+                    t.show("up", (x.to_i64(), y.to_i64()))
+                    give(mut s, .Pointer(ichor.event.Pointer { kind: UP, at }))
+                    if s.ui.kept().bar.is_some() { t.show("wrong", "the thumb is not let go"); return false }
+                    if was.is_some() && s.me.hits != hits { t.show("wrong", "a drag of a thumb clicked"); return false }
+                } else {
+                    t.show("down", (x.to_i64(), y.to_i64()))
+                    give(mut s, .Pointer(ichor.event.Pointer { kind: DOWN, at }))
+                }
+                down = !down
+            }
+            6 | 7 => {
+                t.show("move", (x.to_i64(), y.to_i64()))
+                give(mut s, .Pointer(ichor.event.Pointer { kind: .Move, at }))
+                if was is .Some(b) && s.ui.kept(s.at).bar is .Some(c) {
+                    if b.place != c.place || b.at != c.at || b.length != c.length { t.show("wrong", "another thumb"); return false }
+                }
+            }
+            8 => {
+                let ms = [16u64, 120, 990, 1010, 1300][t.pick(5)]
+                t.show("time", ms)
+                let end = s.at + ms * MS
+                loop {
+                    // While something moves there is a picture every now and then.
+                    let wake = s.ui.next_wake() ?? std.u64.MAX
+                    let next = if s.ui.dirty { std.num.min(wake, s.at + 40 * MS) } else { wake }
+                    if next > end { break }
+                    if next <= s.at { t.show("wrong", "it wakes again and again"); return false }
+                    s.at = next
+                    if next == wake { s.ui.wake(mut s.me, s.at, shelf) }
+                    draw(mut s)
+                }
+                s.at = end
+            }
+            9 => {
+                match t.pick(6) {
+                    0 => if s.me.rows.len() > 0 { let _ = try s.me.rows.remove(t.pick(s.me.rows.len())) }
+                    1 => { s.me.rows.insert(t.pick(s.me.rows.len() + 1), (s.me.next, (t.pick(60) + 1).to_f32())) ?? (); s.me.next += 1 }
+                    2 => s.me.tall = [20.0f32, 300.0, 2000.0][t.pick(3)]
+                    3 => s.me.wide = [100.0f32, 300.0][t.pick(2)]
+                    4 => s.me.away = !s.me.away
+                    _ => s.me.rows.clear()
+                }
+                t.show("the program", (s.me.rows.len(), s.me.tall.to_i64(), s.me.wide.to_i64(), s.me.away))
+                s.ui.build(mut s.me, shelf)
+            }
+            10 => { s.me.menu = !s.me.menu; t.show("menu", s.me.menu); s.ui.build(mut s.me, shelf) }
+            _ => { t.show("leave", true); give(mut s, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} })) }
+        }
+        draw(mut s)
+        let wrong = amiss(s, mut t)
+        // Two that differ only in the bars that show go on alike.
+        if wrong.is_empty() && !down {
+            let (a, b) = (s.clone(), s.clone())
+            give(mut a, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }))
+            b.at += 3000 * MS
+            b.ui.wake(mut b.me, b.at, shelf)
+            let scene = ichor.scene.Scene.new(VIEW)
+            b.ui.paint(mut scene, .Some(b.at))
+            give(mut b, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }))
+            if a.ui.kept(a.at) != b.ui.kept(b.at) { wrong = "time alone changes what is kept" } else {
+                let p = ichor.Point { x: [195.0f32, 175.0, 95.0][t.pick(3)], y: t.pick(200).to_f32() }
+                for kind in [DOWN, UP] {
+                    give(mut a, .Pointer(ichor.event.Pointer { kind, at: p }))
+                    give(mut b, .Pointer(ichor.event.Pointer { kind, at: p }))
+                }
+                if a.me.hits != b.me.hits || a.ui.kept(a.at) != b.ui.kept(b.at) { wrong = "a bar that showed changes what a click at ${p.x} ${p.y} does" }
+            }
+        }
+        if !wrong.is_empty() {
+            t.show("wrong", wrong)
+            return false
+        }
+    }
+    true
+}
+
+test "whatever scrolls and whoever points at it, the bars say where it is" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t => any_scrolling(mut t) }
+}
