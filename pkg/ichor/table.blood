@@ -71,6 +71,12 @@ priv fn Columns.put<T: Eq + Clone>(mut set: Columns<T>, id: T, points: f32) {
     set.widths.push(ColumnWidth { of: id.clone(), points })
 }
 
+/// How wide the user made the column, or 0.
+priv fn Columns.width_of<T: Eq>(set: Columns<T>, id: T) -> f32 {
+    for w in set.widths { if w.of == id { return w.points } }
+    0.0
+}
+
 /// What a column takes in this run of the view.
 @derive(Copy)
 priv struct Lane { width: ichor.layout.Length, least: f32, align: ichor.layout.Align }
@@ -88,6 +94,8 @@ struct Tables {
     priv wish: Option<Pick> = .None
     /// A list that a key scrolls once the handler has returned.
     priv leap: Option<Leap> = .None
+    /// While an edge is held: how wide the user had made each column before, or 0.
+    before: Vec<f32> = []
 }
 
 /// Works out how wide each column is, for the header and for every row.
@@ -98,8 +106,8 @@ pub fn Ui.cells<T: Eq>(mut ui: Ui, set: Columns<T>, columns: [Column<T>]) -> Cel
     }
     let out = Cells { from: ui.tables.lanes.len(), count: columns.len(), total: 0.0 }
     for i in 0..columns.len() {
-        let w = columns[i].width
-        for s in set.widths { if s.of == columns[i].id { w = s.points } }
+        let w = set.width_of(columns[i].id)
+        if w == 0.0 { w = columns[i].width }
         let least = columns[i].least
         let lane = if w > 0.0 { Lane { width: .Fixed(w), least: 0.0, align: columns[i].align } } else {
             Lane { width: .Fill(1.0), least: std.f32.max(least, ROOM), align: columns[i].align }
@@ -179,6 +187,8 @@ pub const HEAD: Style = Style {
 /// The names of the columns, in front of the list. A click on one sorts by it, and another click turns the order
 /// around. The right edge of each can be dragged.
 ///
+/// This ends the pass only when the order is another one, so a `catch` around it is the place to sort the rows.
+///
 /// In another order the list keeps its place and not the rows that were there, so at the top it stays at the top.
 /// The rows have to be in that order the next time the view runs.
 ///
@@ -238,7 +248,7 @@ priv fn Ui.head<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column
     // It claims no more than the cells do, or the columns would not line up.
     ui.text(columns[i].name, width: .Fill(1.0), min_width: 1.0, align_x: l.align, max_lines: 1)
     if !(l.align is .End) { ui.order_mark(order) }
-    ui.edge(mut set, columns, i, id)?
+    ui.edge(mut set, columns, i, id)
 }
 
 /// Moves the focus to the next name before or after the one in `id` that can have it, if the key says so.
@@ -279,7 +289,10 @@ priv const MARK_SIZE: f32 = 10.0
 priv struct Pulled { from: f32, was: f32 }
 
 /// The right edge of the column whose name is `head`. It is as wide as the room beside the text of a cell.
-priv fn Ui.edge<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column<T>], i: u64, head: ichor.core.NodeId, @caller site: std.Site) fails { Done } {
+///
+/// It takes the press without ending the pass, or the `catch` around `heads` would sort the rows for each point
+/// that the edge moves.
+priv fn Ui.edge<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column<T>], i: u64, head: ichor.core.NodeId, @caller site: std.Site) {
     let box = ui.open_node(site, Node { flow: .Row, style: Style { width: .Fixed(SIDE), height: .Fill(1.0), cursor: .Some(.ResizeX) } })
     defer ui.close(move box)
     let (place, held) = ui.locals.take<Pulled>(ui.here(), 0)
@@ -288,7 +301,11 @@ priv fn Ui.edge<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column
     // The edge moves with the column, so the pointer counts from the window.
     let x = ui.boxes[ui.here().slot.to_u64()].x + ui.press.at.x
     match ui.press.kind {
-        .Down => held = Pulled { from: x, was: ui.boxes[head.slot.to_u64()].w }
+        .Down => {
+            held = Pulled { from: x, was: ui.boxes[head.slot.to_u64()].w }
+            ui.tables.before.clear()
+            for c in columns { ui.tables.before.push(set.width_of(c.id)) }
+        }
         .Drag => {
             // Every column up to this one stays as wide as it is. If one of them took what is left, the edge
             // would not follow the pointer.
@@ -299,10 +316,16 @@ priv fn Ui.edge<T: Eq + Clone>(mut ui: Ui, mut set: Columns<T>, columns: [Column
             }
             set.put(columns[i].id, std.f32.max(held.was + x - held.from, std.f32.max(columns[i].least, 1.0)))
         }
-        .Up => {}
-        .Cancel => set.put(columns[i].id, held.was)
+        .Up => ui.tables.before.clear()
+        .Cancel => {
+            for k in 0..std.num.min(i + 1, ui.tables.before.len()) {
+                let w = ui.tables.before[k]
+                if w > 0.0 { set.put(columns[k].id, w) } else { set.widths.retain({ it => it.of != columns[k].id }) }
+            }
+            ui.tables.before.clear()
+        }
     }
-    ui.done()?
+    ui.handled = true
 }
 
 // ---- Rows that the user chooses
@@ -351,7 +374,7 @@ pub fn Ui.on_pick(mut ui: Ui, options: PickOptions = PickOptions {}, act: (Pick)
 /// What this pass picks, and whether it is for the container around this call.
 fn Ui.pick_heard(mut ui: Ui, one: bool) -> (bool, Option<Pick>) {
     let id = ui.here()
-    if one { ui.hold_action(Edit.SelectAll) } else if ui.asks_for(code_of(Edit.SelectAll)) { return (true, .Some(.All)) }
+    if one { ui.hold_action(Edit.SelectAll) } else if ui.asks_for(code_of(Edit.SelectAll), true) { return (true, .Some(.All)) }
     let pick: Option<Pick> = if ui.takes(id, .Pick) { ui.tables.wish }
         else if ui.takes(id, .Pointer) && ui.press.button == .Left { ui.pick_of_press(id) }
         else if ui.takes(id, .Key) { ui.pick_of_key(id) }
@@ -416,7 +439,8 @@ fn Ui.pick_for_menu<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.
 }
 
 priv fn Ui.pick_of_key(mut ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
-    if !ui.key.down { return .None }
+    // In a menu that is open over the rows, nobody would see that a key chooses others.
+    if !ui.key.down || ui.is_outside_menu(id) { return .None }
     let name = ui.key.name
     let m = ui.key.mods
     if ui.is_command(m) { return if name is .Down && ui.mac_keys && !ui.key.repeat { .Some(.Open) } else { .None } }

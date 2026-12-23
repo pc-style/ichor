@@ -29,7 +29,8 @@ priv struct LinesEntry {
 
 /// Shaped texts and their lines, found by what they say and how they look. What a frame uses is there
 /// in the next one, so asking for the same text again shapes nothing and a new width only breaks lines.
-/// What two frames in a row leave out makes room.
+/// What no frame asks for stays too, until all texts together get too heavy. Text out of sight is asked for only when
+/// its lines break elsewhere, and shaping it then costs about 20 times as much as breaking it.
 ///
 /// An id is good for the frame that asked for it and the two after.
 ///
@@ -52,12 +53,17 @@ pub struct TextCache {
     priv long: Vec<u32>
     /// How many texts were.
     priv mended: u64
+    /// Of all live texts, and the most it may be before some of them go.
+    priv weight: u64
+    priv room: u64
+    /// The text that was looked at last for whether it can go.
+    priv hand: u64
 }
 
 pub fn TextCache.new() -> TextCache {
     TextCache {
         engine: TextEngine.new(), texts: [], lines: [], free_texts: [], free_lines: [], buckets: [], live: 0, frame: 0,
-        revision: 0, shaped: 0, wrapped: 0, long: [], mended: 0,
+        revision: 0, shaped: 0, wrapped: 0, long: [], mended: 0, weight: 0, room: KEPT, hand: 0,
     }
 }
 
@@ -70,27 +76,22 @@ pub fn TextCache.mended(c: TextCache) -> u64 { c.mended }
 /// The characters that no loaded font could draw. See `TextEngine.missing`.
 pub fn TextCache.missing(c: TextCache) -> [u32] { c.engine.missing }
 
-/// Starts a frame, and lets go of what the last two did not use.
+/// What the texts in a cache may weigh together before those that no frame asks for make room, at about 45 bytes a
+/// unit. Until then every new text allocates, also each version of one that someone types. From then on new texts take
+/// the memory of those that went.
+priv const KEPT: u64 = 131_072
+
+/// A text weighs one for each byte, and as much as this many for its lists.
+priv const LISTS: u64 = 40
+
+/// Starts a frame. If the texts weigh too much, some that the last two frames did not use go.
 pub fn TextCache.begin_frame(mut c: TextCache) {
     c.frame += 1
-    for i in 0..c.texts.len() {
-        if !c.texts[i].live { continue }
-        if c.texts[i].used + 2 < c.frame {
-            free_text(mut c, i.to_u32())
-            continue
-        }
-        let before = NO_ENTRY
-        let at = c.texts[i].first
-        while at != NO_ENTRY {
-            let next = c.lines[at].next
-            if c.lines[at].used + 2 < c.frame {
-                if before == NO_ENTRY { c.texts[i].first = next } else { c.lines[before].next = next }
-                free_line_entry(mut c, at)
-            } else {
-                before = at
-            }
-            at = next
-        }
+    let left = c.texts.len()
+    while c.weight > c.room && left > 0 {
+        left -= 1
+        c.hand = if c.hand + 1 < c.texts.len() { c.hand + 1 } else { 0 }
+        if c.texts[c.hand].live && c.texts[c.hand].used + 2 < c.frame { free_text(mut c, c.hand.to_u32()) }
     }
 }
 
@@ -116,6 +117,7 @@ priv fn free_text(mut c: TextCache, i: u32) {
         c.texts[before].next = c.texts[i].next
     }
     if c.texts[i].shaped.tracked { c.long.retain { x => x != i } }
+    c.weight -= c.texts[i].shaped.text.len() + LISTS
     c.texts[i].live = false
     c.texts[i].gen += 1
     c.free_texts.push(i)
@@ -199,6 +201,7 @@ pub fn TextCache.text(mut c: TextCache, fonts: Fonts, text: str, spans: [Span], 
     if shaped.tracked { c.long.push(slot) }
     c.texts[slot].shaped = move shaped
     c.shaped += 1
+    c.weight += bytes.len() + LISTS
     c.texts[slot].live = true
     c.texts[slot].used = c.frame
     c.texts[slot].hash = hash
@@ -280,24 +283,30 @@ pub fn TextCache.size(mut c: TextCache, ask: SizeRequest) -> TextSize requires c
     let t = ask.text.slot
     c.texts[t].used = c.frame
     let at = c.texts[t].first
+    // Lines that no frame asks for anymore. New ones take their place.
+    let old = NO_ENTRY
     while at != NO_ENTRY {
         if c.lines[at].answers(ask.options, c.texts[t].shaped.level) { break }
+        if c.lines[at].used + 2 < c.frame { old = at }
         at = c.lines[at].next
     }
     if at == NO_ENTRY {
-        at = if c.free_lines.len() > 0 { take_last(mut c.free_lines) } else {
-            c.lines.push(LinesEntry {
-                gen: 0, live: false, used: 0, text: 0, next: NO_ENTRY, options: LineOptions {}, lines: Lines.new(),
-            })
-            (c.lines.len() - 1).to_u32()
+        at = old
+        if at != NO_ENTRY { c.lines[at].gen += 1 } else {
+            at = if c.free_lines.len() > 0 { take_last(mut c.free_lines) } else {
+                c.lines.push(LinesEntry {
+                    gen: 0, live: false, used: 0, text: 0, next: NO_ENTRY, options: LineOptions {}, lines: Lines.new(),
+                })
+                (c.lines.len() - 1).to_u32()
+            }
+            c.lines[at].live = true
+            c.lines[at].text = t
+            c.lines[at].next = c.texts[t].first
+            c.texts[t].first = at
         }
         c.engine.wrap(c.texts[t].shaped, ask.options, mut c.lines[at].lines)
         c.wrapped += 1
-        c.lines[at].live = true
-        c.lines[at].text = t
         c.lines[at].options = ask.options
-        c.lines[at].next = c.texts[t].first
-        c.texts[t].first = at
     }
     c.lines[at].used = c.frame
     let l = c.lines[at].lines

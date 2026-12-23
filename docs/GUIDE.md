@@ -20,7 +20,7 @@ Ichor is an early version, so check this list first.
 - The user can select and copy text only in a text field or an editor.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
+- The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
@@ -230,7 +230,7 @@ To mark what a compiler has found, call `me.text.put_notes(found, revision)`. Ea
 
 `is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
@@ -265,6 +265,8 @@ ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut
 ```
 
 `ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list. To show only some of the books, count and draw only those: a row that draws nothing still counts, and hundreds of them hide what comes after.
+
+**A list that is scrolled holds the first row in view**, so nothing jumps when books come or go above it. At its very top it stays at the top instead, and shows what comes in there, also after you sort the books. `follow: true` is for a chat or a log: such a list starts at its end and stays there while rows are added. It holds its row at the top as well, because that is where older messages come in.
 
 The block gets the state back as `me`, so a handler in a row can change the list itself:
 
@@ -536,6 +538,25 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
 A window has no background color of its own, so give the outermost container a `fill`.
+
+An app can be light or dark as the system is, and let the user choose. `look` is an `Option<ichor.event.Appearance>` in the state, and `.None` means "like the system":
+
+```blood lab/guide/looks.blood
+ui.title_bar(me.look)
+let look = me.look ?? ui.appearance()
+let colors = if look is .Dark { NIGHT } else { DAY }
+```
+
+**`ui.appearance()` says how the system looks**, and the view runs again when the user changes that. `ui.title_bar` is for the part of the window that the system draws. Give it the choice itself, so that `.None` leaves the title bar to the system. An app without such a choice does not need the call, unless its own colors are always light or always dark. Then `appearance: .Some(.Dark)` in its `WindowOptions` is enough.
+
+`colors` has a `fill` and a `color`, and text takes over the `color` of the container around it. Buttons, fields and menus have colors of their own, which are made for a dark window. Pass them a `style` in a light one.
+
+A test switches the system:
+
+```blood lab/guide/looks.blood
+s.system_look(.Dark)
+s.see(.Text, "Good night")
+```
 
 ## 11. Work in the background
 
