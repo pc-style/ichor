@@ -1,0 +1,259 @@
+/// Text kept in pages of 2 KB, so that an edit moves only the bytes of one page. An offset is a count of
+/// bytes from the start, and a line ends with a line feed.
+namespace ichor.buffer
+
+/// The room in a page, and how much of it a new page uses.
+const PAGE: u64 = 2048
+priv const FRESH: u64 = 1536
+
+/// A place as a line and the bytes before it in that line, both counted from 0.
+@derive(Copy, Eq, Ord, Show)
+pub struct Place { pub line: u32, pub column: u32 }
+
+/// A text of at most 4 GB. Two texts are equal when they read the same.
+pub struct Text {
+    priv order: Order
+    priv pages: Vec<Vec<u8>>
+    /// Pages that hold nothing now.
+    priv spare: Vec<u32>
+    /// How many changes it went through. `Text.follow` needs it to be where the changes start.
+    pub revision: u32
+}
+
+pub fn Text.new(text: str) -> Text requires text.len() <= std.u32.MAX.to_u64() {
+    let t = Text { order: new_order(), pages: [], spare: [], revision: 0 }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len || t.pages.is_empty() {
+        let to = cut_point(bytes, at, FRESH)
+        let page: Vec<u8> = Vec.with_capacity(PAGE)
+        page.push_bytes(bytes[at..to])
+        t.order.push(Item { page: t.pages.len().to_u32(), len: (to - at).to_u32(), breaks: breaks(bytes, at, to).to_u32() })
+        t.pages.push(move page)
+        at = to
+    }
+    t
+}
+
+/// How many bytes the text has.
+pub fn Text.len(t: Text) -> u32 { t.order.len.to_u32() }
+
+/// How many lines the text has. An empty text has one.
+pub fn Text.lines(t: Text) -> u32 { t.order.breaks.to_u32() + 1 }
+
+/// Whether `at` is an offset in the text or its end.
+pub fn Text.reaches(t: Text, at: u32) -> bool { at.to_u64() <= t.order.len }
+
+pub fn Text.has_line(t: Text, line: u32) -> bool { line.to_u64() <= t.order.breaks }
+
+/// The place of an offset.
+pub fn Text.place(t: Text, at: u32) -> Place requires t.reaches(at) {
+    let s = t.order.find_byte(at.to_u64())
+    let within = at.to_u64() - s.len
+    let line = (s.breaks + breaks(t.pages[t.order.at(s).page], 0, within)).to_u32()
+    Place { line, column: at - t.line_start(line) }
+}
+
+/// The offset of a place. A line past the last one counts as the last, and a column past the end of its
+/// line as that end.
+pub fn Text.offset(t: Text, p: Place) -> u32 {
+    let line = if p.line < t.lines() { p.line } else { t.lines() - 1 }
+    let start = t.line_start(line)
+    let room = t.line_end(line) - start
+    start + if p.column < room { p.column } else { room }
+}
+
+/// Where a line begins.
+pub fn Text.line_start(t: Text, line: u32) -> u32 requires t.has_line(line) {
+    if line == 0 { return 0 }
+    let s = t.order.find_break(line.to_u64())
+    (s.len + find_break(t.pages[t.order.at(s).page], line.to_u64() - s.breaks) + 1).to_u32()
+}
+
+/// Where a line ends, before its line break.
+pub fn Text.line_end(t: Text, line: u32) -> u32 requires t.has_line(line) {
+    if line + 1 == t.lines() { t.len() } else { t.line_start(line + 1) - 1 }
+}
+
+/// Puts a line without its line break into `out`, in place of what is there.
+pub fn Text.line(t: Text, line: u32, mut out: str) requires t.has_line(line) {
+    out.clear()
+    t.read(t.line_start(line), t.line_end(line), mut out)
+}
+
+/// Adds the text from `from` to `to` to `out`. Neither may be inside a character.
+pub fn Text.read(t: Text, from: u32, to: u32, mut out: str) requires from <= to && t.reaches(to) {
+    let at = from
+    while at < to {
+        let part = t.part(at)
+        let n = if part.len < (to - at).to_u64() { part.len } else { (to - at).to_u64() }
+        whole_characters((try out.push_utf8(part[0..n])) is .Ok(_))
+        at += n.to_u32()
+    }
+}
+
+/// The text from `at` to the end of its page: a way to read on without copying, for a parser. It is empty
+/// only at the end of the text.
+pub fn Text.part(t: Text, at: u32) -> [u8] from { t } requires t.reaches(at) {
+    let s = t.order.find_byte(if at < t.len() { at.to_u64() + 1 } else { at.to_u64() })
+    let page: [u8] = t.pages[t.order.at(s).page]
+    page[at.to_u64() - s.len..]
+}
+
+/// Whether `at` is the end of the text or the start of a character.
+pub fn Text.is_boundary(t: Text, at: u32) -> bool {
+    if at >= t.len() { return at == t.len() }
+    starts_character(t.part(at)[0])
+}
+
+impl std.Eq for Text {
+    fn eq(a: Text, b: Text) -> bool {
+        if a.len() != b.len() || a.lines() != b.lines() { return false }
+        let at: u32 = 0
+        while at < a.len() {
+            let x = a.part(at)
+            let y = b.part(at)
+            let n = if x.len < y.len { x.len } else { y.len }
+            if x[0..n] != y[0..n] { return false }
+            at += n.to_u32()
+        }
+        true
+    }
+}
+
+/// Replaces `cut` bytes at `at` with `add`.
+fn Text.replace(mut t: Text, at: u32, cut: u32, add: [u8]) {
+    if cut > 0 { t.cut(at.to_u64(), cut.to_u64()) }
+    if add.len > 0 { t.add(at.to_u64(), add) }
+}
+
+priv fn Text.cut(mut t: Text, at: u64, count: u64) {
+    let left = count
+    while left > 0 {
+        let s = t.order.find_byte(at + 1)
+        let it = t.order.at(s)
+        let from = at - s.len
+        let len = it.len.to_u64()
+        let to = if len - from < left { len } else { from + left }
+        let page = t.pages[it.page]
+        whole_characters(starts_character(page[from]) && (to == len || starts_character(page[to])))
+        left -= to - from
+        if from == 0 && to == len && t.order.len > len {
+            t.free_page(it.page)
+            t.order.remove(s)
+            continue
+        }
+        it.breaks -= breaks(page, from, to).to_u32()
+        it.len -= (to - from).to_u32()
+        t.pages[it.page].copy_within(from, to, len - to)
+        t.pages[it.page].truncate(it.len.to_u64())
+        t.order.set(s, it)
+        t.join_next(s)
+    }
+}
+
+/// Takes the next page into the one at `s` when both together use no more than a new page does. Without
+/// this, a text that lost most of its bytes would keep all its pages.
+priv fn Text.join_next(mut t: Text, s: Spot) {
+    if s.item + 1 == t.order.blocks[s.block].items.len() { return }
+    let it = t.order.at(s)
+    let next = t.order.blocks[s.block].items[s.item + 1]
+    if (it.len + next.len).to_u64() > FRESH { return }
+    let bytes = std.mem.take(mut t.pages[next.page])
+    t.pages[it.page].push_bytes(bytes)
+    t.pages[next.page] = move bytes
+    t.free_page(next.page)
+    t.order.remove(Spot { item: s.item + 1, ..s })
+    t.order.set(s, Item { page: it.page, len: it.len + next.len, breaks: it.breaks + next.breaks })
+}
+
+priv fn Text.add(mut t: Text, at: u64, add: [u8]) {
+    let s = t.order.find_byte(at)
+    let it = t.order.at(s)
+    let from = at - s.len
+    let len = it.len.to_u64()
+    whole_characters(from == len || starts_character(t.pages[it.page][from]))
+    if len + add.len <= PAGE {
+        t.pages[it.page].resize_u8(len + add.len, 0)
+        t.pages[it.page].copy_within(from + add.len, from, len - from)
+        t.pages[it.page].copy_from_slice(from, add, 0, add.len)
+        t.order.set(s, Item { page: it.page, len: it.len + add.len.to_u32(), breaks: it.breaks + breaks(add, 0, add.len).to_u32() })
+        return
+    }
+    // The page keeps what comes before, and new pages after it take the rest.
+    let rest: Vec<u8> = Vec.with_capacity(add.len + len - from)
+    rest.push_bytes(add)
+    rest.push_bytes(t.pages[it.page][from..len])
+    t.pages[it.page].truncate(from)
+    t.order.set(s, Item { page: it.page, len: from.to_u32(), breaks: breaks(t.pages[it.page], 0, from).to_u32() })
+    let done: u64 = 0
+    while done < rest.len() {
+        let to = cut_point(rest, done, FRESH)
+        let page = t.take_page()
+        t.pages[page].push_bytes(rest[done..to])
+        t.order.insert_after(mut s, Item { page, len: (to - done).to_u32(), breaks: breaks(rest, done, to).to_u32() })
+        done = to
+    }
+}
+
+priv fn Text.take_page(mut t: Text) -> u32 {
+    if (try t.spare.pop()) is .Ok(page) { return page }
+    t.pages.push(Vec.with_capacity(PAGE))
+    t.pages.len().to_u32() - 1
+}
+
+priv fn Text.free_page(mut t: Text, page: u32) {
+    t.pages[page].clear()
+    t.spare.push(page)
+}
+
+/// Offsets have to be at the start of a character.
+priv fn whole_characters(ok: bool) requires ok {}
+
+@inline
+priv fn starts_character(b: u8) -> bool { b & 0xc0 != 0x80 }
+
+/// The end of a stretch from `at` that takes about `want` bytes of `d` and splits no character.
+priv fn cut_point(d: [u8], at: u64, want: u64) -> u64 {
+    if d.len - at <= want { return d.len }
+    let to = at + want
+    while !starts_character(d[to]) { to -= 1 }
+    to
+}
+
+/// How many line breaks are in `d[from..to]`.
+@overflow(wrap)
+priv fn breaks(d: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let at = from
+    while at + 64 <= to {
+        n += std.bytes.mask64(d, at, '\n').popcount()
+        at += 64
+    }
+    while at < to {
+        if d[at] == '\n' { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// Where line break number `nth` of `d` is, counted from 1.
+@overflow(wrap)
+priv fn find_break(d: [u8], nth: u64) -> u64 {
+    let left = nth
+    let at: u64 = 0
+    while at + 64 <= d.len {
+        let n = std.bytes.mask64(d, at, '\n').popcount()
+        if n >= left { break }
+        left -= n
+        at += 64
+    }
+    while at < d.len {
+        if d[at] == '\n' {
+            left -= 1
+            if left == 0 { break }
+        }
+        at += 1
+    }
+    at
+}

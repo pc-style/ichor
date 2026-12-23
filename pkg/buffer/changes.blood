@@ -1,0 +1,154 @@
+/// What changed, as data. A step says where it was in the text before the change and where it is after
+/// it, so the same step also undoes itself and moves positions along.
+namespace ichor.buffer
+
+/// Puts `add` in place of `cut` bytes at `at`.
+@derive(Eq, Show)
+pub struct Edit { pub at: u32, pub cut: u32 = 0, pub add: str = "" }
+
+/// One edit of a change that was made.
+@derive(Copy)
+struct Step {
+    /// In the text before the change.
+    at: u32
+    /// In the text after it.
+    to: u32
+    cut: u32
+    add: u32
+    /// Where `Run.kept` has the text that went and the text that came.
+    cut_from: u64
+    add_from: u64
+}
+
+/// Changes one after another.
+struct Run {
+    steps: Vec<Step> = []
+    /// For each change, the end of its steps.
+    ends: Vec<u64> = []
+    kept: Vec<u8> = []
+}
+
+fn Run.changes(r: Run) -> u64 { r.ends.len() }
+
+/// The steps of change number `k`.
+fn Run.steps_of(r: Run, k: u64) -> (u64, u64) { (if k == 0 { 0 } else { r.ends[k - 1] }, r.ends[k]) }
+
+/// About how many bytes it takes.
+fn Run.size(r: Run) -> u64 { r.kept.len() + r.steps.len() * 32 + r.ends.len() * 8 }
+
+/// Adds change number `k` of `from`, or its opposite, without the text that it cuts.
+fn Run.copy_change(mut r: Run, from: Run, k: u64, back: bool) {
+    let (first, last) = from.steps_of(k)
+    for i in first..last {
+        let s = from.steps[i].turned(back)
+        let start = r.kept.len()
+        r.kept.push_bytes(from.kept[s.add_from..s.add_from + s.add.to_u64()])
+        r.steps.push(Step { cut_from: 0, add_from: start, ..s })
+    }
+    r.ends.push(r.steps.len())
+}
+
+/// The step, or the one that undoes it.
+@inline
+fn Step.turned(s: Step, back: bool) -> Step {
+    if back { Step { at: s.to, to: s.at, cut: s.add, add: s.cut, cut_from: s.add_from, add_from: s.cut_from } } else { s }
+}
+
+/// Makes change number `k` of `r`, or undoes it. The last step goes first, so that the others are still
+/// where they say.
+fn Text.play(mut t: Text, r: Run, k: u64, back: bool) {
+    let (first, last) = r.steps_of(k)
+    let i = last
+    while i > first {
+        i -= 1
+        let s = r.steps[i].turned(back)
+        t.replace(s.at, s.cut, r.kept[s.add_from..s.add_from + s.add.to_u64()])
+    }
+    t.revision += 1
+}
+
+/// Everything that happened to a buffer since a revision. It is plain data and can go to another thread.
+pub struct Changes {
+    /// The revision that it starts from.
+    pub from: u32
+    priv run: Run
+    /// The whole text instead, when the buffer no longer knows what happened since then.
+    priv whole: Option<Text>
+}
+
+/// Whether it has the whole text and not only what changed.
+pub fn Changes.is_whole(c: Changes) -> bool { c.whole.is_some() }
+
+/// Brings a copy of a buffer's text up to date. `c` has to start at the copy's revision: ask for
+/// `buffer.since(copy.revision)`.
+pub fn Text.follow(mut t: Text, move c: Changes) requires c.from == t.revision {
+    let Changes { run, whole, .. } = move c
+    if move whole is .Some(text) {
+        t = move text
+        return
+    }
+    for k in 0..run.changes() { t.play(run, k, false) }
+}
+
+/// Which of the characters around it a position stays with. It matters when text is added right there.
+@derive(Copy, Eq, Show)
+pub enum Side { Before, After }
+
+/// Where `at` is after the steps `r.steps[first..last]`, which are one change.
+fn Run.moved(r: Run, first: u64, last: u64, at: u32, side: Side) -> u32 {
+    // The first step that ends at or after `at`, or for `.After` the last one that begins at or before it.
+    let low = first
+    let high = last
+    while low < high {
+        let mid = (low + high) / 2
+        let s = r.steps[mid]
+        let further = if side is .Before { s.at + s.cut < at } else { s.at <= at }
+        if further { low = mid + 1 } else { high = mid }
+    }
+    if side is .Before {
+        if low < last {
+            let s = r.steps[low]
+            if at >= s.at { return s.to }
+        }
+    }
+    if low == first { return at }
+    let s = r.steps[low - 1]
+    let end = s.at + s.cut
+    if at <= end { s.to + s.add } else { at - end + s.to + s.add }
+}
+
+/// Positions in a buffer that move with its text, such as folds, or where problems begin. For ranges use
+/// two of them: the starts with `.After` and the ends with `.Before`, so that a range does not take in
+/// text added next to it. When its text is gone, a range ends before it starts, or is empty.
+@derive(Eq)
+pub struct Marks {
+    pub at: Vec<u32>
+    pub side: Side
+    /// The revision of the buffer that `at` belongs to.
+    pub revision: u32
+}
+
+/// Moves the marks to where they are in the buffer now. Call it after each change, or once for a result
+/// that a worker found in an older revision. Returns false, and leaves them alone, when the buffer no
+/// longer knows what happened since their revision.
+pub fn Marks.follow(mut m: Marks, b: Buffer) -> bool requires m.revision <= b.text.revision {
+    if m.revision < b.log_from { return false }
+    for k in (m.revision - b.log_from).to_u64()..b.log.changes() {
+        let (first, last) = b.log.steps_of(k)
+        if last - first == 1 { shift(mut m.at, b.log.steps[first], m.side) } else {
+            for at in mut m.at { at = b.log.moved(first, last, at, m.side) }
+        }
+    }
+    m.revision = b.text.revision
+    true
+}
+
+/// `Run.moved` for all positions and one step, without a branch for each.
+@overflow(wrap)
+priv fn shift(mut marks: Vec<u32>, s: Step, side: Side) {
+    let end = s.at + s.cut
+    let edge = if side is .Before { s.to } else { s.to + s.add }
+    let by = s.to + s.add - end
+    // A position at the start or the end of the step belongs to it.
+    for m in mut marks { m = if m > end { m + by } else if m >= s.at { edge } else { m } }
+}
