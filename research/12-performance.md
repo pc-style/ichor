@@ -207,7 +207,7 @@ Not measured: the first frame, memory, and whole applications.
 - **The change to the view has a risk.** Its comparison is written by hand, and nothing notices when a new field is missing in it: Blood 0.0.19 also accepts a pattern that leaves fields out. It happened here: a merge added `Node.closes` while this was being measured.
 - **Input went on growing after eb5fe7d,** from 441 to 503. `list_controls` now also asks every list about every node (`Ui.pass_lists`), so its cost is nodes times lists.
 
-**`--lto full` alone gives more than the patch.** It makes a frame 9% to 25% cheaper over the twelve workloads. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
+**`--lto full` alone gives more than the patch.** It makes a frame 9% to 26% cheaper over the twelve workloads. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
 
 `bench/` therefore builds with `--lto full` now and reports a phase only when it got more than 3% dearer. The smaller changes are in its table.
 
@@ -226,7 +226,7 @@ The budgets are in instructions, because those can be checked in an orb. In a wi
 | Paint | 4,000 | **6,305** | `scroll-code`, 100 lines of 20 spans |
 | Encode | 1,800 | **2,663** | `scroll-code` |
 
-- The shares follow what the 5,283-node screen and the code editor need now. Paint and encode are set where the two local fixes of section 2 should bring them.
+- The shares follow what the 5,283-node screen and the code editor need now. Paint is set where the two local fixes of section 2 should bring it. Encode needs the cheaper draw plan of the same table.
 - `scroll-code` takes 11.7 million in all and just fits. `resize` lays out 200 cards of wrapped text anew in every frame and does not fit.
 - The GPU now takes 2.5 to 3.8 ms in a window. With the shader patch it takes 1.5 to 2.2.
 - Nothing enforces these budgets. `bench/` compares with its baseline only.
