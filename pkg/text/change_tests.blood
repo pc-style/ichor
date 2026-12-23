@@ -1,0 +1,130 @@
+namespace ichor.text
+
+/// Whether two texts were shaped the same, to the last bit, down to what they remember for the next change.
+priv fn same_shape(a: Shaped, b: Shaped) -> bool {
+    if a.level != b.level || a.ellipsis != b.ellipsis || a.space != b.space || a.tracked != b.tracked || a.plain != b.plain
+        || a.scripted != b.scripted || a.text.len() != b.text.len() || a.runs.len() != b.runs.len() || a.clusters.len() != b.clusters.len()
+        || a.glyphs.len() != b.glyphs.len() || a.pens.len() != b.pens.len() || a.places.len() != b.places.len() { return false }
+    for i in 0..a.text.len() { if a.text[i] != b.text[i] { return false } }
+    for i in 0..a.runs.len() { if a.runs[i] != b.runs[i] { return false } }
+    for i in 0..a.clusters.len() { if a.clusters[i] != b.clusters[i] { return false } }
+    for i in 0..a.glyphs.len() { if a.glyphs[i] != b.glyphs[i] { return false } }
+    for i in 0..a.pens.len() { if a.pens[i] != b.pens[i] { return false } }
+    for i in 0..a.places.len() { if a.places[i] != b.places[i] { return false } }
+    true
+}
+
+/// Things to type, among them all that reaches out: marks, joiners, brackets, flags, emoji, tabs, digits, Arabic,
+/// Hebrew, Chinese and characters that set a direction.
+priv const TYPED: [str; 40] = [
+    "a", "e", "f", "i", " ", "  ", "-", ">", "=", "!=", "->", "fi", "\u{301}", "\u{323}", "\u{200d}", "\u{200c}", "\t", "(", ")", "\"", "1", "2/", ",",
+    ".", "\u{627}", "\u{644}", "\u{633}\u{644}", "\u{650}", "\u{640}", "\u{5d0}", "\u{5b8}", "\u{5dc}", "漢", "字", "🇵", "🇱", "👩", "👍🏽", "\u{202b}", "\n",
+]
+
+test "typing into a long text gives the same as shaping all of it" {
+    provide { std.sys.Host } {
+        let s = new_setting()?
+        let rng = std.rand.seeded(11)
+        let fresh = TextEngine.new()
+        let mended: u64 = 0
+        for round in 0..24 {
+            let look = if round % 3 == 1 { MONO } else if round % 3 == 2 { Style { letter_spacing: 0.7, ..INTER } } else { INTER }
+            if round % 8 == 7 { look.grid = true }
+            // Some lines keep to one kind of text, others mix all of them.
+            let text = ""
+            while text.len() < 420 { text.push(if round < 12 { SAMPLES[round % 9] } else { SAMPLES[rng.below(9)] }) }
+            // A third of them change their style somewhere, and that place moves with the text.
+            let turn = if round % 3 == 0 { text.floor_char_boundary(200) } else { 0 }
+            let c = TextCache.new()
+            let direction: Direction = if round % 5 == 4 { .Rtl } else { .Auto }
+            for _ in 0..40 {
+                // Takes out up to three letters and puts something in.
+                let at = text.floor_char_boundary(rng.below(text.len() + 1))
+                let end = text.floor_char_boundary(std.num.min(text.len(), at + (if rng.below(2) == 0 { 0 } else { rng.below(7) })))
+                if end < at { end = at }
+                let next = "${text[..at]}${if rng.below(4) == 0 { "" } else { TYPED[rng.below(40)] }}${text[end..]}"
+                // Now and then a style changes far from what was typed, as when a comment opens.
+                if turn > 0 && rng.below(6) == 0 { turn = text.floor_char_boundary(rng.below(text.len())) }
+                if end <= turn { turn = turn + next.len() - text.len() } else if at < turn { turn = at }
+                text = move next
+                let spans = [Span { end: turn.to_u32(), style: MONO }, Span { end: text.len().to_u32(), style: look }]
+                let used = if turn == 0 || turn >= text.len() { spans[1..] } else { spans[..] }
+                c.begin_frame()
+                let id = c.text(s.fonts, text, used, direction)
+                fresh.shape(s.fonts, text, used, direction, mut s.shaped)
+                assert same_shape(c.texts[id.slot].shaped, s.shaped)
+            }
+            mended += c.mended
+        }
+        // Few changes need the whole line.
+        assert mended > 700
+    }
+}
+
+test "the first letter that joins changes how the rest of its line is shaped" {
+    provide { std.sys.Host } {
+        let s = new_setting()?
+        let line = "\u{621}\u{621} \u{61f} ".repeat(60)
+        let versions = [line.clone(), "${line[..232]}\u{628}${line[232..]}", "${line[..232]} ${line[232..]}"]
+        let c = TextCache.new()
+        for text in versions {
+            c.begin_frame()
+            let id = c.text(s.fonts, text, inter_span(text), .Auto)
+            set(mut s, text, INTER, LineOptions {})
+            assert same_shape(c.texts[id.slot].shaped, s.shaped)
+        }
+    }
+}
+
+test "a change is found again where kerning pulls letters to the left of their run" {
+    provide { std.sys.Host } {
+        // No letter of this font has a width of its own.
+        let data = inter()?
+        swap_table(mut data, 0x686D7478, [0u8; 11748])
+        let fonts = Fonts.new()
+        let _ = fonts.add(data, 0)?
+        let line = "AVATAR To ".repeat(40)
+        let engine = TextEngine.new()
+        let want = Shaped.new()
+        let c = TextCache.new()
+        for text in [line.clone(), "${line[..200]}T${line[200..]}"] {
+            c.begin_frame()
+            let id = c.text(fonts, text, inter_span(text), .Auto)
+            engine.shape(fonts, text, inter_span(text), .Auto, mut want)
+            assert want.runs[0].width < 0.0 && same_shape(c.texts[id.slot].shaped, want)
+        }
+        assert c.mended() == 1
+    }
+}
+
+/// Asks for versions of a line in turn, each with a letter somewhere else.
+priv fn type_versions(mut c: TextCache, fonts: Fonts, versions: [str]) {
+    for text in versions {
+        c.begin_frame()
+        let id = c.text(fonts, text, inter_span(text), .Auto)
+        let _ = c.size(SizeRequest { text: id, options: LineOptions { width: 240.0 } })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn type_warm(mut c: TextCache, fonts: Fonts, versions: [str]) { type_versions(mut c, fonts, versions) }
+
+test "typing into a long line allocates nothing once warm" {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        for sample in [SAMPLES[0], SAMPLES[5]] {
+            let line = sample.repeat(400 / sample.len() + 1)
+            let versions: Vec<str> = []
+            for i in 0..12u64 {
+                let at = line.floor_char_boundary(i * 31)
+                versions.push("${line[..at]}${"abcdefghijkl"[i..i + 1]}${line[at..]}")
+            }
+            let c = TextCache.new()
+            for _ in 0..3 { type_versions(mut c, fonts, versions) }
+            let mended = c.mended()
+            type_warm(mut c, fonts, versions)
+            // From the last version back to the first one, too much of the line changes.
+            assert c.mended() == mended + 11
+        }
+    }
+}
