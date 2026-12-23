@@ -9,10 +9,12 @@ pub struct Shaper {
     /// The bytes that the plans take.
     priv held: u64
     priv last: u64
+    /// The steps that each font may still take, by its number. Below 0 it shapes without lookups from then on.
+    priv credit: Vec<i64>
     priv buffer: ShapeBuffer
 }
 
-pub fn Shaper.new() -> Shaper { Shaper { plans: [], held: 0, last: 0, buffer: ShapeBuffer.new() } }
+pub fn Shaper.new() -> Shaper { Shaper { plans: [], held: 0, last: 0, credit: [], buffer: ShapeBuffer.new() } }
 
 /// The stretch of a paragraph to shape: characters `from..to` in one script and direction.
 @derive(Copy)
@@ -29,11 +31,42 @@ priv struct ShapeRequest {
 /// of a sound font takes 2 to 170 KB.
 priv const PLAN_BYTES: u64 = 33_554_432
 
-/// Forgets every plan. Call it when a font id starts to mean another face.
+/// The steps that a character earns its font. A damaged font can stay just under the limit of a run, and a
+/// screen has many runs. Half of 303 sound fonts take less than 50 steps for a character on average. The slowest
+/// one, Noto Sans Grantha, takes 46,000 while someone types Sanskrit, and 57,000 in the worst word we found. It
+/// has to stay below this, or it would lose its lookups in the middle of a text.
+priv const EARNED_STEPS: i64 = 65_536
+
+/// Forgets every plan.
 priv fn forget_plans(mut s: Shaper) {
     s.plans.clear()
     s.held = 0
     s.last = 0
+}
+
+/// Starts over. Call it when a font id starts to mean another face.
+priv fn forget_fonts(mut s: Shaper) {
+    forget_plans(mut s)
+    s.credit.clear()
+}
+
+/// Books `steps` for `count` characters. A font starts with the most that one run may take, and saves no more
+/// than that. One that spends it all loses its lookups for good.
+priv fn charge_font(mut s: Shaper, font: FontId, count: u64, steps: i64) {
+    while s.credit.len() <= font.index.to_u64() { s.credit.push(MOST_STEPS) }
+    let left = s.credit[font.index]
+    if left < 0 { return }
+    left = std.num.min(left + EARNED_STEPS * count.to_i64() - steps, MOST_STEPS)
+    s.credit[font.index] = left
+    if left >= 0 { return }
+    for p in mut s.plans { if p.font == font { drop_lookups(mut p) } }
+}
+
+/// Leaves the plain glyphs of a plan, without the old `kern` table either.
+priv fn drop_lookups(mut p: Plan) {
+    p.gsub = new_lookup_set()
+    p.gpos = new_lookup_set()
+    p.kerns = true
 }
 
 priv fn Shaper.plan(mut s: Shaper, f: Face, r: ShapeRequest, joins: bool) -> u64 {
@@ -44,12 +77,16 @@ priv fn Shaper.plan(mut s: Shaper, f: Face, r: ShapeRequest, joins: bool) -> u64
             return i
         }
     }
-    let plan = build_plan(f, r.font, r.script, r.rtl, joins, r.features)
+    let left = PLAN_STEPS
+    // A font without credit gets a plan without lookups.
+    if r.font.index.to_u64() < s.credit.len() && s.credit[r.font.index] < 0 { left = 0 }
+    let plan = build_plan(f, r, joins, mut left)
     let size = set_bytes(plan.gsub) + set_bytes(plan.gpos)
     if s.held + size > PLAN_BYTES { forget_plans(mut s) }
     s.held += size
     s.plans.push(move plan)
     s.last = s.plans.len() - 1
+    charge_font(mut s, r.font, 0, PLAN_STEPS - left + (size / 8).to_i64())
     s.last
 }
 
@@ -68,7 +105,8 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
     let count = s.buffer.slots.len()
     let share = RUN_STEPS + SLOT_STEPS * count.to_i64()
     let most = MOST_STEPS + LONG_STEPS * count.to_i64()
-    s.buffer.left = std.num.min(share, most)
+    let given = std.num.min(share, most)
+    s.buffer.left = given
     s.buffer.longest = RUN_SLOTS + SLOT_SLOTS * count
     let p = s.plan(f, r, joins)
     run_lookups(f, s.plans[p].gsub, mut s.buffer, false)
@@ -87,11 +125,10 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
         }
     }
     settle_attachments(mut s.buffer)
+    charge_font(mut s, r.font, count, given - s.buffer.left)
     if s.buffer.left < 0 && share <= most {
         // The lookups go round in circles, and would for every run. Without them the glyphs are plain.
-        s.plans[p].gsub = new_lookup_set()
-        s.plans[p].gpos = new_lookup_set()
-        s.plans[p].kerns = true
+        drop_lookups(mut s.plans[p])
         shape_glyphs(mut s, f, scalars, r)
         return
     }

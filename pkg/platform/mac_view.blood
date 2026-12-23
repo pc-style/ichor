@@ -50,9 +50,9 @@ priv fn layout_mods(flags: u64) -> u32 {
     (if m.meta { 1 } else { 0 }) | (if m.shift { 2 } else { 0 }) | (if flags & FLAG_CAPS != 0 { 4 } else { 0 }) | (if m.alt { 8 } else { 0 }) | (if m.ctrl { 16 } else { 0 })
 }
 
-priv fn mac_point(view: Obj, e: Obj) -> ichor.core.Point needs { Cocoa } {
+priv fn mac_point(view: Obj, e: Obj) -> ichor.Point needs { Cocoa } {
     let p = Cocoa.point_from_window(view, move Cocoa.location(e), .None)
-    ichor.core.Point { x: p.x.to_f32(), y: p.y.to_f32() }
+    ichor.Point { x: p.x.to_f32(), y: p.y.to_f32() }
 }
 
 // Size, scale and appearance.
@@ -179,7 +179,7 @@ priv fn mac_button(n: i64) -> ichor.event.Button {
 
 /// Follows which buttons the program thinks are held. Answers whether they were lost, and whether to
 /// send the event: the release of a press that was cancelled is not sent.
-priv fn mac_track_press(mut s: MacState, view: Obj, at: ichor.core.Point, bit: u32, down: bool, up: bool, plain_move: bool) -> (bool, bool) {
+priv fn mac_track_press(mut s: MacState, view: Obj, at: ichor.Point, bit: u32, down: bool, up: bool, plain_move: bool) -> (bool, bool) {
     let .Some(i) = mac_find(s, view) else { return (false, false) }
     s.windows[i].pointer = at
     let held = s.windows[i].pressed
@@ -401,7 +401,8 @@ pub fn mac_flags(this: Obj, cmd: objc.ObjcSel, e: Obj) {
 }
 
 // NSTextInputClient. Offsets are UTF-16 units into the composition, since the program's own text is
-// not visible to the input method.
+// not visible to the input method. That is also what keeps Korean and Vietnamese composing: where they
+// can read the text, they type into it and then ask to replace what is there already.
 
 /// The text of an `NSString` or an `NSAttributedString`.
 priv fn mac_ime_text(o: Obj) -> str needs { Cocoa } {
@@ -414,24 +415,31 @@ pub fn mac_insert_text(this: Obj, cmd: objc.ObjcSel, typed: Obj, move replace: T
         let slot = mac_slot(this)
         if slot == 0 { return }
         let text = mac_ime_text(typed)
-        let commit = mac_with(slot) { mut s => mac_insert(mut s, this, text) }
-        if commit { mac_tell(slot, this, mac_now(), .Commit(move text)) }
+        let what = mac_with(slot) { mut s => mac_insert(mut s, this, text, replace) }
+        if what is .Some(e) { mac_tell(slot, this, mac_now(), e.clone()) }
     }
 }
 
-/// Ends the composition. Answers whether the text is a commit; if not, it became the text of the key
-/// that is being pressed, or there is no text input to take it.
-priv fn mac_insert(mut s: MacState, view: Obj, text: str) -> bool {
-    let .Some(i) = mac_find(s, view) else { return false }
-    if s.windows[i].input is .None { return false }
+/// Ends the composition. `.None` when the text became that of the key that is being pressed, or there is
+/// no text input to take it.
+priv fn mac_insert(mut s: MacState, view: Obj, text: str, replace: TextRange) -> Option<ichor.event.WindowEvent> {
+    let .Some(i) = mac_find(s, view) else { return .None }
+    if s.windows[i].input is .None { return .None }
+    let composed = s.windows[i].marked.len() > 0
+    let (whole, _) = replace_part(s.windows[i].marked, (s.windows[i].part_from, s.windows[i].part_to), replace, text)
     s.windows[i].marked = ""
     if s.typing.active && !s.typing.composing && !s.typing.taken && s.typing.text.len() == 0 && text.len() > 0 {
         // After Ctrl-Q macOS inserts even Escape or an arrow as a character. Such a key types nothing.
         s.typing.text = typed_text(text)
-        return false
+        return .None
     }
     s.typing.taken = true
-    text.len() > 0
+    if composed || whole.len() > 0 { .Some(mac_ended(move whole)) } else { .None }
+}
+
+/// What the program hears when a composition ends and leaves `text`.
+priv fn mac_ended(move text: str) -> ichor.event.WindowEvent {
+    if text.len() == 0 { .Compose(ichor.event.Composition { text }) } else { .Commit(move text) }
 }
 
 @c_fn("ichor_mac_set_marked")
@@ -440,21 +448,30 @@ pub fn mac_set_marked(this: Obj, cmd: objc.ObjcSel, typed: Obj, move selected: T
         let slot = mac_slot(this)
         if slot == 0 { return }
         let text = mac_ime_text(typed)
-        let from = if selected.at == NOWHERE.at { text.len().to_u32() } else { utf16_to_byte(text, selected.at) }
-        let to = if selected.at == NOWHERE.at { from } else { utf16_to_byte(text, selected.at + selected.len) }
-        let changed = mac_with(slot) { mut s => mac_mark(mut s, this, text, from, to) }
-        if changed { mac_tell(slot, this, mac_now(), .Compose(ichor.event.Composition { text, from, to })) }
+        let what = mac_with(slot) { mut s => mac_mark(mut s, this, text, selected, replace) }
+        if what is .Some(e) { mac_tell(slot, this, mac_now(), e.clone()) }
     }
 }
 
-priv fn mac_mark(mut s: MacState, view: Obj, text: str, from: u32, to: u32) -> bool {
+/// Puts `text` into the composition, with the selection `selected` counted from its start.
+priv fn mac_mark(mut s: MacState, view: Obj, text: str, selected: TextRange, replace: TextRange) -> Option<ichor.event.WindowEvent> {
     s.typing.taken = true
-    let .Some(i) = mac_find(s, view) else { return false }
-    if s.windows[i].input is .None || (text.len() == 0 && s.windows[i].marked.len() == 0) { return false }
-    s.windows[i].marked = text.clone()
+    let .Some(i) = mac_find(s, view) else { return .None }
+    if s.windows[i].input is .None || (text.len() == 0 && s.windows[i].marked.len() == 0) { return .None }
+    let (whole, at) = replace_part(s.windows[i].marked, (s.windows[i].part_from, s.windows[i].part_to), replace, text)
+    // Nothing is left to work on, so what surrounds it is ordinary text from now on.
+    if text.len() == 0 {
+        s.windows[i].marked = ""
+        return .Some(mac_ended(move whole))
+    }
+    let from = at + utf16_to_byte(text, selected.at)
+    let to = at + utf16_to_byte(text, selected.at.saturating_add(selected.len))
+    s.windows[i].marked = whole.clone()
     s.windows[i].marked_from = from
     s.windows[i].marked_to = to
-    true
+    s.windows[i].part_from = at
+    s.windows[i].part_to = at + text.len().to_u32()
+    .Some(.Compose(ichor.event.Composition { text: whole, from, to }))
 }
 
 /// AppKit asks to keep the composition as ordinary text.
@@ -485,7 +502,7 @@ pub fn mac_marked_range(this: Obj, cmd: objc.ObjcSel) -> TextRange { provide { C
 @c_fn("ichor_mac_selected_range")
 pub fn mac_selected_range(this: Obj, cmd: objc.ObjcSel) -> TextRange { provide { Cocoa } { mac_ranges(this).1 } }
 
-/// The composition, and the selection in it. Without one the caret is at 0.
+/// The part of the composition that is worked on, and the selection. Without one the caret is at 0.
 priv fn mac_ranges(view: Obj) -> (TextRange, TextRange) needs { Cocoa } {
     let none: (TextRange, TextRange) = (NOWHERE, TextRange { at: 0, len: 0 })
     let slot = mac_slot(view)
@@ -496,9 +513,7 @@ priv fn mac_ranges(view: Obj) -> (TextRange, TextRange) needs { Cocoa } {
 }
 
 priv fn mac_marked(w: MacWindow) -> (TextRange, TextRange) {
-    let from = byte_to_utf16(w.marked, w.marked_from)
-    let to = byte_to_utf16(w.marked, w.marked_to)
-    (TextRange { at: 0, len: byte_to_utf16(w.marked, w.marked.len().to_u32()) }, TextRange { at: from, len: to - from })
+    (units_between(w.marked, w.part_from, w.part_to), units_between(w.marked, w.marked_from, w.marked_to))
 }
 
 @c_fn("ichor_mac_substring")
@@ -644,7 +659,7 @@ priv fn mac_set_visible(mut s: MacState, window: Obj, visible: bool, now: u64) -
     .Some((s.windows[i].clone(), s.common_modes))
 }
 
-/// The Dock, a logout or `terminate:` asks the program to quit. The program decides.
+/// Command-Q, or anything else that calls `terminate:`, asks the program to quit. The program decides.
 @c_fn("ichor_mac_should_quit")
 pub fn mac_should_quit(this: Obj, cmd: objc.ObjcSel, app: Obj) -> u64 {
     provide { Cocoa } {
