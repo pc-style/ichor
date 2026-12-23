@@ -1,0 +1,217 @@
+namespace ichor.app.tests
+
+@derive(Eq, Hash)
+enum Job { Load(u64), Nap }
+enum Reply { Body(str), Slept }
+
+/// Rows that each load a text of their own, a nap that the program itself waits for, and a counter.
+struct Pages {
+    ids: Vec<u64>
+    asks: ichor.work.Asks<Job>
+    nap: ichor.work.Fetch<bool> = .Idle
+    clicks: u64 = 0
+    /// Clicks on `Add` after the nap.
+    rested: u64 = 0
+    /// Answers that found their row, and answers that did not.
+    placed: u64 = 0
+    lost: u64 = 0
+}
+fn Pages.new() -> Pages { Pages { ids: [1, 2], asks: ichor.work.Asks.new() } }
+
+impl ichor.work.Program<Job, Reply> for Pages {
+    fn take_asks(mut me: Pages) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: Pages, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Reply) {
+        match move answer {
+            .Body(s) => { if kept.answer(ticket, move s) { me.placed += 1 } else { me.lost += 1 } }
+            .Slept => { let _ = me.nap.land(ticket, true) }
+        }
+    }
+}
+
+fn pages(mut ui: ichor.Ui, mut me: Pages) {
+    try {
+        ui.column() { ui =>
+            ui.button("Add") {
+                me.clicks += 1
+                if me.nap is .Ready(_) { me.rested += 1 }
+            }?
+            ui.button("Nap") { me.nap.ask(mut me.asks, .Nap) }?
+            ui.button("Nap later") { me.nap.ask(mut me.asks, .Nap, after: 50) }?
+            ui.text(if me.nap.waiting() { "asleep" } else { "awake" })
+            for i in 0..me.ids.len() {
+                ui.keyed(me.ids[i]) { ui =>
+                    ui.row() { ui =>
+                        ui.button("Drop ${me.ids[i]}") { let _ = try me.ids.remove(i) }?
+                        ui.local<ichor.work.Fetch<str>>() { ui, page =>
+                            ui.button("Load ${me.ids[i]}") { page.ask(mut me.asks, .Load(me.ids[i])) }?
+                            ui.text(match page { .Ready(s) => s.clone(), .Waiting(_) => "loading", .Idle => "nothing" })
+                        }
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+const PAGES: ichor.core.Size = ichor.core.Size { w: 400.0, h: 300.0 }
+
+/// Clicks where the button `name` is when the window opens. Nothing above or left of a button moves.
+priv fn tap(name: str) needs { ichor.platform.HeadlessControl } {
+    let ui = ichor.Ui.new(PAGES)
+    let me = Pages.new()
+    ui.build(mut me, pages)
+    let at = match ui.find(.Button, name) { .Some(id) => ui.rect(id), .None => ichor.core.Rect {} }
+    pointer(.Down { button: .Left, clicks: 1 }, at.x + 4.0, at.y + 4.0)
+    pointer(.Up { button: .Left }, at.x + 4.0, at.y + 4.0)
+}
+
+/// What the test and the workers tell each other.
+struct Signals { begun: std.sync.Atomic<u64>, gate: std.sync.Atomic<u64>, cut: std.sync.Atomic<u64>, sent: std.sync.Atomic<u64> }
+fn Signals.new() -> Signals {
+    Signals { begun: std.sync.Atomic.new(0), gate: std.sync.Atomic.new(0), cut: std.sync.Atomic.new(0), sent: std.sync.Atomic.new(0) }
+}
+
+/// Every job waits until the gate opens or nobody wants the answer.
+fn work(move job: Job, stop: std.tasks.CancelSource, sig: Signals) -> Reply needs { std.tasks.Tasks } {
+    let _ = sig.begun.fetch_add(1, .AcqRel)
+    while sig.gate.load(.Acquire) == 0 {
+        if stop.token().wait_timeout(1_000_000) {
+            let _ = sig.cut.fetch_add(1, .AcqRel)
+            break
+        }
+    }
+    let _ = sig.sent.fetch_add(1, .AcqRel)
+    match move job { .Load(n) => .Body("page $n"), .Nap => .Slept }
+}
+
+/// Waits up to 5 s for a worker.
+priv fn until_set(a: std.sync.Atomic<u64>) -> bool {
+    let nap = std.sync.WaitFlag.new()
+    for _ in 0..5000u64 {
+        if a.load(.Acquire) > 0 { break }
+        let _ = nap.wait_timeout(1_000_000)
+    }
+    nap.close()
+    a.load(.Acquire) > 0
+}
+
+@derive(Copy, Eq)
+enum Script { Between, Delayed, GoneLate, GoneEarly, Close }
+
+/// What happens after picture `n`, counting from 1. Clicks that are sent together are handled together,
+/// before the program looks for answers.
+fn act(script: Script, n: u64, sig: Signals) needs { ichor.platform.HeadlessControl } {
+    match script {
+        .Between => {
+            if n == 1 { tap("Nap"); tap("Add") }
+            if n == 2 { sig.gate.store(1, .Release) }
+            if n == 3 { tap("Add") }
+        }
+        .Delayed => {
+            if n == 1 {
+                sig.gate.store(1, .Release)
+                tap("Nap later")
+            }
+        }
+        .GoneLate => {
+            if n == 1 { tap("Load 2") }
+            if n == 2 {
+                sig.gate.store(1, .Release)
+                assert until_set(sig.sent)
+                // The worker sends the answer right after this signal.
+                let nap = std.sync.WaitFlag.new()
+                let _ = nap.wait_timeout(20_000_000)
+                nap.close()
+                tap("Drop 2")
+            }
+            if n == 3 { tap("Load 1") }
+        }
+        .GoneEarly => {
+            if n == 1 { tap("Load 2") }
+            // A job that no worker has begun is not carried out at all.
+            if n == 2 {
+                assert until_set(sig.begun)
+                tap("Drop 2")
+            }
+            // The window is still open, so only the row that went away can have cancelled the job.
+            if n == 3 { assert until_set(sig.cut) }
+        }
+        .Close => {
+            if n == 1 { tap("Nap") }
+            if n == 2 {
+                assert until_set(sig.begun)
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .CloseRequested })
+            }
+        }
+    }
+}
+
+/// Runs the program through `script`, and returns its last state and the number of pictures.
+fn play(script: Script, sig: Signals, move fonts: Vec<ichor.app.FontFile>) -> (Pages, u64)
+    needs { std.tasks.Tasks, ichor.platform.Platform, ichor.platform.Waker, ichor.platform.HeadlessControl }
+    fails { ichor.platform.Refused, ichor.text.FontError }
+{
+    let options = ichor.platform.WindowOptions { title: "Pages", size: PAGES }
+    let n: u64 = 0
+    let end = ichor.work.staff<Job, Reply, Pages>({ orders, done =>
+        ichor.work.serve(2, orders, done) { move job, stop => work(move job, stop, sig) }
+    }) { desk =>
+        ichor.app.run_jobs(options, Pages.new(), pages, ichor.app.Setup { fonts: move fonts }, mut desk) { _, _, _, _, _ =>
+            n += 1
+            act(script, n, sig)
+            true
+        }?
+    }
+    (end, n)
+}
+
+test "an answer lands between two events, and the next handler sees it" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, _) = play(.Between, sig, [])?
+        assert end.clicks == 2 && end.rested == 1
+        assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
+
+test "a delayed job is carried out although nothing else happens in the window" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, _) = play(.Delayed, sig, [])?
+        assert end.nap is .Ready(true)
+        assert ichor.platform.Platform.now() >= 50_000_000
+    }
+}
+
+test "an answer that comes after its component is gone is dropped, and the others still get theirs" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, _) = play(.GoneLate, sig, [])?
+        assert end.ids == [1] && end.lost == 1 && end.placed == 1
+    }
+}
+
+test "a component that goes away cancels its job" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, n) = play(.GoneEarly, sig, [])?
+        assert n >= 3 && end.ids == [1] && end.lost == 0 && end.placed == 0
+    }
+}
+
+test "closing the window cancels a job that is still running" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, _) = play(.Close, sig, [])?
+        assert end.nap.waiting() && sig.cut.load(.Acquire) == 1
+        assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
+
+test "a program that cannot open its window lets its workers go" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let refused = try { let _ = play(.Close, sig, [ichor.app.FontFile { data: [1, 2, 3] }])?; false } catch { _ => true }
+        assert refused
+    }
+}

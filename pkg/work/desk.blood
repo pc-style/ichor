@@ -1,0 +1,190 @@
+namespace ichor.work
+
+/// How the runtime reaches into a program's state `Self`, whose jobs are `J` and whose answers are `R`.
+pub trait Program<J, R> {
+    /// Hands out the jobs that gathered: `me.asks.take()`.
+    fn take_asks(mut me: Self) -> Asks<J>
+    /// Puts an answer where it was asked for: `me.page.land(ticket, text)` for a `Fetch` in the state,
+    /// or `kept.answer(ticket, text)` for one that a component keeps.
+    fn land(mut me: Self, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: R)
+}
+
+/// A job on its way to a worker, with the worker's own handle on its cancellation.
+pub struct Order<J> { priv ticket: ichor.state.Ticket, priv job: J, priv stop: std.tasks.CancelSource }
+/// The main thread's handle on the same job.
+priv struct Open { ticket: ichor.state.Ticket, stop: std.tasks.CancelSource }
+
+/// Where the main thread hands jobs out and gets answers back.
+///
+/// It owns its ends of the two channels. With borrowed ones, a loop could not use it inside a block that
+/// it hands to `Platform.pump` (`LenderKilled`).
+pub linear struct Desk<J, R> {
+    priv orders: std.sync.Sink<Order<J>>
+    priv done: std.sync.Receiver<(ichor.state.Ticket, R)>
+    priv later: Outstanding<J>
+    priv open: Vec<Open>
+    /// The pool has one thread.
+    priv alone: bool
+}
+
+/// Runs `body` on this thread and `crew` on others, until `body` returns or fails. Then it cancels the
+/// jobs that are still open, and returns after every worker has left its job.
+///
+/// ```text
+/// ichor.work.staff<Job, Reply, u64>({ orders, done =>
+///     ichor.work.serve(4, orders, done) { move job, stop => work(move job, stop) }
+/// }) { desk => 0 }
+/// ```
+///
+/// There are two blocks because the compiler lets a block that is given to a function with
+/// `needs { Tasks }` use only `shareable` services. This function is `@inline`, which lifts that from
+/// `body`, and `serve` keeps it on the one block that runs on other threads.
+@inline
+pub fn staff<J: std.Portable, R: std.Portable, T>(
+    crew: (std.sync.Channel<Order<J>>, std.sync.Channel<(ichor.state.Ticket, R)>) -> ()
+    body: (mut Desk<J, R>) -> T fails E
+) -> T needs { std.tasks.Tasks } fails E {
+    let orders = std.sync.Channel.unbounded<Order<J>>()
+    let done = std.sync.Channel.unbounded<(ichor.state.Ticket, R)>()
+    defer std.sync.Channel.release(move done)
+    defer drop_orders(move orders)
+    scope {
+        let all = fork { crew(orders, done) }
+        defer std.tasks.Task.join_ok(move all)
+        let desk = Desk.at(orders, done, std.tasks.Tasks.width() == 1)
+        defer Desk.leave(move desk)
+        body(mut desk)?
+    }
+}
+
+/// Carries out up to `workers` jobs at a time, until the desk is left.
+///
+/// `work` gets a job and a handle that tells when nobody wants the answer any more. Work that waits
+/// should wait on that handle, `stop.token().wait_timeout(ns)`.
+pub fn serve<J: std.Portable, R: std.Portable>(
+    workers: u64
+    orders: std.sync.Channel<Order<J>>
+    done: std.sync.Channel<(ichor.state.Ticket, R)>
+    work: |move J, std.tasks.CancelSource| -> R from {}
+) needs { std.tasks.Tasks, ichor.platform.Waker } {
+    if workers <= 1 {
+        carry_out<J, R>(orders, done, work)
+        return
+    }
+    scope {
+        let one = fork { carry_out<J, R>(orders, done, work) }
+        serve(workers - 1, orders, done, work)
+        std.tasks.Task.join_ok(move one)
+    }
+}
+
+/// For `staff`.
+pub fn drop_orders<J: std.Portable>(move orders: std.sync.Channel<Order<J>>) {
+    std.sync.Channel.close_drain(move orders, { move o => let Order { stop, .. } = move o; stop.close() })
+}
+
+/// For `staff`.
+pub fn Desk.at<J: std.Portable, R: std.Portable>(orders: std.sync.Channel<Order<J>>, done: std.sync.Channel<(ichor.state.Ticket, R)>, alone: bool) -> Desk<J, R> {
+    Desk { orders: orders.sink(), done: done.with_receiver({ r => r.share() }), later: Outstanding.new(), open: [], alone }
+}
+
+/// For `staff`: cancels what is still open, and lets the workers go.
+pub fn Desk.leave<J: std.Portable, R: std.Portable>(move d: Desk<J, R>) {
+    let Desk { orders, done, open, .. } = move d
+    std.Vec.drain_with(move open, { move o => let Open { stop, .. } = move o; stop.cancel(); stop.close() })
+    orders.close()
+    std.sync.Sink.release(move orders)
+    std.sync.Receiver.release(move done)
+}
+
+/// What a worker does until the desk closes.
+priv fn carry_out<J: std.Portable, R: std.Portable>(
+    orders: std.sync.Channel<Order<J>>
+    done: std.sync.Channel<(ichor.state.Ticket, R)>
+    work: |move J, std.tasks.CancelSource| -> R from {}
+) needs { ichor.platform.Waker } {
+    loop {
+        match move (try orders.recv()) {
+            .Ok(order) => {
+                let Order { ticket, job, stop } = move order
+                if !stop.is_cancelled() {
+                    let answer = work(move job, stop)
+                    if !stop.is_cancelled() {
+                        let _ = done.try_send((ticket, move answer))
+                        ichor.platform.Waker.wake()
+                    }
+                }
+                stop.close()
+            }
+            .Err(_) => { return }
+        }
+    }
+}
+
+/// Hands out what was asked and what is due by `now`, and cancels what was given up or went away with
+/// its component.
+pub fn Desk.hand_out<J: std.Portable + std.Storable, R: std.Portable>(mut d: Desk<J, R>, move asks: Asks<J>, mut kept: ichor.state.Locals, now: u64) {
+    for t in asks.stop { let _ = d.forget(t, true) }
+    for t in kept.orphans { let _ = d.forget(t, true) }
+    d.later.collect(move asks, mut kept, now)
+    let i: u64 = 0
+    while i < d.later.jobs.len() {
+        if d.later.jobs[i].due > now {
+            i += 1
+            continue
+        }
+        let Waiting { ticket, job, .. } = move d.later.jobs.try_remove(i) ?? return
+        let mine = std.tasks.CancelSource.new()
+        match move d.orders.try_send(Order { ticket, job: move job, stop: mine.share() }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => { let Order { stop, .. } = move item; stop.close() }
+            .Err(.Closed { item }) => { let Order { stop, .. } = move item; stop.close() }
+        }
+        d.open.push(Open { ticket, stop: move mine })
+    }
+}
+
+/// The answers that came since the last call and that somebody still waits for.
+///
+/// With a pool of one thread, workers run only while this thread waits in `std.sync`, and waiting for
+/// events does not count. This then waits up to a millisecond if a job is open.
+pub fn Desk.answers<J: std.Portable, R: std.Portable>(mut d: Desk<J, R>) -> Vec<(ichor.state.Ticket, R)> {
+    let landed: Vec<(ichor.state.Ticket, R)> = []
+    if d.open.is_empty() { return landed }
+    if d.alone && move d.done.recv_timeout(1_000_000) is .Ok(a) {
+        if d.forget(a.0, false) { landed.push(move a) }
+    }
+    while move d.done.try_recv() is .Ok(a) {
+        if d.forget(a.0, false) { landed.push(move a) }
+    }
+    landed
+}
+
+/// How long the program may wait for events: until the next delay ends, and while a job is out for
+/// `most` at a time. With a pool of one thread that is 0.1 ms, because a worker then gets its time from
+/// the wait in `answers`. It is not 0, because the time of a headless platform passes only while the
+/// program waits for events.
+pub fn Desk.wait_until<J, R>(d: Desk<J, R>, now: u64, most: u64) -> u64 {
+    let due = d.later.next_due(now) ?? ichor.platform.NEVER
+    if d.open.is_empty() { return due }
+    std.num.min(due, now + (if d.alone { 100_000 } else { most }))
+}
+
+/// Forgets an open job. False when it was already forgotten, and then its answer is dropped, also one
+/// that was on its way.
+priv fn Desk.forget<J, R>(mut d: Desk<J, R>, t: ichor.state.Ticket, cancel: bool) -> bool {
+    for i in 0..d.open.len() {
+        if d.open[i].ticket.id == t.id {
+            match move d.open.try_remove(i) {
+                .Some(o) => {
+                    let Open { stop, .. } = move o
+                    if cancel { stop.cancel() }
+                    stop.close()
+                }
+                .None => {}
+            }
+            return true
+        }
+    }
+    false
+}
