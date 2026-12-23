@@ -95,6 +95,8 @@ pub linear struct MetalRenderer {
     priv broken: bool
     /// The last frame was given up because the GPU did not answer in time.
     priv late: bool
+    /// Nanoseconds that the last `present` waited for a drawable.
+    priv waited: u64
     priv layers: Vec<MetalLayer>
 }
 
@@ -133,7 +135,7 @@ pub fn MetalRenderer.new() -> MetalRenderer needs { MetalCalls } fails { MetalEr
     for _ in 0..FRAMES { flights.push(MetalFlight {}) }
     MetalRenderer {
         device, queue, done, shadows, quads, outlines, images, glyphs, group, frame: 0, flights, buffers
-        textures: Map.new<ichor.scene.TextureId, MetalRef>(), before: [], lost: ichor.scene.TextureUpdates.new(), broken: false, late: false, layers: []
+        textures: Map.new<ichor.scene.TextureId, MetalRef>(), before: [], lost: ichor.scene.TextureUpdates.new(), broken: false, late: false, waited: 0, layers: []
     }
 }
 
@@ -253,12 +255,12 @@ pub fn MetalRenderer.attach(r: MetalRenderer, layer: u64) needs { MetalCalls } {
 
 /// Applies `u` and shows `d` in a window's `CAMetalLayer`, on the main thread and inside an autorelease
 /// pool. Set `live` while the window is being resized: the frame then appears together with the
-/// window's new size, at the price of a short wait.
+/// window's new size, at the price of waiting until the GPU has drawn it.
 ///
 /// Returns false when the layer has nothing to draw into, Metal refused something the frame needs, or
-/// the GPU does not finish earlier frames. The window then keeps its picture and `u` is not applied, so
-/// pass it again, but not at once: nothing says when it will work. A GPU that hangs costs a second the
-/// first time and nothing after that.
+/// the GPU does not finish earlier frames, or a `live` one. The window then keeps its picture. Pass `u`
+/// again, because it may not have been applied, but not at once: nothing says when it will work. A GPU
+/// that hangs costs a second the first time and nothing after that.
 ///
 /// A frame that fails later, on the GPU, returned true before. Its picture is lost, and the next frame
 /// makes its texture changes again.
@@ -268,11 +270,16 @@ pub fn MetalRenderer.present(mut r: MetalRenderer, layer: u64, s: ichor.scene.Sc
     let _ = r.collect() catch { MetalError { .. } => return false }
     let window = MetalRef { raw: layer }
     MetalCalls.set_drawable_size(window, move MetalPoints { width: d.width.to_f64(), height: d.height.to_f64() })
-    let .Some(drawable) = MetalCalls.next_drawable(window) else { return false }
+    let asked = std.perf.now_ns()
+    let drawable = MetalCalls.next_drawable(window)
+    r.waited = std.perf.now_ns() - asked
+    let .Some(drawable) = drawable else { return false }
     let commands = r.encode(s, d, u, MetalCalls.drawable_texture(drawable), d.width.to_u32(), d.height.to_u32()) catch { MetalError { .. } => return false }
     if live {
         r.commit(commands)
-        MetalCalls.wait_until_scheduled(commands)
+        // Until it is scheduled would be enough, but Metal's own wait for that has no limit.
+        r.late = !r.finishes(commands, r.frame, PATIENCE)
+        if r.late || MetalCalls.status(commands) != COMPLETED { return false }
         MetalCalls.present(drawable)
     } else {
         MetalCalls.present_when_done(commands, drawable)
@@ -280,6 +287,11 @@ pub fn MetalRenderer.present(mut r: MetalRenderer, layer: u64, s: ichor.scene.Sc
     }
     true
 }
+
+/// How many nanoseconds the last `present` waited until the layer had a drawable. The layer has three, and
+/// all of them are taken when frames were handed over faster than the display showed them. While each
+/// refresh gets a new one, that does not end by itself.
+pub fn MetalRenderer.waited(r: MetalRenderer) -> u64 { r.waited }
 
 /// Records one frame that ends in `target`, after `collect`. What it returns must be committed: the
 /// renderer counts on it. If it fails, the renderer is as it was, apart from larger buffers.
@@ -331,14 +343,16 @@ priv fn MetalRenderer.commit(mut r: MetalRenderer, commands: MetalRef) needs { M
 /// GPU failed one. Its texture changes and all later ones are then in `lost`, and there is a new queue,
 /// because Metal ignores whatever a queue is given after a few failures.
 priv fn MetalRenderer.collect(mut r: MetalRenderer) -> bool needs { MetalCalls } fails { MetalError } {
+    let late = r.late
     for i in 0..FRAMES {
         // From the oldest to the newest.
         let set = (r.frame + i) % FRAMES
         let .Some(commands) = r.flights[set].commands else { continue }
-        // After a failure for each of them, because nothing orders the frames of two queues.
-        if i == 0 || r.broken {
+        // After a failure for each of them, because nothing orders the frames of two queues. And if the
+        // GPU was late, a newer frame may be the one that it does not finish.
+        if i == 0 || r.broken || late {
             // The full time only once, so that a window can try again and again without hanging too.
-            r.late = !r.finishes(commands, r.frame + i + 1 - FRAMES, if r.late { 0 } else { PATIENCE })
+            r.late = !r.finishes(commands, r.frame + i + 1 - FRAMES, if late { 0 } else { PATIENCE })
             if r.late { fail no_answer() }
         }
         let status = MetalCalls.status(commands)

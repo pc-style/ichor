@@ -13,5 +13,6 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `lab/text-oracle/compare/*.py` | Python | Compare our glyphs, pixels and times with HarfBuzz, FreeType and Chrome, which have Python bindings or a command line. `damage.py` and `slowest.py` make broken and slow fonts with fonttools. Evidence for `research/08-text.md`. |
 | `lab/text-oracle/compare/harfbuzz.sh` | Shell | Runs the HarfBuzz comparison over 21 pairs of a font and a range of characters. Evidence for `research/08-text.md`. |
 | `lab/render_icons/run.sh`, `truth.sh`, `big.py` | Shell, Python | Have Chrome draw the same icons as we do, and write large hostile files. Evidence for `research/05-rendering.md`. |
+| `lab/render_waits/probe.m`, `run.sh` | Objective-C, Shell | Loaded into a Blood program on a Mac to time its waits for a drawable, without a hook in the renderer. Evidence for `research/05-rendering.md`. |
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
 | `lab/render_failures/gpu.blood`, the `KERNELS` string | Metal Shading Language | Two small kernels, to see what Metal reports about work that fails. Evidence for `research/05-rendering.md`. |

@@ -1,0 +1,152 @@
+/// Asking about unsaved work before a window closes.
+namespace ichor
+
+/// Whether a window with unsaved work may close. The state has one for each `Ui.before_close`.
+@derive(Copy, Eq, Hash)
+pub enum Leaving {
+    /// The work goes on.
+    No
+    /// The view asks the user what to do about the unsaved work.
+    Asks
+    /// It may close as it is, and the unsaved work is lost.
+    Yes
+}
+
+/// What came of the wish to close the window.
+@derive(Copy, Eq)
+pub enum Leave {
+    /// There is none.
+    None
+    /// The view asks the user.
+    Waits
+    /// The window can close.
+    Agreed
+    /// The user wants to go on.
+    Refused
+}
+
+/// What the calls of `before_close` in one run of the view said.
+@derive(Copy, Eq)
+struct Asking {
+    /// The first call with unsaved work asks the user.
+    gives: bool = false
+    /// Nobody asks any more.
+    withdraws: bool = false
+    /// The user is asked again where they gave up unsaved work.
+    renews: bool = false
+    /// A question is open.
+    open: bool = false
+    /// There is unsaved work that the user was not asked about.
+    holds: bool = false
+    /// The view itself wants the window closed.
+    wished: bool = false
+    /// A call wrote `leaving`, and the view may have looked at it before.
+    moved: bool = false
+    /// The user took a question back. Only `leave_goes_on` clears this, because not every run comes there.
+    refused: bool = false
+}
+
+/// How often a view may run again for one wish to close the window: to hand the question on, to show it, and
+/// to take the others back. A view that writes `leaving` in every run would never come to rest.
+const LEAVE_RUNS: u32 = 4
+
+/// What the next run starts with.
+fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.withdraws, renews: a.renews, refused: a.refused } }
+
+/// Lets the view ask about unsaved work before its window closes. The close button, quitting and a logout all
+/// come here. Without unsaved work the window closes at once, and so does one whose view has no such call.
+///
+/// ```text
+/// ui.before_close(mut me.leaving, me.text != me.saved)
+/// if me.leaving is .Asks {
+///     ui.modal("Save changes?") { ui =>
+///         ui.on_dismiss() { me.leaving = .No }?
+///         ui.button("Save") { me.save() }?
+///         ui.button("Don't Save") { me.leaving = .Yes }?
+///         ui.button("Cancel") { me.leaving = .No }?
+///     }
+/// }
+/// ```
+///
+/// Ichor sets `leaving` to `.Asks` when somebody wants the window closed. The window closes once nothing is
+/// unsaved, so "Save" has nothing more to do, also when a job saves: the question stays open until the job is
+/// done, and if it fails, the user can choose again. A handler can also set `.Asks` or `.Yes` without being
+/// asked, for a button that closes the window.
+///
+/// A window with several documents has one call and one `leaving` for each, and Ichor asks about one after the
+/// other. In a loop, each needs a key around it, with `keyed`. Quitting asks one window after the other and
+/// closes none before all agreed. After one "Cancel", every `leaving` is `.No` again, so nothing is lost
+/// where the user has already said "Don't Save". The same happens when the user goes on working in another
+/// window while one asks, and then Ichor asks there again. Within one window nothing can tell new work from an
+/// answer, so show the question in a `modal`, which keeps the user from the rest of it.
+///
+/// Call it where every build comes by, so not in a row of `ui.list`: work that no call tells about is not
+/// asked about.
+pub fn Ui.before_close(mut ui: Ui, mut leaving: Leaving, unsaved: bool, @caller site: std.Site) {
+    if !(ui.pass is .Build) { return }
+    let (at, asked) = ui.locals.take<bool>(ui.tree.current(), ichor.tree.key_of(site.raw, ui.salt))
+    let was = leaving
+    if ui.asking.renews && leaving is .Yes { leaving = .No }
+    if ui.asking.withdraws { leaving = .No } else {
+        match leaving {
+            .Yes => { ui.asking.wished = true }
+            .Asks => if unsaved { ui.asking.open = true } else {
+                ui.asking.wished = true
+                leaving = .No
+            }
+            .No => if unsaved {
+                if asked { ui.asking.refused = true } else if ui.asking.gives {
+                    ui.asking.gives = false
+                    ui.asking.open = true
+                    leaving = .Asks
+                } else { ui.asking.holds = true }
+            }
+        }
+    }
+    asked = leaving is .Asks
+    if leaving != was { ui.asking.moved = true }
+    ui.locals.put<bool>(at, mut asked)
+}
+
+/// Whether a wish to close the window has to go on with another run of the view, after the one that just
+/// ended.
+fn Ui.leave_goes_on(mut ui: Ui) -> bool {
+    let last = ui.asking
+    ui.asking = Asking {}
+    if last.refused {
+        ui.leave = .Refused
+        ui.asking.withdraws = true
+        return true
+    }
+    if last.open { ui.leave = .Waits } else if last.wished || ui.leave is .Waits {
+        if last.holds {
+            ui.leave = .Waits
+            ui.asking.gives = true
+            return true
+        }
+        ui.leave = .Agreed
+    }
+    last.moved
+}
+
+/// What came of the wish to close the window. The program asks after each event, and carries it out. An
+/// answer comes only once.
+pub fn Ui.take_leave(mut ui: Ui) -> Leave {
+    let leave = ui.leave
+    if !(leave is .Waits) { ui.leave = .None }
+    ui.acted = false
+    leave
+}
+
+/// Forgets where the user gave up unsaved work, because there may be more of it now. An open question stays.
+pub fn Ui.ask_again<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.asking.renews = true
+    ui.build(mut state, view)
+}
+
+/// Takes the wish to close the window back, for a program in which another window stays open.
+pub fn Ui.stay<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.leave = .None
+    ui.asking.withdraws = true
+    ui.build(mut state, view)
+}

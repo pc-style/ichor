@@ -128,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 7 and 10. `blood test app` runs the tests.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 7 and 11. `blood test app` runs the tests.
 
 ## 4. Take text
 
@@ -218,7 +218,7 @@ The editor fills the height that it is given, so the column around it needs one.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
-`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 9. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing.
+`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 9. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 10 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -449,7 +449,44 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 10. Let a test look for trouble
+## 10. Ask before unsaved work is lost
+
+The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
+
+```blood lab/guide/unsaved.blood
+ui.before_close(mut me.leaving, me.text != me.saved)
+if me.leaving is .Asks { ask(mut ui, mut me)? }
+```
+
+`ui.before_close` says whether there is unsaved work. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+
+```blood lab/guide/unsaved.blood
+fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
+    ui.modal("Save changes?") { ui =>
+        ui.on_dismiss() { me.leaving = .No }?
+        ui.text("Your changes are lost if you don't save them.")
+        ui.row(gap: 8.0) { ui =>
+            ui.button("Save") { me.save() }?
+            ui.button("Don't Save") { me.leaving = .Yes }?
+            ui.button("Cancel") { me.leaving = .No }?
+        }
+    }
+}
+```
+
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+
+The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
+
+A test closes the window like this:
+
+```blood lab/guide/unsaved.blood
+s.close()
+s.click(.Button, "Cancel")
+assert !s.closed()
+```
+
+## 11. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 

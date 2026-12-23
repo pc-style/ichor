@@ -49,11 +49,17 @@ pub fn TextureChange.id(c: TextureChange) -> TextureId {
     match c { .Create { id, .. } | .Write { id, .. } | .Remove { id } => id }
 }
 
+/// The most texels that a side of a texture can have. Metal ends the program over a longer one, and only
+/// the newest GPUs take more.
+pub const LONGEST_SIDE: u32 = 16_384
+
 /// The texture changes that belong to one frame. A backend applies them in order and in that frame's
 /// own command buffer, before its draws, so a frame still in flight never sees a texel change.
 pub struct TextureUpdates {
     pub changes: Vec<TextureChange> = []
     pub bytes: Vec<u8> = []
+    /// Textures of a size that cannot be, so that what is written to them goes nowhere.
+    priv left_out: Vec<TextureId> = []
 }
 
 pub fn TextureUpdates.new() -> TextureUpdates { TextureUpdates {} }
@@ -64,18 +70,30 @@ pub fn TextureUpdates.clear(mut u: TextureUpdates) {
     u.bytes.clear()
 }
 
+/// Makes a texture of zeros. One with a side of 0 or of more than `LONGEST_SIDE` texels is left out: what
+/// names it draws nothing, and everything else is drawn as usual. Scale such a picture down first.
 pub fn TextureUpdates.create(mut u: TextureUpdates, id: TextureId, width: u32, height: u32) {
-    u.changes.push(.Create { id, width, height })
+    if width > 0 && height > 0 && width <= LONGEST_SIDE && height <= LONGEST_SIDE {
+        u.left_out.retain({ it => it != id })
+        u.changes.push(.Create { id, width, height })
+    } else {
+        u.remove(id)
+        u.left_out.push(id)
+    }
 }
 
 /// Replaces the texels of `tile` with `bytes`, whose rows are tightly packed.
 pub fn TextureUpdates.write(mut u: TextureUpdates, id: TextureId, tile: Tile, bytes: [u8])
     requires bytes.len() == tile.w.to_u64() * tile.h.to_u64() * id.kind().texel_bytes()
 {
+    if u.left_out.contains(id) { return }
     // Metal copies only from an offset that is a multiple of the texel size.
     while u.bytes.len() % 4 != 0 { u.bytes.push(0) }
     u.changes.push(.Write { id, tile, first_byte: u.bytes.len() })
     u.bytes.push_bytes(bytes)
 }
 
-pub fn TextureUpdates.remove(mut u: TextureUpdates, id: TextureId) { u.changes.push(.Remove { id }) }
+pub fn TextureUpdates.remove(mut u: TextureUpdates, id: TextureId) {
+    u.left_out.retain({ it => it != id })
+    u.changes.push(.Remove { id })
+}

@@ -39,7 +39,7 @@ priv fn session(click: bool, move fonts: Vec<ichor.app.FontFile>, refuse: u64 = 
             if c is .Write { .. } { now.new_glyphs += 1 }
         }
         shown.push(now)
-        shown.len() > refuse
+        if shown.len() > refuse { .Shown } else { .Failed }
     }?
     (n, shown)
 }
@@ -89,7 +89,7 @@ test "a picture that fails again and again is tried less and less often, whateve
             // The focus moves, and later the count changes. Both need a picture.
             key(.Tab, "")
             if tries.len() == 6 { key(.Char, " ") }
-            tries.len() == 6 || tries.len() > 7
+            if tries.len() == 6 || tries.len() > 7 { .Shown } else { .Failed }
         }?
         // The sixth gets through, and what comes after it is as at the start.
         assert tries[0..8] == [0u64, 100, 300, 700, 1500, 2500, 2500, 2600]
@@ -108,7 +108,7 @@ test "a window without pixels draws nothing until it has some" {
                     key(.Tab, "")
                 }
             }
-            true
+            .Shown
         }?
         assert widths == [200.0, 300.0]
     }
@@ -160,7 +160,7 @@ test "a key held back for a chord arrives when its time is up, and assistive too
                 key(.Char, " ")
             }
             drawn = true
-            true
+            .Shown
         }?
         // The space pressed the focused button, one second after it was typed.
         assert n == 1 && heard == ["Add", "1"]
@@ -196,7 +196,7 @@ test "an assistive tool finds the button and presses it" {
             } else if pictures == 2 && press is .Some(ask) {
                 ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Access(ask.clone()) })
             }
-            true
+            .Shown
         }?
         assert n == 11
         assert heard[0] == "" && heard[heard.len() - 1] == "Add"
@@ -228,13 +228,76 @@ test "a window draws frame after frame while something moves, each for the time 
             }
             let last = scene.quads[scene.quads.len() - 1]
             at.push(scene.scopes[last.scope.raw].transform.tx)
-            true
+            .Shown
         }?
         // The closed drawer, then the way in at 100 frames a second. The script ends when no frame is
         // asked for.
         assert at.len() > 30 && at.len() < 100
         assert at[1] == 100.0 && at[at.len() - 1] == 0.0
         for i in 2..at.len() { assert at[i] < at[i - 1] || at[i] == 0.0 }
+    }
+}
+
+/// Opens the drawer and returns when each picture is drawn, in refreshes, and how far from its place it
+/// shows the drawer. `came(n)` says what comes of the nth picture. During the one with the number `last`
+/// the user decides to close the drawer, and does so `rest` refreshes later.
+priv fn watch(came: (u64) -> ichor.app.Drawn, last: u64, rest: u64) -> Vec<(u64, f32)> fails { ichor.platform.Refused, ichor.text.FontError } {
+    let at: Vec<(u64, f32)> = []
+    provide { ichor.platform.Platform.Headless(10_000_000) } {
+        let _ = ichor.app.run(ichor.platform.WindowOptions { title: "Drawer", size: ichor.Size { w: 200.0, h: 100.0 } }, Drawer {}, drawer, ichor.app.Setup {}) { _, scene, _, _, _ =>
+            let now = ichor.platform.Platform.now()
+            let n = at.len() + 1
+            if n == 1 || n == last {
+                let then = if n == 1 { 0 } else { now + rest * 10_000_000 }
+                for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, .Up { button: .Left }] {
+                    ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: then, what: .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 10.0, y: 10.0 } }) })
+                }
+            }
+            let q = scene.quads[scene.quads.len() - 1]
+            at.push((now / 10_000_000, scene.scopes[q.scope.raw].transform.tx))
+            came(n)
+        }?
+    }
+    at.clone()
+}
+
+test "after a picture that had to wait, one refresh gets none, and what moves goes on as if it had" {
+    let all = watch({ _ => .Shown }, 0, 0)?
+    let some = watch({ n => if n == 5 || n == 20 { .Waited } else { .Shown } }, 0, 0)?
+    // Each picture shows what the undisturbed run shows at that time, and only two times are missing.
+    assert some.len() == all.len() - 2 && some[some.len() - 1] == all[all.len() - 1]
+    assert some[0..5] == all[0..5] && some[5..19] == all[6..20] && some[20..some.len()] == all[22..all.len()]
+    // If every picture waits, each second refresh still gets one.
+    let slow = watch({ _ => .Waited }, 0, 0)?
+    assert slow.len() > all.len() / 2 - 2 && slow[slow.len() - 1].1 == 0.0
+    for i in 1..slow.len() { assert slow[i].0 == slow[i - 1].0 + 2 }
+}
+
+test "a window that changes its size leaves no refresh out, also after a picture that had to wait" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let options = ichor.platform.WindowOptions { title: "Counter", size: ichor.Size { w: 200.0, h: 100.0 } }
+        let seen: Vec<(u64, f32)> = []
+        let _ = ichor.app.run(options, 9u64, counter, ichor.app.Setup {}) { _, _, _, metrics, frame =>
+            seen.push((frame.target, metrics.size.w))
+            if seen.len() < 4 {
+                // As the Mac does it: the new size and a frame for it at once, before the next refresh.
+                let w = 200.0 + seen.len().to_f32()
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Resized(ichor.event.Metrics { size: ichor.Size { w, h: 100.0 } }) })
+                ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Frame(ichor.event.Frame { target: frame.target, period: 10, live: true }) })
+            }
+            .Waited
+        }?
+        // The refresh that the first size asked for comes too. It is put off, and not dropped.
+        assert seen == [(20, 200.0), (20, 201.0), (20, 202.0), (20, 203.0), (40, 203.0)]
+    }
+}
+
+test "a click after a picture that had to wait shows one refresh later at most" {
+    let n = watch({ _ => .Shown }, 0, 0)?.len()
+    // How many refreshes after the last picture of the motion the one without the drawer comes.
+    for (rest, waited, after) in [(0u64, false, 1u64), (0, true, 2), (1, false, 2), (1, true, 2), (7, true, 8)] {
+        let at = watch({ k => if waited && k == n { .Waited } else { .Shown } }, n, rest)?
+        assert at.len() == n + 1 && at[n].0 - at[n - 1].0 == after
     }
 }
 
@@ -268,7 +331,7 @@ test "the platform hears where text goes, and carries the clipboard between two 
                     ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Key(ichor.event.Key { down: true, name: .Char, base: c.clone(), mods: ichor.event.Mods { ctrl: !mac, meta: mac } }) })
                 }
             }
-            true
+            .Shown
         }?
         assert text == "ababab"
         // No input before the field has the focus, then at its corner, then behind the six letters.
@@ -304,7 +367,7 @@ test "the platform hears when a secret field takes keys: with the focus, and not
                 3 | 4 => key(.Enter, "")
                 _ => ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .CloseRequested })
             }
-            true
+            .Shown
         }?
         // Nothing has the focus, then the name and the password have it. The password is disabled and
         // enabled again, and the name has the focus at the end.
@@ -355,7 +418,7 @@ test "a resting window draws a caret when it appears or disappears, and never in
         let _ = ichor.app.run(options, Named {}, named, ichor.app.Setup {}) { _, _, _, _, _ =>
             if ichor.platform.HeadlessControl.window(FIRST) is .Some(w) { looks.push(w.cursor) }
             note_picture(mut at)
-            true
+            .Shown
         }?
         assert at == pictures()
         assert looks[0] is .Arrow && looks[1] is .Text
@@ -367,7 +430,7 @@ test "the caret blinks in a program with several windows too" {
         let at: Vec<u64> = []
         let end = ichor.app.run_windows<Named, u8>(Named {}, ichor.app.Setup {}) { _, _, _, _, _ =>
             note_picture(mut at)
-            true
+            .Shown
         }?
         assert at == pictures() && !end.open
     }
@@ -385,7 +448,7 @@ priv fn slide(turn: u64) -> Vec<f32> needs { ichor.platform.Platform, ichor.plat
         let last = scene.quads[scene.quads.len() - 1]
         at.push(scene.scopes[last.scope.raw].transform.tx)
         if at.len() == turn { ichor.platform.HeadlessControl.set_reduce_motion(true) }
-        true
+        .Shown
     }?
     at.clone()
 }
@@ -416,7 +479,7 @@ test "a secret field that has the focus from the start hides its keys before the
             let password = ichor.app.run(options, "", unlock, ichor.app.Setup {}) { _, _, _, _, _ =>
                 if ichor.platform.HeadlessControl.window(FIRST) is .Some(w) { hidden.push(w.secret_input) }
                 if hidden.len() == 1 { key(.Char, "q") } else { ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .CloseRequested }) }
-                true
+                .Shown
             }?
             assert password == "q" && hidden == [true, true]
             assert !std.json.encode(ichor.platform.Recording.steps()).contains("\"q\"")
@@ -440,7 +503,7 @@ test "a session from a Mac replays with the shortcuts of a Mac, and one from els
         ]
         provide { ichor.platform.Platform.Replay(move steps) } {
             let options = ichor.platform.WindowOptions { title: "Name", size: ichor.Size { w: 200.0, h: 100.0 } }
-            let text = ichor.app.run(options, "", focused_name, ichor.app.Setup {}) { _, _, _, _, _ => true }?
+            let text = ichor.app.run(options, "", focused_name, ichor.app.Setup {}) { _, _, _, _, _ => .Shown }?
             assert text == "pasted"
         }
     }
