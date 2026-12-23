@@ -1,0 +1,279 @@
+/// Rules that hold for any text and any edits. The tests in `line_tests` show what each call does. These
+/// look for a text or an order of calls that breaks a rule, and shrink it.
+namespace ichor.edit_tests
+
+/// A text of pieces that join each other in many ways, with words, spaces and signs.
+priv fn any_text(mut t: std.Tape, most: u64) -> str {
+    let pieces = ["a", " ", "b", ",", "'", "\u{0301}", "\u{200D}", "🇯", "🇵", "👩", "🏽", "💻", "\u{1100}", "\u{1161}", "क", "्", "ष", "日", "_", "\u{A0}"]
+    let out = ""
+    for _ in 0..t.pick(most + 1) { out.push(pieces[t.pick(pieces.len())]) }
+    out
+}
+
+priv fn any_step(mut t: std.Tape) -> ichor.edit.Step {
+    let all = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    all[t.pick(6)]
+}
+
+/// A line with its caret and the other end of its selection somewhere in the text.
+priv fn any_line(mut t: std.Tape, text: str) -> ichor.edit.Line {
+    let n = text.len().to_u32() + 1
+    let l = at(t.pick(n.to_u64()).to_u32(), t.pick(n.to_u64()).to_u32())
+    l.fit(text)
+    l
+}
+
+test "any byte settles on the first place at or after it" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let text = any_text(mut t, 12)
+        t.show("text", text)
+        let all = places(text)
+        let ok = true
+        for byte in 0..text.len().to_u32() + 3 {
+            let want = all[all.len() - 1]
+            for p in all { if p >= byte && p < want { want = p } }
+            if ichor.edit.settle(text, byte) != want { ok = false }
+        }
+        ok
+    }
+}
+
+test "every place in a stretch selects that stretch, and the stretches make up the text" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let text = any_text(mut t, 12)
+        t.show("text", text)
+        let all = places(text)
+        let ok = true
+        let end: u32 = 0
+        for k in 0..all.len() - 1 {
+            // From both sides, the cluster between two places is in one stretch.
+            let s = ichor.edit.word_at(text, all[k], false)
+            if s != ichor.edit.word_at(text, all[k + 1], true) || s.0 > all[k] || s.1 < all[k + 1] { ok = false }
+            if all[k] == end { end = s.1 } else if s.1 != end { ok = false }
+        }
+        ok && end.to_u64() == text.len()
+    }
+}
+
+test "a text falls into words, spaces and signs" {
+    // Only an apostrophe with a letter on both sides is part of a word. A no-break space is a space.
+    for (text, want) in [("dogs' bone", "dogs|'| |bone"), ("'n' it's", "'|n|'| |it's"), ("a \u{A0}_b1,.日本", "a| \u{A0}|_b1|,.|日本")] {
+        let got = ""
+        let end: u32 = 0
+        while end.to_u64() < text.len() {
+            let (from, to) = ichor.edit.word_at(text, end, false)
+            assert from == end && to > from
+            if from > 0 { got.push("|") }
+            got.push(text[from.to_u64()..to.to_u64()])
+            end = to
+        }
+        assert got == want
+    }
+}
+
+test "a drag by words selects from the first word to the last, however the pointer got there" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let text = any_text(mut t, 12)
+        let n = text.len() + 1
+        let (first, first_before) = (t.pick(n).to_u32(), t.pick(2) == 0)
+        t.show("text", text)
+        t.show("first", first)
+        let l = at(0, 0)
+        l.select_word(text, first, first_before)
+        let (from, to) = l.selected()
+        let ok = true
+        for _ in 0..t.pick(5) {
+            let (place, before) = (t.pick(n).to_u32(), t.pick(2) == 0)
+            t.show("place", place)
+            l.drag_word(text, place, before)
+            let (a, b) = ichor.edit.word_at(text, place, before)
+            if l.selected() != (std.num.min(from, a), std.num.max(to, b)) { ok = false }
+            // The caret is at the end that follows the pointer.
+            if a < from && l.caret != a || a >= from && l.caret < l.anchor { ok = false }
+        }
+        ok
+    }
+}
+
+test "a deletion takes what the same step with Shift would select" (seed: u64) {
+    verify.property(seed: seed, trials: 1000) { mut t =>
+        let text = any_text(mut t, 10)
+        let l = any_line(mut t, text)
+        let by = any_step(mut t)
+        t.show("text", text)
+        t.show("line", l)
+        t.show("by", by)
+        let selected = l.clone()
+        if !selected.has_selection() { selected.go(text, by, true) }
+        let (from, to) = selected.selected()
+        let want = "${text[..from.to_u64()]}${text[to.to_u64()..]}"
+        let was = text.clone()
+        let did = l.delete(mut text, by)
+        text == want && did == (was != want) && l.selected() == (ichor.edit.settle(text, from), ichor.edit.settle(text, from))
+    }
+}
+
+test "whatever is pasted, the text stays one line and keeps everything that shows" (seed: u64) {
+    let pieces = ["a", " ", "é", "👩🏽‍💻", "\n", "\r", "\t", "\u{0}", "\u{7}", "\u{1B}", "\u{7F}", "\u{85}", "\u{9F}", "\u{2028}", "\u{2029}", "\u{A0}"]
+    verify.property(seed: seed, trials: 1000) { mut t =>
+        let pasted = ""
+        let kept = ""
+        for _ in 0..t.pick(9) {
+            let k = t.pick(pieces.len())
+            pasted.push(pieces[k])
+            if k == 0 || k == 2 || k == 3 || k == 15 { kept.push(pieces[k]) }
+        }
+        t.show("pasted", pasted)
+        let text = ""
+        let l = at(0, 0)
+        l.insert(mut text, pasted)
+        let shows = ""
+        for c in text.chars() {
+            if c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029 { return false }
+            if c != ' ' { shows.push_char(c) }
+        }
+        // What was cleaned once stays as it is.
+        let again = ""
+        let m = at(0, 0)
+        m.insert(mut again, text)
+        shows == kept && again == text && l.caret.to_u64() == text.len()
+    }
+}
+
+/// A text with its selection.
+@derive(Eq, Show)
+priv struct Seen { text: str, anchor: u32, caret: u32 }
+
+priv fn seen(l: ichor.edit.Line, text: str) -> Seen { Seen { text: text.clone(), anchor: l.anchor, caret: l.caret } }
+
+/// One edit as the person saw it.
+priv struct Edit {
+    before: Seen
+    after: Seen
+    /// The caret was moved by hand just before it.
+    apart: bool
+}
+
+/// Notes an edit, which ends what could be done again.
+priv fn note(mut done: Vec<Edit>, mut undone: Vec<Edit>, move before: Seen, move after: Seen, mut apart: bool) {
+    done.push(Edit { before: move before, after: move after, apart })
+    undone.clear()
+    apart = false
+}
+
+test "undo and redo bring back text and selection as they were, between any other edits" (seed: u64) {
+    let words = ["x", "日本", "two words", "\u{0301}", "🇯", "'"]
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let text = any_text(mut t, 6)
+        let l = any_line(mut t, text)
+        let done: Vec<Edit> = []
+        let undone: Vec<Edit> = []
+        let apart = true
+        t.show("text", text)
+        t.show("line", l)
+        for round in 0..t.pick(24) {
+            let before = seen(l, text)
+            let composing = !l.composed.is_empty()
+            match t.pick(10) {
+                0 | 1 | 2 => {
+                    let word = words[t.pick(words.len())]
+                    t.show("insert", word)
+                    l.insert(mut text, word)
+                    note(mut done, mut undone, move before, seen(l, text), mut apart)
+                }
+                3 | 4 => if !composing {
+                    let by = any_step(mut t)
+                    t.show("delete", by)
+                    if l.delete(mut text, by) { note(mut done, mut undone, move before, seen(l, text), mut apart) }
+                }
+                5 => if !composing {
+                    let by = any_step(mut t)
+                    let extend = t.pick(2) == 0
+                    t.show("go", by)
+                    t.show("extend", extend)
+                    l.go(text, by, extend)
+                    apart = true
+                }
+                6 => {
+                    let word = if t.pick(3) == 0 { "" } else { words[t.pick(words.len())] }
+                    t.show("compose", word)
+                    let selected = l.has_selection()
+                    l.compose(mut text, ichor.event.Composition { text: word.clone() })
+                    if selected && !word.is_empty() { note(mut done, mut undone, move before, seen(l, text), mut apart) }
+                    let shown = ""
+                    l.show(text, mut shown)
+                    let caret = l.caret.to_u64()
+                    if shown != "${text[..caret]}$word${text[caret..]}" { return false }
+                }
+                7 => {
+                    t.show("undo", done.len())
+                    let did = l.undo(mut text)
+                    if did == (composing || done.is_empty()) { return false }
+                    if !did {
+                        if seen(l, text) != before { return false }
+                        continue
+                    }
+                    // It goes back over one edit, or over several that no caret movement parts.
+                    let k = done.len() - 1
+                    while done[k].before != seen(l, text) {
+                        if done[k].apart || k == 0 { return false }
+                        k -= 1
+                    }
+                    undone.push(Edit { before: done[k].before.clone(), after: done[done.len() - 1].after.clone(), apart: done[k].apart })
+                    done.truncate(k)
+                    apart = true
+                }
+                8 => {
+                    t.show("redo", undone.len())
+                    let did = l.redo(mut text)
+                    if did == (composing || undone.is_empty()) { return false }
+                    if !did { continue }
+                    let last = undone[undone.len() - 1].clone()
+                    undone.truncate(undone.len() - 1)
+                    if last.after != seen(l, text) { return false }
+                    done.push(last)
+                    apart = true
+                }
+                _ => {
+                    // The program writes a text of its own, which no step fits.
+                    text = "${any_text(mut t, 3)}$round"
+                    t.show("program", text)
+                    l.fit(text)
+                    done.clear()
+                    undone.clear()
+                }
+            }
+        }
+        true
+    }
+}
+
+test "a secret line has no key for a word, and right to left only turns Left and Right around" {
+    let names = [ichor.event.KeyName.Left, .Right, .Home, .End, .Backspace, .Delete, .Up, .Down, .Enter, .Tab, .Char]
+    for name in names { for base in ["a", "b", "d", "e", "f", "h", "k", "x"] { for bits in 0..16u64 { for mac in [false, true] {
+        let mods = ichor.event.Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, alt: bits & 4 != 0, meta: bits & 8 != 0 }
+        let k = press(name, mods, base)
+        let plain = ichor.edit.edit_of(k, mac: mac)
+        // The whole way stands for a word.
+        let secret: Option<ichor.edit.KeyEdit> = match plain {
+            .Some(.Go { by, extend }) => .Some(.Go { by: whole(by), extend })
+            .Some(.Delete(by)) => .Some(.Delete(whole(by)))
+            .None => .None
+        }
+        assert ichor.edit.edit_of(k, mac: mac, secret: true) == secret
+        let other: ichor.event.KeyName = if name is .Left { .Right } else if name is .Right { .Left } else { name }
+        assert ichor.edit.edit_of(k, mac: mac, rtl: true) == ichor.edit.edit_of(press(other, mods, base), mac: mac)
+        // Shift keeps the other end of the selection and changes nothing else about a movement.
+        if plain is .Some(.Go { by, extend }) {
+            assert extend == mods.shift
+            let bare = press(name, ichor.event.Mods { shift: false, ..mods }, base)
+            assert ichor.edit.edit_of(bare, mac: mac) == .Some(.Go { by, extend: false })
+        }
+        let up = ichor.event.Key { down: false, ..press(name, mods, base) }
+        assert ichor.edit.edit_of(up, mac: mac) is .None
+    } } } }
+}
+
+priv fn whole(by: ichor.edit.Step) -> ichor.edit.Step {
+    match by { .WordBack => .Start, .WordForward => .End, _ => by }
+}

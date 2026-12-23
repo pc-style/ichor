@@ -22,7 +22,7 @@ Blood 0.0.19, 8-vCPU orb, x64 Linux. A claim without a mark was run here, and th
 | `verify` model, state in bits | 14,155,776 | | 8.0 s | 1.5 GB |
 | `verify` model, state with a `Vec` | 3,145,728 | | 4.4 s | 0.7 GB |
 
-Release builds: `lab.testing_ui.main TASKS`, `lab.testing_files.main FILES STATES`, `lab.testing_toy.main SWITCHES`. The two model rows come from an earlier program, now `lab/testing/panel_tests.blood` with a smaller size.
+Release builds: `lab.testing_ui.main TASKS` and `lab.testing_toy.main SWITCHES`. The file search is the test in `lab/api_examples/files_tests.blood` with 3 and 4 files, a window 200 points high, `states: 100000` and `--release`; its memory was measured in a program that did the same. The two model rows come from an earlier program, now `lab/testing/panel_tests.blood` with a smaller size.
 
 - **In `blood test` the same work takes about 4 times as long**, because it builds without optimization: 5 tasks take 3.8 s. For a larger component use `blood test --release`.
 - **Size grows by multiplication.** One more task means 4 to 6 times as many states. Explore a dialog, a menu or a list with three rows, not a whole window. All flaws in this report showed with 1 to 6 rows.
@@ -106,11 +106,11 @@ It works the same on the real `Ui`:
 | Finder, with jobs | Deleting the last letter keeps the old results | 5 | proved, 480 states |
 | Finder, with jobs | Saves what is typed when the answer comes, not what was sent | 6 | the same |
 | Drawer that fades out | Opens again with its old content | 4 | proved |
-| File search of `lab/api_examples` | The chosen result is not brought into view | 2 | proved with up to 4 files |
+| File search of `lab/api_examples` | The chosen result is not brought into view | 1 | proved, 567 states with 2 files. Also with 3 and 4 |
 
 **How it searches.** It visits screens breadth first, so the first failure is also the shortest, and says so. If there are more screens than `states:` (5,000), random walks follow, and a failure is shrunk by leaving steps out. With breadth-first search cut to 20 states, 20 of 20 seeds shrank to the shortest 5 steps.
 
-**It can also show that code does nothing.** I took out the line of the file search that closes the menu when another result is chosen. Exploring again gave 2,332 states and no broken rule: with 3 files and these keys the framework already closes that menu.
+**It can also show that code does nothing.** I took out the line of the file search that closes the menu when another result is chosen. Exploring again gave the same 567 states and no broken rule: with 2 files and these keys the framework already closes that menu.
 
 ## Bugs found in Ichor itself
 
@@ -151,7 +151,7 @@ The app adds two things. Its state needs `@derive(Eq, Hash)`. If it holds a `Lis
 app.targets = { me, calls => calls.list(mut me.results); calls.field(mut me.to_name) }
 ```
 
-Without that, the file search with 1 file passed 3,000 states and went on. With it, it is proved in 48. Where the number of calls does matter, such as a list that changes to another target, exploring starts over with the real counts and says "passed", not "proved". (`lab/testing_ui/targets_tests.blood`)
+Without that line, the test of the file search fails, because it has not come to an end after 5,000 states. With it, 567 states prove the example. Where the number of calls does matter, such as a list that changes to another target, exploring starts over with the real counts and says "passed", not "proved". (`lab/testing_ui/targets_tests.blood`)
 
 ## Record and replay, and golden text
 
