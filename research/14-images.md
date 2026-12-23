@@ -2,9 +2,11 @@
 
 Reader: anyone who changes `ichor.image`, `ui.image` or how textures reach the renderer.
 
-**Ichor decodes PNG and JPEG with Blood's own `image` package and has no decoder of its own.** It reads sound files as Pillow does, and 748,000 damaged files brought no trap, no endless loop and no large allocation. `ichor.image` adds limits, turns photos upright and shrinks them. `ui.image` copies a picture to the renderer in parts, because a large one at once would cost 40 ms.
+**Ichor decodes PNG and JPEG with Blood's own `image` package and has no decoder of its own.** It reads sound files as Pillow does, and 748,000 damaged files brought no trap, no endless loop and no large allocation. `ichor.image` adds limits, turns photos upright and shrinks them. `ui.image` hands the renderer the copy of a picture that fits its size on the screen, and does so in parts, because a large one at once would cost 40 ms.
 
-All times are from our Linux machines and release builds. Nothing here ran on a Mac or a GPU.
+All times are from our Linux machines and release builds, unless a line says otherwise.
+
+On a Mac, thread 10 opened a JPEG of 4,000 by 3,000 pixels with EXIF orientation 6 (`lab/platform_photo`). It showed upright, complete and in the right colors, beside a round copy with `fit: .Cover`. A worker decoded it in 50 ms, to the same hash as on Linux. VoiceOver says "Holiday photo, image" and does not find the copy without a name. That was before `ui.image` chose between copies.
 
 ## Blood's decoder is good enough to reuse
 
@@ -44,9 +46,9 @@ Time and memory of `decode` for photos of 12 and 48 megapixels, by the longer si
 
 | File | 4,096 (the default) | 1,600 | 400 |
 |---|---|---|---|
-| 12 MP JPEG | 0.10 s, 51 MB | 0.17 s, 25 MB | 0.05 s, 6 MB |
+| 12 MP JPEG | 0.13 s, 67 MB | 0.16 s, 25 MB | 0.05 s, 6 MB |
 | 12 MP JPEG, progressive | 0.18 s, 97 MB | 0.24 s, 42 MB | 0.11 s, 40 MB |
-| 12 MP PNG | 0.14 s, 95 MB | 0.17 s, 95 MB | 0.15 s, 94 MB |
+| 12 MP PNG | 0.15 s, 95 MB | 0.18 s, 95 MB | 0.15 s, 94 MB |
 | 48 MP JPEG | 0.79 s, 246 MB | 0.42 s, 32 MB | 0.21 s, 17 MB |
 | 48 MP JPEG, progressive | 1.11 s, 302 MB | 0.62 s, 152 MB | 0.42 s, 150 MB |
 | 48 MP JPEG with full color, 4:4:4 | 1.44 s, 430 MB | 0.96 s, 293 MB | 0.69 s, 291 MB |
@@ -62,18 +64,45 @@ A picture sits in the application's state, and tests clone the state again and a
 
 | Step | Time |
 |---|---|
-| Clone | 41 to 44 ms, or 2.6 ms for each megapixel |
-| `Picture.from_rgba`, opaque | 47 ms |
-| `Picture.from_rgba`, with alpha | 78 ms |
+| Clone | 45 to 55 ms, or 3 ms for each megapixel |
+| `Picture.from_rgba`, opaque | 81 to 97 ms, of which the smaller copies take 35 |
+| `Picture.from_rgba`, with alpha | 107 to 112 ms |
 | Comparing two pictures, or hashing one | Too short to measure, because it only looks at a stamp of 128 bits |
 
 The stamp is half of the BLAKE3 hash of size and pixels, so not even an attacker can make two pictures that share one. Pictures with the same stamp share a texture.
+
+## A picture holds copies of itself, each half as large
+
+The renderer mixes four texels for each pixel. At less than half its size it therefore skips texels, and thin lines break up. So a `Picture` also holds itself at half its size, at a quarter and so on, down to one pixel. Each pixel of a copy is the average of four in the one before. `ui.image` hands over the smallest copy that has a pixel for each pixel of the display. The error is against Pillow's Lanczos filter, out of 255, drawn by the CPU renderer:
+
+| Picture | Drawn at | Error with the whole picture | Error with a copy |
+|---|---|---|---|
+| Photo, 600 by 400 | 120 by 80 | 29.2 | 8.4 |
+| Photo, 600 by 400 | 200 by 133 | 23.9 | 11.0 |
+| Screenshot of code, 1,360 by 2,400 | 200 by 353 | 16.5 | 5.7 |
+| Screenshot of code, 1,360 by 2,400 | 300 by 529 | 14.7 | 6.8 |
+
+It saves the most on the GPU. These are 30 photos of 12 megapixels in a grid, each drawn 400 pixels wide:
+
+| Way | In the state | On the GPU |
+|---|---|---|
+| Whole pictures without copies | 1,460 MB | 1,460 MB |
+| Mipmaps in the renderer | 1,950 MB | 1,950 MB |
+| **A copy that `ui.image` chooses** | 1,950 MB | 23 MB |
+| The same, decoded with `longest: 400` | 19 MB | 14 MB |
+
+The rules for the choice:
+
+- **Device pixels of the drawn picture count**, not the points of the box. `Cover` draws a picture larger than its box, and a window may move to a display with another scale.
+- **A larger copy comes as soon as the one in use is too small.** A smaller one comes only when the one in use is two steps too large. A box that wavers around a border therefore copies nothing: one that went from 160 pixels to 17, wavered 60 times and grew back copied three textures in 284 sizes.
+- **The old copy shows until the new one is complete.**
+- **Nothing is copied before the size is known.** Only layout knows it when neither side is fixed. Then the view runs once more in that event, together with the second run that a canvas may need. Resting pictures, and boxes that change size without crossing a border, cause none.
 
 ## A picture goes to the renderer in strips of 4 MB
 
 The whole picture of 67 MB takes 40 ms the first time and 8 ms when the memory is warm, and that is only the first of three copies. A strip of 4 MB, copied three times, takes 1.2 to 1.3 ms. The very first one took up to 4.8 ms, in memory that nobody had touched yet.
 
-So each frame copies at most 4 MB. A picture up to one megapixel shows in the first frame, and one of 16.8 after 16. Until all of it is there the box stays empty, but has its final size. The view runs once before each of these frames, because `paint` cannot see the state.
+So each frame copies at most 4 MB. A picture drawn with up to one megapixel shows in the first frame, and one with 16.8 after 16. Until all of it is there the box stays empty, but has its final size. The view runs once before each of these frames, because `paint` cannot see the state.
 
 In a window that also draws text, the view and `paint` took 0.8 ms on average and 1.1 ms at most for these frames. **The first one took 3.6 to 5.2 ms**, because its memory is new.
 
@@ -106,10 +135,9 @@ A program without pictures grew by 1,784 bytes when they came. `ichor` does not 
 ## What is missing
 
 - **Color profiles.** Every file is taken for sRGB, so a photo in Display P3 looks dull.
-- **Mipmaps.** The renderer reads four texels for each pixel, so a picture drawn at less than half its size looks rough. Until 05 adds them, decode a picture about as large as you show it.
-- **Other formats**, such as WebP, GIF and HEIC, which is what an iPhone saves by default. Blood's `image` decodes some of them. Nobody has run damaged files through those.
+- **HEIC**, which is what an iPhone saves by default, and other formats such as WebP and GIF. Blood's `image` decodes some of them. Nobody has run damaged files through those.
 - **A preview while a photo loads.** It appears as a whole.
-- **Not verified:** Metal, the time that a GPU takes for a strip, and what VoiceOver says for `Role.Image`.
+- **Not verified:** the time that a GPU takes for a strip, the first frames on a Mac while a picture is copied, and the choice of copies on a Mac.
 
 ## How to repeat it
 
