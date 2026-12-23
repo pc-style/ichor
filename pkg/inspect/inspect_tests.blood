@@ -1,0 +1,525 @@
+/// Text is made of blocks half as wide as the text size, in lines 1.5 times as tall, except where a test loads a
+/// font.
+namespace ichor.inspect.tests
+
+const WINDOW: ichor.Size = ichor.Size { w: 900.0, h: 600.0 }
+const PLAIN: ichor.Style = ichor.Style { width: .Fixed(60.0), height: .Fixed(20.0), radius: 4.0, fill: ichor.Color.hex(0x336699), hover: ichor.Tint { fill: ichor.Color.hex(0x4477aa) } }
+
+@derive(Eq)
+struct Shop { count: u64 = 0, menu: bool = false, rows: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8], filter: str = "", password: str = "жюжю" }
+
+/// The bar is 20 tall at 10, the fields begin at 35, and the list is 60 tall and scrolls. Only the password has
+/// a ж or a ю.
+fn shop(mut ui: ichor.Ui, mut me: Shop) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(10.0), gap: 5.0, text_size: 10.0, color: ichor.Color.hex(0x111111)) { ui =>
+            ui.row(gap: 5.0) { ui =>
+                ui.button("Add", style: ichor.Style { pad: ichor.Edges.xy(8.0, 2.0), ..PLAIN }) { me.count += 1 }?
+                ui.row() { ui =>
+                    ui.button("File", style: PLAIN) { me.menu = !me.menu }?
+                    if me.menu {
+                        ui.popover() { ui =>
+                            ui.on_dismiss() { me.menu = false }?
+                            ui.button("Copy", style: PLAIN) { me.count += 10 }?
+                        }
+                    }
+                }
+                ui.text("Count ${me.count}")
+            }
+            ui.field("Filter", mut me.filter)?
+            ui.field("Password", mut me.password, secret: true)?
+            ui.column(width: .Fill(1.0), height: .Fixed(60.0), scroll_y: true) { ui =>
+                for i in 0..me.rows.len() {
+                    ui.keyed(me.rows[i]) { ui => ui.button("Row ${me.rows[i]}", style: PLAIN) { let _ = me.rows.remove(i) ?? 0 }? }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// A program with the inspector, driven as `ichor.app` drives it.
+struct Desk {
+    ui: ichor.Ui
+    me: Shop
+    tool: ichor.inspect.Inspector
+    scene: ichor.scene.Scene
+    metrics: ichor.event.Metrics
+    /// The inspector drew the last picture.
+    shows: bool = false
+    /// What the program heard.
+    told: Vec<ichor.event.WindowEvent> = []
+}
+
+priv fn desk(move me: Shop = Shop {}, size: ichor.Size = WINDOW) -> Desk needs { ichor.inspect.Sites } {
+    let d = Desk { ui: ichor.Ui.new(size), me: move me, tool: ichor.inspect.Inspector.new(), scene: ichor.scene.Scene.new(size), metrics: ichor.event.Metrics { size } }
+    ichor.inspect.prepare(mut d.ui)
+    d.ui.build(mut d.me, shop)
+    d.frame()
+    d
+}
+
+fn Desk.tell(mut d: Desk, what: ichor.event.WindowEvent) {
+    d.told.push(what.clone())
+    d.ui.handle(mut d.me, 0, what, shop)
+}
+
+fn Desk.send(mut d: Desk, what: ichor.event.WindowEvent) -> ichor.app.Heard {
+    if what is .Resized(m) { d.metrics = m }
+    let heard = d.tool.hear(d.ui, 0, what)
+    match heard {
+        .Passed => d.tell(what)
+        .Left => d.tell(.Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} }))
+        .Kept => {}
+    }
+    heard
+}
+
+fn Desk.frame(mut d: Desk) needs { ichor.inspect.Sites } {
+    let cost: Option<ichor.perf.Frame> = .None
+    if d.ui.dirty || !d.tool.is_dirty() {
+        d.ui.paint(mut d.scene, .Some(0))
+        cost = d.ui.end_frame()
+    }
+    d.shows = d.tool.compose(d.ui, 0, cost, d.scene, d.metrics)
+    d.tool.drawn(true)
+    d.ui.textures.clear()
+}
+
+priv fn moved(at: ichor.Point) -> ichor.event.WindowEvent { .Pointer(ichor.event.Pointer { kind: .Move, at }) }
+priv fn down(at: ichor.Point) -> ichor.event.WindowEvent { .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }) }
+priv fn up(at: ichor.Point) -> ichor.event.WindowEvent { .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }) }
+
+/// What becomes of a click: of the move, the press and the release.
+fn Desk.click(mut d: Desk, at: ichor.Point) -> [ichor.app.Heard; 3] { [d.send(moved(at)), d.send(down(at)), d.send(up(at))] }
+
+const KEPT: [ichor.app.Heard; 3] = [ichor.app.Heard.Kept; 3]
+const PASSED: [ichor.app.Heard; 3] = [ichor.app.Heard.Passed; 3]
+
+priv fn shortcut(down: bool = true, repeat: bool = false) -> ichor.event.WindowEvent {
+    let mods = if std.os.macos() { ichor.event.Mods { meta: true, alt: true } } else { ichor.event.Mods { ctrl: true, shift: true } }
+    .Key(ichor.event.Key { down, repeat, name: .Char, base: "i", mods })
+}
+
+priv fn center(r: ichor.Rect) -> ichor.Point { ichor.Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 } }
+fn Desk.at(d: Desk, role: ichor.access.Role, name: str) -> ichor.Point { center(d.ui.rect(d.ui.find(role, name) ?? d.ui.tree.root())) }
+
+/// Where a control of the sheet is in the window.
+fn Desk.on_sheet(d: Desk, role: ichor.access.Role, name: str) -> ichor.Point {
+    let (p, s) = (center(d.tool.ui.rect(d.tool.ui.find(role, name) ?? d.tool.ui.tree.root())), d.tool.seat())
+    ichor.Point { x: p.x + s.x, y: p.y + s.y }
+}
+
+fn Desk.facts(d: Desk) -> view ichor.inspect.Facts { d.tool.sheet.panel.facts }
+
+/// Every text in the sheet.
+fn Desk.sheet_text(d: Desk) -> str {
+    let out = ""
+    for slot in 0..d.tool.ui.tree.slots().to_u32() { if d.tool.ui.tree.contains(d.tool.ui.tree.id_at(slot)) { out.push(d.tool.ui.label(slot)); out.push("\n") } }
+    out
+}
+
+priv fn about(f: ichor.inspect.Facts) -> str {
+    let out = ""
+    for it in f.about { out.push("${it.name}: ${it.value}"); if !it.from.is_empty() { out.push(" (${it.from})") }; out.push("\n") }
+    out
+}
+
+/// What the page says about its texts.
+const TEXT: str = "color: #111111 (Column)\ntext size: 10 (Column)\nfont: sans 400 (default)\n"
+
+fn select(mut ui: ichor.Ui, mut n: u64) { try { ui.select("Unit", mut n, [(0, "Points"), (1, "Pixels")])? } catch { ichor.Done {} => {} } }
+
+test "for a part of a control of Ichor, the call of the control is told" {
+    provide { ichor.inspect.Sites } {
+        let ui = ichor.Ui.new(WINDOW)
+        let n: u64 = 0
+        ui.build(mut n, select)
+        let part = ui.find(.Text, "Points") ?? ui.tree.root()
+        assert ichor.inspect.place(ui.site(part.slot).raw).package == "ichor"
+        assert ichor.inspect.facts(ui, part).place.owner == "select"
+    }
+}
+
+test "a node is told with the call that made it, its box, and where its values come from" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let f = ichor.inspect.facts(d.ui, d.ui.find(.Button, "Add") ?? d.ui.tree.root())
+        assert f.kind == "Button" && f.name == "Add"
+        assert f.place.package == "ichor.inspect" && f.place.owner == "shop"
+        assert f.place.line.ends_with("pkg/inspect/inspect_tests.blood:17")
+        assert f.box == ichor.Rect { x: 10.0, y: 10.0, w: 60.0, h: 20.0 } && f.pad == ichor.Edges.xy(8.0, 2.0)
+        assert about(f) == "takes: click\nwidth: 60\nheight: 20\nfill: #336699\nradius: 4\nhover fill: #4477aa\n$TEXT"
+        // The way down to a row: the window, the page and the list.
+        let row = d.ui.find(.Button, "Row 2") ?? d.ui.tree.root()
+        let f = ichor.inspect.facts(d.ui, row)
+        assert f.tree.map({ it => it.kind.clone() }) == ["Window", "Column", "Column", "Button"]
+        assert f.tree.map({ it => it.key.clone() }) == ["", "", "", "2"]
+        assert about(f).starts_with("key: 2\ntakes: click\n")
+        // The list cuts off what lies below it.
+        assert f.clip == d.ui.rect(d.ui.tree.id_at(d.ui.tree.parent_of(row.slot)))
+        // A field makes its text itself, so the call to show is that of the field.
+        let field = d.ui.find(.TextField, "Filter") ?? d.ui.tree.root()
+        let f = ichor.inspect.facts(d.ui, d.ui.tree.id_at(d.ui.tree.first_child(d.ui.tree.first_child(field.slot))))
+        assert f.kind == "Text" && f.place.owner == "shop" && f.place.line.ends_with("inspect_tests.blood:29")
+        assert ichor.inspect.place(0) == ichor.inspect.Place {}
+    }
+}
+
+test "the color that the pointer brings is told as such" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.send(moved(d.at(.Button, "Add")))
+        let f = ichor.inspect.facts(d.ui, d.ui.find(.Button, "Add") ?? d.ui.tree.root())
+        assert about(f).contains("fill: #4477aa (hover)\n") && !about(f).contains("hover fill")
+    }
+}
+
+test "while picking the program does not hear the pointer, and a click shows what it hit" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        assert d.click(d.at(.Button, "Add")) == PASSED && d.me.count == 1
+        assert d.send(shortcut()) is .Kept && d.send(shortcut(false)) is .Kept
+        d.frame()
+        assert d.shows && d.facts().name == "Add"
+        let heard = d.told.len()
+        let file = d.at(.Button, "File")
+        assert d.send(moved(file)) is .Kept && d.tool.cursor() is .Crosshair
+        d.frame()
+        assert d.facts().kind == "Button" && d.facts().name == "File"
+        assert d.click(file) == KEPT && d.tool.mode is .Rests
+        assert d.told.len() == heard && !d.me.menu
+        // The program works on beside the sheet, which goes on showing the same node.
+        assert d.click(d.at(.Button, "Add")) == PASSED && d.me.count == 2
+        d.frame()
+        assert d.shows && d.facts().kind == "Button" && d.facts().name == "File"
+    }
+}
+
+test "a menu stays open while something in it is picked" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.click(d.at(.Button, "File"))
+        d.frame()
+        let copy = d.at(.Button, "Copy")
+        // The page says how its texts look, and a menu does not take after the page.
+        assert about(ichor.inspect.facts(d.ui, d.ui.find(.Button, "Copy") ?? d.ui.tree.root())).ends_with("(default)\ntext size: 14 (default)\nfont: sans 400 (default)\n")
+        let _ = d.send(shortcut())
+        // A press outside of it would close it, and one on the entry would take it.
+        let _ = d.send(moved(d.at(.Button, "Add")))
+        assert d.click(copy) == KEPT
+        d.frame()
+        assert d.me.menu && d.me.count == 0 && d.facts().name == "Copy"
+        assert d.facts().tree.any({ it => it.kind == "Popover" })
+        assert d.click(copy) == PASSED && d.me.count == 10
+    }
+}
+
+test "the buttons and the rows of the sheet work, and the program hears that the pointer went there" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.send(shortcut())
+        let _ = d.click(d.at(.Button, "Add"))
+        d.frame()
+        assert d.click(d.at(.Button, "Add")) == PASSED && d.me.count == 1
+        d.frame()
+        assert d.click(d.on_sheet(.Item, "Row")) == [ichor.app.Heard.Left, ichor.app.Heard.Kept, ichor.app.Heard.Kept]
+        assert d.told[d.told.len() - 1] == .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point {} })
+        d.frame()
+        assert d.facts().kind == "Row" && d.facts().tree.map({ it => it.name.clone() }) == ["", "", "", "Add", "", "Count 1"]
+        let pick = (d.tool.ui.find(.Button, "Pick") ?? d.tool.ui.tree.root()).slot
+        let _ = d.send(moved(d.on_sheet(.Button, "Pick")))
+        assert !d.tool.ui.look(pick).fill.is_clear()
+        assert d.click(d.on_sheet(.Button, "Pick")) == KEPT && d.tool.mode is .Picks
+        // The sheet has let go of the pointer, which picks now.
+        assert d.tool.ui.look(pick).fill.is_clear()
+        let _ = d.click(d.at(.Button, "Add"))
+        d.frame()
+        assert d.click(d.on_sheet(.Button, "Close")) == KEPT && d.tool.mode is .Closed
+        d.frame()
+        assert !d.shows && !d.tool.is_dirty()
+        assert d.click(d.at(.Button, "Add")) == PASSED && d.me.count == 2
+    }
+}
+
+test "a press that began in the program ends there, and one that began on the sheet ends there" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.send(shortcut())
+        let _ = d.click(d.at(.Button, "Add"))
+        d.frame()
+        let (add, close) = (d.at(.Button, "Add"), d.on_sheet(.Button, "Close"))
+        let _ = d.send(moved(add))
+        assert [d.send(down(add)), d.send(moved(close)), d.send(up(close))] == PASSED
+        assert d.tool.mode is .Rests && d.me.count == 0
+        assert d.send(moved(close)) is .Left
+        assert [d.send(down(close)), d.send(moved(add)), d.send(up(add))] == KEPT
+        assert d.tool.mode is .Rests && d.me.count == 0
+        // Also when picking begins while a button is down.
+        let _ = d.send(moved(add))
+        let _ = d.send(down(add))
+        let _ = d.send(shortcut())
+        assert d.tool.mode is .Picks && d.send(up(add)) is .Passed && d.me.count == 1
+        assert d.send(moved(add)) is .Kept
+    }
+}
+
+test "only the keys of the inspector are kept, once for each press" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let letter = ichor.event.WindowEvent.Key(ichor.event.Key { down: true, name: .Char, base: "i", text: "i" })
+        let escape = ichor.event.WindowEvent.Key(ichor.event.Key { down: true, name: .Escape })
+        assert d.send(letter) is .Passed && d.send(escape) is .Passed
+        // On a Mac the release of a key is not told while Cmd is down.
+        assert d.send(shortcut()) is .Kept && d.send(shortcut(true, true)) is .Kept && d.tool.mode is .Picks
+        assert d.send(letter) is .Passed && d.send(shortcut(false)) is .Passed
+        assert d.send(escape) is .Kept && d.tool.mode is .Closed
+        assert d.send(.Key(ichor.event.Key { down: false, name: .Escape })) is .Kept
+        assert d.send(escape) is .Passed
+        // While the sheet rests, Escape belongs to the program.
+        let _ = d.send(shortcut())
+        let _ = d.click(d.at(.Button, "Add"))
+        assert d.tool.mode is .Rests && d.send(escape) is .Passed
+        let _ = d.send(shortcut())
+        assert d.tool.mode is .Picks
+        let _ = d.send(shortcut())
+        assert d.tool.mode is .Closed
+    }
+}
+
+test "when the node goes, the one around it is shown, and a new row with its key is another node" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.send(shortcut())
+        let row = d.at(.Button, "Row 2")
+        let _ = d.click(row)
+        d.frame()
+        assert d.facts().kind == "Button" && d.facts().name == "Row 2" && d.facts().tree.len() == 4
+        assert d.click(row) == PASSED && d.me.rows == [1, 3, 4, 5, 6, 7, 8]
+        d.frame()
+        assert d.facts().kind == "Column" && d.facts().tree.len() == 3 + 7
+        d.me.rows.push(2)
+        d.ui.build(mut d.me, shop)
+        d.frame()
+        assert d.facts().kind == "Column"
+    }
+}
+
+test "the sheet covers half of the window at most, and moves away from the pointer while picking" {
+    provide { ichor.inspect.Sites } {
+        for (w, h) in [(900.0f32, 600.0f32), (600.0, 400.0), (599.0, 400.0), (300.0, 500.0), (240.0, 81.0), (40.0, 7.0), (0.0, 0.0)] {
+            let size = ichor.Size { w, h }
+            let d = desk(Shop {}, size)
+            let _ = d.send(shortcut())
+            let end = d.tool.seat()
+            assert end.w * end.h <= w * h * 0.5 && end.x + end.w == w && end.y + end.h == h
+            assert end.w == 300.0 || end.w == w
+            let _ = d.send(moved(center(end)))
+            let start = d.tool.seat()
+            assert start.w == end.w && start.h == end.h && start.x == 0.0 && start.y == 0.0
+            assert end.is_empty() || !start.contains(center(end))
+            d.frame()
+            assert d.shows && d.tool.ui.rect(d.tool.ui.tree.root()) == ichor.Rect { w: start.w, h: start.h }
+        }
+    }
+}
+
+test "the sheet goes with the window when that changes its size" {
+    provide { ichor.inspect.Sites } {
+        let d = desk()
+        let _ = d.send(shortcut())
+        let _ = d.click(d.at(.Button, "Add"))
+        d.frame()
+        for size in [ichor.Size { w: 700.0, h: 500.0 }, ichor.Size { w: 420.0, h: 500.0 }, ichor.Size { w: 1000.0, h: 300.0 }] {
+            assert d.send(.Resized(ichor.event.Metrics { size, scale: 2.0 })) is .Passed
+            d.frame()
+            assert d.shows && d.tool.seat() == d.tool.seat().intersect(ichor.Rect { w: size.w, h: size.h })
+            assert d.tool.picture.size == size && d.tool.ui.rect(d.tool.ui.tree.root()).h == d.tool.seat().h
+            let close = d.on_sheet(.Button, "Close")
+            assert d.tool.seat().contains(close)
+        }
+        let _ = d.click(d.on_sheet(.Button, "Close"))
+        assert d.tool.mode is .Closed
+    }
+}
+
+/// Whether the text could tell something about the password.
+priv fn tells(s: str) -> bool { s.contains("ж") || s.contains("ю") || s.contains("\u{2022}") }
+
+priv fn words(f: ichor.inspect.Facts) -> str {
+    let out = "${f.kind} ${f.name} ${f.place} ${about(f)}"
+    for it in f.tree { out.push(" ${it.kind} ${it.name} ${it.key}") }
+    out
+}
+
+/// All that the inspector says with this password, once for every node of the program, and what the sheet shows
+/// for a click in the field.
+priv fn all_facts(password: str) -> Vec<str> needs { ichor.inspect.Sites, std.test.Asserts } {
+    let d = desk(Shop { password: password.clone() })
+    // The caret is behind the text, and then all of it is selected.
+    let field = d.at(.TextField, "Password")
+    let _ = d.click(field)
+    let _ = d.send(.Key(ichor.event.Key { down: true, name: .Home, mods: ichor.event.Mods { shift: true } }))
+    let out: Vec<str> = []
+    let slot: u32 = 0
+    while slot != ichor.tree.NONE {
+        out.push(words(ichor.inspect.facts(d.ui, d.ui.tree.id_at(slot))))
+        slot = d.ui.after(slot)
+    }
+    // On the dots, not beside them.
+    let _ = d.send(shortcut())
+    let _ = d.click(ichor.Point { x: d.ui.rect(d.ui.find(.TextField, "Password") ?? d.ui.tree.root()).x + 10.0, y: field.y })
+    d.frame()
+    assert d.facts().kind == "TextField" && d.facts().name == "Password" && about(d.facts()).contains("is: focused\n")
+    assert d.facts().tree.len() == 3 && d.facts().more == 0
+    out.push(words(d.facts()))
+    assert !tells(d.sheet_text())
+    out
+}
+
+test "a password is not shown, nor how long it is, wherever the developer points" {
+    provide { ichor.inspect.Sites } {
+        let long = all_facts("жюжюжюжю")
+        for s in long { assert !tells(s) }
+        assert all_facts("ж") == long
+    }
+}
+
+@derive(Copy)
+struct Hand { down: bool = false, at: ichor.Point = ichor.Point {} }
+
+/// Something that a user does. A button goes up only after it went down.
+priv fn act(d: Desk, mut h: Hand, mut t: std.Tape) -> ichor.event.WindowEvent {
+    let press = ichor.event.PointerKind.Down { button: .Left, clicks: 1 }
+    match t.pick(16) {
+        0 | 1 | 2 => {
+            h.at = match t.pick(8) {
+                0 => d.at(.Button, "Add")
+                1 => d.at(.Button, "File")
+                2 => d.at(.Button, "Copy")
+                3 => d.at(.TextField, "Password")
+                4 => if d.shows { d.on_sheet(.Button, "Close") } else { d.at(.Button, "Row 2") }
+                5 => if d.shows { d.on_sheet(.Button, "Pick") } else { d.at(.Button, "Row 3") }
+                _ => ichor.Point { x: t.pick(900).to_f32(), y: t.pick(600).to_f32() }
+            }
+            moved(h.at)
+        }
+        3 | 4 | 5 | 6 | 7 => {
+            h.down = !h.down
+            .Pointer(ichor.event.Pointer { kind: if h.down { press } else { .Up { button: .Left } }, at: h.at })
+        }
+        8 => .Wheel(ichor.event.Wheel { at: h.at, dx: 0.0, dy: 10.0 - t.pick(20).to_f32(), unit: .Points, phase: .Notch })
+        9 | 10 => shortcut(t.pick(4) > 0)
+        11 => .Key(ichor.event.Key { down: true, name: if t.pick(2) == 0 { .Escape } else { .Tab } })
+        12 => .Key(ichor.event.Key { down: true, name: .Char, base: "i", text: "i" })
+        13 => .Commit("a")
+        14 => .Resized(ichor.event.Metrics { size: ichor.Size { w: 300.0 * (1 + t.pick(3)).to_f32(), h: 600.0 } })
+        _ => {
+            let kind = if h.down { ichor.event.PointerKind.Cancel } else { ichor.event.PointerKind.Leave }
+            h.down = false
+            .Pointer(ichor.event.Pointer { kind, at: h.at })
+        }
+    }
+}
+
+test "a program is the same as one without an inspector that heard only what this one passed on" (seed: u64) {
+    provide { ichor.inspect.Sites } {
+        verify.property(seed: seed, trials: 60) { mut t =>
+            let d = desk()
+            d.tell(.Access(.Listen))
+            let ui = ichor.Ui.new(WINDOW)
+            let me = Shop {}
+            ui.build(mut me, shop)
+            let (scene, news, other) = (ichor.scene.Scene.new(WINDOW), ichor.access.Changes {}, ichor.access.Changes {})
+            ui.paint(mut scene, .Some(0))
+            let hand = Hand {}
+            // What the program knows of the button.
+            let down = false
+            let ok = true
+            let heard: u64 = 0
+            for _ in 0..40 {
+                // A press that the program does not know of has not ended.
+                let hidden = hand.down && !down
+                let what = act(d, mut hand, mut t)
+                let (mode, was) = (d.tool.mode, d.told.len())
+                let points = what is .Pointer(_) || what is .Wheel(_)
+                let _ = d.send(what)
+                if mode is .Closed && !hidden && !(what is .Key(_)) && d.told.len() == was { ok = false }
+                if mode is .Picks && points && !down && d.told.len() > was { ok = false }
+                while heard < d.told.len() {
+                    match d.told[heard] {
+                        .Pointer(p) => match p.kind {
+                            .Down { .. } => { if down { ok = false }; down = true }
+                            .Up { .. } => { if !down { ok = false }; down = false }
+                            .Cancel => { down = false }
+                            _ => {}
+                        }
+                        _ => {}
+                    }
+                    ui.handle(mut me, 0, d.told[heard], shop)
+                    heard += 1
+                }
+                ui.report(mut news)
+                d.ui.report(mut other)
+                if news != other || me != d.me || ui.kept(0) != d.ui.kept(0) || ui.cursor() != d.ui.cursor() { ok = false }
+                if t.pick(3) == 0 {
+                    d.frame()
+                    if ui.dirty { ui.paint(mut scene, .Some(0)) }
+                    if scene != d.scene { ok = false }
+                }
+            }
+            ok
+        }
+    }
+}
+
+test "the sheet brings its own glyphs, once, and again if the picture was not shown" {
+    provide { std.sys.Host, ichor.inspect.Sites } {
+        let d = desk()
+        d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+        d.ui.paint(mut d.scene, .Some(0))
+        let _ = d.send(shortcut())
+        let _ = d.tool.compose(d.ui, 0, .None, d.scene, d.metrics)
+        let first = d.tool.textures.changes.clone()
+        let made: Vec<ichor.scene.TextureId> = []
+        for c in first { if c is .Create { id, .. } { assert !made.contains(id); made.push(id) } }
+        assert made.len() == 2
+        for g in d.tool.picture.glyphs { assert made.contains(g.texture) }
+        // The program's come first, so that it has the names it would have without the sheet.
+        assert d.tool.picture.glyphs[0].texture == d.scene.glyphs[0].texture && d.tool.picture.glyphs.len() > d.scene.glyphs.len()
+        d.tool.drawn(false)
+        // A picture without the sheet does not count.
+        let _ = d.send(shortcut())
+        d.tool.drawn(true)
+        let _ = d.send(shortcut())
+        let _ = d.tool.compose(d.ui, 0, .None, d.scene, d.metrics)
+        assert d.tool.textures.changes == first
+        d.tool.drawn(true)
+        d.ui.textures.clear()
+        let _ = d.tool.compose(d.ui, 0, .None, d.scene, d.metrics)
+        assert d.tool.textures.changes.is_empty()
+    }
+}
+
+const FIRST: ichor.event.WindowId = ichor.event.WindowId { slot: 0, gen: 1 }
+
+test "in a running program the shortcut brings the sheet, and closing it brings the program's picture back" {
+    provide { ichor.platform.Platform.Headless(10), ichor.inspect.Live, ichor.inspect.Sites } {
+        let boxes: Vec<u64> = []
+        let options = ichor.platform.WindowOptions { title: "Shop", size: WINDOW }
+        let me = ichor.app.run(options, Shop {}, shop, ichor.app.Setup {}) { _, scene, _, _, _ =>
+            boxes.push(scene.quads.len())
+            let add = ichor.Point { x: 40.0, y: 20.0 }
+            let all: Vec<ichor.event.WindowEvent> = match boxes.len() {
+                1 => [shortcut(), shortcut(false), moved(add)]
+                2 => [down(add), up(add)]
+                3 => [shortcut(), shortcut()]
+                _ => []
+            }
+            for what in all { ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: what.clone() }) }
+            .Shown
+        }?
+        assert me.count == 0 && boxes.len() == 4
+        assert boxes[1] > boxes[0] && boxes[2] > boxes[0] && boxes[3] == boxes[0]
+        assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
