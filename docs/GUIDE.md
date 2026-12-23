@@ -16,12 +16,12 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
-- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select and copy text only in a text field or an editor.
-- In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
+- In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
-- VoiceOver has read three small programs aloud, and no whole app. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. It takes a tree for a table, so it does not say how deep a row is. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -918,7 +918,117 @@ requires_violation in ichor:ichor.paragraph_has_only_spans_and_links
 
 The lines below that message name the view. Put the button next to the paragraph, or make it a link.
 
-## 17. Let a test look for trouble
+## 17. Show files as a tree
+
+A tree is a table whose rows can be in one another. [`lab/guide_tree`](../lab/guide_tree) shows the files in a folder, and `blood run guide.tree.main` opens it on a Mac. A worker reads each folder when the user opens it, as in [section 11](#11-work-in-the-background).
+
+The state holds all files in one `Vec` that only grows. So the place of a file in there never changes, and the program uses it as the key. A folder has the keys of what is in it:
+
+```blood lab/guide_tree/main.blood
+struct File {
+    name: str
+    path: str
+    folder: bool
+    inside: Vec<u64> = []
+    /// Reading the folder. The answer is what went wrong, if anything did.
+    reading: ichor.work.Fetch<Option<str>> = .Idle
+}
+```
+
+**Beside the files the app keeps an `ichor.Outline`.** It knows which folders are open, which rows show and which are chosen. What is in a folder it asks the app, one folder at a time:
+
+```blood lab/guide_tree/main.blood
+/// What the folder with this key holds, or for `None` what is at the top.
+fn inside(all: Vec<File>, folder: Option<u64>, mut out: Vec<ichor.Child>) {
+    for k in all[folder ?? 0].inside { out.push(ichor.Child { key: k, branch: all[k].folder }) }
+}
+```
+
+The view is that of a table, with `ui.tree` around it and `ui.branch` in each row. `ui.branch` moves the name to its level and draws the triangle of a folder:
+
+```blood lab/guide_tree/main.blood
+ui.tree("Files") { ui =>
+    ui.on_pick(one: true) { p => me.pick(p) }?
+    ui.on_letters() { word => me.tree.find(word) { key => me.all[key].name } }?
+    ui.list(mut me, me.tree.len(), { me, i => me.tree.row(i).key }, show: me.tree.chosen.show) { ui, me, i =>
+        file(mut ui, me, me.tree.row(i))
+    }
+}
+```
+
+```blood lab/guide_tree/main.blood
+fn file(mut ui: ichor.Ui, me: Files, row: ichor.OutlineRow) {
+    let on = me.tree.chosen.has(row.key)
+    ui.row(if on { CHOSEN } else { LINE }) { ui =>
+        ui.role(.Row, me.all[row.key].name, selected: .Some(on))
+        ui.branch(row)
+        ui.text(me.all[row.key].name)
+        match me.all[row.key].reading {
+            .Waiting(_) => ui.text("Reading", color: QUIET)
+            .Ready(.Some(why)) => ui.text(why, color: QUIET)
+            _ => {}
+        }
+    }
+}
+```
+
+Opening and closing are picks too. They come from the triangle and from the arrow keys. Right opens the current folder, or goes to the first file in it. Left closes it, or goes to the folder around the current file. `Outline.pick` does all that, and asks for the files in a folder when it opens. This is the moment to have it read:
+
+```blood lab/guide_tree/main.blood
+fn Files.pick(mut me: Files, p: ichor.Pick) {
+    me.tree.pick(p) { folder, out =>
+        read(mut me.all, mut me.asks, folder ?? 0)
+        inside(me.all, folder, mut out)
+    }
+}
+```
+
+```blood lab/guide_tree/main.blood
+/// Asks for what is in a folder, unless that is known or a worker is at it.
+fn read(mut all: Vec<File>, mut asks: ichor.work.Asks<Read>, k: u64) {
+    if all[k].reading is .Waiting(_) | .Ready(.None) { return }
+    all[k].reading.ask(mut asks, Read { path: all[k].path.clone() })
+}
+```
+
+**A folder opens at once, and says "Reading" until its files are there.** When the answer lands, `fill` lists the rows again. Call it whenever a folder holds something else than before, for example after your app has added a file:
+
+```blood lab/guide_tree/main.blood
+fn land(mut me: Files, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Result<Vec<Found>, str>) {
+    let problem: Option<str> = if answer is .Err(why) { .Some(why.clone()) } else { .None }
+    for k in 0..me.all.len() {
+        if !me.all[k].reading.land(ticket, problem.clone()) { continue }
+        if answer is .Ok(found) { for f in found { me.add(k, f) } }
+        me.tree.fill() { folder, out => inside(me.all, folder, mut out) }
+        return
+    }
+}
+```
+
+**The user can close a folder before it was read, and you need no code for that.** The answer still lands at the folder. `fill` lists no rows for it, because it is closed. When it opens again, its files show at once:
+
+```blood lab/guide_tree/main.blood
+s.press("Right")
+s.press("Left")
+s.finish("read home/books", .Done("dune.txt emma.txt"))
+s.gone(.Row, "dune.txt")
+s.press("Right")
+s.see(.Row, "dune.txt")
+```
+
+If a folder could not be read, its row says why. Opening it once more reads it again.
+
+A folder that closes lets go of the chosen files in it, so nobody deletes a file that does not show. If the current file was one of them, the folder is chosen in its place. What is chosen elsewhere stays.
+
+Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place. A folder that has itself in it, with the same key, would never stop opening.
+
+With `ui.heads` a tree has columns, as in [section 9](#9-show-a-table). `ui.branch` and the name then go into a `ui.cell_box` for the first one. For `prove` the tree needs the same line as a table. An app with jobs has one more `app` in it:
+
+```blood lab/guide_tree/main.blood
+app.app.targets = { me, calls => calls.list(mut me.tree.chosen.show) }
+```
+
+## 18. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -931,7 +1041,7 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 18. Ask the window why it looks as it does
+## 19. Ask the window why it looks as it does
 
 The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, point at something and click:
 
@@ -980,7 +1090,7 @@ Package {
 
 `blood run guide.inspect.main` opens the finished app of this guide with the inspector. The app's own package has to name its `entry`, as in section 1, or Blood does not build this one.
 
-## 19. Build it for others
+## 20. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 
