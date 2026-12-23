@@ -30,7 +30,7 @@ Blood had part of what an engine needs (read):
 | `pkg/pdf/text.blood` | Text taken out of a PDF | Font parsing |
 | `pkg/math/tex/sfnt.blood` | Character maps and the `MATH` table | Outlines and shaping |
 
-Rune took the same road: `rune-font` is an OpenType engine without outside dependencies (read, `rune-font/src/lib.rs:1`). Ours is 7,800 lines with its tests and tables.
+Rune took the same road: `rune-font` is an OpenType engine without outside dependencies (read, `rune-font/src/lib.rs:1`). Ours is 8,800 lines with its tests and tables.
 
 The price is the native look on macOS. Rune found that matching CoreGraphics takes CoreGraphics' own pipeline, and that emboldening only comes near it (read, `rune/research/23-text-quality.md:47`). **CoreText can still be added per face**, behind `Rasterizer.glyph`, without touching layout.
 
@@ -86,7 +86,54 @@ Single pixels in Inter and Noto Sans Arabic are off by up to 117, by the same am
 
 **Color against Chrome 159** (verified, `compare/chrome.py`). 5,216 emoji at 48 pixels differ by 1.5 of 255 per channel on average, and by 5.3 for the worst one. The specification asks for gradients in linear light. We mix them as sRGB bytes and still match Chrome this closely, so designers get what browsers show.
 
-**Damaged fonts.** Of 3,000 CFF fonts with random bytes changed, 2,855 loaded, and drawing every glyph in them never stopped the program (verified by a scratch test that was not kept). **Damaged layout tables can still stop the program or stall it.** Of 60 fonts with random bytes changed in `GDEF`, `GSUB` and `GPOS`, one trapped on a feature tag such as `ss` without digits after it (`plan.blood`, `substitution_rule`), and three took over 4 seconds. TrueType outlines have not had this test.
+**Damaged fonts** have a section of their own [below](#damaged-fonts).
+
+## Damaged fonts
+
+**No damaged font we made stops the program, hangs it or takes memory without limit** (verified, see the search below). `Face.load` refuses a file that no text can be drawn with, and its documentation says which files those are. Whatever else is broken is left out, and the rest of the font works.
+
+A damaged font can still do this:
+
+- Draw wrong glyphs, or none. Kerning, ligatures and marks can be missing.
+- Lose all lookups of a script, or of the whole font, once they have used up a limit. Its glyphs are then plain until the fonts change. Text that was shaped earlier keeps its shape, so for a while a word can look different in two places.
+- Take time and memory up to the limits. Shaping plans may take 32 MB together, and the layers of a color glyph 32 MB.
+
+Limits are counted in steps of 1 to 8 ns, so the same font gives the same result on a slow machine. Sound fonts means 303 installed ones, and Noto's vector emoji for color (verified by scratch builds that printed the counts).
+
+| Limit | How much | When it is reached | Sound fonts need |
+|---|---|---|---|
+| One run | 1 million steps and 131,072 per character. From about 2,000 characters on, 268 million and 4,096 per character | The script loses its lookups. A long run only stops there | Under half |
+| All text of a font | 268 million steps to begin with. Each character earns 32,768, and no more than the first sum is saved | The font loses its lookups | 41 per character in the middle, 21,000 for the slowest |
+| Glyphs in a run | 256, and 32 per character | No more are added | 2 per character |
+| One plan | 2 million table entries | The other lookups are left out | 77,000 |
+| One glyph | 8.4 million steps, 65,536 points, 256 parts | It draws nothing | A 28th at 1,000 pixels |
+| One color glyph | 512 steps more for each pixel of the em square | It draws nothing | 250 |
+
+Nobody has a reason to stack 40,000 marks on one letter, but a sound font reaches the limit of a run there, and the last marks are not placed.
+
+The slowest work we could make a font ask for (verified, `compare/slowest.py`, same machine as under [Time](#time)):
+
+| Case | Time |
+|---|---|
+| 2,000 letters with contexts that nearly fit, in one run | 0.4 s |
+| 20,000 runs of one letter | 0.3 s |
+| One color glyph at 48 pixels, and at 1,000 | 36 ms and 1.8 s |
+| 150 different glyphs of 65,400 points at 16 pixels, and at 48 | 2.3 s and 5.2 s |
+
+**The last row is the largest cost left.** The limit is for one glyph, and nothing adds them up. The atlas draws each glyph once for a size and position, also one that comes out empty, so this is paid once and not in every frame.
+
+**The search.** `compare/damage.py` changes bytes, counts, offsets, lengths and whole tables, cuts files, swaps and moves tables, and damages directories and the headers of collections. It puts each font to every use: loading, shaping in both directions, wrapping, carets, and drawing at two sizes, with 2 GB of memory and 20 seconds. 402,000 cases ran while the limits were made, the last 62,000 on the code as it is now and 42,000 of those on `.ttc` files. None trapped, hung or was killed. Before there were limits, 1,500 cases gave one trap and two hangs.
+
+```
+blood build --release lab.text_oracle.main -o /tmp/oracle
+T=pkg/text/fonts
+python3 -I lab/text-oracle/compare/damage.py /tmp/oracle 20000 SEED /tmp/kept $T/*.?tf $T/Inter-Regular.ttf+$T/NotoSansArabic-Regular.ttf
+python3 -I lab/text-oracle/compare/slowest.py /tmp/oracle
+```
+
+`A.ttf+B.ttf` makes a collection of both. A run of 20,000 takes one to two minutes on 8 cores. It prints every trap, every case over two seconds or 300 MB, and keeps that font in `/tmp/kept`. A case has the same number in every run with the same seed and fonts.
+
+Random damage does not find slow fonts. In 180,000 cases it missed one that kept 2,000 letters busy for over 20 seconds. Whoever adds a loop over something from the file should give it a cost and a case in `slowest.py`. `damage_tests.blood` has one small font for each kind of failure.
 
 ## Time
 
