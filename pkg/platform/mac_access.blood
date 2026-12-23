@@ -40,6 +40,7 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityStaticTextRole") fn text() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityImageRole") fn image() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityButtonRole") fn button() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityLinkRole") fn link() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityCheckBoxRole") fn check_box() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRadioButtonRole") fn radio() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRadioGroupRole") fn radio_group() -> std.ffi.Ptr<Obj>;
@@ -372,6 +373,7 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
         .Text => AccessNames.text()
         .Image => AccessNames.image()
         .Button => AccessNames.button()
+        .Link => AccessNames.link()
         .Checkbox | .Switch => AccessNames.check_box()
         // AppKit has no role for a tab. It is a radio button with a subrole.
         .Radio | .Tab => AccessNames.radio()
@@ -424,6 +426,15 @@ pub fn mac_access_description(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 @c_fn("ichor_mac_access_title")
 pub fn mac_access_title(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } { if access_entry(this) is .Some(e) && access_has_title(e) { access_name(e.name) } else { .None } }
+}
+
+/// What a tooltip says about it. A tool speaks this after a pause, or shows it when it is asked to.
+@c_fn("ichor_mac_access_help")
+pub fn mac_access_help(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        access_name(access_with(h) { mut a => a.mirror.help(id).to_owned() })
+    }
 }
 
 /// The name of everything that has no title and whose value is not its name.
@@ -488,6 +499,11 @@ priv fn access_part(text: str, r: TextRange) -> str {
     text[from..to].clone()
 }
 
+/// What a tool wants to have selected. It names a range without a direction, so the caret goes to its end.
+priv fn access_selection(text: str, r: TextRange) -> ichor.access.Selection {
+    ichor.access.Selection { anchor: utf16_to_byte(text, r.at), caret: utf16_to_byte(text, r.at.saturating_add(r.len)) }
+}
+
 @c_fn("ichor_mac_access_length")
 pub fn mac_access_length(this: Obj, cmd: objc.ObjcSel) -> i64 {
     provide { Cocoa } { if access_entry(this) is .Some(e) { byte_to_utf16(e.text, e.text.len().to_u32()).to_i64() } else { 0 } }
@@ -496,6 +512,11 @@ pub fn mac_access_length(this: Obj, cmd: objc.ObjcSel) -> i64 {
 @c_fn("ichor_mac_access_range")
 pub fn mac_access_range(this: Obj, cmd: objc.ObjcSel) -> TextRange {
     provide { Cocoa } { if access_entry(this) is .Some(e) { access_range(e.text, e.selection) } else { TextRange { at: 0, len: 0 } } }
+}
+
+@c_fn("ichor_mac_access_set_range")
+pub fn mac_access_set_range(this: Obj, cmd: objc.ObjcSel, move range: TextRange) {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { let _ = access_act(this, .Caret(access_selection(e.text, range))) } }
 }
 
 @c_fn("ichor_mac_access_marked")
@@ -781,8 +802,9 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "accessibilityPerformIncrement" || name == "accessibilityPerformDecrement" { return e.can.step }
         if name == "setAccessibilityFocused:" { return e.can.focus }
         if name == "setAccessibilityValue:" { return e.can.edit }
-        // `NSAccessibilityElement` would take these and keep them to itself.
-        if name == "setAccessibilitySelectedTextRange:" || name == "setAccessibilitySelectedText:" { return false }
+        if name == "setAccessibilitySelectedTextRange:" { return e.can.caret }
+        // `NSAccessibilityElement` would take this and keep it to itself.
+        if name == "setAccessibilitySelectedText:" { return false }
         if name == "accessibilityNumberOfCharacters" || name == "accessibilitySelectedTextRange" || name == "accessibilitySelectedText" || name == "accessibilityStringForRange:" { return e.role is .TextField }
         if name == "isAccessibilitySelected" { return e.state.selected.is_some() }
         if name == "setAccessibilitySelected:" { return e.can.select }
@@ -818,6 +840,8 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_least") fn least() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_most") fn most() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_length") fn length() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_help") fn help() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_set_range") fn set_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, TextRange) -> ()>;
     @c_symbol("ichor_mac_access_range") fn range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
     @c_symbol("ichor_mac_access_marked") fn marked() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_part") fn part() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, TextRange) -> Option<Obj>>;
@@ -877,12 +901,14 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityRoleDescription", AccessMethods.description(), "@@:")
     mac_method(mut b, c"accessibilityTitle", AccessMethods.title(), "@@:")
     mac_method(mut b, c"accessibilityLabel", AccessMethods.label(), "@@:")
+    mac_method(mut b, c"accessibilityHelp", AccessMethods.help(), "@@:")
     mac_method(mut b, c"accessibilityValue", AccessMethods.value(), "@@:")
     mac_method(mut b, c"setAccessibilityValue:", AccessMethods.set_value(), "v@:@")
     mac_method(mut b, c"accessibilityMinValue", AccessMethods.least(), "@@:")
     mac_method(mut b, c"accessibilityMaxValue", AccessMethods.most(), "@@:")
     mac_method(mut b, c"accessibilityNumberOfCharacters", AccessMethods.length(), "q@:")
     mac_method(mut b, c"accessibilitySelectedTextRange", AccessMethods.range(), "$RANGE@:")
+    mac_method(mut b, c"setAccessibilitySelectedTextRange:", AccessMethods.set_range(), "v@:$RANGE")
     mac_method(mut b, c"accessibilitySelectedText", AccessMethods.marked(), "@@:")
     mac_method(mut b, c"accessibilityStringForRange:", AccessMethods.part(), "@@:$RANGE")
     mac_method(mut b, c"isAccessibilityModal", AccessMethods.modal(), "B@:")
