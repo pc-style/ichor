@@ -16,7 +16,7 @@
 | Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
 | Frame buffers | Three sets, reused when a shared event says the GPU is done |
 | Shaders | Structs generated from Blood, functions by hand |
-| Paths | Outlines as coverage along their edge, worked out on the CPU. Icons as tiles from `svg`, not built yet |
+| Paths and icons | Outlines as coverage along their edge, worked out on the CPU in every frame |
 
 ## One struct per kind keeps glyphs small
 
@@ -156,9 +156,7 @@ Blood's `svg` package draws whole tiles. It takes these times with one allocatio
 | Stroked magnifier | 12 us | 15 us | 140 us | 1.1 ms |
 | Stroked gear | 40 us | 55 us | 380 us | 2.4 ms |
 
-A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing after that. So **icons go through `svg` into tiles**.
-
-`Scene.fill` and `Scene.stroke` take the last way. `DrawList.build` cuts curves into lines at most 0.05 pixels off, widens strokes in the outline's own points, and adds up signed areas in tiles of 8 by 8 pixels. Tiles that an edge crosses get a byte for each pixel. The others need one slot for a whole run of them. Both renderers read the same bytes, so they cannot disagree about a shape.
+`Scene.fill` and `Scene.stroke` take the last way, and icons do too. `DrawList.build` cuts curves into lines at most 0.05 pixels off, widens strokes in the outline's own points, and adds up signed areas in tiles of 8 by 8 pixels. Tiles that an edge crosses get a byte for each pixel. The others need one slot for a whole run of them. Both renderers read the same bytes, so they cannot disagree about a shape.
 
 A chart at 2400 by 800 pixels, 0 allocations once warm (verified, `lab/render_paths`, best of 100 or 200):
 
@@ -171,9 +169,40 @@ A chart at 2400 by 800 pixels, 0 allocations once warm (verified, `lab/render_pa
 
 So the gain is in bytes more than in time. Half of the instructions turn sums into bytes, at about 50 for each pixel, and that loop works on one pixel at a time. Doing eight rows at once should help most (unverified). A frame with many long curves is too slow until then.
 
-Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shape or a smooth stroke is off by more than 0.09, and no pixel that is wholly inside or outside is off by a quarter in any shape (verified, `lab/render_outlines`). **Where edges of one outline overlap inside a pixel, that pixel can be wrong**: 187 of 983,040 pixels were off by more than a quarter, the worst by 0.77. Sums of areas cannot tell an overlap from two neighbors. FreeType has the same flaw as far as we know (unverified).
+Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shape or a smooth stroke is off by more than 0.09, and no pixel that is wholly inside or outside is off by a quarter in any shape (verified, `lab/render_outlines`). **Where edges of one outline overlap inside a pixel, that pixel can be wrong**: 182 of 983,040 pixels were off by more than a quarter, the worst by 0.77. Sums of areas cannot tell an overlap from two neighbors, so two strokes that lie on each other and cover half a pixel fill it. FreeType has the same flaw as far as we know (unverified).
 
 Dashes are not there.
+
+## Icons: whole SVG files, drawn as outlines
+
+`Scene.svg` reads a file into a scene once, and `ui.icon` shows it in the color of the text around it. `Path.svg` reads only the text of a path. We read whole files because 1,085 of the 2,537 files of Lucide use more than `path`.
+
+**What the reader does not know is an error that names it**, such as `<g>`, `transform`, `style` or a color. Of 40,118 files in ten icon sets it reads 40,111 (verified once, the sets are not in this repository). One file is empty on purpose, four are fonts or sprites, and two are icons: `align-top` of Bootstrap uses `transform` and `opencollective` uses `fill-opacity`.
+
+36 icons, compared with Chrome and with "truth", which is Chrome's drawing at 16 times the size averaged down (verified, `lab/render_icons/run.sh` and `truth.sh`). Numbers are steps of 255, and means are over pixels with ink:
+
+| Size | Ours to Chrome: worst, mean | Ours to truth: worst, mean | Chrome to truth: worst, mean |
+|---|---|---|---|
+| 16 at 1x | 93, 9.9 | 90, 3.6 | 80, 9.7 |
+| 16 at 2x | 109, 6.7 | 107, 2.0 | 107, 6.7 |
+| 24 at 1x | 108, 6.2 | 99, 2.2 | 81, 6.6 |
+| 24 at 2x | 123, 3.7 | 110, 1.2 | 96, 4.0 |
+| 64 at 1x | 127, 3.8 | 104, 1.0 | 94, 3.9 |
+| 64 at 2x | **133**, 2.0 | not drawn | not drawn |
+
+So we are closer on average, and **our worst pixels are as bad as Chrome's or a little worse**. A sample of 8,013 icons from the ten sets at 24 points and 1x differs from Chrome by at most 211, and by more than 64 in 0.1% of the inked pixels. In the 100 icons that differ most, 46 pixels are more than 128 apart. Chrome is nearer to the truth in 28 of them and we are in 18 (verified once, script not kept).
+
+The pixels that we get wrong are those where strokes or parts of one icon lie on each other, as described above. Heroicons does that most: in `film` and `envelope` such lines look bolder than they should. Combining the parts of an outline by their largest coverage instead of their sum might cure most of it (unverified).
+
+Damaged files, all verified with `lab/render_icons`:
+
+- 1,000,000 files with damaged text or numbers did not trap. 231,129 of them were still valid and were drawn. Reading took at most 0.7 ms and drawing 26 ms.
+- Reading a hostile file of 1 MB (`big.py`) takes at most 50 ms and 28 MB.
+- **Drawing has no such limit.** The time grows with each curve and shape. One valid file of 1 MB took up to 7 seconds to plan and draw with the CPU renderer, and 20 KB of curves took 0.14 s. Planning is repeated in every frame, so an app that shows files from strangers has to limit their length.
+
+A warm frame with 200 icons at 16 points and 2x allocates nothing and takes **33.8 million instructions** to paint and plan, or 34.9 million when the view runs too (verified, `lab.render_icons frames` under cachegrind). That is 3.6 ms on the orb, nearly all of it in the rasterizer, and 5.1 ms at 24 points. Nothing is kept from one frame to the next, so a window full of icons pays this whenever anything in it changes. Keeping the coverage of outlines that did not change is the next thing to do here.
+
+Metal has not drawn icons (unverified). No shader changed for them, and both renderers read the same coverage.
 
 ## Shapes that a view paints
 
