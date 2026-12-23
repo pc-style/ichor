@@ -43,6 +43,17 @@ Pulling keeps `main` an ordinary function: the program's state is a local value,
 
 The handler never runs inside itself. A `pump` deadline goes unnoticed while AppKit runs its loop, but `Waker.wake` gets through: 28 of 28 wakes arrived while a window's corner was being dragged, at most 110 ms apart (verified, `lab/platform_work`).
 
+## A logout waits until the program is done
+
+The Dock, a script, a logout and a restart send a quit event and wait for its answer. Asked through `terminate:`, we could only answer "cancelled", since our loop has to return first. macOS then says "NAME interrupted restart", and goes on once the process is gone (verified with a real logout and a real restart). `NSTerminateLater` does not help, because AppKit ends the process after a yes (Apple's documentation, not run).
+
+So the platform takes the quit event itself, keeps it with `suspendCurrentAppleEvent`, and answers when the `Platform` layer ends (`pkg/platform/mac_quit.blood`, verified with `lab/platform_quit`):
+
+- The program hears `QuitRequested` in its pump as before, `run` returns the state, and a program can save after that, inside or outside `provide`. A real restart waited for 5 s of saving inside and 10 s outside.
+- While the user holds a window's edge, the event comes once they let go.
+- macOS waits 45 s and then says that the program failed to quit. The logout goes on if it quits later.
+- A program that hears `QuitRequested` and stays open leaves the question unanswered for those 45 s. `ichor.app` always quits. One that wants to ask "Save changes?" needs a call that says no.
+
 ## Live resize draws in step with the window
 
 During a live resize each frame has `live: true` and is presented with `presentsWithTransaction`, so the picture and the window's edge change together. `pkg/ui` does the same (read, `shell_mac.m:12`), and GPUI does it for the frames AppKit asks for (read, `window.rs:3865`).
@@ -70,6 +81,18 @@ Three rules came from failures:
 - A held key does not go to the input method outside a composition. macOS would offer accents instead of repeating it.
 - In a composition, a key stays with the input method if that says it handled it and no command came back.
 - With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified). Backspace takes back a dead key that waits and leaves the text alone (verified).
+
+macOS can ask to replace a part of the text. A range inside the composition is honoured as `NSTextView` does it: the new text takes its place, only that part stays marked, and the rest is kept (verified, `lab/platform_ranges`). Ranges into other text depend on whether the input method can read it. The same input was given to our field, which shows it none, and to a plain `NSTextInputClient` that shows all of it (verified on macOS 27.3.1):
+
+| Input | Our field | A view that shows its text |
+|---|---|---|
+| Dead keys, emoji picker, Pinyin, Zhuyin | no range | no range |
+| Japanese | no range | a committed word, when Kana is pressed twice to convert it again |
+| Korean, Vietnamese Simple Telex | a composition, no range | no composition: each key replaces the committed syllable or word |
+| Held key, accent popup | the key repeats, no popup | the letter before the caret |
+| Two spaces for a full stop, corrections | none | none; `NSTextView` does these itself |
+
+So in none of these did a range into committed text reach us. If one did, the platform would insert the text at the caret. Showing the text would bring converting again and the accent popup, and Korean and Vietnamese would then need those ranges to work at all.
 
 `set_secret_input` hides the keys from other programs while a password field has the focus. macOS counts these claims per program, so the platform holds at most one, and only while the window that asked has the keyboard (verified, `lab/platform_field`, `lab/platform_windows` and `lab/window_login`):
 
@@ -113,4 +136,4 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 ## Open
 
 - A window follows the system's light or dark look. A program cannot choose one, so a dark window has a white title bar in light mode.
-- Not tried on a Mac: 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
+- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
