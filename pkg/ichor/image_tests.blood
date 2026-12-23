@@ -34,8 +34,9 @@ fn Gpu.take(mut s: Gpu, mut u: ichor.scene.TextureUpdates) {
     u.clear()
 }
 
-fn Gpu.holds(s: Gpu, id: ichor.scene.TextureId, p: ichor.Picture) -> bool {
-    s.textures.any({ t => t.0 == id.number() && t.1 == p.width() && t.2 == p.height() && t.3 == p.texels().to_vec() })
+/// Whether a texture holds level `n` of `p`.
+fn Gpu.holds(s: Gpu, id: ichor.scene.TextureId, p: ichor.Picture, n: u32 = 0) -> bool {
+    s.textures.any({ t => t.0 == id.number() && t.1 == ichor.halved(p.width(), n) && t.2 == ichor.halved(p.height(), n) && t.3 == p.level(n).to_vec() })
 }
 
 fn Gpu.bytes(s: Gpu) -> u64 { let n: u64 = 0; for t in s.textures { n += t.3.len() }; n }
@@ -86,7 +87,7 @@ test "a picture has a point for each pixel, and keeps its shape in less room or 
     me.max_height = 20.0
     assert size_of(mut me) == "30.0x20.0"
     me = Frame { picture: plate(100, 80, 1)?, width: .Fill(1.0) }
-    assert size_of(mut me) == "200.0x160.0" && me.runs == 1
+    assert size_of(mut me) == "200.0x160.0" && me.runs == 2
     me = Frame { picture: plate(120, 80, 1)?, height: .Fixed(40.0) }
     assert size_of(mut me) == "60.0x40.0"
     me = Frame { picture: plate(120, 80, 1)?, width: .Fixed(50.0), height: .Fixed(50.0) }
@@ -160,12 +161,15 @@ test "a large picture goes to the renderer in parts, and shows once all of it is
     assert gpu.holds(scene.images[0].texture, me.picture)
 }
 
-/// Pictures side by side, by their place in `all`.
-struct Wall { all: Vec<ichor.Picture>, shown: Vec<u64>, runs: u64 = 0 }
+/// Pictures side by side, by their place in `all`. Each has a square box, whose size the view tells or layout finds.
+struct Wall { all: Vec<ichor.Picture>, shown: Vec<u64>, side: f32 = 10.0, told: bool = true, fit: ichor.Fit = .Inside, runs: u64 = 0 }
 
 fn wall(mut ui: ichor.Ui, mut me: Wall) {
     me.runs += 1
-    ui.row(gap: 1.0) { ui => for i in 0..me.shown.len() { ui.keyed(i) { ui => ui.image(me.all[me.shown[i]], "", width: .Fixed(2.0), height: .Fixed(2.0)) } } }
+    ui.row(gap: 1.0) { ui => for i in 0..me.shown.len() { ui.keyed(i) { ui =>
+        let length: ichor.layout.Length = if me.told { .Fixed(me.side) } else { .Fill(1.0) }
+        ui.column(width: .Fixed(me.side), height: .Fixed(me.side)) { ui => ui.image(me.all[me.shown[i]], "", width: length, height: length, fit: me.fit) }
+    } } }
 }
 
 /// A frame of an application: the view, the picture and the renderer.
@@ -273,48 +277,239 @@ test "a warm window of 200 pictures allocates nothing" {
     let scene = ichor.scene.Scene.new(WINDOW)
     for _ in 0..3 { ui.build(mut me, wall); ui.paint(mut scene) }
     ui.textures.clear()
+    let runs = me.runs
     free_frame(mut ui, mut me, mut scene)
-    assert !ui.dirty && ui.textures.changes.is_empty() && me.runs == 4
+    assert !ui.dirty && ui.textures.changes.is_empty() && me.runs == runs + 1
+}
+
+/// The level that a texture holds of `p`, or none if it is not one of `p`.
+priv fn level_in(gpu: Gpu, id: ichor.scene.TextureId, p: ichor.Picture) -> Option<u32> {
+    for n in 0..5u32 {
+        if gpu.holds(id, p, n) { return .Some(n) }
+        if std.num.max(ichor.halved(p.width(), n), ichor.halved(p.height(), n)) == 1 { return .None }
+    }
+    .None
 }
 
 test "whatever comes and goes, what shows is right and what is kept has a limit" (seed: u64) {
     verify.property(seed: seed, trials: 60) { mut t =>
-        let all = try { [plate(1 + t.pick(9).to_u32(), 1 + t.pick(9).to_u32(), n)? for n in 0..6u32] } catch { ichor.PictureError { .. } => return false }
+        let all = try { [plate(1 + t.pick(12).to_u32(), 1 + t.pick(12).to_u32(), n)? for n in 0..6u32] } catch { ichor.PictureError { .. } => return false }
         let me = Wall { all: move all, shown: [] }
         let ui = ichor.Ui.new(WINDOW)
         let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
         // At least one row of the widest.
-        ui.pictures.frame_bytes = 36 + t.pick(400)
+        ui.pictures.frame_bytes = 48 + t.pick(400)
         ui.pictures.spare_bytes = t.pick(900)
         for _ in 0..20 {
+            let (was, had) = (me.shown.clone(), scene.images.len())
+            let stays = true
             for _ in 0..t.pick(4) {
                 let k = t.pick(me.shown.len() + 1)
-                if t.pick(3) == 0 && k < me.shown.len() { let _ = me.shown.try_remove(k) } else if k < me.shown.len() { me.shown[k] = t.pick(6) } else if k < 8 { me.shown.push(t.pick(6)) }
+                if t.pick(2) == 0 {} else if t.pick(3) == 0 && k < me.shown.len() { let _ = me.shown.try_remove(k) } else if k < me.shown.len() { me.shown[k] = t.pick(6) } else if k < 8 { me.shown.push(t.pick(6)) }
+                match t.pick(6) {
+                    0 | 1 => me.side = 1.0 + t.pick(14).to_f32()
+                    2 => me.told = !me.told
+                    3 => me.fit = if me.fit is .Cover { .Inside } else { .Cover }
+                    _ => {}
+                }
                 ui.build(mut me, wall)
+                if me.shown != was { stays = false }
             }
             ui.paint(mut scene)
             gpu.take(mut ui.textures)
+            // Another size takes no picture away, not even until the next frame.
+            if stays && scene.images.len() < had { t.show("went away", had); return false }
             if gpu.given > ui.pictures.frame_bytes { t.show("too much for a frame", gpu.given); return false }
-            for it in scene.images { if !me.shown.any({ n => gpu.holds(it.texture, me.all[n]) }) { t.show("wrong texels", it.texture.number()); return false } }
+            for it in scene.images { if !me.shown.any({ n => level_in(gpu, it.texture, me.all[n]) is .Some(_) }) { t.show("wrong texels", it.texture.number()); return false } }
             // Sometimes nobody draws for a while.
             if t.pick(3) != 0 { continue }
             let frames: u64 = 0
             while ui.wants_pixels() {
+                let before = scene.images.len()
                 draw(mut ui, mut me, mut scene, mut gpu)
                 frames += 1
+                if scene.images.len() < before { t.show("went away while others came", before); return false }
                 if frames > 60 { t.show("never done", frames); return false }
             }
+            let runs = me.runs
             ui.build(mut me, wall)
             ui.paint(mut scene)
             gpu.take(mut ui.textures)
-            if scene.images.len() != me.shown.len() || ui.wants_pixels() || ui.dirty { t.show("missing", me.shown.len()); return false }
-            for i in 0..me.shown.len() { if !gpu.holds(scene.images[i].texture, me.all[me.shown[i]]) { t.show("wrong picture", i); return false } }
-            let used: u64 = 0
-            for n in 0..6 { if me.shown.contains(n) { used += me.all[n].texels().len() } }
-            if gpu.bytes() > used + ui.pictures.spare_bytes { t.show("kept too much", gpu.bytes()); return false }
+            if scene.images.len() != me.shown.len() || ui.wants_pixels() || ui.dirty || me.runs != runs + 1 { t.show("not at rest", me.shown.len()); return false }
+            let used: Vec<(u32, u64)> = []
+            for i in 0..me.shown.len() {
+                let p = me.all[me.shown[i]]
+                let id = scene.images[i].texture
+                let .Some(n) = level_in(gpu, id, p) else { t.show("wrong picture", i); return false }
+                // The longer side of the picture as it is drawn. A level never has fewer pixels, and never four
+                // times as many or more, unless there is no better one.
+                let (w, h) = (p.width().to_f32(), p.height().to_f32())
+                let long = me.side * std.f32.max(w, h) / (if me.fit is .Cover { std.f32.min(w, h) } else { std.f32.max(w, h) })
+                let has = ichor.halved(std.num.max(p.width(), p.height()), n).to_f32()
+                if n > 0 && has + 0.5 < long { t.show("too small", n); return false }
+                if std.f32.floor((has + 3.0) / 4.0) >= long && has > 2.0 { t.show("too large", n); return false }
+                if !used.any({ it => it.0 == id.raw }) { used.push((id.raw, p.level(n).len())) }
+            }
+            let bytes: u64 = 0
+            for it in used { bytes += it.1 }
+            if gpu.bytes() > bytes + ui.pictures.spare_bytes { t.show("kept too much", gpu.bytes()); return false }
         }
         true
     }
+}
+
+/// The size of the texture that the one picture shows, and what it shows of it.
+priv fn drawn_as(mut me: Frame, scale: f32) -> str fails { ichor.PictureError } {
+    let ui = ichor.Ui.new(WALL, scale)
+    let (scene, gpu) = (ichor.scene.Scene.new(WALL), Gpu {})
+    ui.build(mut me, framed)
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    // Nothing of another level went over before.
+    if gpu.textures.len() != 1 || scene.images.len() != 1 || gpu.given != gpu.textures[0].3.len() { return "nothing" }
+    "${gpu.textures[0].1}x${gpu.textures[0].2}"
+}
+
+test "a picture goes to the renderer as the smallest copy with a pixel for each one it is drawn with" {
+    let wide = plate(160, 80, 1)?
+    // The width it is given, and the fewest pixels that will do. At 81 half of it has one too few.
+    for (width, scale, expected) in [(200.0f32, 1.0f32, "160x80"), (160.0, 1.0, "160x80"), (81.0, 1.0, "160x80"), (80.0, 1.0, "80x40"), (41.0, 1.0, "80x40"), (40.0, 1.0, "40x20"), (40.0, 2.0, "80x40"), (20.0, 2.0, "40x20"), (0.5, 1.0, "1x1")] {
+        // Told by the view, and found by layout.
+        assert drawn_as(mut Frame { picture: wide.clone(), width: .Fixed(width) }, scale)? == expected
+        assert drawn_as(mut Frame { picture: wide.clone(), width: .Fill(1.0), max_width: width }, scale)? == expected
+    }
+    // In a box of 40 by 40 it is 40 by 20 points large. To cover that box it is 80 by 40.
+    let box = Frame { picture: wide.clone(), width: .Fixed(40.0), height: .Fixed(40.0) }
+    assert drawn_as(mut box, 1.0)? == "40x20" && box.runs == 1
+    box.fit = .Cover
+    assert drawn_as(mut box, 1.0)? == "80x40" && box.runs == 2
+    // The other side follows, and `Cover` has nothing to cut off.
+    assert drawn_as(mut Frame { picture: wide.clone(), height: .Fixed(20.0), fit: .Cover }, 1.0)? == "40x20"
+    // A box that is told to be lower keeps its width, as it does in layout.
+    let low = Frame { picture: wide.clone(), width: .Fixed(100.0), max_height: 20.0 }
+    assert drawn_as(mut low, 1.0)? == "40x20" && low.runs == 1
+    low.fit = .Cover
+    assert drawn_as(mut low, 1.0)? == "160x80" && low.runs == 2
+    let thin = Frame { picture: wide.clone(), height: .Fixed(40.0), max_width: 20.0 }
+    assert drawn_as(mut thin, 1.0)? == "20x10" && thin.runs == 1
+    // The side that follows goes by the limit too. `Cover` would show it, because there the larger side counts.
+    for short in [Frame { picture: wide.clone(), width: .Fixed(160.0), max_width: 40.0, fit: .Cover }, Frame { picture: wide.clone(), height: .Fixed(80.0), max_height: 20.0, fit: .Cover }] {
+        let me = short.clone()
+        assert drawn_as(mut me, 1.0)? == "40x20" && me.runs == 1
+    }
+    // Layout gives it less than the view says.
+    assert drawn_as(mut Frame { picture: wide.clone(), room: 40.0 }, 1.0)? == "40x20"
+}
+
+test "a copy with an odd last row or column shows no more than the picture" {
+    // Copies of 6 by 5 have 3 by 3 pixels, and the last row stands for one that is not there.
+    let me = Frame { picture: plate(6, 5, 1)?, width: .Fixed(3.0), height: .Fixed(2.5) }
+    assert paints(hung_in(mut me).1, [0.0, 0.0, 3.0, 2.5], [0.0, 0.0, 1.0, 5.0 / 6.0])
+    // The middle 2.5 of 5 columns, or the middle quarter to three quarters.
+    me = Frame { picture: plate(10, 5, 1)?, width: .Fixed(2.0), height: .Fixed(2.0), fit: .Cover }
+    // It is drawn 4 by 2, so its copy has 5 by 3 pixels, for 10 by 6.
+    assert paints(hung_in(mut me).1, [0.0, 0.0, 2.0, 2.0], [0.25, 0.0, 0.75, 5.0 / 6.0])
+    // Of 9 columns the middle 5 show, which are 2 to 7 of the 10 that its copy stands for.
+    me = Frame { picture: plate(9, 5, 1)?, width: .Fixed(2.0), height: .Fixed(2.0), fit: .Cover }
+    assert paints(hung_in(mut me).1, [0.0, 0.0, 2.0, 2.0], [0.2, 0.0, 0.7, 5.0 / 6.0])
+}
+
+test "a box that changes its size gets another copy as late as it can, and the old one shows until then" {
+    let me = Frame { picture: plate(160, 80, 1)?, width: .Fixed(160.0) }
+    let ui = ichor.Ui.new(WALL)
+    let (scene, gpu) = (ichor.scene.Scene.new(WALL), Gpu {})
+    // Room for 25 rows of 80 pixels.
+    ui.pictures.frame_bytes = 8_000
+    let copies: Vec<(u32, u32)> = []
+    let shows = 0u32
+    let size = 160i32
+    // Down to a tenth, then to and fro around the borders at 80 and 40, and up again.
+    let sizes: Vec<i32> = []
+    for n in 0..144i32 { sizes.push(160 - n) }
+    for n in 0..30i32 { sizes.push(if n % 2 == 0 { 38 } else { 42 }) }
+    for n in 0..30i32 { sizes.push(if n % 2 == 0 { 78 } else { 82 }) }
+    for n in 0..80i32 { sizes.push(80 + n) }
+    for to in sizes {
+        size = to
+        me.width = .Fixed(size.to_f32())
+        let runs = me.runs
+        ui.build(mut me, framed)
+        let more = 0u32
+        loop {
+            ui.paint(mut scene)
+            for c in ui.textures.changes { if c is .Create { width, .. } { copies.push((size.to_u32(), width)) } }
+            gpu.take(mut ui.textures)
+            if !copies.is_empty() && shows > 0 { assert scene.images.len() == 1 }
+            if scene.images.len() == 1 { shows += 1 }
+            if !ui.wants_pixels() { break }
+            more += 1
+            ui.build(mut me, framed)
+        }
+        // Once for the size, once more if that takes another copy, and once for each frame that hands over more.
+        assert me.runs - runs <= 2 + more.to_u64()
+        let .Some(n) = level_in(gpu, scene.images[0].texture, me.picture) else { assert false; return }
+        assert ichor.halved(160, n) >= size.to_u32() && ichor.halved(160, n) < size.to_u32() * 4 + 4
+    }
+    // Two steps at once on the way down. On the way up the large one is still with the renderer.
+    assert copies == [(160, 160), (40, 40), (42, 80)]
+    assert me.runs < 400
+}
+
+/// A picture, or nothing.
+fn sometimes(mut ui: ichor.Ui, mut me: (bool, Frame)) { if me.0 { framed(mut ui, mut me.1) } }
+
+test "a picture does not go by the box of another one, and an empty box forgets nothing" {
+    let me = (true, Frame { picture: plate(160, 80, 1)?, width: .Fixed(160.0) })
+    let ui = ichor.Ui.new(WALL)
+    let (scene, gpu) = (ichor.scene.Scene.new(WALL), Gpu {})
+    // Just enough for the copy of the second picture. Rows of a wrong one would push it into the next frame.
+    ui.pictures.frame_bytes = 40 * 20 * 4
+    ui.build(mut me, sometimes)
+    me.0 = false
+    ui.build(mut me, sometimes)
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    // It takes the slot of the one that is gone, and only layout knows its size.
+    me = (true, Frame { picture: plate(160, 80, 2)?, width: .Fill(1.0), room: 40.0 })
+    ui.build(mut me, sometimes)
+    // Whoever looks for changes finds the second run too, where the picture is no new node any more.
+    assert me.1.runs == 2 && !ui.changed.is_empty() && ui.dirty
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    assert gpu.given == 40 * 20 * 4 && gpu.textures.len() == 1 && gpu.holds(scene.images[0].texture, me.1.picture, 2)
+    for room in [0.0f32, 0.0, 40.0] {
+        let runs = me.1.runs
+        me.1.room = room
+        ui.build(mut me, sometimes)
+        ui.paint(mut scene)
+        gpu.take(mut ui.textures)
+        assert me.1.runs == runs + 1 && gpu.given == 0 && scene.images.len() == if room == 0.0 { 0 } else { 1 }
+    }
+}
+
+fn both(mut ui: ichor.Ui, mut me: Frame) {
+    framed(mut ui, mut me)
+    ui.canvas(width: .Fill(1.0), height: .Fixed(9.0)) { s => s.quad(.window(), ichor.scene.Quad.at(ichor.Rect { w: s.size.w, h: s.size.h })) }
+}
+
+test "a picture and a canvas that need another run share it, and so does a window on another display" {
+    let me = Frame { picture: plate(160, 80, 1)?, width: .Fill(1.0), room: 40.0 }
+    let ui = ichor.Ui.new(WALL)
+    let (scene, gpu) = (ichor.scene.Scene.new(WALL), Gpu {})
+    ui.build(mut me, both)
+    assert me.runs == 2
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    assert gpu.given == 40 * 20 * 4 && gpu.holds(scene.images[0].texture, me.picture, 2)
+    // Nothing changes, so nothing runs twice.
+    ui.build(mut me, both)
+    assert me.runs == 3 && !ui.dirty
+    // The canvas gets wider, and the picture takes four times as many pixels.
+    ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.Size { w: 300.0, h: 400.0 }, scale: 4.0 }), both)
+    assert me.runs == 4 && ui.dirty
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    assert gpu.holds(scene.images[0].texture, me.picture)
 }
 
 test "a picture with a name is read out as one, and one without is passed over" {
