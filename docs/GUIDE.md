@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
+- `ui.editor` has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
@@ -221,9 +221,11 @@ fn notes(mut ui: ichor.Ui, mut me: Notes) {
 
 A **document** is the text together with the caret, the selection and what can be undone. It belongs to the app, like the `str` of a field. `Document.new` makes one from a text, and `read` copies the whole text out again, so call `read` to save and not in every run of the view.
 
-The editor fills the height that it is given, so the column around it needs one. Long lines wrap, and only the lines near the visible part are drawn, so a text may have a hundred thousand of them.
+The editor fills the height that it is given, so the column around it needs one. Only the lines near the visible part are drawn, so a text may have a hundred thousand of them. Long lines wrap.
 
 For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
+
+**With `wrap: false` long lines scroll sideways instead**, and the line numbers stay in place. The caret, a place that you select and a note that you go to come into view with some of the text beside them, and so does a drag beyond the edge. How far the text scrolls follows the widest line that was drawn so far. So the bar at the bottom can get shorter on the way through a long file, because nobody measures all of its lines ahead.
 
 Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. The others go by the window. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
 
@@ -240,7 +242,7 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
                 if goes { let _ = me.text.go_to_note(k.mods.shift) }
                 goes
             }?
-            ui.editor("Source", mut me.text, focus: true, numbers: true, indent: "    ", style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
+            ui.editor("Source", mut me.text, focus: true, numbers: true, wrap: false, indent: "    ", style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
         }
     } catch { ichor.Done {} => {} }
 }
