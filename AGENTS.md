@@ -34,6 +34,7 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 Measured in `research/12-performance.md`, section 1.
 
 - Put `@inline` on every helper that takes a closure. In a large program the call is otherwise not inlined and costs about 8 times as much.
+- Put `@inline(always)` on small functions that a walk over all nodes calls. `@inline` is only a hint, and in a large program the compiler ignores it.
 - Put integer math that runs for each element in a small `@overflow(wrap)` function. Overflow checks stop vectorization.
 - Bind views of a table's arrays before the loop. Read with `v[i]` or `get_view`, never `v.get(i)`, which clones.
 - Build what you ship and what you compare with `--release --lto full`. Frames then take 9% to 26% fewer instructions, and a change no longer moves the cost of code it does not touch.

@@ -980,11 +980,18 @@ fn Ui.seat_lists(mut ui: Ui) {
             let stays = ui.lists[k].plan.hold is .Top { .. } && !ui.lists[k].jumps
             ui.carry_motion(k, if stays { y - ui.lists[k].scroll } else { ui.shift_of_rows(k) ?? 0.0 })
         }
+        let shows = ui.lists[k].jumps
+        ui.lists[k].jumps = false
         if ui.lists[k].plan.reveal is .Some(i) {
             ui.lists[k].plan.reveal = .None
             y = ui.within_ends(id, ichor.Point { x: 0.0, y }).y
-            if ui.row_rect(k, i) is .Some(r) { y += distance_into(r.y - y, r.h, 0.0, box.h) }
+            if ui.row_rect(k, i) is .Some(r) {
+                let by = distance_into(r.y - y, r.h, 0.0, box.h)
+                if by != 0.0 { shows = true }
+                y += by
+            }
         }
+        if shows { ui.show_bar(id.slot, false) }
         let i = id.slot.to_u64()
         let to = ui.within_ends(id, ichor.Point { x: ui.scrolls[i].x, y })
         if to != ui.scrolls[i] {
@@ -1151,6 +1158,131 @@ fn Ui.find_ends<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 priv fn rows_in(room: f32, stride: f32) -> u64 { std.f32.ceil(room / stride).to_u64() }
 
 priv fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+// ---- The scroll bar
+
+/// What a list looks like to a scroll bar, besides the rows. Lengths are in points.
+@derive(Copy)
+struct Track { view: f32, gap: f32, top: f32, bottom: f32 }
+
+fn Ui.track_of(ui: Ui, k: u64) -> Track {
+    let id = ui.lists[k].id
+    let style = ui.nodes[id.slot.to_u64()].style
+    Track { view: ui.layout.rect(id).h, gap: style.gap, top: style.pad.top, bottom: style.pad.bottom }
+}
+
+/// How many rows lie above the view, in it and below it, once the content has moved up by `by`. A row that
+/// is cut off counts with its part. Padding counts as rows of the average height, and only that depends on
+/// which rows are drawn.
+fn List.spread(l: List, t: Track, by: f32) -> (f64, f64, f64) {
+    if l.count == 0 { return (0.0, 0.0, 0.0) }
+    let unit = l.stride.to_f64()
+    let end = l.count.to_f64() - (t.gap / l.stride).to_f64()
+    for r in l.rows { if !r.apart && r.index + 1 == l.count { end = r.index.to_f64() + r.share(t, r.h) } }
+    let (top, bottom) = (l.rows_above(t, by), l.rows_above(t, by + t.view))
+    (top + t.top.to_f64() / unit, bottom - top, end - bottom + t.bottom.to_f64() / unit)
+}
+
+/// How many rows end above `y` in the viewport, with the part of the one that it cuts.
+priv fn List.rows_above(l: List, t: Track, y: f32) -> f64 {
+    let last: Option<Drawn> = .None
+    for r in l.rows {
+        if r.apart { continue }
+        if y < r.y {
+            // Between two rows this is rounding. Above all that are drawn it is padding, or rows without a height.
+            return r.index.to_f64() - (if last is .None { ((r.y - y) / l.stride).to_f64() } else { 0.0 })
+        }
+        if y < r.y + r.h + t.gap && r.index + 1 < l.count || y < r.y + r.h { return r.index.to_f64() + r.share(t, y - r.y) }
+        last = .Some(r)
+    }
+    let .Some(r) = last else { return 0.0 }
+    let whole = if r.index + 1 < l.count { r.h + t.gap } else { r.h }
+    r.index.to_f64() + r.share(t, whole) + ((y - r.y - whole) / l.stride).to_f64()
+}
+
+/// Which part of the row and the gap after it the first `y` points are.
+priv fn Drawn.share(r: Drawn, t: Track, y: f32) -> f64 {
+    let whole = r.h + t.gap
+    if whole > 0.0 { (y / whole).to_f64() } else { 1.0 }
+}
+
+/// Where the place is that a scroll bar asks for.
+@derive(Copy, Eq)
+enum Reach {
+    /// The content has to move up by this much.
+    By(f32)
+    /// It is above the rows that are drawn, or below them.
+    Up
+    Down
+}
+
+/// Looks among the drawn rows for the place where `at` of the rows out of view lie above it, from 0 to 1.
+fn List.reach_for(l: List, t: Track, at: f64) -> Reach {
+    let first: Option<Drawn> = .None
+    let last: Option<Drawn> = .None
+    for r in l.rows {
+        if r.apart { continue }
+        if first is .None { first = .Some(r) }
+        last = .Some(r)
+    }
+    let .Some(a) = first else { return .By(0.0) }
+    let .Some(z) = last else { return .By(0.0) }
+    let low = if a.index == 0 { a.y - t.top } else { a.y }
+    let high = z.y + z.h - t.view + (if z.index + 1 == l.count { t.bottom } else { 0.0 })
+    if a.index > 0 && (high <= low && z.index + 1 == l.count || l.is_past(t, low, at)) { return .Up }
+    if z.index + 1 < l.count && (high <= low || !l.is_past(t, high, at)) { return .Down }
+    // More of the rows lie above the further the content moves, so halving finds the place.
+    if high <= low { return .By(low) }
+    while high - low > 1.0 / 128.0 {
+        let middle = low + (high - low) * 0.5
+        if middle <= low || middle >= high { break }
+        if l.is_past(t, middle, at) { high = middle } else { low = middle }
+    }
+    .By(if at >= 1.0 { high } else { low })
+}
+
+/// Whether more than `at` of the rows out of view lie above it once the content has moved up by `by`.
+priv fn List.is_past(l: List, t: Track, by: f32, at: f64) -> bool {
+    let (above, _, below) = l.spread(t, by)
+    above > at * (above + below)
+}
+
+/// Moves the content of a list to the place where `at` of the rows out of view lie above it. Rows further
+/// away have a height only once they are drawn, so this draws them and looks again.
+fn Ui.go_to_share<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.core.NodeId, at: f64, view: fn(mut Ui, mut S) -> ()) {
+    for n in 0..RUNS {
+        let .Some(k) = ui.list_at(list) else { return }
+        let l = ui.lists[k].plan
+        let count = ui.lists[k].count
+        let t = ui.track_of(k)
+        let to = ui.lists[k].reach_for(t, at)
+        if to is .By(y) {
+            let from = ui.scrolls[list.slot.to_u64()]
+            ui.put_scroll(list, ui.within_ends(list, ichor.Point { x: from.x, y: from.y + y }))
+            return
+        }
+        let stride = ui.lists[k].stride
+        let spare = rows_in(t.view * SPARE, stride)
+        let shown = rows_in(t.view, stride) + 1
+        // The first row in view, if those there are as tall as these.
+        let place = at * std.f64.max(count.to_f64() - (t.view / stride).to_f64(), 0.0)
+        let first = std.num.min(place.to_u64(), count - 1)
+        if n == 0 && (first + shown < l.first || first > l.last + shown) {
+            ui.lists[k].plan = Plan {
+                hold: .Top { index: first, key: .None, y: ((first.to_f64() - place) * stride.to_f64()).to_f32() }
+                first: minus(first, spare)
+                last: std.num.min(first + shown + spare, count)
+            }
+        } else if to is .Up {
+            // At least twice as many each time, because the average tells little when heights differ a lot.
+            ui.lists[k].plan.first = std.num.min(minus(first, spare), minus(l.first, l.last - l.first))
+        } else {
+            ui.lists[k].plan.last = std.num.min(std.num.max(first + shown + spare, l.last * 2 - l.first), count)
+        }
+        if ui.run == ui.fitted { ui.changed.clear() }
+        ui.run_view(mut state, view)
+    }
+}
 
 // ---- Tab
 //

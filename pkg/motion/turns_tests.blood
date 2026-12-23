@@ -1,0 +1,363 @@
+/// Any changes at any moment, against springs worked out in small steps from their equation of motion.
+namespace ichor.motion.tests
+
+/// Where a value of the model is heading, and how.
+@derive(Copy)
+priv enum Way {
+    Still
+    /// `pull` and `drag` give the acceleration: `-pull * (x - to) - drag * v`.
+    Spring { pull: f64, drag: f64 }
+    Ease { curve: motion.Ease, seconds: f64, x0: [f64; 4] }
+}
+
+/// One property of a node. `rest` is what it has without a track.
+priv struct Value {
+    x: [f64; 4]
+    v: [f64; 4] = [0.0; 4]
+    to: [f64; 4]
+    rest: [f64; 4]
+    way: Way = .Still
+    start: u64 = 0
+    /// The distance from the target that nobody can see.
+    near: f64
+}
+
+priv const STEP: f64 = 0.001
+
+priv fn value(x: [f64; 4], near: f64) -> Value { Value { x: x, to: x, rest: x, near: near } }
+
+priv fn Value.pull_to(mut p: Value, seconds: f64) {
+    let .Spring { pull, drag } = p.way else { return }
+    let n = std.f64.max((seconds / STEP).ceil(), 1.0)
+    let h = seconds / n
+    for _ in 0..n.to_u64() {
+        for k in 0..4 {
+            let (x, v) = (p.x[k] - p.to[k], p.v[k])
+            let (v1, a1) = (v, -pull * x - drag * v)
+            let (v2, a2) = (v + a1 * h / 2.0, -pull * (x + v1 * h / 2.0) - drag * (v + a1 * h / 2.0))
+            let (v3, a3) = (v + a2 * h / 2.0, -pull * (x + v2 * h / 2.0) - drag * (v + a2 * h / 2.0))
+            let (v4, a4) = (v + a3 * h, -pull * (x + v3 * h) - drag * (v + a3 * h))
+            p.x[k] += (v1 + 2.0 * v2 + 2.0 * v3 + v4) * h / 6.0
+            p.v[k] += (a1 + 2.0 * a2 + 2.0 * a3 + a4) * h / 6.0
+        }
+    }
+}
+
+priv fn height(curve: motion.Ease, u: f64) -> f64 {
+    let (y, _) = motion.ease_eval(curve, u.to_f32())
+    y.to_f64()
+}
+
+/// Moves on from moment `was` to `now`.
+priv fn Value.go(mut p: Value, was: u64, now: u64) {
+    if now <= p.start { return }
+    match p.way {
+        .Still => {}
+        .Spring { .. } => p.pull_to((now - std.num.max(was, p.start)).to_f64() * 1.0e-9)
+        .Ease { curve, seconds, x0 } => {
+            let u = (now - p.start).to_f64() * 1.0e-9 / seconds
+            if u >= 1.0 {
+                p.stop()
+                return
+            }
+            // The slope over a short stretch around `u`.
+            let (lo, hi) = (std.f64.max(u - 0.001, 0.0), std.f64.min(u + 0.001, 1.0))
+            let slope = (height(curve, hi) - height(curve, lo)) / (hi - lo)
+            for k in 0..4 {
+                p.x[k] = x0[k] + (p.to[k] - x0[k]) * height(curve, u)
+                p.v[k] = (p.to[k] - x0[k]) * slope / seconds
+            }
+        }
+    }
+}
+
+priv fn Value.stop(mut p: Value) {
+    p.x = p.to
+    p.v = [0.0; 4]
+    p.way = .Still
+}
+
+priv fn Value.send(mut p: Value, to: [f64; 4], how: ichor.motion.Transition, at: u64) {
+    if !(p.way is .Still) && p.to == to { return }
+    p.to = to
+    let moving = p.v != [0.0; 4]
+    if !moving && p.x == to {
+        p.way = .Still
+        return
+    }
+    p.start = if moving { at } else { at + (how.delay.to_f64() * 1.0e9).ceil().to_u64() }
+    p.way = match how.curve {
+        .Spring(s) => spring(s)
+        .Ease { curve, seconds } => {
+            if moving { spring(motion.Spring { duration: seconds, bounce: 0.0 }) } else { .Ease { curve: curve, seconds: seconds.to_f64(), x0: p.x } }
+        }
+    }
+}
+
+priv fn spring(s: motion.Spring) -> Way {
+    let w = motion.omega(s).to_f64()
+    .Spring { pull: w * w, drag: 2.0 * motion.zeta(s).to_f64() * w }
+}
+
+priv const PLACE: u64 = 0
+priv const EXTENT: u64 = 1
+priv const FADE: u64 = 2
+priv const GROWTH: u64 = 3
+priv const TINT: u64 = 4
+
+/// A node of the model. It is `leaving` from `exit` until `gone` names it.
+priv struct Body {
+    values: [Value; 5]
+    box: ichor.Rect = ichor.Rect { w: 100.0, h: 40.0 }
+    hidden: ichor.motion.Look = ichor.motion.Look {}
+    leaving: bool = false
+}
+
+priv fn body() -> Body {
+    Body { values: [
+        value([0.0; 4], 0.003_906_25), value([100.0, 40.0, 0.0, 0.0], 0.003_906_25), value([1.0, 0.0, 0.0, 0.0], 0.000_976_562_5),
+        value([1.0, 0.0, 0.0, 0.0], 0.000_01), value([0.0, 0.0, 0.0, 1.0], 0.000_976_562_5),
+    ] }
+}
+
+/// What the tracks say, or nothing if the property is at rest.
+priv fn told(t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> Option<[f64; 4]> {
+    let got: [f32; 4] = match kind {
+        0 => match t.offset(id, at) { .Some(p) => [p.x, p.y, 0.0, 0.0], .None => return .None }
+        1 => match t.size(id, at) { .Some(s) => [s.w, s.h, 0.0, 0.0], .None => return .None }
+        2 => match t.opacity(id, at) { .Some(o) => [o, 0.0, 0.0, 0.0], .None => return .None }
+        3 => match t.scale(id, at) { .Some(s) => [s, 0.0, 0.0, 0.0], .None => return .None }
+        _ => match t.color(id, .Fill, at) { .Some(c) => [c.r, c.g, c.b, c.a], .None => return .None }
+    }
+    .Some([got[0].to_f64(), got[1].to_f64(), got[2].to_f64(), got[3].to_f64()])
+}
+
+/// `x` as it can be seen: no size or color is below zero, and nothing is more than opaque.
+priv fn visible(kind: u64, x: [f64; 4]) -> [f64; 4] {
+    match kind {
+        1 => [std.f64.max(x[0], 0.0), std.f64.max(x[1], 0.0), 0.0, 0.0]
+        2 => [std.f64.clamp(x[0], 0.0, 1.0), 0.0, 0.0, 0.0]
+        4 => [std.f64.max(x[0], 0.0), std.f64.max(x[1], 0.0), std.f64.max(x[2], 0.0), std.f64.clamp(x[3], 0.0, 1.0)]
+        _ => x
+    }
+}
+
+priv fn far(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let most: f64 = 0.0
+    for k in 0..4 { most = std.f64.max(most, (a[k] - b[k]).abs()) }
+    most
+}
+
+/// Compares a value with its track and returns what is wrong. A track that has landed stops the model too.
+priv fn Value.agree(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> str {
+    let got = told(t, id, kind, at)
+    // This close to its target, the quickest spring here, of 0.1 s, still does 2 pi / 0.1 s of that a second.
+    let there = far(p.x, p.to) <= p.near * 1.2 && far(p.v, [0.0; 4]) <= p.near * 70.0
+    let .Some(now) = got else {
+        if !(p.way is .Still) {
+            if !there { return "is freed on its way" }
+            p.stop()
+        }
+        return if far(visible(kind, p.x), p.rest) > p.near { "shows as if at rest" } else { "" }
+    }
+    let size: f64 = 1.0
+    for k in 0..4 { size = std.f64.max(size, std.f64.max(p.x[k].abs(), p.to[k].abs())) }
+    let off = far(visible(kind, p.x), now)
+    if off > p.near * 3.0 + size * 0.000_05 { return "is off by $off" }
+    // It can pass its target at speed, so look a little later too.
+    let landed = now == p.to && told(t, id, kind, at + 3 * MS) == got && told(t, id, kind, at + 11 * MS) == got
+    if !(p.way is .Still) && landed && there { p.stop() }
+    ""
+}
+
+priv fn point(x: f32, y: f32) -> [f64; 4] { [x.to_f64(), y.to_f64(), 0.0, 0.0] }
+
+/// What has no place on screen never bounces, and is short in reduced motion.
+priv fn faded(how: ichor.motion.Transition, reduced: bool) -> ichor.motion.Transition {
+    let most: f32 = if reduced { 0.2 } else { 9.0 }
+    let curve: ichor.motion.Curve = match how.curve {
+        .Spring(s) => .Spring(motion.Spring { duration: std.f32.min(s.duration, most), bounce: 0.0 })
+        .Ease { curve, seconds } => .Ease { curve: curve, seconds: std.f32.min(seconds, most) }
+    }
+    ichor.motion.Transition { curve: curve, delay: if reduced { 0.0 } else { how.delay } }
+}
+
+/// Sends what `enter` and `exit` change from one look to the other.
+priv fn Body.look(mut b: Body, from: ichor.motion.Look, to: ichor.motion.Look, how: ichor.motion.Transition, at: u64, reduced: bool) {
+    let goals = [
+        (PLACE, point(from.offset.x, from.offset.y), point(to.offset.x, to.offset.y)), (FADE, point(from.opacity, 0.0), point(to.opacity, 0.0)),
+        (GROWTH, point(from.scale, 0.0), point(to.scale, 0.0)),
+    ]
+    for (kind, start, goal) in goals {
+        if reduced && kind != FADE { continue }
+        if b.values[kind].way is .Still && !b.leaving { b.values[kind].x = start }
+        b.values[kind].send(goal, if kind == FADE { faded(how, reduced) } else { how }, at)
+    }
+}
+
+priv fn draw_look(mut t: std.Tape) -> ichor.motion.Look {
+    ichor.motion.Look {
+        offset: if t.pick(2) == 0 { ichor.Point {} } else { ichor.Point { x: real(mut t, -300.0, 300.0), y: real(mut t, -300.0, 300.0) } }
+        scale: if t.pick(2) == 0 { 1.0 } else { real(mut t, 0.0, 1.5) }
+        opacity: if t.pick(2) == 0 { 1.0 } else { real(mut t, 0.0, 1.0) }
+    }
+}
+
+/// The least it can be, what it was, or anything.
+priv fn other(mut t: std.Tape, was: f32, lo: f32, hi: f32) -> f32 {
+    match t.pick(4) { 0 => lo, 1 => was, _ => real(mut t, lo, hi) }
+}
+
+/// A transition that is over within 3 s of any turn, from where on `motion` hurries a slower spring to its
+/// target.
+priv fn draw_how(mut t: std.Tape) -> ichor.motion.Transition {
+    let how = draw_transition(mut t)
+    let curve: ichor.motion.Curve = match how.curve {
+        .Spring(s) => .Spring(motion.Spring { duration: s.duration, bounce: std.f32.clamp(s.bounce, -0.3, 0.6) })
+        _ => how.curve
+    }
+    ichor.motion.Transition { curve: curve, delay: if t.pick(3) == 0 { real(mut t, 0.0, 0.3) } else { 0.0 } }
+}
+
+priv fn named(how: ichor.motion.Transition) -> str {
+    match how.curve {
+        .Spring(s) => "a spring of ${s.duration} s with bounce ${s.bounce}, after ${how.delay} s"
+        .Ease { curve, seconds } => "an ease of $seconds s that is halfway at ${height(curve, 0.5)}, after ${how.delay} s"
+    }
+}
+
+test "whatever turns around whenever, everything moves as its spring does and comes to rest" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let tracks = ichor.motion.Tracks.new()
+        let out = ichor.motion.Snapshot {}
+        let bodies: Vec<Body> = []
+        // Two of the three share a slot.
+        let ids = [node(1), node(5), node(2)]
+        for _ in ids { bodies.push(body()) }
+        let reduced = false
+        let now = SECOND
+        let ops = t.pick(12) + 1
+        for op in 0..ops {
+            // After the last change, enough for everything to come to rest.
+            let waits: Vec<u64> = if op + 1 == ops { [100 * MS, 300 * MS, 4 * SECOND] } else { [t.pick(300) * MS, t.pick(3) * t.pick(300) * MS] }
+            let which = t.pick(3)
+            let id = ids[which]
+            let b = bodies[which].clone()
+            let how = draw_how(mut t)
+            let what = t.pick(8)
+            let said = match what {
+                0 | 1 => {
+                    let to = ichor.Rect {
+                        x: other(mut t, b.box.x, -300.0, 300.0), y: other(mut t, b.box.y, -300.0, 300.0)
+                        w: other(mut t, b.box.w, 0.0, 300.0), h: other(mut t, b.box.h, 0.0, 300.0)
+                    }
+                    if !b.leaving {
+                        tracks.moved(id, b.box, to, how, now)
+                        b.values[EXTENT].rest = point(to.w, to.h)
+                        if !reduced {
+                            b.values[PLACE].x[0] += (b.box.x - to.x).to_f64()
+                            b.values[PLACE].x[1] += (b.box.y - to.y).to_f64()
+                            // It goes back to where layout puts it, from somewhere else than before.
+                            if b.box.x != to.x || b.box.y != to.y { b.values[PLACE].to[0] = 9999.0 }
+                            b.values[PLACE].send([0.0; 4], how, now)
+                            b.values[EXTENT].send(point(to.w, to.h), how, now)
+                        } else {
+                            b.values[EXTENT].to = point(to.w, to.h)
+                            b.values[EXTENT].stop()
+                        }
+                        b.box = to
+                    }
+                    "moves to ${to.x}, ${to.y}, ${to.w} x ${to.h}"
+                }
+                2 | 3 => {
+                    let was = b.values[TINT].rest
+                    let from = ichor.motion.Color { r: was[0].to_f32(), g: was[1].to_f32(), b: was[2].to_f32(), a: was[3].to_f32() }
+                    let to = ichor.motion.Color { r: other(mut t, from.r, 0.0, 1.0), g: other(mut t, from.g, 0.0, 1.0), b: other(mut t, from.b, 0.0, 1.0), a: 1.0 }
+                    // Now and then it has to stop where it is.
+                    if t.pick(4) == 3 { to = tracks.color(id, .Fill, now) ?? to }
+                    // What leaves keeps its colors.
+                    if !b.leaving {
+                        tracks.animate(id, .Color { part: .Fill, from: from, to: to }, how, now)
+                        let goal = [to.r.to_f64(), to.g.to_f64(), to.b.to_f64(), to.a.to_f64()]
+                        b.values[TINT].rest = goal
+                        b.values[TINT].send(goal, faded(how, reduced), now)
+                    }
+                    "turns ${to.r} ${to.g} ${to.b}"
+                }
+                4 | 5 => {
+                    let look = if b.leaving { b.hidden } else { draw_look(mut t) }
+                    tracks.enter(id, look, how, now)
+                    b.look(look, ichor.motion.Look {}, how, now, reduced)
+                    b.leaving = false
+                    "comes from ${look.offset.x}, ${look.scale}, ${look.opacity}"
+                }
+                6 => {
+                    // `Ui` sends a node out only once.
+                    let look = if b.leaving { b.hidden } else { draw_look(mut t) }
+                    if !b.leaving {
+                        tracks.exit(id, look, how, now)
+                        b.look(ichor.motion.Look {}, look, how, now, reduced)
+                    }
+                    b.hidden = look
+                    b.leaving = true
+                    "leaves for ${look.offset.x}, ${look.scale}, ${look.opacity}"
+                }
+                _ => {
+                    // What leaves while motion is reduced stays in its place. If it comes back once motion is on
+                    // again, `enter` starts from where it would have gone, and it jumps there. So does what
+                    // comes back with another look than it left with, which this test never does either.
+                    let leaving = false
+                    for k in 0..3 { if bodies[k].leaving { leaving = true } }
+                    reduced = !reduced || leaving
+                    tracks.set_reduced(reduced)
+                    if reduced {
+                        for k in 0..3 {
+                            for kind in [PLACE, EXTENT, GROWTH] {
+                                let v = if k == which { b.values[kind] } else { bodies[k].values[kind] }
+                                v.to = v.rest
+                                v.stop()
+                                if k == which { b.values[kind] = v } else { bodies[k].values[kind] = v }
+                            }
+                        }
+                    }
+                    "reduced: $reduced"
+                }
+            }
+            bodies[which] = b
+            t.show("${(now - SECOND) / MS} ms", "$which $said, ${named(how)}")
+            for wait in waits {
+                for w in [0u64, wait] {
+                    let was = now
+                    now += w
+                    let frame = t.pick(2) == 0
+                    for k in 0..3 {
+                        for kind in 0..5 {
+                            if w > 0 { bodies[k].values[kind].go(was, now) }
+                            let wrong = bodies[k].values[kind].agree(tracks, ids[k], kind, now)
+                            if wrong != "" {
+                                t.show("${(now - SECOND) / MS} ms", "value $kind of $k $wrong")
+                                return false
+                            }
+                        }
+                    }
+                    if !frame { continue }
+                    tracks.step(now, mut out)
+                    for k in 0..3 {
+                        if !tracks.gone.contains(ids[k]) { continue }
+                        for kind in [PLACE, FADE, GROWTH] {
+                            if !bodies[k].leaving || !(bodies[k].values[kind].way is .Still) {
+                                t.show("${(now - SECOND) / MS} ms", "$k is gone early")
+                                return false
+                            }
+                            let fresh = body()
+                            bodies[k].values[kind] = fresh.values[kind]
+                        }
+                        bodies[k].leaving = false
+                    }
+                }
+            }
+        }
+        tracks.step(now, mut out)
+        tracks.len() == 0 && tracks.wake(now) == .Idle
+    }
+}

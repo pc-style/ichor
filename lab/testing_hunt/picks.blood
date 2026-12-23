@@ -1,0 +1,152 @@
+/// Radio buttons and tabs whose choices come, go, change places and lock while someone uses them.
+namespace lab.testing_hunt
+
+@derive(Eq, Hash)
+pub struct Picks {
+    pub asks: ichor.work.Asks<News>
+    pub news: Vec<ichor.work.Fetch<u64>> = []
+    pub ways: Vec<u64> = []
+    pub way: u64 = 20
+    pub page: u64 = 20
+    pub locked: bool = false
+    pub across: bool = false
+}
+
+pub fn picks_with(move ways: Vec<u64>, move news: Vec<News>, across: bool) -> Picks {
+    let me = Picks { asks: ichor.work.Asks.new(), ways, across }
+    for one in news {
+        let f: ichor.work.Fetch<u64> = .Idle
+        f.ask(mut me.asks, one.clone())
+        me.news.push(f)
+    }
+    me
+}
+
+impl ichor.work.Program<News, News> for Picks {
+    fn take_asks(mut me: Picks) -> ichor.work.Asks<News> { me.asks.take() }
+    fn land(mut me: Picks, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: News) {
+        for f in mut me.news { let _ = f.land(ticket, 0) }
+        match answer {
+            .Remove(id) => me.ways.retain({ w => w != id })
+            .Insert(id) => {
+                if me.ways.contains(id) { return }
+                let at: u64 = 0
+                while at < me.ways.len() && me.ways[at] < id { at += 1 }
+                me.ways.insert(at, id) ?? ()
+            }
+            // The program chooses, and "turn" puts the last choice first.
+            .Set(id, text) => {
+                if text == "turn" { if !me.ways.is_empty() {
+                    let last = me.ways[me.ways.len() - 1]
+                    me.ways.truncate(me.ways.len() - 1)
+                    me.ways.insert(0, last) ?? ()
+                } } else {
+                    me.way = id
+                    me.page = id
+                }
+            }
+            .Lock => { me.locked = true }
+            .Unlock => { me.locked = false }
+        }
+    }
+}
+
+pub fn picks(mut ui: ichor.Ui, mut me: Picks) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fixed(90.0), scroll_y: true) { ui =>
+            let ways: Vec<(u64, str)> = []
+            let pages: Vec<(u64, str)> = []
+            for w in me.ways {
+                ways.push((w, "Way $w"))
+                pages.push((w, "Page $w"))
+            }
+            ui.radios("Ways", mut me.way, ways, disabled: me.locked, across: me.across)?
+            ui.button("Between") {}?
+            ui.tabs("Pages", mut me.page, pages, disabled: me.locked)?
+            // What a page holds is there only with it.
+            if me.page == 20 { ui.button("On 20") {}? }
+        }
+        ui.button("Below") {}?
+    } catch { ichor.Done {} => {} }
+}
+
+/// The choices of the group that node `i` is one of, in order, or nothing.
+priv fn choices_beside(s: ichor.testing.Snapshot, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let role = s.nodes[i].role
+    if !(role is .Radio | .Tab) { return out }
+    for j in 0..s.nodes.len().to_u32() { if s.nodes[j].role == role && s.nodes[j].parent == s.nodes[i].parent { out.push(j) } }
+    out
+}
+
+priv fn chosen_in(s: ichor.testing.Snapshot, all: Vec<u32>) -> Option<u32> {
+    for j in all { if s.nodes[j].selected == .Some(true) { return .Some(j) } }
+    .None
+}
+
+/// An arrow key chooses the next one, around the ends, shows it, and brings the focus along.
+priv fn arrows_choose(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    let .Press(key) = step else { return .None }
+    let .Some(at) = b.focus() else { return .None }
+    let all = choices_beside(b, at)
+    let n = all.len()
+    if n == 0 { return .None }
+    let radio = b.nodes[at].role is .Radio
+    let by: u64 = if key == "Right" || (radio && key == "Down") { 1 } else if key == "Left" || (radio && key == "Up") { n - 1 } else { return .None }
+    let k: u64 = 0
+    while all[k] != at { k += 1 }
+    let want: Option<str> = if b.nodes[at].disabled { chosen_in(b, all).map { move j => b.nodes[j].name.clone() } } else { .Some(b.nodes[all[(k + by) % n]].name.clone()) }
+    let now = s.focus() ?? return .Some("$key left nothing with the focus")
+    let beside = choices_beside(s, now)
+    let got = chosen_in(s, beside).map { move j => s.nodes[j].name.clone() }
+    if got != want { return .Some("$key on ${b.nodes[at].name} chose ${got ?? "nothing"} and not ${want ?? "nothing"}") }
+    if b.nodes[at].disabled { return .None }
+    if s.nodes[now].name != (want ?? "") { return .Some("$key chose ${got ?? "nothing"} and left the focus on ${s.nodes[now].name}") }
+    // With one choice left that is not chosen yet, the focus was on it before and does not move.
+    if s.nodes[now].unseen && n > 1 { return .Some("$key chose ${s.nodes[now].name}, which is out of sight") }
+    .None
+}
+
+/// In a group that has the focus, the chosen one has it. At most one is chosen.
+priv fn focus_is_on_the_chosen(_b: ichor.testing.Snapshot, _step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    for i in 0..s.nodes.len().to_u32() {
+        if s.nodes[i].selected != .Some(true) { continue }
+        for j in choices_beside(s, i) { if j != i && s.nodes[j].selected == .Some(true) { return .Some("${s.nodes[i].name} and ${s.nodes[j].name} are both chosen") } }
+    }
+    let .Some(at) = s.focus() else { return .None }
+    let .Some(on) = chosen_in(s, choices_beside(s, at)) else { return .None }
+    if on == at || s.nodes[at].disabled { return .None }
+    .Some("${s.nodes[on].name} is chosen and ${s.nodes[at].name} has the focus")
+}
+
+/// Tab goes past the other choices, and comes in at the chosen one, or at the first if none is.
+priv fn tab_stops_once(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    if !(step is .Press(key) && key.ends_with("Tab")) { return .None }
+    let .Some(now) = s.focus() else { return .None }
+    let all = choices_beside(s, now)
+    if all.is_empty() { return .None }
+    let stop = chosen_in(s, all) ?? all[0]
+    if stop != now { return .Some("Tab came to ${s.nodes[now].name} and not to ${s.nodes[stop].name}") }
+    // Without a chosen one, Shift+Tab goes from a later choice to the first before it leaves the group.
+    if b.focus() is .Some(was) && b.nodes[was].role == s.nodes[now].role && was != now && b.nodes[was].selected == .Some(true) { return .Some("Tab went from ${b.nodes[was].name} to ${s.nodes[now].name}") }
+    .None
+}
+
+/// The rules for radio buttons and tabs, with those that hold in every app.
+pub fn picking() -> Vec<ichor.testing.Rule> {
+    let all = ichor.testing.basics()
+    all.push(ichor.testing.Rule { name: "arrows choose the next one", check: arrows_choose })
+    all.push(ichor.testing.Rule { name: "the chosen one has the focus", check: focus_is_on_the_chosen })
+    all.push(ichor.testing.Rule { name: "Tab stops once", check: tab_stops_once })
+    all.push(ichor.testing.Rule { name: "Tab shows the focus", check: tab_shows_the_focus })
+    all
+}
+
+/// What finds a way to break one of `picking`. The news come at any time and in any order.
+pub fn explore_picks(move ways: Vec<u64>, move news: Vec<News>, across: bool, states: u32, walks: u32) -> ichor.testing.Outcome {
+    let app = ichor.testing.job_app(picks, news_name, bring, WINDOW, "Picks")
+    ichor.testing.try_explore(app, app.start(picks_with(move ways, move news, across)), picking(), ichor.testing.Explore {
+        states, walks, keys: ["Tab", "Shift+Tab", "Left", "Right", "Down", "Up", "Space"], wheel: [-40, 40]
+        answers: { what => [ichor.testing.Reply.Done(what.clone())] }
+    })
+}

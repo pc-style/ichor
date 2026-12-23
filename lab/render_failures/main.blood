@@ -121,9 +121,10 @@ priv fn lose(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.
             let swaps = lose_frames(c, silent)?
             // The textures of the small scene, then those of the gallery under the same names.
             let first = gpu.present(layer.raw, before.scene, before.list, before.updates, false)
-            for n in 1..lost { first = first && gpu.present(layer.raw, after.scene, after.list, if n == 1 { after.updates } else { nothing }, n % 2 == 0) }
+            // During a resize it waits for the frame, so it knows.
+            for n in 1..lost { first = first && gpu.present(layer.raw, after.scene, after.list, if n == 1 { after.updates } else { nothing }, n % 2 == 0) == (n % 2 != 0) }
             swap_back(swaps)
-            must(first, "a frame that the GPU will lose is refused")?
+            must(first, "a frame that the GPU will lose is refused, or one that it lost during a resize is not")?
             for _ in 0..later { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "a frame after a lost one is refused")? }
             let want = if lost == 1 { before } else { after }
             // It says so if a lost frame was among those it needed, and the next one is right.
@@ -200,7 +201,8 @@ priv fn memory(buffers: Obj) -> Vec<Vec<u8>> needs { Rt } {
 
 /// Draws on a GPU that starts no work until `gate` opens. The renderer has to give up, leave alone what
 /// the waiting frames use, and go on once the GPU does. If the window is `closed`, that happens before.
-priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: Obj, gate: Obj, closed: bool) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+/// If it is `live`, being resized, one frame waits that began right after another, and otherwise three.
+priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: Obj, gate: Obj, closed: bool, live: bool) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
     let nothing = ichor.scene.TextureUpdates.new()
     let got = ichor.render.Picture {}
     let gpu = ichor.render.MetalRenderer.new()?
@@ -209,8 +211,17 @@ priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: 
     let _ = gpu.render(before.scene, before.list, before.updates, mut got)?
     must(close(got, before.want), "the small scene is wrong")?
 
+    if live { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "a frame before the wait is refused")? }
     let gates = swap(c.queue, c"commandBuffer", c"ichorLabCommands", Bodies.gated().raw())?
-    for n in 0..3u64 { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "waiting frame $n is refused")? }
+    if live {
+        let start = std.perf.now_ns()
+        must(!gpu.present(layer.raw, before.scene, before.list, nothing, true), "a frame that waits counts as shown during a resize")?
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        must(ms < 1500, "a frame during a resize takes $ms ms to give up")?
+        say("  the GPU waits during a resize: present says no after $ms ms")?
+    } else {
+        for n in 0..3u64 { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "waiting frame $n is refused")? }
+    }
     let bytes = memory(buffers)
     let commits = swap(c.commands, c"commit", c"ichorLabCommit", Bodies.counted().raw())?
     Rt.note(place(), Rt.selector(COMMITS), 0, 0)
@@ -220,7 +231,7 @@ priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: 
         let shown = gpu.present(layer.raw, after.scene, after.list, after.updates, closed)
         let ms = (std.perf.now_ns() - start) / 1_000_000
         must(!shown, "a frame is shown although the GPU waits")?
-        must(ms < (if again == 0 { 1500 } else { 20 }), "present takes $ms ms to say no")?
+        must(ms < (if again == 0 && !live { 1500 } else { 20 }), "present takes $ms ms to say no")?
     }
     let from = std.perf.now_ns()
     let reason = try { let _ = gpu.render(after.scene, after.list, after.updates, mut got)?; "it worked" } catch { ichor.render.MetalError { reason } => reason }
@@ -241,7 +252,7 @@ priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: 
 
 priv fn slow(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
     let .Some(device) = Rt.device() else { fail Broken { what: "this machine has no Metal device" } }
-    for closed in [false, true] {
+    for (closed, live) in [(false, false), (true, false), (false, true), (true, true)] {
         let pool = Rt.pool_push()
         defer Rt.pool_pop(pool)
         let buffers = Rt.new(Rt.array_class())
@@ -249,7 +260,7 @@ priv fn slow(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.
         let gate = Rt.event(device)
         Rt.note(place(), Rt.selector(GATE), gate.raw, 0)
         let lists = swap(c.device, c"newBufferWithLength:options:", c"ichorLabBuffer:options:", Bodies.listed().raw())?
-        slow_frames(c, layer, before, after, buffers, gate, closed)?
+        slow_frames(c, layer, before, after, buffers, gate, closed, live)?
         Rt.set_signaled(gate, 1)
         let _ = Rt.wait_for(gate, 2, 300)
         swap_back([lists])

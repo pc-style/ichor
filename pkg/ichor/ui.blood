@@ -78,6 +78,7 @@ pub struct Ui {
     priv above: Above
     priv canvases: Canvases
     priv mover: Mover
+    bars: Bars
     /// The controls have to be listed again: one came, went, moved or was disabled.
     priv relist: bool
     priv pass: Pass
@@ -113,6 +114,12 @@ pub struct Ui {
     pub copied: Option<str>
     /// Asks the program to read the clipboard and send `WindowEvent.Paste`.
     pub wants_paste: bool
+    /// What came of the wish to close the window. See `take_leave`.
+    pub leave: Leave
+    /// A handler ran while the view asked nothing, so there may be new work. `take_leave` clears it, so it does
+    /// not last from one event to the next.
+    pub acted: bool
+    priv asking: Asking
     /// A handler ran in this pass, and that ended it.
     priv handled: bool
     /// It was one for keys, and did not use the key.
@@ -201,6 +208,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         above: Above {}
         canvases: new_canvases()
         mover: new_mover()
+        bars: Bars {}
         relist: false
         pass: .Idle
         target: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 }
@@ -223,6 +231,9 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         follows_focus: false
         copied: .None
         wants_paste: false
+        leave: .None
+        acted: false
+        asking: Asking {}
         handled: false
         declined: false
         skip: 0
@@ -275,6 +286,7 @@ pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
     ui.now = at
     if holds_caret(what) { ui.light_caret() }
+    ui.age_bars()
     // The caret goes with the keyboard, and nothing else may have to be drawn for that.
     if what is .Focused(_) && ui.marks is .Some(_) { ui.dirty = true }
     if what is .Resized(m) {
@@ -287,13 +299,22 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.skip_moves()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
-    if what is .Pointer(p) && p.kind is .Down { .. } {
+    if what is .CloseRequested {
+        ui.leave = .Waits
+        ui.build(mut state, view)
+    }
+    if what is .Pointer(p) && p.kind is .Down { .. } && ui.bars.grab is .None {
         ui.finish_composition(mut state, view)
         if ui.press_outside(mut state, p.at, view) {
             // Input still learns where the pointer is. The release that follows finds no button held.
             ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, ..p }), view)
             return
         }
+    }
+    if what is .Pointer(p) && ui.point_bar(mut state, p, view) {
+        ui.input.start(at, .Pointer(ichor.event.Pointer { kind: .Leave, ..p }))
+        ui.follow(mut state, .Nothing, view)
+        return
     }
     ui.input.start(at, what)
     ui.follow(mut state, match what {
@@ -303,6 +324,8 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         .Commit(t) | .Paste(t) => .Text(.Insert(t.clone()))
         _ => .Nothing
     }, view)
+    // The bar that the wheel brought up can be under the pointer.
+    if what is .Wheel(w) && ui.bar_at(w.at).is_some() { ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }), view) }
 }
 
 /// Takes all steps of an event.
@@ -464,6 +487,7 @@ fn Ui.deliver<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.Node
     ui.tree.keep()
     ui.finish_run()
     let took = ui.handled && !ui.declined
+    if took && !(ui.leave is .Waits) { ui.acted = true }
     ui.handled = false
     ui.stale = true
     if took && what is .Click && ui.trial is .None && ui.nodes[target.slot.to_u64()].closes {
@@ -508,8 +532,19 @@ priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.fitted = ui.run
 }
 
-/// Runs the view, and again while a list has to draw other rows than it did.
+/// Runs the view, and again while a wish to close the window has to go on.
 fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.run_rows(mut state, view)
+    let runs = 0u32
+    while ui.leave_goes_on() && runs < LEAVE_RUNS {
+        ui.run_rows(mut state, view)
+        runs += 1
+    }
+    ui.list_controls()
+}
+
+/// Runs the view, and again while a list has to draw other rows than it did.
+priv fn Ui.run_rows<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.run_view(mut state, view)
     let runs: u64 = 1
     ui.repeats = true
@@ -518,7 +553,6 @@ fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut 
         runs += 1
     }
     ui.repeats = false
-    ui.list_controls()
 }
 
 fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
@@ -528,6 +562,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.targets.begin_tags()
     ui.carets.clear()
     ui.follows_focus = false
+    ui.asking = ui.asking.again()
     if ui.checks_keys {
         ui.twin = .None
         ui.turns.clear()
@@ -581,6 +616,7 @@ fn Ui.tell_followers(mut ui: Ui) {
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
     ui.sweep_lists()
     ui.sweep_editors()
+    ui.prune_bars()
 }
 
 /// Ends a run of the view.

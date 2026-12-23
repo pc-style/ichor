@@ -43,16 +43,24 @@ Pulling keeps `main` an ordinary function: the program's state is a local value,
 
 The handler never runs inside itself. A `pump` deadline goes unnoticed while AppKit runs its loop, but `Waker.wake` gets through: 28 of 28 wakes arrived while a window's corner was being dragged, at most 110 ms apart (verified, `lab/platform_work`).
 
-## A logout waits until the program is done
+## A logout waits for the program, which can say no
 
 The Dock, a script, a logout and a restart send a quit event and wait for its answer. Asked through `terminate:`, we could only answer "cancelled", since our loop has to return first. macOS then says "NAME interrupted restart", and goes on once the process is gone (verified with a real logout and a real restart). `NSTerminateLater` does not help, because AppKit ends the process after a yes (Apple's documentation, not run).
 
-So the platform takes the quit event itself, keeps it with `suspendCurrentAppleEvent`, and answers when the `Platform` layer ends (`pkg/platform/mac_quit.blood`, verified with `lab/platform_quit`):
+So the platform takes the quit event itself, keeps it with `suspendCurrentAppleEvent`, and answers yes when the `Platform` layer ends, or no when the program calls `refuse_quit` (`pkg/platform/mac_quit.blood`, verified with `lab/platform_quit` and `lab/platform_leave`):
 
 - The program hears `QuitRequested` in its pump as before, `run` returns the state, and a program can save after that, inside or outside `provide`. A real restart waited for 5 s of saving inside and 10 s outside.
 - While the user holds a window's edge, the event comes once they let go.
 - macOS waits 45 s and then says that the program failed to quit. The logout goes on if it quits later.
-- A program that hears `QuitRequested` and stays open leaves the question unanswered for those 45 s. `ichor.app` always quits. One that wants to ask "Save changes?" needs a call that says no.
+- After a no, macOS says "NAME interrupted restart" and offers Cancel and Try Again. If the program ends while that notice is open, the restart goes on.
+- One no answers everybody who waits. Two callers at once both heard -128, "the user cancelled".
+
+`ui.before_close` builds "Save changes?" on this, for the close button, Command-Q and a logout alike (`pkg/ichor/leave.blood`). `Platform.raise` brings the window with the question to the front, also out of the Dock. `lab/platform_leave` has two windows with unsaved text and went through two real restarts:
+
+1. "Don't Save" in the first window brought up the question in the second. "Cancel" there stopped the restart, and both windows kept their text.
+2. "Save" in both ended the program with both texts saved, and the Mac restarted.
+
+"Don't Save" stays in the state until every window has agreed, and Ichor takes it back after a no. It also does so when a handler ran in any window while another one asked, and then asks again, because that handler may have changed any document (`pkg/app/leave_tests.blood`).
 
 ## A window can choose its look
 
@@ -133,6 +141,8 @@ All of this section is unverified.
 | Scale | `fractional-scale-v1`, known only after the window shows, so it arrives as `Resized` | `WM_DPICHANGED` |
 | Text input | `text-input-v3` | Text Services Framework, or IMM32 to begin with |
 | `NativeSurface` | Display and surface pointers for Vulkan | `HWND` |
+| `raise` | `xdg-activation-v1`, which the desktop may ignore | `SetForegroundWindow`, which often only flashes the taskbar |
+| `refuse_quit` | No protocol. The session manager of the desktop asks over D-Bus | `WM_QUERYENDSESSION` wants its answer at once, so refuse with a reason and ask the user after that |
 
 Two things do not fit the interface yet, both on Wayland:
 
