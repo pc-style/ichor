@@ -544,3 +544,197 @@ test "in a running program the shortcut brings the sheet, and closing it brings 
         assert ichor.platform.HeadlessControl.open_count() == 0
     }
 }
+
+@derive(Copy, ichor.Action)
+enum Act { Name }
+
+struct Note { naming: bool = false, path: str = "", asked: u64 = 0 }
+
+/// The entry of the menu bar opens a dialog, which says where the note goes.
+fn note(mut ui: ichor.Ui, mut me: Note) {
+    ui.menu_bar() { bar => bar.menu("File") { bar => bar.entry("Save As…", Act.Name) } }
+    try {
+        ui.on_action(Act.Name) { me.naming = true; me.asked += 1 }?
+        ui.text(if me.naming { "Where to?" } else { me.path })
+        if me.naming { ui.save_file("Note.txt") { path => me.naming = false; me.path = path ?? "none" }? }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the menu bar and the dialogs of the system work while a node is picked" {
+    provide { ichor.platform.Platform.Headless(10), ichor.inspect.Live, ichor.inspect.Sites } {
+        let send = [shortcut(), moved(ichor.Point { x: 5.0, y: 5.0 }), .Action(ichor.Action.code(Act.Name)), .Files(["/plan"])]
+        for i in 0..send.len() { ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: (i + 1) * 1_000, what: send[i].clone() }) }
+        let (asks, sheet) = (0u64, false)
+        let me = ichor.app.run(ichor.platform.WindowOptions { title: "Note", size: WINDOW }, Note {}, note, ichor.app.Setup {}) { _, scene, _, _, _ =>
+            if ichor.platform.HeadlessControl.window(FIRST) is .Some(w) && w.file_dialog is .Some(_) { asks += 1 }
+            // The sheet has an edge, and the program draws only a text.
+            sheet = !scene.quads.is_empty()
+            .Shown
+        }?
+        assert me.asked == 1 && me.path == "/plan" && asks > 0 && sheet
+    }
+}
+
+priv fn picture(w: u32, h: u32) -> ichor.Picture fails { ichor.PictureError } { ichor.Picture.from_rgba(w, h, Vec.filled((w * h * 4).to_u64(), 255u8))? }
+
+struct Wall { photo: ichor.Picture }
+
+fn wall(mut ui: ichor.Ui, mut me: Wall) {
+    ui.image(me.photo, "Cat", width: .Fixed(60.0), height: .Fixed(60.0), fit: .Cover)
+    ui.image(me.photo, "")
+}
+
+fn squeezed(mut ui: ichor.Ui, mut me: Wall) {
+    ui.column(width: .Fixed(60.0), height: .Fixed(0.0)) { ui => ui.image(me.photo, "", width: .Fill(1.0), height: .Fill(1.0), fit: .Cover) }
+}
+
+test "a picture is told with its size in pixels, also one that a screen reader passes over" {
+    provide { ichor.inspect.Sites } {
+        let ui = ichor.Ui.new(WINDOW)
+        ui.build(mut Wall { photo: picture(40, 20)? }, wall)
+        let cat = ui.find(.Image, "Cat") ?? ui.tree.root()
+        let f = ichor.inspect.facts(ui, cat)
+        assert f.kind == "Image" && f.name == "Cat" && about(f) == "width: 60\nheight: 60\npixels: 40 × 20\nfit: cover\n"
+        let f = ichor.inspect.facts(ui, ui.tree.id_at(ui.tree.next_sibling(cat.slot)))
+        assert f.kind == "Image" && f.name == "" && about(f) == "width: hug\nheight: hug\npixels: 40 × 20\nfit: inside\n"
+        assert f.tree.map({ it => it.kind.clone() }) == ["Window", "Image"]
+        // One without room has nothing with the renderer, and is a picture all the same.
+        let ui = ichor.Ui.new(WINDOW)
+        ui.build(mut Wall { photo: picture(40, 20)? }, squeezed)
+        let f = ichor.inspect.facts(ui, ui.tree.id_at(ui.tree.first_child(ui.tree.first_child(0))))
+        assert f.kind == "Image" && f.box.h == 0.0 && about(f).ends_with("pixels: 40 × 20\nfit: cover\n")
+    }
+}
+
+test "a large picture comes in parts while the sheet is open, and each part once" {
+    provide { ichor.platform.Platform.Headless(10), ichor.inspect.Live, ichor.inspect.Sites } {
+        // 9 MB, and a frame takes 4 at most. In a smaller window a smaller copy would do.
+        let size = ichor.Size { w: 1_200.0, h: 1_200.0 }
+        let start = Wall { photo: picture(1_500, 1_500)? }
+        for e in [shortcut(), moved(ichor.Point { x: 5.0, y: 5.0 })] { ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: e.clone() }) }
+        // How tall each texture is, how many of its rows came, and in how many parts.
+        let made: Vec<(ichor.scene.TextureId, u32, u32, u32)> = []
+        let images: u64 = 0
+        let _ = ichor.app.run(ichor.platform.WindowOptions { title: "Wall", size }, start, wall, ichor.app.Setup {}) { _, scene, textures, _, _ =>
+            for c in textures.changes {
+                if c.id().kind() != .Image { continue }
+                if c is .Create { id, height, .. } { made.push((id, height, 0, 0)) }
+                if c is .Write { id, tile, .. } {
+                    for k in 0..made.len() {
+                        if made[k].0 != id { continue }
+                        assert tile.v.to_u32() == made[k].2
+                        made[k].2 += tile.h.to_u32()
+                        made[k].3 += 1
+                    }
+                }
+            }
+            images = scene.images.len()
+            .Shown
+        }?
+        // For the one that is 60 points wide a sixteenth of the size is enough.
+        let heights = [m.1 for m in made]
+        heights.sort()
+        assert heights == [94, 1_500] && images == 2
+        for m in made { assert m.2 == m.1 && (m.1 == 94 || m.3 >= 3) }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+enum By { Name, Size }
+
+const COLUMNS: [ichor.Column<By>; 2] = [ichor.Column { id: .Name, name: "Name" }, ichor.Column { id: .Size, name: "Size", width: 100.0 }]
+
+struct Files { columns: ichor.Columns<By> = ichor.Columns.by(By.Size), chosen: ichor.Chosen = ichor.Chosen.new() }
+
+fn files(mut ui: ichor.Ui, mut me: Files) {
+    let cells = ui.cells(me.columns, COLUMNS)
+    try {
+        ui.table("Files") { ui =>
+            ui.heads(mut me.columns, COLUMNS, cells)?
+            ui.on_pick() { p => me.chosen.pick(p, 500) { i => i } }?
+            ui.list(mut me, 500, { _, i => i }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
+                ui.row(width: .Fill(1.0), height: .Fixed(20.0)) { ui =>
+                    ui.role(.Row, "File $i", selected: .Some(me.chosen.has(i)))
+                    ui.cell(cells, 0, "File $i")
+                    ui.write_cell(cells, 1) { out => out.push("$i KB") }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a table is told with its size, and a row, a cell and a header with their places in it" {
+    provide { ichor.inspect.Sites } {
+        let ui = ichor.Ui.new(WINDOW)
+        ui.build(mut Files {}, files)
+        let lines = lines_about(ui, .Table, "Files")
+        assert lines.contains("rows: 500\n") && lines.contains("columns: 2\n") && lines.starts_with("takes: ")
+        assert lines.contains("picks")
+        assert lines_about(ui, .Row, "File 3").contains("row: 3\n")
+        assert lines_about(ui, .Cell, "3 KB").contains("column: 1\n")
+        assert lines_about(ui, .ColumnHeader, "Size").contains("column: 1\nsorted: ascending\n")
+        assert !lines_about(ui, .ColumnHeader, "Name").contains("sorted")
+        let row = ichor.inspect.facts(ui, ui.find(.Row, "File 3") ?? ui.tree.root())
+        assert row.place.owner == "files" && row.tree.map({ it => it.kind.clone() }).contains("Table")
+    }
+}
+
+priv fn lines_about(ui: ichor.Ui, role: ichor.access.Role, name: str) -> str needs { ichor.inspect.Sites } { about(ichor.inspect.facts(ui, ui.find(role, name) ?? ui.tree.root())) }
+
+test "a long key leaves room for the name in the tree, and its row is as tall as the others" {
+    provide { ichor.inspect.Sites } {
+        let ui = ichor.Ui.new(WINDOW)
+        ichor.inspect.prepare(mut ui)
+        ui.build(mut Files {}, files)
+        // Ichor gives each header a hash as its key.
+        let head = ichor.inspect.facts(ui, ui.find(.ColumnHeader, "Size") ?? ui.tree.root())
+        assert head.tree[3].key.len() > 12
+        let size = ichor.Size { w: 300.0, h: 600.0 }
+        let own = ichor.Ui.new(size)
+        own.build(mut ichor.inspect.Sheet { panel: ichor.inspect.Panel { facts: head.clone() }, size }, ichor.inspect.sheet)
+        let row = own.find(.Item, "ColumnHeader") ?? own.tree.root()
+        assert own.rect(row).h == own.rect(own.find(.Item, "Table") ?? own.tree.root()).h
+        let name = own.tree.next_sibling(own.tree.first_child(row.slot))
+        assert own.label(name) == "Size" && own.rect(own.tree.id_at(name)).w > 40.0
+    }
+}
+
+struct Hint { many: bool = false, code: ichor.edit.Document }
+
+fn hint(mut ui: ichor.Ui, mut me: Hint) {
+    ui.column(color: ichor.Color.hex(0x111111), text_size: 10.0) { ui =>
+        ui.paragraph() { ui =>
+            ui.span("Żółw: ")
+            ui.span("Enter", weight: 600, color: ichor.Color.hex(0x3366aa))
+            ui.span(" or ", color: ichor.Color.hex(0x111111))
+            ui.span("Enter", font: .Mono, text_size: 8.5, fill: ichor.Color.hex(0xd0d0f0), radius: 3.0)
+            ui.span("święta są długie", weight: 700)
+            if me.many { for i in 0..9u64 { ui.span("$i", weight: 500) } }
+        }
+        try { ui.editor("Code", mut me.code, style: ichor.Style { height: .Fixed(60.0) })? } catch { ichor.Done {} => {} }
+    }
+}
+
+test "the parts of a text that look different are told, each with what it does not share with the rest" {
+    provide { ichor.inspect.Sites } {
+        let ui = ichor.Ui.new(WINDOW)
+        let me = Hint { code: ichor.edit.Document.new("let ż = \"ąę\"", language: "blood") }
+        ui.build(mut me, hint)
+        let text = "Żółw: Enter or Enterświęta są długie"
+        let spans = "spans: \"Enter\" sans 600, #3366aa\n: \"Enter\" mono 400, size 8.5, on #d0d0f0\n: \"święta są dł\u{2026}\" sans 700\n"
+        assert lines_about(ui, .Text, text) == "width: hug\nheight: hug\n$TEXT$spans"
+        me.many = true
+        ui.build(mut me, hint)
+        let id = ui.find(.Text, "${text}012345678") ?? ui.tree.root()
+        let f = ichor.inspect.facts(ui, id)
+        assert about(f).ends_with(": \"4\" sans 500\n: and 4 more\n")
+        // The sheet shows all of it, also the word that is there twice.
+        let own = ichor.Ui.new(WINDOW)
+        own.check_keys()
+        own.build(mut ichor.inspect.Sheet { panel: ichor.inspect.Panel { facts: f.clone() }, size: WINDOW }, ichor.inspect.sheet)
+        assert own.twin is .None
+        assert own.find(.Text, "\"Enter\" sans 600, #3366aa") is .Some(_) && own.find(.Text, "\"Enter\" mono 400, size 8.5, on #d0d0f0") is .Some(_)
+        let line = lines_about(ui, .Text, "let ż = \"ąę\"")
+        assert line.contains("spans: \"let\" #") && line.contains("\n: \"\"ąę\"\" #")
+    }
+}

@@ -2,7 +2,7 @@
 
 Reader: anyone who changes `ichor.image`, `ui.image` or how textures reach the renderer.
 
-**Ichor decodes PNG and JPEG with Blood's own `image` package and has no decoder of its own.** It reads sound files as Pillow does, and 748,000 damaged files brought no trap, no endless loop and no large allocation. `ichor.image` adds limits, turns photos upright and shrinks them. `ui.image` hands the renderer the copy of a picture that fits its size on the screen, and does so in parts, because a large one at once would cost 40 ms.
+**Ichor decodes PNG and JPEG with Blood's own `image` package and has no decoder of its own.** It reads sound files as Pillow does, and 928,000 damaged files brought no trap, no endless loop and no large allocation. `ichor.image` adds limits, shrinks photos, turns them upright and converts their colors to sRGB. `ui.image` hands the renderer the copy of a picture that fits its size on the screen, and does so in parts, because a large one at once would cost 40 ms.
 
 All times are from our Linux machines and release builds, unless a line says otherwise.
 
@@ -16,7 +16,7 @@ The oracle is Pillow 13, which uses libjpeg-turbo and zlib. `lab/image_oracle/co
 |---|---|
 | 2,125 sound files: PngSuite, Blood's own fixtures, and 1,500 generated ones in every color type, depth, filter and sampling | 2,109 are the same to the bit. Both refuse 13. We refuse one more, `xcsn0g01.png`, whose checksum is wrong. One JPEG with damaged restart markers differs in 56 pixels, and is in the list twice |
 | 348,000 damaged files, given to Blood's decoder | No trap, none over 0.1 s, none over 25 MB. 83 damaged PNG files gave other pixels than Pillow, all because of bits in the clear color that the standard says to ignore |
-| 400,000 damaged files, given to `ichor.image.decode` | No trap, none over 0.1 s, none over 13 MB |
+| 460,000 damaged files, given to `ichor.image.decode` | No trap, none over 0.1 s, none over 13 MB |
 
 Random damage does not find slow files, so `slow.py` builds 24 of them by hand. These are the worst:
 
@@ -57,6 +57,37 @@ Time and memory of `decode` for photos of 12 and 48 megapixels, by the longer si
 ## The EXIF orientation is read by hand
 
 Blood's `image` ignores EXIF, so a photo taken upright would lie on its side. `upright.blood` finds the orientation and turns the pixels. Our reader and the decoder have to agree on where a segment begins: a marker without a length, such as `ff 01`, moved ours out of step until a planted bug showed it. The property test therefore gives our reader damaged files directly, also those that the decoder refuses.
+
+## Colors are converted to sRGB
+
+Blood's `image` ignores color profiles, so a photo in Display P3 looked dull. `profile.blood` reads the ICC profile of a PNG or JPEG file and converts the picture after it is shrunk, before its smaller copies are made.
+
+**It reads only profiles that describe three lights, each with a column of a matrix and a curve.** Cameras, phones and displays write those. Profiles for gray, for print and with tables are passed over. So are the PNG chunks `cHRM`, `gAMA` and `cICP`. The oracle is LittleCMS, with relative colorimetric intent (`color.py`):
+
+| Files | Largest difference from LittleCMS, out of 255 | Without conversion |
+|---|---|---|
+| 25 made files: every kind of curve, six sets of primaries, and a JPEG whose profile is in two parts | 1 | up to 180 |
+| 39 of the Compact ICC Profiles, which other people wrote | 1 | up to 179 |
+| 4 photos and a logo in Display P3, and 2 photos without a profile | 1 | up to 103 |
+| A screenshot from a Mac, and Apple's own copies of it in Display P3 and sRGB | 1 | up to 114 |
+
+**A bad profile never costs the picture.** The picture then counts as sRGB. A profile has to add up to white and to have three curves that rise from black to white, with between a tenth and 0.6 of the light half way. Without the last rule, one wrong byte in a gamma made a picture nearly black. `damage.py ... profile` damages only the profile and repairs the checksums:
+
+| What became of 120,000 pictures | |
+|---|---|
+| The colors of the sound profile | 23,994 |
+| Counted as sRGB | 93,262 |
+| Other colors, because the damaged profile still makes sense | 2,744 |
+
+The worst of these other colors were 12 of 255 off on average. Passing over a profile of Display P3 costs about 11.
+
+The screenshot comes from `screencapture` on a cloud Mac. Apple's `sips` matched it to Display P3, and `decode` brings five flat colors back to within 3 of 255, as LittleCMS does. The virtual display of that Mac is described as sRGB, so the screenshot itself needs no conversion. Its curves, tables of 1,024 values, are read correctly: with the columns of Display P3 in the same profile, the largest difference from LittleCMS is 1.
+
+A profile may have at most 1 MB when it is unpacked, so a chunk that unpacks to 1 GB costs nothing.
+
+Converting takes 13 ms for each megapixel of the shrunk picture. A 12-megapixel photo in Display P3 takes 0.28 s instead of 0.12 at the default size, and 0.19 s instead of 0.16 at 1,600 pixels. A file in sRGB, or without a profile, is not converted and takes no longer.
+
+What sRGB cannot show is cut off at the edge of each light, as most programs do. Showing it would need a window in Display P3.
 
 ## Cloning a picture copies its pixels
 
@@ -126,18 +157,18 @@ The time does not matter much, but **photos over one megapixel flicker when they
 
 | Program that draws one text or one picture, on Linux | Bytes | More than the line above |
 |---|---|---|
-| Without pictures | 1,005,648 | |
-| With `ui.image` | 1,097,512 | 91,864 |
-| With `ichor.image.decode` | 1,882,696 | 785,184 |
+| Without pictures | 1,032,296 | |
+| With `ui.image` | 1,132,600 | 100,304 |
+| With `ichor.image.decode` | 1,925,528 | 792,928 |
 
-A program without pictures grew by 1,784 bytes when they came. `ichor` does not depend on `ichor.image`, so only an application that names the package has the decoders in it. About 330 KB of them is the two Lanczos filters.
+A program without pictures grew by 1,784 bytes when they came. `ichor` does not depend on `ichor.image`, so only an application that names the package has the decoders in it. About 330 KB of them is the two Lanczos filters, and 14 KB is for color profiles.
 
 ## What is missing
 
-- **Color profiles.** Every file is taken for sRGB, so a photo in Display P3 looks dull.
+- **Colors beyond sRGB**, which need a window in Display P3.
 - **HEIC**, which is what an iPhone saves by default, and other formats such as WebP and GIF. Blood's `image` decodes some of them. Nobody has run damaged files through those.
 - **A preview while a photo loads.** It appears as a whole.
-- **Not verified:** the time that a GPU takes for a strip, the first frames on a Mac while a picture is copied, and the choice of copies on a Mac.
+- **Not verified:** the time that a GPU takes for a strip, the first frames on a Mac while a picture is copied, the choice of copies on a Mac, and a screenshot from a display whose colors go beyond sRGB, such as that of a MacBook.
 
 ## How to repeat it
 
@@ -149,6 +180,9 @@ cd lab/image_oracle/compare
 /tmp/pil/bin/python -I damage.py /tmp/oracle raw 300000 1 /tmp/kept FILE...
 /tmp/pil/bin/python -I damage.py /tmp/oracle ours 300000 1 /tmp/kept FILE...
 /tmp/pil/bin/python -I slow.py /tmp/oracle
+/tmp/pil/bin/python -I color.py /tmp/oracle [FILE...]
+/tmp/pil/bin/python -I color.py make /tmp/icc
+/tmp/pil/bin/python -I damage.py /tmp/oracle profile 40000 1 /tmp/kept /tmp/icc/*
 ```
 
 The table of scrolling comes from a test that is not kept, because it needs to set the limit, which is private to `ichor`.

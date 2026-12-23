@@ -34,8 +34,9 @@ priv const MAX_CHUNKS: u64 = 65_536
 /// Job.Load(path) => .Loaded(try { .Ok(ichor.image.decode(read(path)?, longest: 1024)?) } catch { _ => .Err("...") })
 /// ```
 ///
-/// A photo is turned the way the camera was held. Color profiles are ignored: every file is taken for sRGB.
-/// Of an animation, the first picture counts.
+/// A photo is turned the way the camera was held. Its colors are converted to sRGB if the file says that they are in
+/// another space, such as Display P3. What sRGB cannot show gets less colorful. Of an animation, the first picture
+/// counts.
 pub fn decode(bytes: [u8], options: Options = Options {}) -> ichor.Picture fails { Error } {
     let is_png = begins(bytes, PNG)
     if !is_png && !begins(bytes, b"\xff\xd8") { fail Error.Unsupported }
@@ -56,6 +57,7 @@ pub fn decode(bytes: [u8], options: Options = Options {}) -> ichor.Picture fails
                 image.resize_with_cap(found, w, h, image.MAX_RASTER_PIXELS) catch { _ => fail image.Error.PixelLimit { w: header.w, h: header.h } }
             }
         }
+        if read_profile(if is_png { png_profile(file) } else { jpeg_profile(file) }) is .Some(p) { p.convert(mut found.pixels) }
         let turned = turn(move found, if is_png { 1 } else { orientation(file) })
         ichor.Picture.from_rgba(turned.w, turned.h, move turned.pixels)?
     } catch {
@@ -82,11 +84,19 @@ priv fn begins(file: [u8], with: [u8]) -> bool { file.len() >= with.len() && fil
 /// read such files, and some programs put data of their own there.
 priv fn png_end(file: [u8]) -> u64 {
     let at = PNG.len()
-    while file.len() - at >= 12 {
-        let size = std.bytes.load_u32_be(file, at).to_u64()
-        if size > file.len() - at - 12 { break }
-        at += 12 + size
-        if file[at - 8 - size..at - 4 - size].eq(b"IEND") { return at }
-    }
+    while next_chunk(file, mut at) is .Some((kind, _, _)) { if kind == chunk_kind(b"IEND") { return at } }
     file.len()
 }
+
+/// The kind of the chunk at `at` in a PNG file, and where its content begins and ends. Its checksum follows, and then
+/// `at` is behind that.
+priv fn next_chunk(file: [u8], mut at: u64) -> Option<(u32, u64, u64)> {
+    if file.len() - at < 12 { return .None }
+    let size = std.bytes.load_u32_be(file, at).to_u64()
+    if size > file.len() - at - 12 { return .None }
+    let from = at + 8
+    at += 12 + size
+    .Some((chunk_kind(file[from - 4..from]), from, from + size))
+}
+
+priv fn chunk_kind(name: [u8]) -> u32 { std.bytes.load_u32_be(name, 0) }
