@@ -1,9 +1,12 @@
-"""damage.py ORACLE raw|ours COUNT SEED KEEP FILE...: damages pictures at random and decodes each.
+"""damage.py ORACLE raw|ours|profile COUNT SEED KEEP FILE...: damages pictures at random and decodes each.
 
 Case N of a seed is always the same file. It runs with 2 GB of address space and 20 seconds. It prints a trap, a time
 over two seconds, more than 600 MB, and a damaged PNG that Pillow reads too but with other pixels (DIFFERS), and keeps
 that file in the directory KEEP. The last line sums up. With "ours" it runs `ichor.image.decode` and compares no pixels.
 PNG checksums are repaired in most cases: without that nearly every damaged file is refused at the first checksum.
+With "profile" it damages only the color profile, repairs all checksums, and runs `ichor.image.decode`. Then each file has
+to give a picture: with the colors of the file as they are, with those of the sound profile, or with others that a
+profile can still say (how far those are from right is in the last line). Take files from "color.py make".
 Needs pillow and numpy, and Linux for the memory limit."""
 import collections, multiprocessing, os, random, resource, struct, subprocess, sys, tempfile, time, zlib
 
@@ -94,6 +97,41 @@ def damage_jpeg(d, r, ways):
         if len(d) < 8: break
     return d
 
+def damage_profile(d, r, ways):
+    """Damages the color profile alone, or how it is packed."""
+    def scrambled(icc):
+        for _ in range(r.choice([1, 1, 2, 4])):
+            # Half of the time where the numbers for the colors are, behind the header and the list of parts.
+            if r.random() < 0.5 and len(icc) > 200: i = r.randrange(128, len(icc)); icc[i] = r.randrange(256); ways.append('one byte')
+            else: scramble(icc, r, ways)
+        return bytes(icc)
+    if d[:4] == b'\x89PNG':
+        parts = chunks(d); i = [p[0] for p in parts].index(b'iCCP'); name, packed = parts[i][1].split(b'\0', 1)
+        how = r.choice(['inside', 'inside', 'inside', 'packed', 'checksum']); ways.append(how)
+        if how == 'inside': parts[i][1] = name + b'\0\0' + zlib.compress(scrambled(bytearray(zlib.decompress(packed[1:]))))
+        elif how == 'packed': b = bytearray(parts[i][1]); scramble(b, r, ways); parts[i][1] = bytes(b)
+        out = bytearray(d[:8])
+        for k, (tag, body) in enumerate(parts): out += struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body) ^ (how == 'checksum' and k == i))
+        return out
+    at = 2; icc = b''; rest = bytearray(d[:2])
+    while d[at + 1] != 0xDA:
+        n = struct.unpack_from('>H', d, at + 2)[0]; body = d[at + 4:at + 2 + n]
+        if d[at + 1] == 0xE2 and body[:12] == b'ICC_PROFILE\0': icc += body[14:]
+        else: rest += d[at:at + 2 + n]
+        at += 2 + n
+    how = r.choice(['inside', 'inside', 'inside', 'numbers']); ways.append(how)
+    if how == 'inside': icc = scrambled(bytearray(icc))
+    size = r.choice([65519, 65519, 5000, 700]); cut = [icc[i:i + size] for i in range(0, len(icc), size)][:255] or [b'']
+    parts = [bytearray(b'ICC_PROFILE\0' + bytes([i + 1, len(cut)]) + c) for i, c in enumerate(cut)]
+    if how == 'numbers':
+        i = r.randrange(len(parts)); what = r.choice(['drop', 'twice', 'number', 'short', 'swap']); ways.append(what)
+        if what == 'drop': del parts[i]
+        elif what == 'twice': parts.insert(i, parts[i])
+        elif what == 'number': parts[i][r.choice([12, 13])] = r.choice([0, 1, 2, 255, r.randrange(256)])
+        elif what == 'short': del parts[i][r.randrange(len(parts[i])):]
+        else: r.shuffle(parts)
+    return rest[:2] + b''.join(b'\xff\xe2' + struct.pack('>H', len(p) + 2) + p for p in parts) + rest[2:] + d[at:]
+
 def key_too_big(d):
     """Whether the clear color of a PNG has bits that its samples have not. The standard says to ignore them, and Pillow does not."""
     found = dict(reversed(chunks(d))); head, key = found.get(b'IHDR', b''), found.get(b'tRNS', b'')
@@ -112,32 +150,58 @@ def compare(path, out):
     clear = (ours[..., 3] == 0) & (theirs[..., 3] == 0)
     return bool(((ours == theirs).all(-1) | clear).all())
 
+def decoded(exe, d, name):
+    """The colors that `ichor.image.decode` makes of `d`."""
+    import numpy as np
+    open(name, 'wb').write(d); subprocess.run([exe, 'ours', name, '16384', name + '.raw'], check=True, stdout=subprocess.DEVNULL)
+    return np.fromfile(name + '.raw', np.uint8).astype(int)
+
+SOUND = {}
+def colors_of(exe, path, name, got):
+    """What became of the colors in a file whose profile is damaged, and how far other ones are from right on average."""
+    if path not in SOUND:
+        d = open(path, 'rb').read()
+        # A profile in another space than red, green and blue does not count.
+        if d[:4] == b'\x89PNG': bare = bytearray(d[:8]) + b''.join(struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b)) for t, b in chunks(d) if t != b'iCCP')
+        else: bare = d.replace(b'ICC_PROFILE\0', b'ICC_PROFILE.')
+        SOUND[path] = decoded(exe, d, name + '.s'), decoded(exe, bare, name + '.s')
+    right, plain = SOUND[path]
+    if (got == right).all(): return 'read as before', 0
+    if (got == plain).all(): return 'read as sRGB', 0
+    return 'read with other colors', float(abs(got - right).mean())
+
 def one(job):
     exe, how, seed, n, path, keep, work = job
     r = random.Random(f'{seed}/{n}'); d = bytearray(open(path, 'rb').read()); ways = []
-    is_png = d[:4] == b'\x89PNG'; d = (damage_png if is_png else damage_jpeg)(d, r, ways)
+    is_png = d[:4] == b'\x89PNG'; d = (damage_profile if how == 'profile' else damage_png if is_png else damage_jpeg)(d, r, ways)
     name = f'{work}/{os.getpid()}'; open(name, 'wb').write(d)
     err = open(name + '.err', 'w+b'); start = time.time()
-    p = subprocess.Popen([exe, how, name] + [name + '.raw'] * (how == 'raw'), stdout=subprocess.DEVNULL, stderr=err, preexec_fn=limit)
+    p = subprocess.Popen([exe, 'ours', name, '16384', name + '.raw'] if how == 'profile' else [exe, how, name] + [name + '.raw'] * (how == 'raw'), stdout=subprocess.DEVNULL, stderr=err, preexec_fn=limit)
     timer = __import__('threading').Timer(20, p.kill); timer.start()
     _, status, used = os.wait4(p.pid, 0); timer.cancel(); p.returncode = os.waitstatus_to_exitcode(status); took = time.time() - start
     err.seek(0); said = err.read().decode('latin1')
+    off = 0
     if p.returncode == 0 and how == 'ours': end = 'read'
+    elif p.returncode == 0 and how == 'profile':
+        import numpy as np
+        end, off = colors_of(exe, path, name, np.fromfile(name + '.raw', np.uint8).astype(int))
     elif p.returncode == 0: end = 'read' if not is_png or key_too_big(d) or compare(name, name + '.raw') else 'DIFFERS'; os.unlink(name + '.raw')
     elif said.startswith('blood failure:'): end = 'refused ' + said.split(':', 1)[1].split()[0].split('.')[-1].strip('({')
     else: end = 'BROKE'
+    if how == 'profile' and not end.startswith('read'): end = 'BROKE'
     if end in ('BROKE', 'DIFFERS') or took > 2 or used.ru_maxrss > 600000:
         kept = f'{keep}/{seed}-{n}' + ('.png' if is_png else '.jpg'); os.makedirs(keep, exist_ok=True); open(kept, 'wb').write(d)
         print(end, f'{took:.2f} s {used.ru_maxrss // 1024} MB', os.path.basename(path), kept, ways, p.returncode, said[:300].replace('\n', ' '), flush=True)
-    return ('png ' if is_png else 'jpeg ') + end, took, used.ru_maxrss, os.path.basename(path), n, ways
+    return ('png ' if is_png else 'jpeg ') + end, took, used.ru_maxrss, os.path.basename(path), n, ways, off
 
 if __name__ == '__main__':
     exe, how, count, seed, keep, files = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6:]
-    work = tempfile.mkdtemp(prefix='damage'); start = time.time(); ends = collections.Counter(); hit = collections.Counter(); slow = most = (0,)
+    work = tempfile.mkdtemp(prefix='damage'); start = time.time(); ends = collections.Counter(); hit = collections.Counter(); slow = most = far = (0,)
     with multiprocessing.Pool() as pool:
-        for end, took, memory, name, n, ways in pool.imap_unordered(one, ((exe, how, seed, n, files[n % len(files)], keep, work) for n in range(count)), 16):
-            ends[end] += 1; slow = max(slow, (round(took, 2), name, n)); most = max(most, (memory // 1024, name, n))
+        for end, took, memory, name, n, ways, off in pool.imap_unordered(one, ((exe, how, seed, n, files[n % len(files)], keep, work) for n in range(count)), 16):
+            ends[end] += 1; slow = max(slow, (round(took, 2), name, n)); most = max(most, (memory // 1024, name, n)); far = max(far, (round(off, 1), name, n))
             for w in ways: hit[w] += 1
     print(f'{count} cases in {time.time() - start:.0f} s:', dict(ends), '; slowest in s:', slow, '; most MB:', most)
     print('ways:', dict(hit.most_common()))
+    if how == 'profile': print('colors furthest from right, 0..255 on average:', far)
     __import__('shutil').rmtree(work)

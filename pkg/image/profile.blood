@@ -1,0 +1,173 @@
+/// A file can say with an ICC profile what its colors mean. Ichor draws in sRGB, so a picture with other colors, such
+/// as Display P3 from a phone or those of the display in a screenshot, is converted. What sRGB cannot show becomes the
+/// nearest color on each of the three lights.
+///
+/// Only profiles count that describe three lights, each with a matrix column and a curve. That is what cameras, phones
+/// and displays write. Any other one, and one that makes no sense, is passed over, and the picture counts as sRGB.
+namespace ichor.image
+
+/// A profile of three lights has at most some ten thousand bytes. Larger ones hold tables for printing.
+priv const MAX_PROFILE: u64 = 1_048_576
+
+/// White in every ICC profile, as XYZ.
+priv const WHITE_POINT: [f32; 3] = [0.9642, 1.0, 0.8249]
+
+/// From XYZ with that white to linear sRGB, row by row.
+priv const TO_SRGB: [[f32; 3]; 3] = [[3.1338561, -1.6168667, -0.4906146], [-0.9787684, 1.9161415, 0.0334540], [0.0719453, -0.2289914, 1.4052427]]
+
+struct Profile {
+    /// How much light each of the 256 values stands for: first those of red, then green and blue.
+    light: Vec<f32>
+    /// From that light to linear sRGB, row by row.
+    matrix: [[f32; 3]; 3]
+}
+
+/// The bytes of the profile in a PNG file. Empty if there is none.
+priv fn png_profile(file: [u8]) -> Vec<u8> {
+    let at = PNG.len()
+    while next_chunk(file, mut at) is .Some((kind, from, to)) {
+        // It has to come before the pixels.
+        if kind == chunk_kind(b"IDAT") { return [] }
+        if kind != chunk_kind(b"iCCP") { continue }
+        // The decoder does not look at the checksum of a part that it does not need.
+        if std.bytes.load_u32_be(file, to) != std.hash.crc32(file[from - 4..to]) { return [] }
+        // A name with a zero behind it, another zero for the only kind of packing that there is, and the packed profile.
+        while from < to && file[from] != 0 { from += 1 }
+        if to - from < 2 { return [] }
+        return std.compress.deflate.inflate_zlib(file[from + 2..to], std.compress.deflate.Options { max_out: MAX_PROFILE }) catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge => []
+            std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => []
+        }
+    }
+    []
+}
+
+/// The same for a JPEG file. A long profile is in several segments, each of which says its number, from 1, and how many
+/// there are.
+priv fn jpeg_profile(file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let next: u8 = 1
+    let at: u64 = 2
+    while next_segment(file, mut at) is .Some((kind, from, to)) {
+        let body = file[from..to]
+        if kind != 0xe2 || body.len() < 14 || !body[0..12].eq(b"ICC_PROFILE\0") { continue }
+        if body[12] != next || body[13] < next || out.len() + body.len() > MAX_PROFILE { return [] }
+        out.push_bytes(body[14..])
+        if body[13] == next { return out }
+        next += 1
+    }
+    []
+}
+
+/// What a profile says, or nothing if it is not one of three lights, makes no sense, or says that the file is in sRGB.
+priv fn read_profile(file: [u8]) -> Option<Profile> {
+    if file.len() < 132 || !file[36..40].eq(b"acsp") || !file[16..20].eq(b"RGB ") || !file[20..24].eq(b"XYZ ") { return .None }
+    let p = Profile { light: Vec.with_capacity(768), matrix: [[0.0; 3]; 3] }
+    let white: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let column = tag(file, [b"rXYZ", b"gXYZ", b"bXYZ"][k])
+        if column.len() < 20 || !column[0..4].eq(b"XYZ ") { return .None }
+        for i in 0..3u64 {
+            let v = fixed(column, 8 + i * 4)
+            // No light is much brighter than all three together.
+            if v < -0.2 || v > 1.2 { return .None }
+            white[i] += v
+            for row in 0..3u64 { p.matrix[row][k] += TO_SRGB[row][i] * v }
+        }
+        if !push_curve(tag(file, [b"rTRC", b"gTRC", b"bTRC"][k]), mut p.light) { return .None }
+    }
+    for i in 0..3u64 { if std.f32.abs(white[i] - WHITE_POINT[i]) > 0.05 { return .None } }
+    if p.is_srgb() { .None } else { .Some(p) }
+}
+
+/// The part of a profile that is called `name`. Empty if there is none.
+priv fn tag(file: [u8], name: [u8]) -> [u8] {
+    let count = std.num.min(std.bytes.load_u32_be(file, 128).to_u64(), (file.len() - 132) / 12)
+    for i in 0..count {
+        let at = 132 + i * 12
+        if !file[at..at + 4].eq(name) { continue }
+        let from = std.bytes.load_u32_be(file, at + 4).to_u64()
+        let size = std.bytes.load_u32_be(file, at + 8).to_u64()
+        return if from + size <= file.len() { file[from..from + size] } else { file[0..0] }
+    }
+    file[0..0]
+}
+
+/// A number with 16 bits after the point.
+priv fn fixed(t: [u8], at: u64) -> f32 { std.bytes.load_u32_be(t, at).to_i32().to_f32() / 65536.0 }
+
+/// Adds how much light the 256 values of one color stand for. Returns whether it is a curve from about black up to about
+/// white.
+priv fn push_curve(t: [u8], mut light: Vec<f32>) -> bool {
+    if t.len() < 12 { return false }
+    // `(a * x + b) ^ g + e` from `d` on, and `c * x + f` before. Nothing below 0 is raised to a power, so the kinds
+    // that are `e` until `a * x + b` gets there need no `d`.
+    let (g, a, b, c, d, e, f): (f32, f32, f32, f32, f32, f32, f32) = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let table: [u8] = t[0..0]
+    if t[0..4].eq(b"curv") {
+        let n = std.bytes.load_u32_be(t, 8).to_u64()
+        if t.len() < 12 + n * 2 { return false }
+        if n == 1 { g = std.bytes.load_u16_be(t, 12).to_f32() / 256.0 }
+        if n > 1 { table = t[12..12 + n * 2] }
+    } else if t[0..4].eq(b"para") {
+        let kind = std.bytes.load_u16_be(t, 8).to_u64()
+        if kind > 4 || t.len() < 12 + [1u64, 3, 4, 5, 7][kind] * 4 { return false }
+        g = fixed(t, 12)
+        if kind > 0 { a = fixed(t, 16); b = fixed(t, 20) }
+        if kind == 2 { e = fixed(t, 24) }
+        if kind > 2 { c = fixed(t, 24); d = fixed(t, 28) }
+        if kind == 4 { e = fixed(t, 32); f = fixed(t, 36) }
+    } else { return false }
+    let first = light.len()
+    let top: f32 = 0.0
+    for i in 0..256u32 {
+        let x = i.to_f32() / 255.0
+        let y = if !table.is_empty() { between_steps(table, x) } else if x >= d { std.f32.pow(std.f32.max(a * x + b, 0.0), g) + e } else { c * x + f }
+        // A curve that somebody measured may go down a little. What is no number fails here as well.
+        if !(y >= top - 0.01 && y <= 1.01) { return false }
+        top = std.f32.max(top, y)
+        light.push(std.f32.min(std.f32.max(y, 0.0), 1.0))
+    }
+    // Half way there is 0.5 on a straight line, and 0.1 at a gamma of 3.3. Displays and files are in between. Beyond that
+    // a picture would be all black or all white.
+    let half = light[first + 128]
+    light[first] < 0.1 && half > 0.1 && half < 0.6 && light[first + 255] > 0.9
+}
+
+/// The value at `x` of the way through a table of numbers with 16 bits, on a straight line between two of them.
+priv fn between_steps(table: [u8], x: f32) -> f32 {
+    let last = table.len() / 2 - 1
+    let at = x * last.to_f32()
+    let i = std.num.min(at.to_u64(), last - 1)
+    let (low, high) = (std.bytes.load_u16_be(table, i * 2).to_f32(), std.bytes.load_u16_be(table, i * 2 + 2).to_f32())
+    (low + (high - low) * (at - i.to_f32())) / 65535.0
+}
+
+/// Whether nothing changes by more than rounding does: neither the grays nor colors with much or little of each light.
+priv fn Profile.is_srgb(p: Profile) -> bool {
+    let was: Vec<u8> = []
+    for i in 0..=255u8 { was.push_bytes([i, i, i, 255]) }
+    for i in 0..8u32 { for k in 0..4u32 { was.push(if i >> k & 1 == 1 { 192 } else { 64 }) } }
+    let now = was.clone()
+    p.convert(mut now)
+    for i in 0..was.len() { if (was[i].to_i32() - now[i].to_i32()).abs() > 1 { return false } }
+    true
+}
+
+/// Converts pixels whose colors are not multiplied by alpha.
+@overflow(wrap)
+fn Profile.convert(p: Profile, mut rgba: Vec<u8>) {
+    // What each value of red, green and blue adds to the three lights of sRGB.
+    let adds: [[f32; 4]; 768] = [[0.0; 4]; 768]
+    for k in 0..3u64 { for i in 0..256u64 { for row in 0..3u64 { adds[k * 256 + i][row] = p.matrix[row][k] * p.light[k * 256 + i] } } }
+    let count = rgba.len() / 4
+    let px = rgba.slice_mut(0, count * 4)
+    for i in 0..count {
+        let r = adds[px[i * 4].to_u64()]
+        let g = adds[256 + px[i * 4 + 1].to_u64()]
+        let b = adds[512 + px[i * 4 + 2].to_u64()]
+        px[i * 4] = color.to_srgb_u8(r[0] + g[0] + b[0])
+        px[i * 4 + 1] = color.to_srgb_u8(r[1] + g[1] + b[1])
+        px[i * 4 + 2] = color.to_srgb_u8(r[2] + g[2] + b[2])
+    }
+}

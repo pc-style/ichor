@@ -703,7 +703,7 @@ The whole photo shows, as large as it fits. `fit: .Cover` fills the frame instea
 
 Know three things about photos:
 
-- **Colors outside sRGB look dull.** Ichor ignores color profiles. Many phones save photos with more colors, in Display P3.
+- **Ichor draws in sRGB.** `decode` converts a file whose color profile says something else, such as Display P3, which many phones and Macs use. The strongest reds and greens of such a photo lose some of their color, because sRGB cannot show them.
 - **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
 
