@@ -691,11 +691,11 @@ A clone of a picture copies its pixels, which takes about 2.6 ms for each millio
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
 ```blood lab/guide/unsaved.blood
-ui.before_close(mut me.leaving, me.text != me.saved)
+ui.before_close(mut me.leaving, me.text != me.saved, me.text)
 if me.leaving is .Asks { ask(mut ui, mut me)? }
 ```
 
-`ui.before_close` says whether there is unsaved work. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+`ui.before_close` says whether there is unsaved work, and what it is. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
 
 ```blood lab/guide/unsaved.blood
 fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
@@ -712,6 +712,8 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 ```
 
 **"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+
+**"Don't Save" gives up what the last argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
 
 The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
 
