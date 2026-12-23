@@ -268,6 +268,29 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 
 **`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq`, `Hash` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
 
+## Tabs that hold more than a name
+
+`ui.tabs` takes a text for each tab. For the open files of an editor, `ui.tab_bar` holds one `ui.tab` for each, with whatever its block draws (`pkg/ichor/tab_bar.blood`):
+
+```blood
+ui.tab(if saved { name } else { "$name, not saved" }, me.tabs[i].id == me.front) { ui =>
+    ui.on_choose() { how => if how is .Arrow { me.bring(i) } else { me.write_in(i) } }?
+    ui.text(name)
+    if !saved { ui.text("●", text_size: 9.0) }
+    ui.close_button("Close $name") { me.close(i) }?
+}
+```
+
+**The bar does not take the chosen value as `mut`,** as `ui.tabs` does. `me.front` would then be lent to the bar while its blocks need all of `me`, to close a file or to ask about it. So each tab says whether it is the chosen one, and `on_choose` changes that.
+
+- **`on_choose` hears whether it was an arrow key.** A click on a tab puts the caret in its text. If an arrow did the same, the next arrow would move the caret and not go on to the next tab. An ordinary `on_click` could not tell the two apart.
+- **Tab stops at the bar once, and never at a close button.** W3C has it so too. The keyboard closes a tab with Delete or Backspace, which press its button. Holding the key closes only one, and after a click the first press only shows which tab has the focus.
+- **When a tab closes, the focus goes to the one that is chosen next,** also when a question came in between. So several can be closed in a row. If the focus was in the text of the tab, it goes on to the text that takes its place. This needs no code, and `lab/studio` no longer moves the focus itself when a tab closes.
+- **A screen reader hears the first argument of `ui.tab`,** such as "main.blood, not saved". There is no state of its own for unsaved work. The words belong to the application, which may be in another language.
+- **Tabs that find no room scroll.** They do not get narrower. A tab that is chosen comes into view, by scrolling the bar and nothing around it. A mouse wheel that only turns up and down scrolls sideways there. The bar shows no scroll bar, because that would lie over the tabs and take presses.
+
+`lab/studio` had 27 lines for its bar and has 18 now, with the arrow keys, Delete and the scrolling that it lacked. Not there: moving a tab by dragging it, and tabs that shrink.
+
 ## A submenu is an entry that opens a menu
 
 **`ui.submenu("Move to") { ui => .. }` stands among the entries of a menu,** and picking an entry in it closes both menus by the rule above.
