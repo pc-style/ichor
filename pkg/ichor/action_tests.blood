@@ -1,0 +1,154 @@
+namespace ichor.tests
+
+@derive(Copy, Hash, ichor.Action)
+enum Act { Save, Close, Go(u32) }
+
+/// Its first action has the same place in its enum as `Act.Save`.
+@derive(Copy, Hash, ichor.Action)
+enum Other { Print }
+
+priv const LEFT_SIDE: ichor.input.Tag = ichor.input.Tag { id: 1 }
+
+@derive(Hash)
+struct Desk { did: str = "", marked: bool = true, asks: bool = true, runs: u64 = 0 }
+
+/// Two sides with buttons. Only the left one is tagged, and only it has a handler of its own for Save.
+fn sides(mut ui: ichor.Ui, mut me: Desk) {
+    me.runs += 1
+    try {
+        ui.on_action(Act.Save) { me.did.push("window ") }?
+        ui.on_action(Other.Print) { me.did.push("print ") }?
+        ui.row() { ui =>
+            ui.column() { ui =>
+                if me.marked { ui.tag(LEFT_SIDE) }
+                if me.asks { ui.on_action(Act.Save) { me.did.push("left ") }? }
+                ui.on_action(Act.Go(2)) { me.did.push("two ") }?
+                ui.button("A") { me.did.push("a ") }?
+            }
+            ui.column() { ui =>
+                ui.on_click() { me.did.push("side ") }?
+                ui.on_action(Act.Go(3)) { me.did.push("three ") }?
+                ui.button("B") { me.did.push("b ") }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Seat { ui: ichor.Ui, me: Desk }
+
+priv fn seat() -> Seat {
+    let s = Seat { ui: ichor.Ui.new(WINDOW), me: Desk {} }
+    s.ui.build(mut s.me, sides)
+    s
+}
+
+priv fn strike(mut s: Seat, key: ichor.event.Key) { s.ui.handle(mut s.me, 0, .Key(key.clone()), sides) }
+
+/// What the keys did, in order.
+priv fn did(mut s: Seat, keys: Vec<ichor.event.Key>) -> str {
+    s.me.did = ""
+    for k in keys { strike(mut s, k) }
+    s.me.did.clone()
+}
+
+priv fn ctrl(c: str) -> ichor.event.Key { ichor.event.Key { down: true, name: .Char, base: c.clone(), mods: ichor.event.Mods { ctrl: true } } }
+
+priv fn on_ctrl(c: u32) -> ichor.input.Stroke { ichor.input.Stroke { key: .Char(c), mods: ichor.event.Mods { ctrl: true } } }
+
+test "an action goes to the innermost container around the focus that does it" {
+    let s = seat()
+    s.ui.bind([on_ctrl('s')], Act.Save)
+    assert did(mut s, [ctrl("s")]) == "window "
+    assert did(mut s, [TAB, ctrl("s")]) == "left "
+    assert did(mut s, [TAB, ctrl("s")]) == "window "
+    // The handler is gone in the next build, though no node changed.
+    s.me.asks = false
+    s.ui.build(mut s.me, sides)
+    assert did(mut s, [ichor.event.Key { mods: SHIFT, ..TAB }, ctrl("s")]) == "window "
+}
+
+test "a tag limits a binding to the container that has it now" {
+    let s = seat()
+    s.ui.bind([on_ctrl('s')], Act.Save, .Some(LEFT_SIDE))
+    assert did(mut s, [ctrl("s")]) == ""
+    assert did(mut s, [TAB, ctrl("s")]) == "left "
+    s.me.marked = false
+    s.ui.build(mut s.me, sides)
+    assert did(mut s, [ctrl("s")]) == ""
+}
+
+test "actions differ by what they carry and by their enum" {
+    let s = seat()
+    for n in [1u32, 2, 3] { s.ui.bind([on_ctrl('0' + n)], Act.Go(n)) }
+    s.ui.bind([on_ctrl('p')], Other.Print)
+    assert did(mut s, [TAB, ctrl("1")]) == ""
+    assert did(mut s, [ctrl("2")]) == "two "
+    assert did(mut s, [ctrl("p")]) == "print "
+    // The right side also takes clicks, which is something else.
+    assert did(mut s, [TAB, TAB, ctrl("3")]) == "three "
+}
+
+test "a key whose action nobody does keeps its usual meaning" {
+    let s = seat()
+    s.ui.bind([ichor.input.Stroke { key: .Name(.Enter) }], Act.Close)
+    s.ui.bind([ichor.input.Stroke { key: .Name(.Tab) }], Act.Close)
+    let before = s.me.runs
+    assert did(mut s, [TAB]) == "" && s.me.runs == before
+    assert did(mut s, [ENTER]) == "a "
+    s.ui.bind([ichor.input.Stroke { key: .Name(.Enter) }], Act.Save)
+    assert did(mut s, [ENTER]) == "left "
+}
+
+test "a chord that is given up types its first key late" {
+    let s = seat()
+    s.ui.bind([ichor.input.Stroke { key: .Char(' ') }, on_ctrl('s')], Act.Save)
+    assert did(mut s, [TAB, letter(" ")]) == ""
+    let due = s.ui.deadline() ?? 0
+    assert due == 1_000_000_000
+    s.ui.wake(mut s.me, due - 1, sides)
+    assert s.me.did == ""
+    s.ui.wake(mut s.me, due, sides)
+    assert s.me.did == "a " && s.ui.deadline() is .None
+    assert did(mut s, [letter(" "), ctrl("s")]) == "left "
+}
+
+test "Enter presses the focused node only, and nothing without a focus" {
+    let s = seat()
+    assert did(mut s, [TAB, TAB, ENTER]) == "side "
+    assert did(mut s, [TAB, ENTER]) == "b "
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, whole)
+    ui.handle(mut n, 0, .Key(ENTER.clone()), whole)
+    assert n == 0
+}
+
+/// The window itself takes a click.
+fn whole(mut ui: ichor.Ui, mut n: u64) {
+    try { ui.on_click() { n += 1 }? } catch { ichor.Done {} => {} }
+}
+
+fn quiet(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.column() { ui =>
+            ui.tag(LEFT_SIDE)
+            ui.on_action(Act.Save) { n += 1 }?
+            ui.button("A") { n += 100 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn save_warm(mut ui: ichor.Ui, mut n: u64, key: ichor.event.WindowEvent) { for _ in 0..5 { ui.handle(mut n, 0, key, quiet) } }
+
+test "an action with its handler and the build after it allocate nothing once warm" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, quiet)
+    ui.bind([on_ctrl('s')], Act.Save, .Some(LEFT_SIDE))
+    ui.handle(mut n, 0, .Key(TAB.clone()), quiet)
+    let key = ichor.event.WindowEvent.Key(ctrl("s"))
+    for _ in 0..5 { ui.handle(mut n, 0, key, quiet) }
+    save_warm(mut ui, mut n, key)
+    assert n == 10
+}

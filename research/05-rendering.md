@@ -160,10 +160,12 @@ A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing
 
 A chart line of 1,000 points at 2400 by 800 pixels takes 1.5 ms: 0.3 to clear, 0.1 to widen and 1.2 to fill (verified, same program). It would also send 1.9 MB of coverage to the GPU. That is too much for a shape that changes in every frame, so **other outlines keep coverage along their edge only**. The stroker of `svg` allocates nothing once warm and can be used as it is.
 
-## Shapes that a view paints: proposed, not built
+## Shapes that a view paints
 
-A view cannot store a block, so its shapes are recorded while it runs. `lab/render_canvas` compiles the types (verified):
+A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`. Outlines will be recorded the same way.
 
-- Recording a line of 10,000 steps and comparing it with the last recording takes 21 us and allocates nothing. The comparison says whether the window needs a new picture.
-- `fill` and `stroke` lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).
-- The view runs before layout, so it knows the size of its box only from the last layout. It has to run once more when that size changes.
+- A placed scene looks as if it had been drawn there, also when it is turned, squeezed or cut off (verified, `pkg/render/cpu_tests.blood`).
+- The view runs before layout, so a canvas paints for the size of the last one. When layout then gives it another size, the view runs once more at the end of the event, and never more than once. A canvas whose size never settles shows what it painted, cut off at its box (verified, `pkg/ichor/canvas_tests.blood`).
+- A warm canvas allocates nothing, also when it paints something else (verified, same tests).
+- Recording an outline of 10,000 steps and comparing it with the last recording takes 21 us and allocates nothing (verified with stand-in types, `lab/render_canvas`).
+- `fill` and `stroke` will lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).
