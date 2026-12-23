@@ -313,6 +313,56 @@ priv fn time_out(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.
     say("real failures: the picture and its textures come back")?
 }
 
+/// Shows a frame as a window does, with a pool of its own. Metal's own objects hold what the frame used
+/// until that is empty.
+priv fn shown(mut gpu: ichor.render.MetalRenderer, layer: Obj, s: Shot, u: ichor.scene.TextureUpdates) -> bool needs { Rt, ichor.render.MetalCalls } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    gpu.present(layer.raw, s.scene, s.list, u, false)
+}
+
+/// Sends a picture of 16 MB through every set of buffers, and expects that Metal has the memory back a few
+/// small frames later.
+priv fn large(layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let .Some(device) = Rt.device() else { fail Broken { what: "there is no GPU" } }
+    defer Rt.release(device)
+    let id = ichor.scene.TextureId.image(900)
+    let side: u32 = 2048
+    let texels = Vec.zeroed_u8(side.to_u64() * side.to_u64() * 4)
+    let nothing = ichor.scene.TextureUpdates.new()
+    let got = ichor.render.Picture {}
+    for window in [false, true] {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let gpu = ichor.render.MetalRenderer.new()?
+        defer ichor.render.MetalRenderer.release(move gpu)
+        gpu.attach(layer.raw)
+        for i in 0..4u32 { let _ = gpu.render(before.scene, before.list, if i == 0 { before.updates } else { nothing }, mut got)? }
+        let start = Rt.allocated(device)
+        let most = start
+        for i in 0..3u32 {
+            let u = ichor.scene.TextureUpdates.new()
+            u.create(id, side, side)
+            u.write(id, ichor.scene.Tile { u: 0, v: 0, w: side.to_u16(), h: side.to_u16() }, texels)
+            if window { must(shown(mut gpu, layer, before, u), "a frame with a large picture is refused")? } else { let _ = gpu.render(before.scene, before.list, u, mut got)? }
+            most = std.num.max(most, Rt.allocated(device))
+        }
+        let gone = ichor.scene.TextureUpdates.new()
+        gone.remove(id)
+        for i in 0..8u32 {
+            if window { must(shown(mut gpu, layer, before, if i == 0 { gone } else { nothing }), "a small frame after a large picture is refused")? }
+            else { let _ = gpu.render(before.scene, before.list, if i == 0 { gone } else { nothing }, mut got)? }
+        }
+        let _ = gpu.render(before.scene, before.list, nothing, mut got)?
+        must(close(got, before.want), "the small scene is wrong after a large picture")?
+        let left = Rt.allocated(device)
+        let _ = gpu.render(after.scene, after.list, after.updates, mut got)?
+        must(close(got, after.want), "the gallery is wrong after a large picture")?
+        say("large pictures, ${if window { "present" } else { "render" }}: ${start / 1024} KB before, ${most / 1024} KB at most, ${left / 1024} KB a few frames later")?
+        must(most > start + 60_000_000 && left < start + 1_000_000, "the memory for a large picture stays")?
+    }
+}
+
 priv fn failures() needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
     let pool = Rt.pool_push()
     defer Rt.pool_pop(pool)
@@ -326,6 +376,7 @@ priv fn failures() needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } 
     let after = shot(move gallery, move changes, mut cpu)
     let c = classes()?
     let layer = Rt.new(Rt.layer_class())
+    large(layer, before, after)?
     endure(layer, before)?
     slow(c, layer, before, after)?
     time_out(c, layer, before, after)?
