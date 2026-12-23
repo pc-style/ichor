@@ -1,0 +1,173 @@
+/// First baselines. `Layout.bases` holds the one each box has at its natural height, which most
+/// boxes get. A box that gets another height is looked into again.
+namespace ichor.layout
+
+/// A line whose first baseline is still being worked out.
+@derive(Copy)
+priv struct Line {
+    box: u32
+    first: u32
+    /// The child to look at next.
+    next: u32
+    height: i32
+    /// The lowest first baseline among the children looked at.
+    ascent: i32 = 0
+    /// How low the first child's baseline can come before the child reaches the line's end.
+    lowest: i64 = 0
+    /// What to do with the answer, as in `baseline`.
+    down: i64 = 0
+    end: i64 = 0
+}
+
+/// Where a box puts its first child, before a baseline moves it.
+@derive(Copy)
+priv struct First {
+    start: i64
+    length: i32
+    /// How tall the child's line is.
+    line: i32
+}
+
+/// The first baseline of a node at some height: its own when it is measured, and that of its
+/// first line or first child otherwise. A node without either stands on its bottom edge. One that
+/// scrolls counts as not scrolled, and has its baseline no lower than its bottom edge.
+///
+/// This goes down through first children while they get another height than their natural one. In
+/// a line that is too short, it goes down into every child that is cut.
+priv fn baseline(mut l: Layout, tree: ichor.tree.Tree, n: u32, height: i32) -> i32 {
+    let at = n
+    let h = height
+    // The answer for the box at hand moves down this far, and then not past the end.
+    let down: i64 = 0
+    let end = LONGEST.to_i64()
+    loop {
+        let r = l.y.rules[at]
+        if r.scroll { end = std.num.min(end, down + h.to_i64()) }
+        let flow = l.shapes[at].flow
+        let base = h.to_i64()
+        if flow is .Measured {
+            base = shorter(r.lead, h).to_i64() + l.contents[at].base.to_i64()
+        } else {
+            let c = first_in_flow(l.y.sides, tree, at)
+            if c != ichor.tree.NONE {
+                let s = l.y.sides[c]
+                let first = l.first_place(tree, at, c, h)
+                down += first.start
+                if first.length != s.natural {
+                    // On a baseline this means that it is cut, so it takes the whole line.
+                    at = c
+                    h = first.length
+                    continue
+                }
+                base = l.bases[c].to_i64()
+                if flow is .Row | .Wrap | .Grid && on_baseline(s.terms, r.align) {
+                    let lowest = (first.line - shorter(first.length, first.line)).to_i64() + base
+                    l.work.waiting.push(Line { box: at, first: c, next: c, height: first.line, lowest, down, end })
+                    down = 0
+                    end = LONGEST.to_i64()
+                }
+            }
+        }
+        base = std.num.min(base + down, end)
+        loop {
+            let count = l.work.waiting.len()
+            if count == 0 { return capped(base) }
+            let line = l.work.waiting[count - 1]
+            l.work.waiting.truncate(count - 1)
+            line.ascent = longer(line.ascent, capped(base))
+            let cut = l.next_cut(tree, mut line)
+            if cut != ichor.tree.NONE {
+                l.work.waiting.push(line)
+                at = cut
+                h = fit(l.y.sides[cut], line.height.to_i64())
+                down = 0
+                end = LONGEST.to_i64()
+                break
+            }
+            base = std.num.min(line.down + std.num.min(line.ascent.to_i64(), line.lowest), line.end)
+        }
+    }
+}
+
+/// Where a box of this height puts `c`, its first child in the flow.
+priv fn Layout.first_place(mut l: Layout, tree: ichor.tree.Tree, n: u32, c: u32, height: i32) -> First {
+    let r = l.y.rules[n]
+    let s = l.y.sides[c]
+    let (from, inner) = inside(r, height)
+    let shape = l.shapes[n]
+    if shape.flow is .Column {
+        if r.align is .Start | .Baseline | .Between && !(s.terms.want is .Fill) && (r.scroll || l.has_room(n, height)) {
+            return First { start: from.to_i64(), length: s.natural, line: s.natural }
+        }
+        let _ = gather(l.y.sides, tree, c, ichor.tree.NONE, mut l.work.claims)
+        let room = if r.scroll { std.num.max(inner, line_need(l.work.claims, shape.gap)) } else { inner }
+        line_up(mut l.work.claims, room, shape.gap, r.align)
+        let got = l.work.claims[0]
+        return First { start: from.to_i64() + got.start.to_i64(), length: got.length, line: got.length }
+    }
+    let room = if r.scroll { std.num.max(inner, need_y(mut l, tree, n)) } else { inner }
+    let line = capped(room)
+    if shape.flow is .Wrap | .Grid {
+        claim_lines(mut l, tree, n)
+        line_up(mut l.work.claims, room, shape.line_gap, .Start)
+        line = l.work.claims[0].length
+    }
+    let length = fit(s, line.to_i64())
+    First { start: from.to_i64() + offset(s.terms.own ?? r.align, (line - length).to_i64(), 0, 1), length, line }
+}
+
+/// Whether a box of this height surely has room for its content, without adding it up.
+priv fn Layout.has_room(l: Layout, n: u32, height: i32) -> bool {
+    let s = l.y.sides[n]
+    height >= s.natural && s.natural < s.terms.high && !(s.terms.want is .Fixed) && l.shapes[n].aspect == 0.0
+}
+
+/// Takes the children of a line into its ascent, up to one that is cut. Returns that one.
+priv fn Layout.next_cut(l: Layout, tree: ichor.tree.Tree, mut line: Line) -> u32 {
+    let wraps = !(l.shapes[line.box].flow is .Row)
+    let align = l.y.rules[line.box].align
+    while line.next != ichor.tree.NONE {
+        let c = line.next
+        if wraps && c != line.first && l.work.marks[c] & BREAK != 0 { break }
+        line.next = tree.next_sibling(c)
+        let s = l.y.sides[c]
+        if s.terms.pinned || !on_baseline(s.terms, align) { continue }
+        if fit(s, line.height.to_i64()) != s.natural { return c }
+        line.ascent = longer(line.ascent, l.bases[c])
+    }
+    ichor.tree.NONE
+}
+
+/// The lowest first baseline in the line that starts with `first`, once the line is this tall.
+priv fn ascent(mut l: Layout, tree: ichor.tree.Tree, n: u32, first: u32, height: i32) -> i32 {
+    let line = Line { box: n, first, next: first, height }
+    loop {
+        let cut = l.next_cut(tree, mut line)
+        if cut == ichor.tree.NONE { return line.ascent }
+        line.ascent = longer(line.ascent, baseline(mut l, tree, cut, fit(l.y.sides[cut], height.to_i64())))
+    }
+}
+
+/// Whether a child takes part in lining up first baselines. One that fills the height does not.
+priv fn on_baseline(t: Terms, align: Align) -> bool {
+    (t.own ?? align) is .Baseline && !(t.want is .Fill)
+}
+
+/// The first child that is not pinned.
+priv fn first_in_flow(sides: [Side], tree: ichor.tree.Tree, n: u32) -> u32 {
+    let c = tree.first_child(n)
+    while c != ichor.tree.NONE && sides[c].terms.pinned { c = tree.next_sibling(c) }
+    c
+}
+
+/// What a box that was worked out again means for its parent when its natural height and baseline
+/// are as they were. At another height its baseline may still be a new one, and the parent has to
+/// look at that if its own baseline or the place of its children can depend on it.
+priv fn base_effect(l: Layout, tree: ichor.tree.Tree, p: u32, c: u32) -> u8 {
+    let s = l.y.sides[c]
+    if s.terms.pinned { return 0 }
+    if l.shapes[p].flow is .Row | .Wrap | .Grid && on_baseline(s.terms, l.y.rules[p].align) {
+        return if s.length == s.natural { BASE } else { BASE | PLACE }
+    }
+    if first_in_flow(l.y.sides, tree, p) == c { BASE } else { 0 }
+}

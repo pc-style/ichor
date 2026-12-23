@@ -10,6 +10,8 @@ This records what is decided, what is a hypothesis, and what is open. The lead t
 - `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).
 - `ichor.event` holds everything a platform can tell a program, as plain data that input, testing and replay share. `ichor.platform` is the service that delivers it. The program owns the loop and calls `Platform.pump` with a handler.
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.
+- A logout or restart waits until the `Platform` layer ends, so a program can save after its window closed. No program can refuse yet, for example to ask "Save changes?" (`research/10-platform.md`).
+- An application takes in Ichor as a Git submodule. Blood refuses `std.Unsafe` to every fetched package, so a Git dependency could not open a window (`research/09-api.md`).
 - Animation takes absolute time. Each frame samples its tracks at `Frame.target`, the time it is expected on screen, so any frame can be replayed alone.
 - Every scene instance names an entry in a transform table that has no fixed limit, and glyphs have their own small instance format. Rune started with one 128-byte instance for everything and had to add both (`research/04-rune.md`). A scroll still rewrites instances, because each one stores the pixels it may touch.
 - Every tree node is a box. A component that groups several children opens no node of its own: it only changes the keys of what it contains. A component that should be skipped as a whole has one box around it.
@@ -67,6 +69,10 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **Menus, popovers, tooltips and modals are layers above the rest.** `ui.popover`, `ui.tooltip` and `ui.modal` are called inside the container they belong to, and one is open for as long as the view calls it (`lab/layout_above`). `ui.on_dismiss() { me.menu = false }?` runs on Escape, on a press outside, and when the user scrolls a menu that has the focus out of sight. A layer without it stays. Clicks, hover and the wheel stop at a layer. Keys and actions go on from a menu to the container that opened it, but never past a modal. `focus: true` moves the focus into a popover and keeps it there, which a menu wants and a list of completions does not. In such a popover Up, Down, Home, End, Page Up and Page Down move the focus as Tab does, and like Tab they do not reach what is behind it. `at:` opens a popover at a point of its container, such as where the pointer was pressed. A modal needs a name, because a screen reader says it.
 
+`ui.menu("More") { ui => .. }?` is a button with such a popover, and keeps by itself whether that is open. `ui.entry("Remove") { .. }?` runs its handler and then dismisses the popover around it, and those further out that have entries of their own. So it works in a popover of the application too.
+
+**A control with a value takes it as `mut`, changes only that, and ends the pass.** `ui.checkbox`, `ui.switch`, `ui.radios` and `ui.tabs` do not return that they changed something. Code that follows a change stands in the `catch` of the call, because below it the view would go on with state that is no longer what it was built from (`lab/api_told`, `research/09-api.md`). Radio buttons and tabs are one Tab stop, and the arrow keys choose.
+
 **Several windows show one state.** `ichor.desktop.run_windows` asks the state which windows are open (`ichor.app.Windows`), so a handler opens or closes one by changing the state. Name a window by something that stays, such as the id of its document.
 
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
@@ -100,7 +106,7 @@ Handlers are not stored. Blood can keep a named function beside a payload, but r
 - Calls on one source line share a site and match in order. The VM test engine tells them apart, so it can hide a mistake.
 - A site is an address: good within a run, never saved.
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
-- Only a workspace member may declare the types. An application that fetches Ichor as a package has to include its own copy of `pkg/site/site.blood`.
+- Only a workspace member may declare the types. An application that has Ichor as a Git submodule makes `ichor.site` one, so it needs no copy.
 
 **The whole view runs again after each input.** With realistic rows, which format strings and compute styles, a full run costs 27 to 30 ns per node, so 1 ms covers about 35,000 nodes. There is no dependency graph: it wins only when nothing changed, and then the runtime does not run the view at all. An editor and a chat with virtual lists take 30 and 21 us (`research/07-state.md`). A component that costs much more than that can be skipped while its input is unchanged: `ui.part(mut row, (on, theme), draw_row)`, built on `ichor.state`. Its view is a `fn` value, so it cannot read anything it did not list and go stale. `Ui` does not offer it yet.
 

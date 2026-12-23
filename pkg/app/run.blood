@@ -24,9 +24,10 @@ priv fn nothing(mut _ui: ichor.Ui) {}
 /// close the window or quit.
 ///
 /// `draw` puts a finished scene on the surface, after it applied `textures`, which holds the glyphs that
-/// are new since the last scene. It returns false when the surface had no room for a picture. Nothing of
-/// that call may then have been applied, and the next one brings it again. `draw` is called only when the
-/// picture changed or the system asks for one, so a window that rests costs nothing.
+/// are new since the last scene. It returns false when no picture came about. Nothing of that call may then
+/// have been applied, and the next one brings it again, after 100 ms at first and after 1 s in the end.
+/// `draw` is called only when the picture changed or the system asks for one, so a window that rests costs
+/// nothing.
 ///
 /// ```text
 /// let count = ichor.app.run(options, 0u64, counter, ichor.app.Setup { fonts: [ichor.app.FontFile { data }] }) { surface, scene, textures, metrics, _ =>
@@ -47,6 +48,10 @@ pub fn run<S: std.Storable>(
     state
 }
 
+/// How long to wait after a picture that did not come about, at first and at most.
+priv const SHORT_PAUSE: u64 = 100_000_000
+priv const LONG_PAUSE: u64 = 1_000_000_000
+
 /// A window and the interface in it.
 linear struct Shell {
     window: ichor.platform.Window
@@ -58,6 +63,11 @@ linear struct Shell {
     news: ichor.access.Changes
     /// A frame was requested and has not come yet. One request is enough.
     asked: bool
+    /// The last picture did not come about, and no frame is asked for before this time. It may be the GPU
+    /// that hangs, and then trying at the display's rate would only cost energy.
+    again: Option<u64>
+    /// How long that is after the last try.
+    pause: u64
     /// Nobody asked the window to close.
     open: bool
     /// Where typed text goes, as the platform was last told.
@@ -86,7 +96,7 @@ fn open<S: std.Storable>(
     let at = ichor.platform.Platform.now()
     ui.handle(mut state, at, .Resized(metrics), view)
     ui.build(mut state, view)
-    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, open: true, typing: .None, secret: false, cursor: .Arrow }
+    let shell = Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, again: .None, pause: 0, open: true, typing: .None, secret: false, cursor: .Arrow }
     // Before the first event, because a field can have the focus from the start.
     shell.serve(mut state, at, view)
     shell
@@ -105,8 +115,7 @@ fn Shell.turn<S: std.Storable>(
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
 ) needs { ichor.platform.Platform } {
     sh.ask_frame()
-    let due = sh.ui.next_wake() ?? until
-    ichor.platform.Platform.pump(if due < until { due } else { until }, { e =>
+    ichor.platform.Platform.pump(sh.due(until), { e =>
         match e {
             .App { what, at } => {
                 if what is .QuitRequested { sh.open = false }
@@ -128,13 +137,22 @@ fn Shell.turn<S: std.Storable>(
     })
 }
 
+/// When the window has something to do even if nothing happens, or `until` if that is earlier.
+fn Shell.due(sh: Shell, until: u64) -> u64 {
+    std.num.min(until, std.num.min(sh.ui.next_wake() ?? until, sh.again ?? until))
+}
+
 /// Asks for a frame when the picture is out of date.
 fn Shell.ask_frame(mut sh: Shell) needs { ichor.platform.Platform } {
-    if sh.ui.dirty && !sh.asked {
-        ichor.platform.Platform.request_frame(sh.window)
-        sh.asked = true
-    }
+    if !sh.ui.dirty || sh.asked || !sh.has_pixels() { return }
+    if sh.again is .Some(at) && ichor.platform.Platform.now() < at { return }
+    sh.again = .None
+    ichor.platform.Platform.request_frame(sh.window)
+    sh.asked = true
 }
+
+/// A window without any waits for its next size.
+priv fn Shell.has_pixels(sh: Shell) -> bool { sh.metrics.size.w > 0.0 && sh.metrics.size.h > 0.0 }
 
 /// Takes in one event of this window.
 fn Shell.take<S: std.Storable>(
@@ -145,11 +163,25 @@ fn Shell.take<S: std.Storable>(
     view: fn(mut ichor.Ui, mut S) -> ()
     draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
 ) needs { ichor.platform.Platform } {
-    if what is .Resized(m) { sh.metrics = m }
+    if what is .Resized(m) {
+        sh.metrics = m
+        // The new size may be what was missing.
+        sh.again = .None
+    }
     if what is .Frame(frame) {
         sh.asked = false
+        if !sh.has_pixels() { return }
         sh.ui.paint(mut sh.scene, .Some(frame.target))
-        if draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame) { sh.ui.textures.clear() } else { sh.ui.dirty = true }
+        if draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame) {
+            sh.ui.textures.clear()
+            sh.again = .None
+            sh.pause = 0
+        } else {
+            sh.ui.dirty = true
+            sh.pause = std.num.clamp(sh.pause * 2, SHORT_PAUSE, LONG_PAUSE)
+            // Not from `frame`, because `draw` itself may have waited for the GPU.
+            sh.again = .Some(ichor.platform.Platform.now() + sh.pause)
+        }
     } else {
         sh.ui.handle(mut state, at, what, view)
         sh.serve(mut state, at, view)

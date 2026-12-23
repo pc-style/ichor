@@ -11,24 +11,38 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 Ichor is an early version, so check this list first.
 
 - Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
-- An app has to live in a checkout of this repository. Blood refuses Ichor as a dependency from elsewhere.
+- You need access to this repository. Its address asks you to sign in.
+- Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - There is no multi-line text editor. `ui.field` holds one line.
-- Few controls are ready: text, buttons, text fields, lists, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
-- An app cannot add entries to the menu bar, open a file dialog, or choose between a light and a dark window.
+- Few controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, text fields, lists, menus, popovers, modals and tooltips. A slider, a select or a progress bar you build yourself.
+- An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Then run these in a checkout of this repository:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
-blood pkg fetch               # once, for the packages that Ichor uses
-blood test lab/guide          # the tests of the finished app
-blood run guide.books.main    # opens it, on a Mac
+git submodule add https://ampcode.com/@pcstyle/ichor ichor
+echo 'Workspace { members: ["app", "ichor/pkg/*"] }' > workspace.blood
+cp -r ichor/lab/guide_window app    # the program of section 1
+blood pkg lock
+blood pkg fetch                     # gets the packages that Ichor uses
+blood test app
 ```
 
-Put your own app in a new folder in `lab/`, which belongs to the workspace already. The easiest start is a copy of `lab/guide_window` with another `name`, `entry` and `namespace`.
+The `Workspace` line makes Ichor's packages part of your project, next to your own in `app`. Commit `package.lock`, and put `.blood/` into `.gitignore`. Whoever clones your app needs `git clone --recurse-submodules`.
+
+Always name the folder in `blood test app`. A bare `blood test` also runs Ichor's own tests, and about 40 of them then fail because they look for their files in `pkg` of your repository.
+
+The finished app of this guide comes with the submodule. Run these in the folder `ichor`:
+
+```sh
+blood pkg fetch
+blood test lab/guide          # its tests
+blood run guide.books.main    # opens it, on a Mac
+```
 
 ## 1. Open a window
 
@@ -43,7 +57,7 @@ fn books(mut ui: ichor.Ui, mut _me: Books) {
 
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
-    let options = ichor.platform.WindowOptions { title: "Books", size: ichor.core.Size { w: 420.0, h: 360.0 } }
+    let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 420.0, h: 360.0 } }
     provide { ichor.desktop.Mac } {
         let _ = ichor.desktop.run(options, Books {}, books, move setup)?
     }
@@ -52,9 +66,9 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refus
 
 `books` is the **view**, an ordinary function that says what the window shows. It gets the interface, `ui`, and the state of the app, `Books`, which is still empty.
 
-`main` reads a font and opens the window. The path of the font starts at the folder you run the program in, so stay in the root of the repository. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
+`main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
 
-The program is a package, and this is all of its `package.blood`:
+The program is a package, and this is all of its `package.blood`. Give yours another `name`, and change `entry` together with the `namespace` in `main.blood`:
 
 ```blood lab/guide_window/package.blood
 Package {
@@ -78,7 +92,7 @@ struct Books { titles: Vec<str> = [] }
 
 fn books(mut ui: ichor.Ui, mut me: Books) {
     try {
-        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+        ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.text("Books: ${me.titles.len()}")
             ui.button("Add") { me.titles.push("Untitled") }?
         }
@@ -114,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test lab/NAME` runs the tests of one app.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test app` runs the tests.
 
 ## 4. Take text
 
@@ -135,7 +149,7 @@ fn Books.add(mut me: Books) {
 
 fn books(mut ui: ichor.Ui, mut me: Books) {
     try {
-        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+        ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.on_key() { k =>
                 let enter = k.is_press(.Enter)
                 if enter { me.add() }
@@ -222,27 +236,18 @@ Two buttons in every row are a lot. The row now ends in one button that opens a 
 /// A button, and the menu it opens.
 fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
     let read = me.all[i].read
-    ui.row() { ui =>
-        ui.local<bool>() { ui, open =>
-            ui.button("More") { open = !open }?
-            if open {
-                ui.popover(align: .End, focus: true) { ui =>
-                    ui.on_dismiss() { open = false }?
-                    ui.button(if read { "Mark as unread" } else { "Mark as read" }) {
-                        me.all[i].read = !read
-                        open = false
-                    }?
-                    ui.button("Remove") { let _ = me.all.try_remove(i) }?
-                }
-            }
-        }
+    ui.menu("More", align: .End) { ui =>
+        ui.entry(if read { "Mark as unread" } else { "Mark as read" }) { me.all[i].read = !read }?
+        ui.entry("Remove") { let _ = me.all.try_remove(i) }?
     }
 }
 ```
 
-`ui.local<bool>` keeps a value for this place in the view, so each row has its own `open`. Use it for what only the screen cares about. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
+`ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
 
-A popover is open for as long as the view calls `ui.popover`. It appears next to the container around the call. That is why the button has a `ui.row` to itself. `ui.on_dismiss` runs when the user presses Escape or clicks outside. `focus: true` moves the keyboard into the menu, where the arrow keys work, and back to "More" when the menu closes. For a question that blocks the whole window, use `ui.modal`.
+Each row remembers for itself whether its menu is open. `Books` does not have to know, because only the screen cares. For such a value of your own there is `ui.local<bool>() { ui, open => .. }`. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
+
+A menu is a popover, and `ui.popover` opens one with any content, for as long as the view calls it. Use it for a menu that the right mouse button opens, as [`files.blood`](../lab/api_examples/files.blood) does. For a question that blocks the whole window, use `ui.modal`.
 
 The program for this section leaves out the text field, and is then small enough to check completely:
 
@@ -260,14 +265,14 @@ test "no order of clicks and keys breaks a rule" {
 A style is a value. Colors and styles are constants with names, and other styles build on them:
 
 ```blood lab/guide/books.blood
-const ACCENT: ichor.scene.Color = ichor.scene.Color.hex(0x2d54c2)
-const ACCENT_LIT: ichor.scene.Color = ichor.scene.Color.hex(0x3f68d4)
+const ACCENT: ichor.Color = ichor.Color.hex(0x2d54c2)
+const ACCENT_LIT: ichor.Color = ichor.Color.hex(0x3f68d4)
 ```
 
 ```blood lab/guide/books.blood
 const ROW: ichor.Style = ichor.Style {
     width: .Fill(1.0)
-    pad: ichor.layout.Edges.xy(12.0, 8.0)
+    pad: ichor.Edges.xy(12.0, 8.0)
     gap: 8.0
     align_y: .Center
     radius: 8.0
@@ -508,6 +513,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 |---|---|
 | A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
 | A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
+| Settings with checkboxes, switches, radio buttons and tabs | [`prefs.blood`](../lab/api_examples/prefs.blood) |
 | A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |
 | Several windows with one state | [`windows.blood`](../pkg/app/windows.blood) |
 | Keyboard shortcuts | [`action.blood`](../pkg/ichor/action.blood) |

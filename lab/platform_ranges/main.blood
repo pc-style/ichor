@@ -1,0 +1,128 @@
+namespace lab.platform_ranges
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct Thing { priv raw: u64 }
+
+/// What an input method sends to the view, in the end.
+@target(os: "macos")
+pub extern service Client {
+    @objc("delegate") fn view_of(layer: Thing) -> Option<Thing>;
+    @objc_class("NSString") fn ns_string() -> objc.ObjcClass;
+    @objc("stringWithUTF8String:") fn string(cls: objc.ObjcClass, text: std.ffi.CStr) -> Thing;
+    @objc("insertText:replacementRange:") fn insert(view: Thing, text: Thing, move replace: ichor.platform.TextRange);
+    @objc("setMarkedText:selectedRange:replacementRange:")
+    fn mark(view: Thing, text: Thing, move selected: ichor.platform.TextRange, move replace: ichor.platform.TextRange);
+    @objc("unmarkText") fn unmark(view: Thing);
+    @objc("markedRange") fn marked(view: Thing) -> ichor.platform.TextRange;
+    @objc("selectedRange") fn selected(view: Thing) -> ichor.platform.TextRange;
+}
+
+/// `NSNotFound`: the whole composition, or the caret when there is none.
+const NONE: ichor.platform.TextRange = ichor.platform.TextRange { at: 0x7FFF_FFFF_FFFF_FFFF, len: 0 }
+
+fn at(at: u64, len: u64) -> ichor.platform.TextRange { ichor.platform.TextRange { at, len } }
+
+fn mark(view: Thing, text: std.ffi.CStr, selected: ichor.platform.TextRange, replace: ichor.platform.TextRange) needs { Client } {
+    Client.mark(view, Client.string(Client.ns_string(), text), move selected, move replace)
+}
+
+fn insert(view: Thing, text: std.ffi.CStr, replace: ichor.platform.TextRange) needs { Client } {
+    Client.insert(view, Client.string(Client.ns_string(), text), move replace)
+}
+
+fn shown(r: ichor.platform.TextRange) -> str { if r.at == NONE.at { "none" } else { "${r.at}+${r.len}" } }
+
+/// Prints what the program heard since the last check and what the view answers now, and counts the wrong
+/// ones. `~text from-to` is a composition with its selection in bytes, `+text` a commit.
+fn check(mut wrong: u64, view: Thing, name: str, want: str) needs { Client, ichor.platform.Platform, std.sys.Stdio } {
+    let got = ""
+    ichor.platform.Platform.pump(ichor.platform.Platform.now() + 20_000_000, { e =>
+        if e is .Window { what, .. } {
+            match what {
+                .Compose(c) => got.push("~${c.text} ${c.from}-${c.to} ")
+                .Commit(t) => got.push("+$t ")
+                _ => {}
+            }
+        }
+    })
+    got.push("| ${shown(Client.marked(view))} ${shown(Client.selected(view))}")
+    let ok = got == want
+    if !ok { wrong += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok   " } else { "WRONG" }} $name: $got${if ok { "" } else { ", expected $want" }}")
+}
+
+/// `NSTextView` gives the same text and the same ranges for these calls. It counts them in all of its text,
+/// and here they are counted in the composition.
+fn ask(mut wrong: u64, view: Thing) needs { Client, ichor.platform.Platform, std.sys.Stdio } {
+    check(mut wrong, view, "nothing is composed", "| none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    check(mut wrong, view, "a composition", "~abc 3-3 | 0+3 3+0")
+    mark(view, c"X", at(1, 0), at(1, 1))
+    check(mut wrong, view, "one letter of it is replaced", "~aXc 2-2 | 1+1 2+0")
+    mark(view, c"日本", at(1, 1), at(0, 2))
+    check(mut wrong, view, "the start of it, by wider letters", "~日本c 3-6 | 0+2 1+1")
+    mark(view, c"é", at(0, 1), at(2, 1))
+    check(mut wrong, view, "the end of it, counted in units", "~日本é 6-8 | 2+1 2+1")
+    mark(view, c"👩", at(2, 0), at(1, 1))
+    check(mut wrong, view, "the middle, by a pair of units", "~日👩é 7-7 | 1+2 3+0")
+    mark(view, c"z", at(1, 0), at(3, 0))
+    check(mut wrong, view, "a letter after the pair, replacing nothing", "~日👩zé 8-8 | 3+1 4+0")
+    mark(view, c"k", at(1, 0), NONE)
+    check(mut wrong, view, "without a range, the part of the last change", "~日👩ké 8-8 | 3+1 4+0")
+    mark(view, c"", at(0, 0), at(1, 2))
+    check(mut wrong, view, "removing a part ends it and keeps the rest", "+日ké | none 0+0")
+
+    mark(view, c"abc", at(3, 0), NONE)
+    mark(view, c"q", at(1, 0), at(1, 99))
+    check(mut wrong, view, "a range past the end counts as none", "~abc 3-3 ~q 1-1 | 0+1 1+0")
+    mark(view, c"日本q", at(3, 0), NONE)
+    insert(view, c"👩", at(1, 1))
+    check(mut wrong, view, "a commit that replaces a part keeps the rest", "~日本q 7-7 +日👩q | none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    insert(view, c"Y", NONE)
+    check(mut wrong, view, "a commit without a range replaces all of it", "~abc 3-3 +Y | none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    mark(view, c"X", at(1, 0), at(1, 1))
+    insert(view, c"Y", NONE)
+    check(mut wrong, view, "or the part of the last change", "~abc 3-3 ~aXc 2-2 +aYc | none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    mark(view, c"X", at(1, 0), at(1, 1))
+    Client.unmark(view)
+    check(mut wrong, view, "keeping it as text keeps all of it", "~abc 3-3 ~aXc 2-2 +aXc | none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    mark(view, c"", at(0, 0), at(0, 3))
+    check(mut wrong, view, "removing all of it ends it", "~abc 3-3 ~ 0-0 | none 0+0")
+    mark(view, c"abc", at(3, 0), NONE)
+    insert(view, c"", NONE)
+    check(mut wrong, view, "also by a commit of nothing", "~abc 3-3 ~ 0-0 | none 0+0")
+    mark(view, c"n", at(1, 0), at(0, 0))
+    check(mut wrong, view, "a range at the caret starts one", "~n 1-1 | 0+1 1+0")
+    insert(view, c"に", at(0, 1))
+    check(mut wrong, view, "a commit with the range of all of it", "+に | none 0+0")
+    insert(view, c"é", at(5, 1))
+    check(mut wrong, view, "a range into text it cannot see is left out", "+é | none 0+0")
+}
+
+fn run() -> u64 needs { Client, ichor.platform.Platform, std.sys.Stdio } fails { ichor.platform.Refused } {
+    let (window, surface) = ichor.platform.Platform.open(ichor.platform.WindowOptions { title: "Ranges", size: ichor.Size { w: 300.0, h: 200.0 } })?
+    defer ichor.platform.Platform.close(move window, move surface)
+    ichor.platform.Platform.set_text_input(window, .Some(ichor.platform.TextInput { caret: ichor.Rect { x: 10.0, y: 10.0, w: 1.0, h: 16.0 } }))
+    let layer: u64 = match surface.native() { .Metal { layer } => layer, .None => 0 }
+    let wrong: u64 = 0
+    if Client.view_of(Thing { raw: layer }) is .Some(view) { ask(mut wrong, view) } else {
+        std.sys.Stdio.eprintln("the layer has no view")
+        wrong = 1
+    }
+    wrong
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { Client, ichor.platform.Mac } {
+        let wrong = run() catch { ichor.platform.Refused { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        } }
+        std.sys.Stdio.eprintln("$wrong wrong")
+        if wrong == 0 { 0 } else { 1 }
+    } }
+}

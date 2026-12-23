@@ -6,8 +6,12 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 |---|---|---|
 | `lab/gpui/ichor_probe.rs` | Rust | Runs inside GPUI to observe how GPUI behaves. Evidence for `research/03-gpui.md`. |
 | `lab/perf-gpui/gpui.rs` | Rust | The screens of `lab/perf-gpui/main.blood` built with GPUI, to compare the cost of a frame. Evidence for `research/12-performance.md`. |
-| `lab/perf-gpui/run.sh` | Shell | Builds and measures both programs of that comparison, one of them with cargo. Evidence for `research/12-performance.md`. |
+| `lab/perf-gpui/run.sh`, `mac.sh` | Shell | Build and measure both programs of that comparison, one of them with cargo. Evidence for `research/12-performance.md`. |
+| `lab/perf-gpui/mac.rs` | Rust | The part of `gpui.rs` that runs GPUI with Metal and in a real window. |
+| `lab/perf-gpui/probe.m` | Objective-C | Loaded into both programs on a Mac. It notes when Metal and the display finish a frame, which Metal tells only to Objective-C blocks. |
+| `lab/perf-gpui/ichor.patch`, `lab/perf-fixes/shader.patch` | Diff | Change Blood files and the Metal shaders for a measurement only. Evidence for `research/12-performance.md`. |
 | `lab/text-oracle/compare/*.py` | Python | Compare our glyphs, pixels and times with HarfBuzz, FreeType and Chrome, which have Python bindings or a command line. `damage.py` and `slowest.py` make broken and slow fonts with fonttools. Evidence for `research/08-text.md`. |
 | `lab/text-oracle/compare/harfbuzz.sh` | Shell | Runs the HarfBuzz comparison over 21 pairs of a font and a range of characters. Evidence for `research/08-text.md`. |
 | `lab/render_icons/run.sh`, `truth.sh`, `big.py` | Shell, Python | Have Chrome draw the same icons as we do, and write large hostile files. Evidence for `research/05-rendering.md`. |
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
+| `lab/render_failures/gpu.blood`, the `KERNELS` string | Metal Shading Language | Two small kernels, to see what Metal reports about work that fails. Evidence for `research/05-rendering.md`. |

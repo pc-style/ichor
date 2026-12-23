@@ -4,7 +4,7 @@ priv fn font(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.read("pkg/text/fonts/$name-Regular.ttf")?
 }
 
-struct Page { size: f32 = 10.0, color: ichor.scene.Color = ichor.scene.Color.hex(0x112233), rows: u64 = 0, scale: f32 = 0.0 }
+struct Page { size: f32 = 10.0, color: ichor.Color = ichor.Color.hex(0x112233), rows: u64 = 0, scale: f32 = 0.0 }
 
 fn page(mut ui: ichor.Ui, mut me: Page) {
     ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true, text_size: me.size, color: me.color) { ui =>
@@ -17,9 +17,9 @@ fn page(mut ui: ichor.Ui, mut me: Page) {
     }
 }
 
-priv fn sized(ui: ichor.Ui, name: str) -> ichor.core.Size {
+priv fn sized(ui: ichor.Ui, name: str) -> ichor.Size {
     let r = ui.rect(ui.find(.Text, name) ?? ui.tree.root())
-    ichor.core.Size { w: r.w, h: r.h }
+    ichor.Size { w: r.w, h: r.h }
 }
 
 test "text looks like its parent says, until it says otherwise" {
@@ -27,7 +27,7 @@ test "text looks like its parent says, until it says otherwise" {
     let me = Page {}
     ui.build(mut me, page)
     // Without a font, a character is a block half as wide as the text size, in a line 1.5 times as tall.
-    assert sized(ui, "outer") == ichor.core.Size { w: 25.0, h: 15.0 } && sized(ui, "inner") == sized(ui, "outer")
+    assert sized(ui, "outer") == ichor.Size { w: 25.0, h: 15.0 } && sized(ui, "inner") == sized(ui, "outer")
     assert sized(ui, "own").w == 45.0
     me.size = 20.0
     ui.build(mut me, page)
@@ -35,7 +35,7 @@ test "text looks like its parent says, until it says otherwise" {
     // A new color reaches the texts, which did not change themselves.
     let scene = ichor.scene.Scene.new(WINDOW)
     ui.paint(mut scene)
-    me.color = ichor.scene.Color.hex(0x445566)
+    me.color = ichor.Color.hex(0x445566)
     ui.build(mut me, page)
     assert ui.dirty && ui.changed.len() == 5
     ui.paint(mut scene)
@@ -68,7 +68,7 @@ test "with a font, labels have the size and the glyphs of real text" {
 
 test "a style gets the nearest weight of its family, and Sans when the family has no font" {
     provide { std.sys.Host } {
-        let ui = ichor.Ui.new(ichor.core.Size { w: 900.0, h: 900.0 })
+        let ui = ichor.Ui.new(ichor.Size { w: 900.0, h: 900.0 })
         ui.add_font(.Sans, 400, font("Inter")?)?
         ui.add_font(.Sans, 700, font("JetBrainsMono")?)?
         ui.add_font(.Mono, 400, font("JetBrainsMono")?)?
@@ -104,5 +104,113 @@ test "text out of sight draws nothing, and painting allocates nothing once warm"
         ui.textures.clear()
         paint_warm(mut ui, mut scene)
         assert ui.textures.changes.is_empty()
+    }
+}
+
+/// Labels that change one thing at a time.
+struct Signs { words: Vec<str>, size: f32 = 14.0, weight: u32 = 400, color: ichor.Color = ichor.Color.hex(0x112233), left: f32 = 0.0, top: f32 = 0.0, width: f32 = 200.0 }
+
+fn signs(mut ui: ichor.Ui, mut me: Signs) {
+    let pad = ichor.Edges { left: me.left, top: me.top }
+    ui.column(width: .Fixed(me.left + me.width), pad: pad, text_size: me.size, weight: me.weight, color: me.color) { ui =>
+        for i in 0..me.words.len() { ui.keyed(i) { ui => ui.text(me.words[i], width: .Fill(1.0)) } }
+    }
+}
+
+/// The glyph pages that a renderer has, by number: how wide each is, and its texels.
+priv struct Sheets { widths: Vec<u64> = [], texels: Vec<Vec<u8>> = [] }
+
+/// What a picture shows of a glyph. `ink` is a hash of its pixels.
+@derive(Copy, Eq)
+priv struct Mark { x: f32, y: f32, w: u16, h: u16, color: ichor.Color, ink: u64 }
+
+priv fn glyphs_shown(mut ui: ichor.Ui, mut s: Sheets) -> Vec<Mark> {
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    for c in ui.textures.changes {
+        match c {
+            .Create { id, width, height } => {
+                while s.widths.len() <= id.number().to_u64() {
+                    s.widths.push(0)
+                    s.texels.push([])
+                }
+                s.widths[id.number()] = width.to_u64()
+                s.texels[id.number()] = Vec.zeroed_u8(width.to_u64() * height.to_u64())
+            }
+            .Write { id, tile, first_byte } => {
+                let (w, row) = (tile.w.to_u64(), s.widths[id.number()])
+                for y in 0..tile.h.to_u64() {
+                    for x in 0..w { s.texels[id.number()][(tile.v.to_u64() + y) * row + tile.u.to_u64() + x] = ui.textures.bytes[first_byte + y * w + x] }
+                }
+            }
+            .Remove { id } => s.texels[id.number()].clear()
+        }
+    }
+    ui.textures.clear()
+    let out: Vec<Mark> = []
+    for g in scene.glyphs {
+        let ink: Vec<u8> = []
+        for y in 0..g.tile.h.to_u64() {
+            let from = (g.tile.v.to_u64() + y) * s.widths[g.texture.number()] + g.tile.u.to_u64()
+            ink.push_bytes(s.texels[g.texture.number()][from..from + g.tile.w.to_u64()])
+        }
+        out.push(Mark { x: g.x, y: g.y, w: g.tile.w, h: g.tile.h, color: g.color, ink: Hash.hash(ink) })
+    }
+    out
+}
+
+priv fn signs_ui(scale: f32) -> ichor.Ui needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    let ui = ichor.Ui.new(WINDOW, scale)
+    ui.add_font(.Sans, 400, font("Inter")?)?
+    ui
+}
+
+/// Builds and paints, and says whether an interface without a past shows the same.
+priv fn looks_new(mut ui: ichor.Ui, mut seen: Sheets, mut me: Signs, scale: f32) -> bool needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    ui.build(mut me, signs)
+    let fresh = signs_ui(scale)?
+    fresh.build(mut me, signs)
+    let blank = Sheets {}
+    glyphs_shown(mut ui, mut seen) == glyphs_shown(mut fresh, mut blank)
+}
+
+test "labels that change look like new ones, whatever they looked like before" {
+    provide { std.sys.Host } {
+        let me = Signs { words: ["Ada", "wide open", "x"] }
+        let scale: f32 = 2.0
+        let ui = signs_ui(scale)?
+        let seen = Sheets {}
+        let seed: u64 = 5
+        for _ in 0..150u64 {
+            let n = ichor.list_tests.next(mut seed)
+            match ichor.list_tests.next(mut seed) % 9 {
+                0 => me.words[n % me.words.len()] = ["Ada", "ada", "b", "d", "wide open", ""][ichor.list_tests.next(mut seed) % 6].clone()
+                1 => me.size = [12.0f32, 14.0, 60.0][n % 3]
+                2 => me.color = ichor.Color.hex(n.to_u32() & 0xffffff)
+                3 => me.left = (n % 40).to_f32() / 8.0
+                4 => me.top = (n % 40).to_f32() / 8.0
+                5 => me.width = (n % 200).to_f32()
+                6 => me.words.push("new")
+                7 => if me.words.len() > 1 { let _ = me.words.try_remove(0) }
+                _ => {
+                    scale = if scale == 2.0 { 1.0 } else { 2.0 }
+                    ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: WINDOW, scale }), signs)
+                }
+            }
+            assert looks_new(mut ui, mut seen, mut me, scale)?
+        }
+    }
+}
+
+test "a label that stays is drawn right after the atlas gave up the page of its glyphs" {
+    provide { std.sys.Host } {
+        // So large that they fill more pages than the atlas keeps.
+        let me = Signs { words: ["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"], size: 200.0 }
+        let ui = signs_ui(2.0)?
+        let seen = Sheets {}
+        assert looks_new(mut ui, mut seen, mut me, 2.0)?
+        assert seen.widths.len() > 4
+        me.words.push("x")
+        assert looks_new(mut ui, mut seen, mut me, 2.0)?
     }
 }
