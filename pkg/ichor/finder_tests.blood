@@ -1,0 +1,389 @@
+namespace ichor.finder_tests
+
+const SIZE: ichor.Size = ichor.Size { w: 700.0, h: 500.0 }
+const FRUITS: [str; 5] = ["apple", "banana", "blueberry", "cherry", "fig"]
+
+/// Opens fruits by name. The names that fit come from the view, or with `far` from a worker, who numbers them anew
+/// each time.
+@derive(Eq, Hash)
+struct Desk {
+    names: Vec<str>
+    find: ichor.Finder = ichor.Finder.new()
+    far: bool = false
+    /// The worker hears of a query only after Ctrl+R.
+    late: bool = false
+    found: ichor.work.Fetch<bool> = .Idle
+    opened: str = ""
+    /// The last key that got past the finder.
+    behind: str = ""
+    asks: ichor.work.Asks<str>
+}
+
+fn near() -> Desk { Desk { names: [n.clone() for n in FRUITS], asks: ichor.work.Asks.new() } }
+
+fn far() -> Desk { Desk { names: [], far: true, asks: ichor.work.Asks.new() } }
+
+fn Desk.look(mut me: Desk) { if me.far && me.find.wants() is .Some(query) { me.found.ask(mut me.asks, query) } }
+
+fn Desk.open(mut me: Desk, i: u64) { me.opened = me.names[i].clone() }
+
+impl ichor.work.Program<str, Vec<str>> for Desk {
+    fn take_asks(mut me: Desk) -> ichor.work.Asks<str> { me.asks.take() }
+    fn land(mut me: Desk, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Vec<str>) {
+        if !me.found.land(ticket, true) { return }
+        me.names = move answer
+        if me.find.put([i for i in 0..me.names.len()]) is .Some(i) { me.open(i) }
+    }
+}
+
+fn desk(mut ui: ichor.Ui, mut me: Desk) {
+    if !me.far { me.find.search() { query, hits => for i in 0..me.names.len() { if me.names[i].contains(query) { hits.push(i) } } } }
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), gap: 10.0) { ui =>
+            ui.on_key() { k =>
+                if k.down && k.name is .Enter | .Up | .Down | .PageUp | .PageDown | .Escape { me.behind = "${k.name}" }
+                // The worker looks once more, because there may be others by now.
+                let again = k.down && k.mods.ctrl && k.base == "r"
+                if again && me.late { me.look() } else if again && me.far { me.found.ask(mut me.asks, me.find.query.clone()) }
+                if again && !me.far {
+                    let _ = try me.names.insert(0, "acai")
+                    me.find.forget()
+                }
+                again
+            }?
+            ui.finder("Go to", mut me.find, { i => me.names[i] }) { ui, i => ui.text(me.names[i]) } catch { done => {
+                if me.find.take() is .Some(i) { me.open(i) }
+                if !me.late { me.look() }
+                fail done
+            } }
+            ui.button("Find") {
+                me.find.start()
+                me.look()
+            }?
+            ui.text("opened ${me.opened}")
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn answer(move _query: str, move reply: ichor.testing.Reply) -> Vec<str> { match move reply { .Done(text) => text.lines(), .Failed(_) => [] } }
+
+fn job_name(query: str) -> str { "find $query" }
+
+struct Finds { screen: ichor.testing.Screen<ichor.testing.JobApp<Desk, str, Vec<str>>, ichor.testing.Busy<Desk, str>> }
+
+/// The finder is open.
+fn finds(move me: Desk) -> Finds needs { std.test.Asserts } {
+    let s = ichor.testing.show_jobs(desk, me, job_name, answer, SIZE)
+    s.always(ichor.testing.basics())
+    s.click(.Button, "Find")
+    Finds { screen: move s }
+}
+
+/// What fits, with a star behind the chosen one.
+fn Finds.hits(f: Finds) -> str {
+    let out: str = ""
+    for n in f.screen.now().nodes {
+        if !(n.role is .Item) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(n.name)
+        if n.selected == .Some(true) { out.push("*") }
+    }
+    out
+}
+
+fn Finds.press(mut f: Finds, keys: [str]) needs { std.test.Asserts } { for k in keys { f.screen.press(k) } }
+
+fn Finds.opened(f: Finds) -> view str { f.screen.state().live.app.opened }
+
+fn Finds.is_open(f: Finds) -> bool { f.screen.state().live.app.find.open }
+
+/// What has the focus.
+fn Finds.holder(f: Finds) -> str { if f.screen.now().focus() is .Some(i) { f.screen.now().nodes[i].name.clone() } else { "" } }
+
+test "typing leaves what fits, and Enter picks the best one" {
+    let f = finds(near())
+    assert f.hits() == "apple* banana blueberry cherry fig" && f.holder() == "Go to"
+    f.screen.type_text("b")
+    assert f.hits() == "banana* blueberry"
+    f.screen.type_text("e")
+    assert f.hits() == "blueberry*"
+    f.press(["Backspace", "Enter"])
+    assert f.opened() == "banana" && !f.is_open() && f.hits() == "" && f.screen.state().live.app.behind == ""
+    // The next time it is empty, and nothing is picked twice.
+    f.screen.click(.Button, "Find")
+    assert f.hits() == "apple* banana blueberry cherry fig" && f.screen.find(.TextField, "Go to").value == ""
+    f.press(["Escape"])
+    assert f.opened() == "banana"
+}
+
+test "the arrows choose while the user types on, and a letter goes back to the best one" {
+    let f = finds(near())
+    f.press(["Up"])
+    assert f.hits() == "apple* banana blueberry cherry fig"
+    f.press(["Down", "Down", "Up"])
+    assert f.hits() == "apple banana* blueberry cherry fig" && f.holder() == "Go to"
+    f.press(["PageDown", "Down"])
+    assert f.hits() == "apple banana blueberry cherry fig*"
+    f.press(["PageUp"])
+    assert f.hits() == "apple* banana blueberry cherry fig"
+    f.press(["Down", "Left", "Home", "Shift+Down"])
+    assert f.hits() == "apple banana* blueberry cherry fig"
+    f.screen.type_text("e")
+    assert f.hits() == "apple* blueberry cherry"
+    f.press(["Down", "Down", "Enter"])
+    assert f.opened() == "cherry" && !f.is_open()
+}
+
+test "a long list goes along with the arrows" {
+    let me = near()
+    me.names = ["name $i" for i in 0..1000]
+    let f = finds(move me)
+    for _ in 0..40 { f.press(["Down"]) }
+    let (row, field) = (f.screen.find(.Item, "name 40"), f.screen.find(.TextField, "Go to"))
+    assert row.selected == .Some(true) && row.rect.y > field.rect.y && row.rect.bottom() <= SIZE.h
+    f.press(["Enter"])
+    assert f.opened() == "name 40"
+}
+
+test "a click picks a row, and a press that goes elsewhere picks none" {
+    let f = finds(near())
+    f.press(["Down"])
+    f.screen.drag(.Item, "cherry", 0, 300)
+    assert f.is_open() && f.hits() == "apple banana* blueberry cherry fig" && f.holder() == "Go to"
+    f.screen.click(.Item, "cherry")
+    assert f.opened() == "cherry" && !f.is_open()
+}
+
+test "Escape and a press outside close it and pick nothing" {
+    let f = finds(near())
+    f.press(["Down", "Escape"])
+    assert !f.is_open() && f.opened() == ""
+    f.screen.click(.Button, "Find")
+    f.screen.click(.Text, "opened ")
+    assert !f.is_open() && f.opened() == "" && f.screen.state().live.app.behind == ""
+}
+
+test "it says when nothing fits, and then Enter does nothing" {
+    let f = finds(near())
+    f.screen.type_text("x")
+    f.screen.see(.Text, "Nothing fits")
+    for k in ["Down", "Up", "PageDown", "PageUp", "Enter"] {
+        f.screen.press(k)
+        assert f.is_open() && f.opened() == "" && f.screen.state().live.app.behind == ""
+    }
+    f.press(["Backspace"])
+    f.screen.gone(.Text, "Nothing fits")
+    assert f.hits() == "apple* banana blueberry cherry fig"
+}
+
+test "it lies over its container, and what is in there stays where it is" {
+    let s = ichor.testing.show_jobs(desk, near(), job_name, answer, SIZE)
+    let before = s.find(.Button, "Find").rect
+    s.click(.Button, "Find")
+    let box = s.find(.Group, "Go to").rect
+    assert s.find(.Button, "Find").rect == before && box.y == 40.0 && box.x == 70.0 && box.w == 560.0
+    s.resize(400, 300)
+    let box = s.find(.Group, "Go to").rect
+    assert box.x == 8.0 && box.w == 384.0 && box.bottom() <= 292.0
+}
+
+test "the one that the user went to stays chosen when a later answer numbers all of them anew" {
+    let f = finds(far())
+    assert f.hits() == ""
+    f.screen.finish("find ", .Done("banana\ncherry\nfig"))
+    assert f.hits() == "banana* cherry fig"
+    f.press(["Down", "Ctrl+r"])
+    f.screen.finish("find ", .Done("apple\nbanana\nblueberry\ncherry\nfig"))
+    assert f.hits() == "apple banana blueberry cherry* fig"
+    f.press(["Ctrl+r"])
+    f.screen.finish("find ", .Done("cherry\nfig"))
+    assert f.hits() == "cherry* fig"
+    f.press(["Down", "Enter"])
+    assert f.opened() == "fig"
+}
+
+test "when the chosen one is gone, or the user went to none, the best one is chosen" {
+    let f = finds(far())
+    f.screen.finish("find ", .Done("banana\ncherry\nfig"))
+    f.press(["Ctrl+r"])
+    f.screen.finish("find ", .Done("apple\nbanana\ncherry"))
+    assert f.hits() == "apple* banana cherry"
+    f.press(["Down", "Down", "Ctrl+r"])
+    f.screen.finish("find ", .Done("apple\nbanana"))
+    assert f.hits() == "apple* banana"
+    // It does not come back to one that it has let go of.
+    f.press(["Ctrl+r"])
+    f.screen.finish("find ", .Done("apple\ncherry"))
+    assert f.hits() == "apple* cherry"
+}
+
+test "after `forget` the view looks again, and the chosen one is the same" {
+    let f = finds(near())
+    f.press(["Down", "Ctrl+r"])
+    assert f.hits() == "acai apple banana* blueberry cherry fig"
+    f.screen.type_text("p")
+    f.press(["Ctrl+r", "Enter"])
+    assert f.opened() == "apple"
+}
+
+fn names(from: u64) -> str {
+    let out: str = ""
+    for i in from..1000 { out.push("name $i\n") }
+    out
+}
+
+test "far down in a long list the chosen one stays in view when others come in front of it" {
+    let f = finds(far())
+    f.screen.finish("find ", .Done(names(500)))
+    for _ in 0..30 { f.press(["Down"]) }
+    f.press(["Ctrl+r"])
+    f.screen.finish("find ", .Done(names(0)))
+    let (row, box) = (f.screen.find(.Item, "name 530"), f.screen.find(.Group, "Go to"))
+    assert row.selected == .Some(true) && row.rect.y >= box.rect.y && row.rect.bottom() <= box.rect.bottom()
+}
+
+test "an Enter before the answer picks the best one of the answer, and nothing that fits an older query" {
+    let f = finds(far())
+    f.screen.finish("find ", .Done("apple\nbanana"))
+    f.screen.type_text("ch")
+    // They are still there, and none of them looks as if Enter would pick it.
+    assert f.hits() == "apple banana"
+    f.press(["Enter"])
+    assert f.is_open() && f.opened() == ""
+    f.screen.finish("find ch", .Done("cherry\npeach"))
+    assert !f.is_open() && f.opened() == "cherry"
+}
+
+test "an Enter before the answer is forgotten when the user goes on, and when nothing fits" {
+    let f = finds(far())
+    f.press(["Enter"])
+    f.screen.type_text("b")
+    f.screen.finish("find b", .Done("banana\nblueberry"))
+    assert f.is_open() && f.hits() == "banana* blueberry"
+    f.screen.type_text("l")
+    f.press(["Enter", "Down"])
+    assert f.hits() == "banana* blueberry"
+    f.screen.finish("find bl", .Done("blueberry\nbanana"))
+    assert f.is_open() && f.hits() == "blueberry banana*"
+    f.screen.type_text("x")
+    f.press(["Enter"])
+    f.screen.finish("find blx", .Done(""))
+    assert f.is_open()
+    f.press(["Ctrl+r"])
+    f.screen.finish("find blx", .Done("blxberry"))
+    assert f.is_open() && f.opened() == ""
+    f.screen.type_text("y")
+    f.press(["Enter", "Escape"])
+    f.screen.finish("find blxy", .Done("blxyberry"))
+    assert !f.is_open() && f.opened() == ""
+}
+
+test "until the application asks about a new query, no old row looks chosen and Enter picks none" {
+    let f = finds(Desk { late: true, ..far() })
+    f.screen.finish("find ", .Done("apple\nbanana"))
+    assert f.hits() == "apple* banana"
+    f.screen.type_text("b")
+    f.press(["Enter"])
+    assert f.is_open() && f.hits() == "apple banana"
+    f.press(["Ctrl+r"])
+    f.screen.finish("find b", .Done("banana"))
+    assert f.is_open() && f.hits() == "banana*"
+}
+
+test "an Enter when nothing fits does not wait for something that comes later" {
+    let f = finds(far())
+    f.screen.finish("find ", .Done(""))
+    f.press(["Enter", "Ctrl+r"])
+    f.screen.finish("find ", .Done("apple"))
+    assert f.is_open() && f.hits() == "apple*"
+}
+
+test "one of the old rows can be picked while the answer is on its way, by who goes to it" {
+    let f = finds(far())
+    f.screen.finish("find ", .Done("apple\nbanana"))
+    f.screen.type_text("a")
+    f.press(["Down", "Down", "Enter"])
+    assert f.opened() == "banana" && !f.is_open()
+}
+
+/// A finder, and what a screen reader says about it.
+struct Ear { ui: ichor.Ui, me: Desk, tool: ichor.access.Mirror }
+
+fn Ear.hear(mut e: Ear, what: ichor.event.WindowEvent) -> str {
+    e.ui.handle(mut e.me, 0, what, desk)
+    let news = ichor.access.Changes {}
+    e.ui.report(mut news)
+    e.tool.apply(news)
+    let out: str = ""
+    for n in e.tool.notices {
+        match n {
+            .Focused(id) => out.push("[${e.tool.entry(id).name}]")
+            .Said(id) => out.push("(${e.tool.message(id)})")
+            _ => {}
+        }
+    }
+    out
+}
+
+fn Ear.key(mut e: Ear, name: str) -> str { if ichor.testing.parse_key(name) is .Some(k) { e.hear(.Key(k.clone())) } else { "no key" } }
+
+test "a screen reader says the field, and then each one that is chosen" {
+    let e = Ear { ui: ichor.Ui.new(SIZE), me: near(), tool: ichor.access.Mirror.new() }
+    e.ui.build(mut e.me, desk)
+    let _ = e.hear(.Access(.Listen))
+    assert e.key("Tab") == "[Find]" && e.key("Enter") == "[Go to]"
+    assert e.key("Down") == "(banana)" && e.key("Down") == "(blueberry)" && e.key("Up") == "(banana)"
+    // The same one again is no news.
+    assert e.key("Left") == "" && e.key("Up") == "(apple)" && e.key("Up") == ""
+    assert e.hear(.Commit("b")) == "(banana)" && e.hear(.Commit("a")) == "" && e.hear(.Commit("x")) == "(Nothing fits)"
+    assert e.key("Backspace") == "(banana)" && e.key("Enter") == "[Find]"
+}
+
+/// The last thing that was opened, or that is open, is what looked chosen before.
+fn picks_what_is_chosen(before: ichor.testing.Snapshot, step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    let chosen = [n.name.clone() for n in before.nodes if n.role is .Item && n.selected == .Some(true)]
+    if chosen.len() > 1 { return .Some("${chosen.len()} are chosen") }
+    if !(step is .Press("Enter")) || !before.nodes.any({ n => n.role is .Item }) { return .None }
+    let closed = !after.nodes.any({ n => n.role is .TextField })
+    if chosen.is_empty() { return if closed { .Some("Enter picked something that did not look chosen") } else { .None } }
+    let says = "opened ${chosen[0]}"
+    if closed && after.nodes.any({ n => n.name == says }) { .None } else { .Some("Enter did not open ${chosen[0]}") }
+}
+
+fn fruits_or_none(_: str) -> Vec<ichor.testing.Reply> { [.Done("apple\nbanana"), .Done("banana"), .Done("")] }
+
+test "no order of keys, clicks and answers breaks a rule" {
+    for me in [Desk { names: ["apple", "banana", "fig"], ..near() }, far()] {
+        let app = ichor.testing.job_app(desk, job_name, answer, SIZE)
+        app.app.targets = { me, calls => calls.list(mut me.find.show) }
+        let rules = ichor.testing.basics()
+        rules.push(ichor.testing.Rule { name: "Enter picks what looks chosen", check: picks_what_is_chosen })
+        ichor.testing.prove(app, app.start(me.clone()), rules, longest: 1, answers: fruits_or_none, keys: ["Tab", "Enter", "Escape", "Down", "Up"])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn move_caret(mut ui: ichor.Ui, mut me: Desk, key: ichor.event.WindowEvent) { ui.handle(mut me, 0, key, desk_near) }
+
+/// `desk` without the text that is put together anew in each run.
+fn desk_near(mut ui: ichor.Ui, mut me: Desk) {
+    me.find.search() { query, hits => for i in 0..me.names.len() { if me.names[i].contains(query) { hits.push(i) } } }
+    try { ui.column() { ui => ui.finder("Go to", mut me.find, { i => me.names[i] }) { ui, i => ui.text(me.names[i]) }? } } catch { ichor.Done {} => {} }
+}
+
+test "a run of the view allocates nothing once warm" {
+    let (ui, me) = (ichor.Ui.new(SIZE), near())
+    me.find.start()
+    ui.build(mut me, desk_near)
+    ui.handle(mut me, 0, .Commit("b"), desk_near)
+    for name in ["Down", "Left", "Right"] {
+        let .Some(k) = ichor.testing.parse_key(name) else { return assert false }
+        for _ in 0..4 { ui.handle(mut me, 0, .Key(k.clone()), desk_near) }
+    }
+    let (.Some(left), .Some(right)) = (ichor.testing.parse_key("Left"), ichor.testing.parse_key("Right")) else { return assert false }
+    let (left, right) = (ichor.event.WindowEvent.Key(left), ichor.event.WindowEvent.Key(right))
+    for _ in 0..3 {
+        move_caret(mut ui, mut me, left)
+        move_caret(mut ui, mut me, right)
+    }
+}

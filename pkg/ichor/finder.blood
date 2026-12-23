@@ -1,0 +1,269 @@
+/// A finder: a field, and below it what fits the letters in it, as in the palette of an editor. The application
+/// says what fits, in the view or later from a worker.
+namespace ichor
+
+/// What a finder keeps in the state of the application. What there is to find goes by numbers, such as the places in a
+/// `Vec`.
+///
+/// ```text
+/// me.find.search() { query, hits => for i in 0..me.names.len() { if me.names[i].contains(query) { hits.push(i) } } }
+/// ```
+@derive(Eq, Hash)
+pub struct Finder {
+    pub open: bool = false
+    pub query: str = ""
+    /// Brings the chosen one into view.
+    pub show: ListTarget = ListTarget {}
+    /// What fits, with the best one first, and the place of the chosen one in there.
+    priv hits: Vec<u64> = []
+    priv at: u64 = 0
+    /// The user went to the chosen one. It goes by its name from then on, because the application may number what there
+    /// is anew. Otherwise the best one is chosen.
+    priv went: bool = false
+    priv name: str = ""
+    /// `hits` are new, and `at` is where the chosen one was before.
+    priv unsure: bool = false
+    /// The query that the application heard of last.
+    priv asked: Option<str> = .None
+    priv known: Fits = .No
+    /// Enter came before the answer.
+    priv entered: bool = false
+    priv picked: Option<u64> = .None
+}
+
+/// Whether `Finder.hits` are what fits the query.
+@derive(Copy, Eq, Hash)
+priv enum Fits {
+    No
+    /// The application was told the query, and has not answered.
+    Soon
+    Yes
+}
+
+pub fn Finder.new() -> Finder { Finder {} }
+
+/// Opens it with an empty field.
+pub fn Finder.start(mut f: Finder) { f = Finder { open: true, show: f.show } }
+
+/// What there is to find has changed, so the application has to say again what fits.
+pub fn Finder.forget(mut f: Finder) {
+    f.hits.clear()
+    f.known = .No
+}
+
+/// Asks `find` for what fits, if it has not said so for this query yet. Call it in the view, before `ui.finder`.
+@inline
+pub fn Finder.search(mut f: Finder, find: (str, mut Vec<u64>) -> ()) {
+    let query = f.wants() ?? return
+    f.hits.clear()
+    find(query, mut f.hits)
+    f.answered()
+}
+
+/// The query, once each time that somebody has to look for what fits it. This is for a search that a worker does. Call
+/// it after `start` and in the `catch` behind `ui.finder`, and hand the answer to `put`:
+///
+/// ```text
+/// fn App.look(mut me: App) { if me.find.wants() is .Some(query) { me.found.ask(mut me.asks, Job.Search(query)) } }
+/// ```
+pub fn Finder.wants(mut f: Finder) -> Option<str> {
+    if !f.open || !(f.known is .No) && f.has_asked() { return .None }
+    if !f.has_asked() {
+        f.went = false
+        f.entered = false
+        f.asked = .Some(f.query.clone())
+    }
+    f.known = .Soon
+    f.asked.clone()
+}
+
+/// Takes in what fits the query, with the best one first. The user keeps the one that they went to, if it still fits.
+///
+/// Returns what the user picked with an Enter that came before this answer. That is the best one, and the finder is
+/// closed then.
+pub fn Finder.put(mut f: Finder, move hits: Vec<u64>) -> Option<u64> {
+    f.hits = move hits
+    f.answered()
+    if !std.mem.replace(mut f.entered, false) { return .None }
+    f.pick(0)
+    f.take()
+}
+
+/// What the user picked, once. Ask for it in a `catch` behind `ui.finder`.
+pub fn Finder.take(mut f: Finder) -> Option<u64> { std.mem.take(mut f.picked) }
+
+priv fn Finder.answered(mut f: Finder) {
+    f.known = .Yes
+    f.unsure = f.went
+    if !f.went { f.at = 0 }
+    f.show.row(f.at)
+}
+
+/// Whether the application heard of the query as it is now.
+priv fn Finder.has_asked(f: Finder) -> bool { if f.asked is .Some(q) { q == f.query } else { false } }
+
+/// The place of what Enter picks. None while what is there fits an older query, unless the user went to it.
+fn Finder.chosen(f: Finder) -> Option<u64> {
+    if f.at < f.hits.len() && (f.went || f.known is .Yes && f.has_asked()) { .Some(f.at) } else { .None }
+}
+
+fn Finder.close(mut f: Finder) {
+    f.open = false
+    f.entered = false
+}
+
+fn Finder.pick(mut f: Finder, at: u64) {
+    if at >= f.hits.len() { return }
+    f.picked = .Some(f.hits[at])
+    f.close()
+}
+
+/// Moves through what fits or picks from it, and returns whether the key does that.
+fn Finder.key(mut f: Finder, k: ichor.event.Key, page: Page) -> bool {
+    if !k.down || k.mods != (ichor.event.Mods {}) || !(k.name is .Up | .Down | .PageUp | .PageDown | .Enter) { return false }
+    let chosen = f.chosen()
+    if k.name is .Enter {
+        if chosen is .Some(at) { f.pick(at) } else { f.entered = f.known is .Soon }
+        return true
+    }
+    if f.hits.is_empty() { return true }
+    let to = match k.name {
+        .Up => (chosen ?? 0).saturating_sub(1)
+        .Down => if chosen is .Some(at) { at + 1 } else { 0 }
+        .PageUp => page.up
+        _ => page.down
+    }
+    f.entered = false
+    f.at = std.num.min(to, f.hits.len() - 1)
+    f.went = true
+    f.name.clear()
+    f.show.row(f.at)
+    true
+}
+
+/// Takes the name of the one at `i` while it looks for the chosen one. Returns false when it does not look.
+fn Finder.finds(mut f: Finder, mut i: u64, name: str) -> bool {
+    if !f.unsure { return false }
+    if name == f.name { f.settle(i) } else { i += 1 }
+    true
+}
+
+priv fn Finder.settle(mut f: Finder, at: u64) {
+    f.unsure = false
+    f.at = at
+    f.show.row(at)
+}
+
+pub struct FinderOptions {
+    /// What it says while there is nothing that fits.
+    pub empty: str = "Nothing fits"
+    pub style: Style = FINDER
+    /// Each of what fits, and the chosen one.
+    pub hit: Style = HIT
+    pub chosen: Style = CHOSEN_HIT
+}
+
+pub const FINDER: Style = Style { width: .Fill(1.0), max_width: 560.0, ..POPOVER }
+pub const HIT: Style = Style { gap: 10.0, align_y: .Center, ..ENTRY }
+pub const CHOSEN_HIT: Style = Style { fill: ACCENT, color: ON_ACCENT, hover: Tint { fill: ACCENT }, ..HIT }
+
+/// Below the upper edge of the container.
+priv const FINDER_TOP: f32 = 40.0
+priv const QUERY: Style = Style { border: 0.0, ring: ichor.Color {}, ..FIELD }
+priv const HITS: Style = Style { width: .Fill(1.0), max_height: 340.0 }
+
+/// Draws a finder while it is open, over the upper part of the container around this call. `row` draws one of what fits.
+/// `label` is what a screen reader and a test call it, and no two should have the same.
+///
+/// The user types, goes through what fits with Up, Down, Page Up and Page Down, and picks with Enter or a click. That
+/// closes the finder and ends the pass, and `Finder.take` says which it was:
+///
+/// ```text
+/// ui.finder("Go to file", mut me.find, { i => me.names[i] }) { ui, i => ui.text(me.names[i]) } catch { done => {
+///     if me.find.take() is .Some(i) { me.open(i) }
+///     fail done
+/// } }
+/// ```
+///
+/// Escape and a press outside close it too.
+@inline
+pub fn Ui.finder(mut ui: Ui, name: str, mut f: Finder, label: (u64) -> view str, options: FinderOptions = FinderOptions {}, row: (mut Ui, u64) -> (), @caller site: std.Site) fails { Done } {
+    if !f.open { return }
+    let box = ui.open_finder(site, name, options)
+    defer ui.close(move box)
+    ui.finder_top(name, mut f, options)?
+    let list = ui.open_list(site, f.hits.len(), ListOptions { style: HITS, show: f.show })
+    defer ui.close_list(move list)
+    // Blood takes `label` and `row` out of their caller only if each is called in one place. Then they can read the
+    // state that `f` is in.
+    let i: u64 = 0
+    while ui.next_hit(site, mut f, mut i) is .Some(k) {
+        let called = label(k)
+        if f.finds(mut i, called) { continue }
+        let around = ui.open_row(site)
+        defer ui.close(move around)
+        let hit = ui.open_hit(site, mut f, i, called, options)
+        defer ui.close(move hit)
+        if ui.hears(ui.here(), .Click) {
+            f.pick(i)
+            ui.done()?
+        }
+        row(mut ui, k)
+    }
+}
+
+fn Ui.open_finder(mut ui: Ui, site: std.Site, name: str, options: FinderOptions) -> Open {
+    let beside = Beside { side: .Below, align: .Center, distance: FINDER_TOP, over: true }
+    let box = ui.open_layer(site, Node { layer: .Popover { beside, focus: true }, style: options.style })
+    ui.say(.Group, name)
+    box
+}
+
+/// What the finder does with keys, and what is above the list.
+fn Ui.finder_top(mut ui: Ui, name: str, mut f: Finder, options: FinderOptions) fails { Done } {
+    if ui.takes(ui.here(), .Dismiss) {
+        f.close()
+        ui.done()?
+    }
+    if ui.takes(ui.here(), .Key) { ui.answer_key(f.key(ui.key, ui.page(f.at)))? }
+    ui.field(name, mut f.query, focus: true, style: QUERY)?
+    if f.hits.is_empty() {
+        let line = ui.open(.Row, options.hit)
+        ui.say(.Alert, "")
+        ui.text(options.empty)
+        ui.close(move line)
+    }
+}
+
+/// The next one whose name the finder needs, and its place `i`: first to find the chosen one again among new ones, and
+/// then to draw it.
+fn Ui.next_hit(mut ui: Ui, site: std.Site, mut f: Finder, mut i: u64) -> Option<u64> {
+    if f.unsure {
+        if i < f.hits.len() { return .Some(f.hits[i]) }
+        // It is gone.
+        f.went = false
+        f.settle(0)
+    }
+    // It has not begun to look for the row to show.
+    ui.lists[ui.open_lists[ui.open_lists.len() - 1]].show = f.show
+    loop {
+        i = ui.next_row() ?? return .None
+        if ui.take_row(site, f.hits[i]) { return .Some(f.hits[i]) }
+    }
+}
+
+fn Ui.open_hit(mut ui: Ui, site: std.Site, mut f: Finder, i: u64, name: str, options: FinderOptions) -> Open {
+    let on = f.chosen() == .Some(i)
+    if on && f.went && f.name.is_empty() { f.name.push(name) }
+    // The keyboard stays in the field, so a screen reader hears of the chosen one only here. When the finder opens it
+    // does not, because that would cut off the name of the field.
+    if on && (f.went || !f.query.is_empty()) {
+        let line = ui.open(.Row)
+        ui.say(.Alert, name)
+        ui.close(move line)
+    }
+    let hit = ui.open_node(site, Node { flow: .Row, style: if on { options.chosen } else { options.hit } })
+    ui.say(.Item, name, ichor.access.State { selected: .Some(on) })
+    if ui.pass is .Build { ui.take_clicks(ui.here(), ClickOptions { focus_on_click: false, focus_on_tab: false }) }
+    hit
+}
