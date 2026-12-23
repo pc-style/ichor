@@ -26,8 +26,8 @@ namespace ichor
 /// What is in a branch, as the application names it.
 @derive(Copy, Eq, Show)
 pub struct Child {
-    /// What the row is known by, as in `ui.list`. No other row of the tree has this key, so a branch cannot be
-    /// inside itself.
+    /// What the row is known by, as in `ui.list`. No other row of the tree should have this key. If a branch has
+    /// itself in it, as behind a link that leads back up, the row in there stays closed.
     pub key: u64
     /// It can be opened, also while there is nothing in it.
     pub branch: bool = false
@@ -118,16 +118,20 @@ priv fn Outline.begin(mut t: Outline, p: Pick) -> Unfold {
     if i >= t.rows.len() { return none }
     let r = t.rows[i]
     if r.open == .Some(!open) {
-        t.rows[i].open = .Some(open)
         if !open {
             t.close(i)
             return none
         }
+        let path = t.path(i)
+        // A branch that is in itself would open without end.
+        if path.contains(r.key) { return none }
+        path.push(r.key)
+        t.rows[i].open = .Some(true)
         let (at, n) = (place_in(t.open, r.key), t.open.len())
         t.open.push(r.key)
         t.open.copy_within(at + 1, at, n - at)
         t.open[at] = r.key
-        return Unfold { ask: .Some(.Some(r.key)), level: r.level + 1, to: i + 1 }
+        return Unfold { ask: .Some(.Some(r.key)), level: r.level + 1, to: i + 1, path: move path }
     }
     if row is .None {
         let to: Option<u64> = if !open { t.around(i) } else if i + 1 < t.rows.len() && t.rows[i + 1].level > r.level { .Some(i + 1) } else { .None }
@@ -136,9 +140,10 @@ priv fn Outline.begin(mut t: Outline, p: Pick) -> Unfold {
     none
 }
 
-/// Takes out the rows in branch `i`.
+/// Closes branch `i` and takes out the rows in it.
 priv fn Outline.close(mut t: Outline, i: u64) {
     let r = t.rows[i]
+    t.rows[i].open = .Some(false)
     let _ = t.open.try_remove(place_in(t.open, r.key))
     let past = i + 1
     while past < t.rows.len() && t.rows[past].level > r.level { past += 1 }
@@ -152,8 +157,20 @@ priv fn Outline.around(t: Outline, i: u64) -> Option<u64> {
     let level = t.rows[i].level
     if level == 0 { return .None }
     let at = i
-    while t.rows[at].level >= level { at -= 1 }
+    // Those before a row in its branch all lie between the two.
+    while t.rows[at].level >= level { at -= t.rows[at].at.to_u64() + 1 }
     .Some(at)
+}
+
+/// The keys of the branches that row `i` is in, from the outermost on.
+priv fn Outline.path(t: Outline, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(t.rows[i].level.to_u64(), 0)
+    let at = i
+    while t.around(at) is .Some(up) {
+        out[t.rows[up].level.to_u64()] = t.rows[up].key
+        at = up
+    }
+    out
 }
 
 /// Puts the rows that `w` found where they belong.
@@ -174,6 +191,8 @@ priv struct Unfold {
     ask: Option<Option<u64>>
     kids: Vec<Child> = []
     level: u32 = 0
+    /// The keys of the open branches around these, one for each level.
+    path: Vec<u64> = []
     /// Where the rows go that it finds.
     to: u64 = 0
     found: Vec<OutlineRow> = []
@@ -191,13 +210,15 @@ priv fn Unfold.next(mut w: Unfold, open: [u64]) -> Option<Option<u64>> {
     let n = w.kids.len()
     for i in 0..n {
         let k = w.kids[n - 1 - i]
-        w.todo.push(OutlineRow { key: k.key, at: (n - 1 - i).to_u32(), of: n.to_u32(), level: w.level, open: if k.branch { .Some(holds_key(open, k.key)) } else { .None } })
+        w.todo.push(OutlineRow { key: k.key, at: (n - 1 - i).to_u32(), of: n.to_u32(), level: w.level, open: if k.branch { .Some(holds_key(open, k.key) && !w.path.contains(k.key)) } else { .None } })
     }
     w.kids.clear()
     while w.todo.try_pop() is .Some(one) {
         w.found.push(one)
         if one.open == .Some(true) {
             w.level = one.level + 1
+            w.path.truncate(one.level.to_u64())
+            w.path.push(one.key)
             return .Some(.Some(one.key))
         }
     }
