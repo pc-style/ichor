@@ -1,0 +1,172 @@
+namespace ichor.tests
+
+/// Mails with the keys 10, 11, .. in this order.
+struct Mails { rows: Vec<u64>, chosen: ichor.Chosen }
+
+fn mails(n: u64, move chosen: ichor.Chosen) -> Mails { Mails { rows: [10 + i for i in 0..n], chosen } }
+
+fn Mails.pick(mut me: Mails, p: ichor.Pick) { me.chosen.pick(p, me.rows.len()) { i => me.rows[i] } }
+
+/// The keys of the chosen rows in the order in which they show.
+fn Mails.says(me: Mails) -> str {
+    let out = ""
+    for k in me.rows { if me.chosen.has(k) { out.push("$k ") } }
+    out
+}
+
+test "presses and keys choose rows as on macOS" {
+    let me = mails(10, ichor.Chosen.new())
+    me.pick(.Only(2))
+    assert me.says() == "12 "
+    me.pick(.Extend(5))
+    assert me.says() == "12 13 14 15 "
+    // A range turns around at the row that it began at.
+    me.pick(.Extend(1))
+    assert me.says() == "11 12 "
+    me.pick(.Go { to: .Down, extend: true })
+    me.pick(.Go { to: .Down, extend: true })
+    assert me.says() == "12 13 "
+    me.pick(.Toggle(7))
+    me.pick(.Toggle(2))
+    assert me.says() == "13 17 " && me.chosen.current() == .Some(12)
+    me.pick(.Go { to: .Down })
+    assert me.says() == "13 "
+    me.pick(.All)
+    assert me.chosen.len() == 10 && me.chosen.current() == .Some(13)
+    me.pick(.Nothing)
+    assert me.says() == "" && me.chosen.current().is_none()
+    me.pick(.Go { to: .Up })
+    assert me.says() == "19 "
+}
+
+test "a page goes to the edge of the view first, and then as far again" {
+    let me = mails(100, ichor.Chosen.new())
+    me.pick(.Only(12))
+    me.pick(.Go { to: .PageDown { first: 10, last: 19 } })
+    assert me.says() == "29 "
+    me.pick(.Go { to: .PageDown { first: 10, last: 19 } })
+    assert me.says() == "38 "
+    me.pick(.Go { to: .PageUp { first: 20, last: 29 } })
+    assert me.says() == "30 "
+    me.pick(.Go { to: .PageUp { first: 20, last: 29 } })
+    assert me.says() == "21 "
+    // Also when one row fills the view, and at the end.
+    me.pick(.Go { to: .PageDown { first: 11, last: 11 } })
+    assert me.says() == "22 "
+    me.pick(.Only(97))
+    me.pick(.Go { to: .PageDown { first: 88, last: 97 }, extend: true })
+    assert me.says() == "107 108 109 "
+}
+
+test "after all rows are chosen, the keys go on from the same row, also in another order" {
+    let me = mails(5, ichor.Chosen.new())
+    me.pick(.Only(1))
+    me.rows.reverse()
+    me.pick(.All)
+    assert me.chosen.len() == 5 && me.chosen.current() == .Some(11)
+    // It is the fourth now.
+    me.pick(.Go { to: .Down })
+    assert me.says() == "10 "
+}
+
+test "a table for one row never has two" {
+    let me = mails(5, ichor.Chosen.one())
+    for p in [ichor.Pick.Only(1), .Toggle(2), .Extend(4), .All, .Go { to: .Up, extend: true }] { me.pick(p) }
+    assert me.says() == "13 " && me.chosen.len() == 1
+}
+
+/// What the rules say, one key at a time and without a thought for speed.
+struct Simple { set: Vec<u64> = [], at: Option<u64> = .None, from: Option<u64> = .None }
+
+fn index_of_key(rows: Vec<u64>, key: Option<u64>) -> Option<u64> {
+    if key is .Some(k) { for i in 0..rows.len() { if rows[i] == k { return .Some(i) } } }
+    .None
+}
+
+fn Simple.pick(mut s: Simple, rows: Vec<u64>, p: ichor.Pick) {
+    if p is .Nothing { s = Simple {} }
+    if rows.is_empty() || p is .Nothing | .Open { return }
+    let (at, end) = (index_of_key(rows, s.at), rows.len() - 1)
+    let extend = p is .Extend(_) | .Go { extend: true, .. }
+    let to: u64 = match p {
+        .Only(i) | .Toggle(i) | .Extend(i) => i
+        .Go { to: .Up, .. } => match at { .Some(0) => 0, .Some(i) => i - 1, .None => end }
+        .Go { to: .Down, .. } => match at { .Some(i) => if i == end { end } else { i + 1 }, .None => 0 }
+        .Go { to: .First, .. } => 0
+        .Go { to: .Last, .. } => end
+        _ => {
+            s.set = [k for k in rows]
+            return
+        }
+    }
+    if p is .Toggle(_) {
+        if s.set.contains(rows[to]) { s.set = [k for k in s.set if k != rows[to]] } else { s.set.push(rows[to]) }
+    } else if extend {
+        let start = index_of_key(rows, s.from) ?? at ?? to
+        // The range up to the row chosen last is let go, and the new one is added.
+        if at is .Some(a) { for i in std.num.min(start, a)..std.num.max(start, a) + 1 { s.set = [k for k in s.set if k != rows[i]] } }
+        for i in std.num.min(start, to)..std.num.max(start, to) + 1 { if !s.set.contains(rows[i]) { s.set.push(rows[i]) } }
+        s.at = .Some(rows[to])
+        s.from = .Some(rows[start])
+        return
+    } else { s.set = [rows[to]] }
+    s.at = .Some(rows[to])
+    s.from = s.at
+}
+
+test "any picks choose what the rules say, also while rows are sorted, filtered and added" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let me = mails(t.pick(12), ichor.Chosen.new())
+        let s = Simple {}
+        let ok = true
+        for _ in 0..30 {
+            let n = me.rows.len()
+            if t.pick(5) == 0 {
+                match t.pick(4) {
+                    0 => me.rows.reverse()
+                    1 => me.rows = [k for k in me.rows if t.pick(3) > 0]
+                    2 => { let _ = me.rows.insert(t.pick(n + 1), 100 + t.pick(1000) * 100 + n) ?? () }
+                    _ => if n > 1 { me.rows.swap(t.pick(n), t.pick(n)) }
+                }
+                // Two rows never share a key.
+                for i in 0..me.rows.len() { for k in 0..i { if me.rows[k] == me.rows[i] { me.rows[i] += 200_000 + i } } }
+                continue
+            }
+            let extend = t.pick(2) == 0
+            let p: ichor.Pick = match t.pick(if n == 0 { 6 } else { 10 }) {
+                0 => .Go { to: .Up, extend }
+                1 => .Go { to: .Down, extend }
+                2 => .Go { to: .First, extend }
+                3 => .Go { to: .Last, extend }
+                4 => if t.pick(3) == 0 { .Nothing } else { .Open }
+                5 => .All
+                6 | 7 => .Extend(t.pick(n))
+                8 => .Toggle(t.pick(n))
+                _ => .Only(t.pick(n))
+            }
+            me.pick(p)
+            s.pick(me.rows, p)
+            s.set.sort()
+            if me.chosen.keys().to_vec() != s.set || me.chosen.current() != s.at { ok = false }
+        }
+        ok
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn pick_warm(mut me: Mails) {
+    for _ in 0..50 { me.pick(.Go { to: .Down, extend: true }) }
+    for _ in 0..60 { me.pick(.Go { to: .Up, extend: true }) }
+    for i in 0..20u64 { me.pick(.Toggle(i * 7 % 90)) }
+    me.pick(.Go { to: .Last })
+}
+
+test "choosing rows allocates nothing once warm" {
+    let me = mails(100, ichor.Chosen.new())
+    me.pick(.All)
+    me.pick(.Only(20))
+    me.pick(.Extend(90))
+    me.pick(.Only(20))
+    pick_warm(mut me)
+    assert me.says() == "109 "
+}
