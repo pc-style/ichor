@@ -54,6 +54,12 @@ So the platform takes the quit event itself, keeps it with `suspendCurrentAppleE
 - macOS waits 45 s and then says that the program failed to quit. The logout goes on if it quits later.
 - A program that hears `QuitRequested` and stays open leaves the question unanswered for those 45 s. `ichor.app` always quits. One that wants to ask "Save changes?" needs a call that says no.
 
+## A window can choose its look
+
+macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). It counts when the window opens.
+
+`Platform.appearance` and its event stay about the system. A view hears only when its own look changes, which a window that chose one never does, so the platform observes the application instead. With one light and one dark window open, switching the system brought one event, and opening them brought none (verified, `lab/platform_windows`).
+
 ## Live resize draws in step with the window
 
 During a live resize each frame has `live: true` and is presented with `presentsWithTransaction`, so the picture and the window's edge change together. `pkg/ui` does the same (read, `shell_mac.m:12`), and GPUI does it for the frames AppKit asks for (read, `window.rs:3865`).
@@ -135,5 +141,5 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 ## Open
 
-- A window follows the system's light or dark look. A program cannot choose one, so a dark window has a white title bar in light mode.
+- A window's look cannot change while it is open, which a program with a light and a dark theme will want.
 - Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
