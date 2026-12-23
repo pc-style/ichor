@@ -228,6 +228,18 @@ What goes through every row, once for each such action in 100,000 rows: choose a
 
 **A letter that no name begins with takes 1.4 ms in 100,000 rows**, of which 1.3 ms look at the names, and 15.3 M instructions. One that finds the next row takes 0.29 ms, most of it for the picture. Both are medians with eight columns. Comparing first letters in advance brought the first one down from 2.1 ms.
 
+## Light and dark: colors with names
+
+**A default color is a name, and the window's table says what it is when it is drawn.** `ichor.TEXT` is a `Color` whose bits hold the number of a role. No color that `with_alpha`, `rgba8` or a fade returns has such bits. `Ui.paint` looks each color up once, and a canvas looks its own up when it ends. Styles stay constants and `Style` has no new field.
+
+I tried styles from a function, `ichor.button(ui)`, as well. There 124 calls in this repository no longer compiled, against 4 with names, and an application has to pass the look to each style that builds on another. Names cost at most 0.29% of paint in the six workloads of `bench` that I measured again at the end, against `main` at b0ad560. Light and dark added at most 0.41% to paint in all of them, against `main` at b332c83.
+
+**A switch ends every fade and makes labels of several colors again**, because both keep looked-up colors. No text is shaped, and the view runs once. `lab/state_look` compares a window after a switch with one that always had that look, in seven states and in both directions. On a Mac (macOS 27.3) the title bar, a modal, its menu and a second window changed in the same recorded frame, except once 17 ms apart, and a pixel of the window read f6f6f6 and 1e1e1e (`lab/platform_look`, `lab/guide_window`). Through 1,240 recorded frames of resizing, no strip had another color.
+
+**Known gap: a window opens empty.** `mac_open` shows it before the first picture is drawn, so for one or two recorded frames it has the color that macOS gives it: white in 7 of 10 light openings of `lab/guide_window`, and dark gray in all 5 of the studio. That is older than the light look.
+
+**`pkg/ichor/contrast_tests.blood` holds both tables to WCAG 2**: 127 pairs on each of three pages, 4.5 for text and 3 for marks, also for disabled text, which WCAG exempts. The old dark values failed in all disabled texts, in most colors of selected code, and in a menu for scroll bars, line numbers and what is off. Lines that only separate need no more than 1.2. A fill of half-transparent gray needs no name, because it fits both looks.
+
 ## Known gap: a modal whose list has no control in view
 
 **A modal opens with nothing focused when the rows that its list draws have no control.** In a column the first control gets the focus, because the column draws every row. The list does not look further when the modal opens. The first Tab does look, and goes to the first control of the list. It needs a modal with a list of more rows than fit, whose first ones are plain text. Give such a modal a control outside the list.
