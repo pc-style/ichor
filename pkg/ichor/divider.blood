@@ -106,19 +106,23 @@ priv struct PaneRoom {
     now: f32
     least: f32
     most: f32
-    /// What one point is in the number of the application.
-    unit: f32
+    /// What one point is in the number of the application, and the points to add before.
+    unit: f64 = 1.0
+    aim: f64 = 0.0
 }
 
+/// The number of the application for a size in points.
+priv fn PaneRoom.number(r: PaneRoom, size: f32) -> f32 { ((size.to_f64() + r.aim) * r.unit).to_f32() }
+
 /// The size once the divider has moved by this many points away from the pane.
-priv fn PaneRoom.moved(r: PaneRoom, by: f32) -> f32 { std.f32.clamp(r.now + by, r.least, r.most) * r.unit }
+priv fn PaneRoom.moved(r: PaneRoom, by: f32) -> f32 { r.number(std.f32.clamp(r.now + by, r.least, r.most)) }
 
 /// The size after a key, if it is one for this divider.
 priv fn PaneRoom.after_key(r: PaneRoom, k: ichor.event.Key, across: bool, after: bool) -> Option<f32> {
     if !k.down || k.mods != (ichor.event.Mods {}) { return .None }
     let (on, back): (ichor.event.KeyName, ichor.event.KeyName) = if across { (.Right, .Left) } else { (.Down, .Up) }
     if k.name == on || k.name == back { return .Some(r.moved(if (k.name == on) == after { -ARROW } else { ARROW })) }
-    match k.name { .Home => .Some(r.least * r.unit), .End => .Some(r.most * r.unit), _ => .None }
+    match k.name { .Home => .Some(r.number(r.least)), .End => .Some(r.number(r.most)), _ => .None }
 }
 
 /// The room for the pane beside the divider in `slot`, as of the last build. `None` when there is no pane on
@@ -139,12 +143,12 @@ priv fn Ui.room_beside(ui: Ui, slot: u32, after: bool) -> Option<PaneRoom> {
     let (least, high) = ui.pane_ends(pane, across)
     // In a window that is too small it may already have less.
     least = std.f32.min(least, now)
-    if ui.pane_share(pane, across) is .Some(w) {
-        let v = ui.pane_share(other, across)?
-        let all = now + ui.pane_long(other, across)
-        if !(all > 0.0) { return .None }
+    if ui.pane_share(pane, across).is_some() {
+        if ui.pane_share(other, across) is .None || !(now + ui.pane_long(other, across) > 0.0) { return .None }
         let most = std.f32.min(now + ui.pane_gives(other, across), high)
-        return .Some(PaneRoom { now, least, most: std.f32.max(most, now), unit: (w + v) / all })
+        let r = PaneRoom { now, least, most: std.f32.max(most, now) }
+        ui.aim_between(mut r, before, next, across, after)
+        return .Some(r)
     }
     let most = now
     at = ui.next_pane(ui.tree.first_child(up))
@@ -152,7 +156,54 @@ priv fn Ui.room_beside(ui: Ui, slot: u32, after: bool) -> Option<PaneRoom> {
         if ui.pane_share(at, across).is_some() { most += ui.pane_gives(at, across) }
         at = ui.next_pane(ui.tree.next_sibling(at))
     }
-    .Some(PaneRoom { now, least, most: std.f32.max(std.f32.min(most, high), now), unit: 1.0 })
+    .Some(PaneRoom { now, least, most: std.f32.max(std.f32.min(most, high), now) })
+}
+
+/// Finds the number for two panes that share their room, so that the line between them ends up under the pointer.
+///
+/// Layout works out where each pane ends, rounds that down to a unit of 1/64 point, and goes on from the exact
+/// place. A number whose place is right on a unit can come out one short, and more so after each drag. So this aims
+/// at the middle of a unit, counted from where the panes before these two end.
+priv fn Ui.aim_between(ui: Ui, mut r: PaneRoom, before: u32, next: u32, across: bool, after: bool) {
+    let (long, share) = (0.0f64, 0.0f32)
+    // The shares up to the first of the two, and with both.
+    let (start, end) = (0.0f32, 0.0f32)
+    let at = ui.next_pane(ui.tree.first_child(ui.tree.parent_of(before)))
+    while at != ichor.tree.NONE {
+        if at == before { start = share }
+        let w = std.f32.max(ui.pane_share(at, across) ?? 0.0, 0.0)
+        if w > 0.0 && (at == before || at == next || !ui.is_at_end(at, across)) {
+            long += ui.pane_long(at, across).to_f64()
+            share += w
+        }
+        if at == next { end = share }
+        at = ui.next_pane(ui.tree.next_sibling(at))
+    }
+    // The points for a share of 1.
+    let level = long / rounded(share)
+    if !(level > 0.0) { return }
+    r.unit = 1.0 / level
+    r.aim = (if after { past_unit(rounded(end) * level) - 0.5 } else { 0.5 - past_unit(rounded(start) * level) }) / UNITS
+}
+
+/// A sum of shares without its last four bits. 0.3 + 0.7 and 0.4 + 0.6 can differ in those, and the same place would
+/// get another number each time.
+priv fn rounded(sum: f32) -> f64 { std.f32.from_bits((sum.to_bits() + 8) & 0xffff_fff0).to_f64() }
+
+/// Layout counts in this many units a point.
+priv const UNITS: f64 = 64.0
+
+/// How far a place is past the last unit before it, as a part of one. Just below a unit is on it, as in layout.
+priv fn past_unit(at: f64) -> f64 {
+    let u = at * UNITS + 0.000_001
+    u - std.f64.floor(u)
+}
+
+/// Whether a pane has its minimum or its maximum in place of its share.
+priv fn Ui.is_at_end(ui: Ui, slot: u32, across: bool) -> bool {
+    let now = ui.pane_long(slot, across)
+    let (least, most) = ui.pane_ends(slot, across)
+    now <= whole_units(least) || now >= whole_units(most)
 }
 
 /// Whether the children of the node in `slot` lie side by side, so that a divider among them moves sideways.
