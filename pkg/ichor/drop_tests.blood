@@ -1,0 +1,184 @@
+namespace ichor.tests
+
+/// A depot as large as the window, and a crate in it that takes files while it is open.
+@derive(Eq, Hash)
+struct Depot {
+    open: bool = true
+    got: Vec<(str, str, u32, u32)> = []
+    modal: bool = false
+    menu: bool = false
+    note: bool = false
+    asks: bool = false
+    clicks: u32 = 0
+    runs: u64 = 0
+}
+
+const DEPOT: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges { left: 10.0 }, ring: ichor.Color.hex(0x112233) }
+const CRATE_BOX: ichor.Style = ichor.Style { width: .Fixed(80.0), height: .Fixed(40.0), radius: 4.0, ring: ichor.Color.hex(0x445566) }
+const FULL: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), fill: ichor.Color.hex(0x202020) }
+
+priv fn Depot.keep(mut me: Depot, by: str, d: ichor.Dropped) { me.got.push((by.clone(), std.text.join(d.paths, "+"), d.at.x.to_u32(), d.at.y.to_u32())) }
+
+fn depot(mut ui: ichor.Ui, mut me: Depot) {
+    me.runs += 1
+    try {
+        ui.column(DEPOT) { ui =>
+            ui.on_drop() { d => me.keep("depot", d) }?
+            ui.row(width: .Fill(1.0), height: .Fixed(50.0)) { ui => ui.text("Depot") }
+            ui.row(CRATE_BOX) { ui =>
+                if me.open { ui.on_drop() { d => me.keep("crate", d) }? }
+                // As large as the crate, and with a color.
+                ui.row(FULL) { ui => ui.button("Inside") { me.clicks += 1 }? }
+                if me.menu { ui.popover(focus: true) { ui => ui.entry("Entry") {}? } }
+                if me.note { ui.popover(style: ichor.Style { width: .Fixed(60.0), height: .Fixed(20.0), fill: ichor.Color.hex(0x505050) }) { ui => ui.text("Note") } }
+            }
+        }
+        if me.modal { ui.modal("Sure?") { ui => ui.button("No") { me.modal = false }? } }
+        if me.asks { ui.open_files() { _ => me.asks = false }? }
+    } catch { ichor.Done {} => {} }
+}
+
+/// In the crate, which begins at 10, 50. The depot goes on to its right.
+const IN_CRATE: ichor.Point = ichor.Point { x: 70.0, y: 85.0 }
+const BESIDE: ichor.Point = ichor.Point { x: 150.0, y: 85.0 }
+
+priv fn depot_ui(mut me: Depot) -> ichor.Ui {
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut me, depot)
+    ui
+}
+
+priv fn dragged(mut ui: ichor.Ui, mut me: Depot, d: ichor.event.Drop) { ui.handle(mut me, 0, .Drop(d.clone()), depot) }
+
+/// The boxes with an outline of one of the two rings, and whether each is the last thing drawn.
+priv fn drop_rings(mut ui: ichor.Ui) -> Vec<(ichor.Rect, ichor.Color, bool)> {
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    let out: Vec<(ichor.Rect, ichor.Color, bool)> = []
+    for i in 0..scene.quads.len() {
+        let q = scene.quads[i]
+        if q.border.left > 0.0 && (q.border_color == DEPOT.ring || q.border_color == CRATE_BOX.ring) {
+            out.push((ichor.Rect { x: q.x, y: q.y, w: q.w, h: q.h }, q.border_color, i + 1 == scene.quads.len()))
+        }
+    }
+    out
+}
+
+test "files go to the innermost container that takes them, with the place in its box" {
+    let me = Depot {}
+    let ui = depot_ui(mut me)
+    dragged(mut ui, mut me, .Files { at: IN_CRATE, paths: ["/a", "/b"] })
+    dragged(mut ui, mut me, .Files { at: BESIDE, paths: ["/c"] })
+    assert me.got == [("crate", "/a+/b", 60, 35), ("depot", "/c", 150, 85)]
+    me.open = false
+    ui.build(mut me, depot)
+    dragged(mut ui, mut me, .Files { at: IN_CRATE, paths: ["/d"] })
+    assert me.got.len() == 3 && me.got[2] == ("depot", "/d", 70, 85)
+    // Nothing that has a path was among them.
+    dragged(mut ui, mut me, .Files { at: IN_CRATE, paths: [] })
+    assert me.got.len() == 3
+}
+
+test "the container under the files has an outline over all that it holds, and no view runs for that" {
+    let me = Depot {}
+    let ui = depot_ui(mut me)
+    assert drop_rings(mut ui).is_empty() && !ui.takes_files()
+    let runs = me.runs
+    dragged(mut ui, mut me, .Over(IN_CRATE))
+    assert ui.dirty && ui.takes_files()
+    assert drop_rings(mut ui) == [(ichor.Rect { x: 10.0, y: 50.0, w: 80.0, h: 40.0 }, CRATE_BOX.ring, true)]
+    // Still in the crate, so there is nothing to draw.
+    dragged(mut ui, mut me, .Over(ichor.Point { x: 15.0, y: 60.0 }))
+    assert !ui.dirty
+    dragged(mut ui, mut me, .Over(BESIDE))
+    assert ui.dirty
+    assert drop_rings(mut ui) == [(ichor.Rect { x: 0.0, y: 0.0, w: WINDOW.w, h: WINDOW.h }, DEPOT.ring, true)]
+    dragged(mut ui, mut me, .Leave)
+    assert ui.dirty && !ui.takes_files() && drop_rings(mut ui).is_empty()
+    assert me.runs == runs
+    // A drop ends it too.
+    dragged(mut ui, mut me, .Over(IN_CRATE))
+    dragged(mut ui, mut me, .Files { at: IN_CRATE, paths: ["/a"] })
+    assert !ui.takes_files() && drop_rings(mut ui).is_empty()
+}
+
+test "outline and answer follow the view while the files rest" {
+    let me = Depot {}
+    let ui = depot_ui(mut me)
+    dragged(mut ui, mut me, .Over(IN_CRATE))
+    let _ = drop_rings(mut ui)
+    me.open = false
+    ui.build(mut me, depot)
+    assert ui.dirty && drop_rings(mut ui)[0].1 == DEPOT.ring
+    me.modal = true
+    ui.build(mut me, depot)
+    assert !ui.takes_files() && drop_rings(mut ui).is_empty()
+    me.modal = false
+    me.open = true
+    ui.build(mut me, depot)
+    assert ui.takes_files() && drop_rings(mut ui)[0].1 == CRATE_BOX.ring
+    // The window becomes so small that the crate is out of it.
+    ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.Size { w: 200.0, h: 40.0 } }), depot)
+    assert !ui.takes_files()
+}
+
+test "nothing takes files behind a modal, a menu, a popover or an open dialog" {
+    for k in 0..4 {
+        let me = Depot { modal: k == 0, menu: k == 1, asks: k == 2, note: k == 3 }
+        let ui = depot_ui(mut me)
+        // The popover lies over the depot, and the menu beside the crate that it still blocks.
+        let note = ui.rect(ui.find(.Text, "Note") ?? ui.tree.root())
+        let at = if k == 3 { ichor.Point { x: note.x + 1.0, y: note.y + 1.0 } } else { IN_CRATE }
+        dragged(mut ui, mut me, .Over(at))
+        assert !ui.takes_files()
+        dragged(mut ui, mut me, .Files { at, paths: ["/a"] })
+        assert me.got.is_empty()
+        if k != 3 { continue }
+        // Beside the popover the window goes on as before.
+        dragged(mut ui, mut me, .Over(IN_CRATE))
+        assert ui.takes_files()
+    }
+}
+
+/// A button, and in front of it a box that shows nothing and takes files once `on` is set.
+fn behind(mut ui: ichor.Ui, mut me: (bool, u32)) {
+    try {
+        ui.stack(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.button("Behind") { me.1 += 1 }?
+            ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui => if me.0 { ui.on_drop() { _ => }? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a container that takes files leaves clicks to what is inside, and keeps them from what is behind" {
+    let me = Depot {}
+    let ui = depot_ui(mut me)
+    click_through(mut ui, mut me, ichor.Point { x: 20.0, y: 60.0 }, depot)
+    assert me.clicks == 1
+    for on in [false, true] {
+        let me = (on, 0u32)
+        let ui = ichor.Ui.new(WINDOW)
+        ui.build(mut me, behind)
+        click_through(mut ui, mut me, ichor.Point { x: 5.0, y: 5.0 }, behind)
+        assert me.1 == if on { 0 } else { 1 }
+    }
+}
+
+priv fn click_through<S: std.Storable>(mut ui: ichor.Ui, mut me: S, at: ichor.Point, view: fn(mut ichor.Ui, mut S) -> ()) {
+    for kind in [ichor.event.PointerKind.Move, ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Up { button: .Left }] {
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at }), view)
+    }
+}
+
+test "files over the window allocate nothing" {
+    let me = Depot {}
+    let ui = depot_ui(mut me)
+    rest_over(mut ui, mut me)
+    rest_over_warm(mut ui, mut me)
+    assert ui.takes_files()
+}
+
+priv fn rest_over(mut ui: ichor.Ui, mut me: Depot) { for at in [IN_CRATE, BESIDE, IN_CRATE] { ui.handle(mut me, 0, .Drop(.Over(at)), depot) } }
+
+@budget(max_heap_allocs: 0)
+priv fn rest_over_warm(mut ui: ichor.Ui, mut me: Depot) { rest_over(mut ui, mut me) }
