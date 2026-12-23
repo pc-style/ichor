@@ -45,7 +45,19 @@ The price is the native look on macOS. Rune found that matching CoreGraphics tak
 
 `pkg/text/types.blood` holds the types that pass between these steps.
 
-A font plan is built once for each font, script and set of features. It knows which lookups can start on each glyph. JetBrains Mono has 421 substitution lookups, and testing them all on every line took over half the time. The index made shaping four times faster (verified, `lab/text-bench`: 412 to 445 ms before, about 101 ms after).
+A font plan is built once for each font, script and set of features. For each glyph it knows which subtables can start on it, and which glyphs can come second in a ligature. A lookup runs only when the line has something for it. JetBrains Mono has 421 substitution lookups, and testing them all on every line took over half the time.
+
+Loading a font also unpacks its glyph classes and its kerning classes, so that a glyph's class takes two reads and not a binary search. Together these took a cold start of 10,000 lines from 412 to 445 ms down to about 100 ms (verified, `lab/text-bench`). They are small (verified by a scratch test, in bytes of numbers held):
+
+| Font | Glyphs | Classes, once per font | Plan, per script and features |
+|---|---|---|---|
+| Inter | 2,937 | 30 KB | 16 KB |
+| JetBrains Mono | 1,754 | 3 KB | 24 KB |
+| Noto Sans Arabic | 1,399 | 3 KB | 10 KB |
+| Noto Sans JP, complete | 17,936 | 10 KB | 72 KB |
+| FreeSerif, the most classes of 303 fonts | 13,477 | 148 KB | 57 KB |
+
+A font stops getting class maps once it holds 65,536 numbers or 256 maps. What is left is looked up in the file, with the same result.
 
 ## How it was checked
 
@@ -74,7 +86,7 @@ Single pixels in Inter and Noto Sans Arabic are off by up to 117, by the same am
 
 **Color against Chrome 159** (verified, `compare/chrome.py`). 5,216 emoji at 48 pixels differ by 1.5 of 255 per channel on average, and by 5.3 for the worst one. The specification asks for gradients in linear light. We mix them as sRGB bytes and still match Chrome this closely, so designers get what browsers show.
 
-**Damaged fonts.** Of 3,000 CFF fonts with random bytes changed, 2,855 loaded, and drawing every glyph in them never stopped the program (verified by a scratch test that was not kept). TrueType outlines and layout tables have not had this test.
+**Damaged fonts.** Of 3,000 CFF fonts with random bytes changed, 2,855 loaded, and drawing every glyph in them never stopped the program (verified by a scratch test that was not kept). **Damaged layout tables can still stop the program or stall it.** Of 60 fonts with random bytes changed in `GDEF`, `GSUB` and `GPOS`, one trapped on a feature tag such as `ss` without digits after it (`plan.blood`, `substitution_rule`), and three took over 4 seconds. TrueType outlines have not had this test.
 
 ## Time
 
@@ -82,17 +94,19 @@ Release build, 2.6 GHz Xeon orb, first 10,000 lines of each file. Ranges are ove
 
 | Case | `sync.blood`, JetBrains Mono | GPUI's `window.rs`, Inter |
 |---|---|---|
-| Shape every line, new engine | 103 to 131 ms | 112 to 141 ms |
-| Shape and wrap every line | 106 to 135 ms | 114 to 140 ms |
-| Through the cache, cold | 107 to 136 ms | 106 to 134 ms |
-| Every line again, cached | 2.1 to 2.6 ms | 1.6 to 2.0 ms |
-| Every line at a new width | 4.4 to 5.1 ms | 1.9 to 2.5 ms |
-| 60 lines on screen, unchanged | 4.2 to 5.3 µs | 3.7 to 4.5 µs |
-| **60 lines on screen, one edited** | **33 to 41 µs** | **30 to 38 µs** |
+| Shape every line, new engine | 83 to 103 ms | 80 to 82 ms |
+| Shape and wrap every line | 86 to 108 ms | 84 ms |
+| Through the cache, cold | 91 to 112 ms | 77 to 79 ms |
+| Every line again, cached | 2.1 to 2.4 ms | 1.6 to 1.8 ms |
+| Every line at a new width | 4.6 to 5.2 ms | 2.2 to 2.4 ms |
+| 60 lines on screen, unchanged | 4.3 to 5.6 µs | 4.5 to 4.8 µs |
+| **60 lines on screen, one edited** | **28 to 35 µs** | **23 to 24 µs** |
 
 HarfBuzz 10.2 called from Python took 188 to 257 ms and 102 to 132 ms for shaping the same lines (verified, `compare/timing.py`).
 
-A line costs about 11 µs cold. An editor that lays out only what it shows opens a file in under a millisecond of text work. One that needs the height of every wrapped line pays the full 0.1 s once, and should spread it over frames.
+A line costs 8 to 11 µs cold. An editor that lays out only what it shows opens a file in under a millisecond of text work. One that needs the height of every wrapped line pays the full 0.1 s once, and should spread it over frames.
+
+A jump in a `ui.list` to rows that were never shown costs 18.7 million instructions, of which the lookup tables take a third. A letter typed into a field of 5,000 costs 12.9 million, because the field shapes its whole line again (verified, `lab/perf-controls` under callgrind).
 
 Drawing an emoji for the first time takes about 0.1 ms at 32 pixels, shaping included. Shaping and wrapping with warm memory, and asking the cache for a known text, allocate nothing (verified, `shape_tests.blood` and `cache_tests.blood`).
 
