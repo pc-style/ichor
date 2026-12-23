@@ -7,10 +7,14 @@ priv fn mouse(kind: ichor.event.PointerKind, x: f32, y: f32, shift: bool = false
     .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y }, mods: ichor.event.Mods { shift } })
 }
 
-struct Note { body: ichor.edit.Document, tall: f32 = 60.0, sent: u64 = 0, locked: bool = false, bar: ichor.Color = ichor.Color {}, runs: u64 = 0 }
+/// Different on each side, so that no two can be mistaken for each other.
+const RIM: ichor.Edges = ichor.Edges { left: 8.0, top: 5.0, right: 6.0, bottom: 7.0 }
+
+struct Note { body: ichor.edit.Document, tall: f32 = 60.0, sent: u64 = 0, locked: bool = false, bar: ichor.Color = ichor.Color {}, rim: ichor.Edges = ichor.Edges {}, runs: u64 = 0 }
 
 /// An editor with letters 5 points wide, 10 to a line, in lines 15 points tall. It shows four of them. There
-/// is no padding or border, and a scroll bar only with a color for it.
+/// is no border, and padding or a scroll bar only if a test asks for it. The padding makes it larger, and
+/// places in it are measured from inside of that.
 fn note(mut ui: ichor.Ui, mut me: Note) {
     me.runs += 1
     try {
@@ -20,7 +24,8 @@ fn note(mut ui: ichor.Ui, mut me: Note) {
                 if sends { me.sent += 1 }
                 sends
             }?
-            ui.editor("Note", mut me.body, style: ichor.Style { width: .Fixed(51.5), height: .Fixed(me.tall), bar: me.bar }, disabled: me.locked)?
+            let r = me.rim
+            ui.editor("Note", mut me.body, style: ichor.Style { width: .Fixed(51.5 + r.left + r.right), height: .Fixed(me.tall + r.top + r.bottom), pad: r, bar: me.bar }, disabled: me.locked)?
             ui.button("Done") { me.sent += 100 }?
         }
     } catch { ichor.Done {} => {} }
@@ -28,9 +33,9 @@ fn note(mut ui: ichor.Ui, mut me: Note) {
 
 struct Pad { ui: ichor.Ui, me: Note, scene: ichor.scene.Scene, now: u64 = 0 }
 
-fn pad(text: str) -> Pad {
+fn pad(text: str, rim: ichor.Edges = ichor.Edges {}) -> Pad {
     let ui = ichor.Ui.new(WINDOW)
-    let me = Note { body: ichor.edit.Document.new(text) }
+    let me = Note { body: ichor.edit.Document.new(text), rim }
     ui.build(mut me, note)
     Pad { ui: move ui, me: move me, scene: ichor.scene.Scene.new(WINDOW) }
 }
@@ -39,9 +44,16 @@ fn Pad.send(mut d: Pad, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, d.no
 fn Pad.press(mut d: Pad, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(key(ichor.event.Key { down: true, name, mods })) }
 fn Pad.write(mut d: Pad, text: str) { d.send(.Commit(text.clone())) }
 fn Pad.editor(d: Pad) -> ichor.core.NodeId { d.ui.find(.TextField, "Note") ?? d.ui.tree.root() }
+/// The editor in the window, without its padding.
+fn Pad.inner(d: Pad) -> ichor.Rect { ichor.inside(d.ui.rect(d.editor()), d.me.rim) }
+/// Where a row is in there.
+fn Pad.row(d: Pad, id: ichor.core.NodeId) -> ichor.Rect {
+    let (r, box) = (d.ui.rect(id), d.inner())
+    ichor.Rect { x: r.x - box.x, y: r.y - box.y, ..r }
+}
 /// A pointer event at a point in the editor.
 fn Pad.point(mut d: Pad, kind: ichor.event.PointerKind, x: f32, y: f32) {
-    let box = d.ui.rect(d.editor())
+    let box = d.inner()
     d.send(mouse(kind, box.x + x, box.y + y))
 }
 fn Pad.click(mut d: Pad, x: f32, y: f32, clicks: u8 = 1) {
@@ -56,7 +68,7 @@ fn Pad.ask(mut d: Pad, letter: str, shift: bool = false) {
 /// The boxes that are drawn in a color, letters aside, from the corner of the editor.
 fn Pad.drawn(mut d: Pad, fill: ichor.Color) -> Vec<ichor.Rect> {
     d.ui.paint(mut d.scene)
-    let box = d.ui.rect(d.editor());
+    let box = d.inner();
     [ichor.Rect { x: q.x - box.x, y: q.y - box.y, w: q.w, h: q.h } for q in d.scene.quads if q.fill == .Solid(fill) && q.h == 15.0]
 }
 /// Where the caret is drawn in the editor, or none.
@@ -71,11 +83,10 @@ fn Pad.list(d: Pad) -> ichor.core.NodeId { d.ui.tree.id_at(d.ui.tree.first_child
 /// The lines that can be seen, with where each is.
 fn Pad.seen(d: Pad) -> Vec<(f32, str)> {
     let out: Vec<(f32, str)> = []
-    let box = d.ui.rect(d.editor())
     let row = d.ui.tree.first_child(d.list().slot)
     while row != ichor.tree.NONE {
-        let r = d.ui.rect(d.ui.tree.id_at(row))
-        if r.y + r.h > box.y && r.y < box.y + box.h { out.push((r.y - box.y, d.ui.label(d.ui.tree.first_child(row)).to_owned())) }
+        let r = d.row(d.ui.tree.id_at(row))
+        if r.y + r.h > 0.0 - d.me.rim.top && r.y < d.me.tall + d.me.rim.bottom { out.push((r.y, d.ui.label(d.ui.tree.first_child(row)).to_owned())) }
         row = d.ui.tree.next_sibling(row)
     }
     out
@@ -438,6 +449,39 @@ test "the scroll bar of an editor moves its lines and not the caret, and typing 
     assert d.me.body.selected() == (0, 0)
     d.write("x")
     assert d.seen()[0] == (0.0, "x0")
+}
+
+test "text scrolls through the padding of an editor, the bar is at its edge, and the caret keeps out of the padding" {
+    let d = pad(numbered(100), RIM)
+    d.me.bar = ichor.Color.hex(0x808080)
+    d.ui.build(mut d.me, note)
+    // At rest the text begins after the padding, and what follows shows below in the padding.
+    assert d.seen() == [(0.0, "0"), (15.0, "1"), (30.0, "2"), (45.0, "3"), (60.0, "4")]
+    d.click(0.0, 3.0)
+    for _ in 0..4 { d.press(.Down) }
+    assert d.caret() == .Some((0.0, 45.0)) && d.seen() == [(-15.0, "0"), (0.0, "1"), (15.0, "2"), (30.0, "3"), (45.0, "4"), (60.0, "5")]
+    d.press(.PageDown)
+    assert d.caret() == .Some((0.0, 45.0)) && d.seen()[1] == (0.0, "4")
+    d.press(.PageUp)
+    for _ in 0..3 { d.press(.Up) }
+    assert d.caret() == .Some((0.0, 0.0)) && d.seen()[1] == (0.0, "1")
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: -18.0, unit: .Points, phase: .Notch }))
+    assert d.seen()[0] == (-18.0, "1") && d.seen()[5] == (57.0, "6")
+    // The last point of the editor takes hold of the bar.
+    let box = d.ui.rect(d.editor())
+    d.send(mouse(.Down { button: .Left, clicks: 1 }, box.x + box.w - 0.5, box.y + 8.0))
+    d.send(mouse(.Move, box.x + box.w - 0.5, box.y + 200.0))
+    d.send(mouse(.Up { button: .Left }, box.x + box.w - 0.5, box.y + 200.0))
+    d.ui.build(mut d.me, note)
+    let seen = d.seen()
+    assert seen[seen.len() - 1] == (45.0, "99")
+    // A drag goes on from the padding, since the editor may reach to the edge of the screen.
+    d.press(.Home, if d.ui.mac_keys { ichor.event.Mods { meta: true } } else { ichor.event.Mods { ctrl: true } })
+    d.point(.Down { button: .Left, clicks: 1 }, 0.0, 3.0)
+    d.point(.Move, 0.0, 59.0)
+    assert d.ui.kept(d.now).pull is .None
+    d.point(.Move, 0.0, 61.0)
+    assert d.ui.kept(d.now).pull == .Some(50_000_000)
 }
 
 test "an editor that is locked shows its text and scrolls, and takes nothing" {

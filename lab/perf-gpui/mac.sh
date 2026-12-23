@@ -2,15 +2,15 @@
 # Measures both programs of lab/perf-gpui with Metal on a Mac, for research/12-performance.md. First pack the
 # patched GPUI on Linux with `run.sh pack` and bring the file over. Then, on the Mac, from the repository:
 #
-#   lab/perf-gpui/mac.sh build GPUI.tgz    builds both and the probe into ~/ichor-gpui
+#   lab/perf-gpui/mac.sh build GPUI.tgz    builds both and the probe into ~/ichor-gpui. LTO=full in front
+#                                          builds Ichor with full link-time optimization
 #   lab/perf-gpui/mac.sh offscreen DIR     every step as fast as it goes, into a texture, waiting for the GPU
 #   lab/perf-gpui/mac.sh window DIR        one step for each refresh of the display, in a window
 #   lab/perf-gpui/mac.sh pictures DIR      takes a picture of each window while it runs
 #
 # CASES="wheel one" in front of the last three takes only those cases.
 # `lab.perf_gpui.main table offscreen|window DIR` then prints the table, on any machine.
-# Needs Xcode, cargo and blood 0.0.19. Leave the machine alone while it measures. `ichor.patch` fits the
-# renderer of 299ba41, so check that out first.
+# Needs Xcode, cargo and blood 0.0.19. Leave the machine alone while it measures.
 set -eu
 out="$HOME/ichor-gpui"
 
@@ -26,7 +26,7 @@ build() {
         cd "$out/ichor"
         patch -p1 <lab/perf-gpui/ichor.patch
         blood pkg fetch
-        blood --db "$out/db" build --release lab.perf_gpui_mac.main -o "$out/ichor-bench"
+        blood --db "$out/db" build --release ${LTO+--lto "$LTO"} lab.perf_gpui_mac.main -o "$out/ichor-bench"
     )
     (
         cd "$out/gpui"
@@ -68,5 +68,5 @@ pictures)
     PICTURES=1
     each window "$2"
     ;;
-*) sed -n '2,14p' "$0" ;;
+*) sed -n '2,15p' "$0" ;;
 esac
