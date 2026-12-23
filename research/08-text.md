@@ -160,16 +160,18 @@ Drawing an emoji for the first time takes about 0.1 ms at 32 pixels, shaping inc
 
 ## A letter in a long line
 
-**A letter typed into 10,000 characters of code costs 0.13 to 0.21 ms, where it took 4.7 to 5.1 ms** (verified, `lab/text-line`, a `ui.field` in Inter and JetBrains Mono, full LTO, three runs). Shaping was 92% of the work before. Event means everything but the picture:
+**A letter typed into 10,000 characters of code costs 0.14 to 0.23 ms with its picture, where it took 5.0 to 5.5 ms** (verified, `lab/text-line`, a `ui.field` in Inter and JetBrains Mono, full LTO, three runs). Shaping was 92% of the work before. Event means everything but the picture:
 
-| Line | Event before | Event now | Picture now |
-|---|---|---|---|
-| Code, 1,000 | 412 to 426 µs | 17 to 21 µs | 39 to 41 µs |
-| Code, 10,000 | 4.7 to 5.1 ms | 0.13 to 0.21 ms | 0.29 to 0.37 ms |
-| Code, 100,000 | 49 to 64 ms | 2.0 to 2.8 ms | 3.9 to 4.2 ms |
-| English, 100,000 | 124 to 171 ms | 2.0 to 2.7 ms | 3.6 to 3.8 ms |
-| Arabic, 1,000 | 339 to 478 µs | 102 to 109 µs | 46 to 50 µs |
-| Arabic, 100,000 | 30 to 38 ms | 13 ms | 3.7 to 4.6 ms |
+| Line | Event before | Event now | Picture before | Picture now |
+|---|---|---|---|---|
+| Code, 1,000 | 412 to 426 µs | 16 to 23 µs | 39 to 41 µs | 11 µs |
+| Code, 10,000 | 4.7 to 5.1 ms | 0.12 to 0.21 ms | 0.28 to 0.37 ms | 16 to 19 µs |
+| Code, 100,000 | 49 to 64 ms | 1.5 to 2.8 ms | 3.0 to 4.8 ms | 0.12 to 0.18 ms |
+| English, 100,000 | 124 to 171 ms | 1.5 to 2.7 ms | 3.5 to 4.8 ms | 0.11 to 0.15 ms |
+| Arabic, 1,000 | 339 to 478 µs | 100 to 109 µs | 37 to 74 µs | 18 to 19 µs |
+| Arabic, 100,000 | 30 to 38 ms | 10 to 14 ms | 3.5 to 4.7 ms | 0.25 to 0.38 ms |
+
+**The picture looks up only the glyphs near what shows.** A label of more than 256 glyphs keeps those that the clip lets through in this picture, motion included, and half as many on every side. While what shows stays inside that part, the kept glyphs are drawn again. `Face.reach` says how far a glyph can draw from its origin: usually 1 or 2 ems, but 9.75 for one in Noto Sans Arabic. For short labels that question costs more than it saves, so they keep all their glyphs.
 
 A letter in a line of 100 costs the same as before (instructions within 2%). Shaping 10,000 short lines from nothing costs 1.3% more. The English line has accents that each moved the rest of the text when they joined their letter. They now move it once, and shaping all of its 100,000 characters from nothing takes 18 ms instead of 121 to 158.
 
@@ -179,7 +181,7 @@ While a long text is shaped, each lookup ties together the glyphs it looks at. A
 
 What still grows with the line:
 
-- **The picture is now the larger half** for text that reads rightward. A label keeps its glyphs until its text changes, so each letter makes `Typesetter.set_glyphs` in `pkg/ichor/text.blood` look all of them up again, also those out of sight. Skipping these would leave a cost for what is on screen only.
+- The picture still passes over the place of every glyph to find those near, at about 1 to 4 ns each.
 - Copying the glyphs and finding the lines takes 20 to 30 ns for each character.
 - With any right-to-left character, the whole line is read again for directions, breaks and fonts, at about 130 ns for each character. Only shaping stays near the change.
 
