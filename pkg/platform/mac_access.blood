@@ -12,8 +12,8 @@ pub extern service CocoaAccess {
     @c_symbol("ichor_mac_access_post") priv fn announce_addr() -> std.ffi.CFn<fn(Obj, u32) -> ()>;
     priv fn announce(o: Obj, what: u32) = "ichor_mac_access_post";
     priv fn post(o: Obj, notice: Obj) = "NSAccessibilityPostNotification";
-    @c_symbol("ichor_mac_access_say") priv fn say_addr() -> std.ffi.CFn<fn(Obj, Obj) -> ()>;
-    priv fn say(window: Obj, text: Obj) = "ichor_mac_access_say";
+    @c_symbol("ichor_mac_access_say") priv fn say_addr() -> std.ffi.CFn<fn(Obj, Obj, i64) -> ()>;
+    priv fn say(window: Obj, text: Obj, priority: i64) = "ichor_mac_access_say";
     priv fn post_with(o: Obj, notice: Obj, about: Obj) = "NSAccessibilityPostNotificationWithUserInfo";
     @objc_class("NSDictionary") priv fn ns_dictionary() -> objc.ObjcClass;
     @objc("dictionaryWithObjects:forKeys:count:") priv fn dictionary_of(cls: objc.ObjcClass, @ptr values: [Obj], @ptr keys: [Obj], count: u64) -> Obj;
@@ -50,6 +50,9 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityPopUpButtonRole") fn pop_up() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityProgressIndicatorRole") fn progress() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySliderRole") fn slider() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityWindowRole") fn window() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityDialogSubrole") fn dialog_subrole() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilitySplitterRole") fn splitter() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTableRole") fn table() -> std.ffi.Ptr<Obj>;
@@ -116,13 +119,15 @@ pub fn mac_access_post(o: Obj, what: u32) {
 
 /// `NSAccessibilityPriorityHigh`: what is being said gives way.
 priv const PRIORITY_HIGH: i64 = 90
+/// `NSAccessibilityPriorityMedium`: what is being said comes first.
+priv const PRIORITY_MEDIUM: i64 = 50
 
 /// Has a screen reader say `text`. AppKit takes this only from a window or the application.
 @c_fn("ichor_mac_access_say")
-pub fn mac_access_say(window: Obj, text: Obj) {
+pub fn mac_access_say(window: Obj, text: Obj, priority: i64) {
     provide { std.Unsafe } { provide { CocoaAccess, AccessNames } {
         let keys = [AccessNames.announcement_key().read(), AccessNames.priority_key().read()]
-        let values = [text, CocoaAccess.number(CocoaAccess.ns_number(), PRIORITY_HIGH)]
+        let values = [text, CocoaAccess.number(CocoaAccess.ns_number(), priority)]
         CocoaAccess.post_with(window, AccessNames.announcement().read(), CocoaAccess.dictionary_of(CocoaAccess.ns_dictionary(), values, keys, 2))
     } }
 }
@@ -140,6 +145,8 @@ priv struct MacAccess {
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
     says: Vec<str> = []
+    /// The dialog that opened last, and when to say what it asks.
+    asks: Option<(ichor.core.NodeId, u64)> = .None
 }
 
 priv fn access_with<R>(h: u64, f: (mut MacAccess) -> R from { f }) -> R { std.hot.with_box_mut<MacAccess, R>(h, f) }
@@ -188,7 +195,7 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
         match n {
             .Arranged => {
                 access_with(h) { mut a => a.arranged = true }
-                mac_with(slot) { mut s => s.tells = true }
+                mac_with(slot) { mut s => s.tells = 0 }
             }
             .Focused(_) => CocoaAccess.announce(access_object(h, access_with(h) { mut a => a.mirror.focused() }), SAY_FOCUSED)
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
@@ -202,13 +209,22 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
             .Counted(id) => access_tell(h, id, SAY_COUNT)
             // Nor for this. The rows move, which is `Arranged`.
             .Sorted(_) => {}
+            .Said(id) if access_role_of(h, id) is .Dialog => {
+                let at = mac_now() + BEFORE_ASKING
+                access_with(h) { mut a => a.asks = .Some((id, at)) }
+                mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
+            }
             .Said(id) => {
                 access_with(h) { mut a => a.says.push(a.mirror.message(id)) }
-                mac_with(slot) { mut s => s.tells = true }
+                mac_with(slot) { mut s => s.tells = 0 }
             }
         }
     }
 }
+
+/// The focus moves when a dialog opens. VoiceOver drops what it is told until it has looked up what has the focus now,
+/// so the question comes this much later, in nanoseconds.
+priv const BEFORE_ASKING: u64 = 400_000_000
 
 /// Tells the tools which windows have another layout, once the program is done with what happened, and then what
 /// alerts say.
@@ -218,7 +234,9 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
 /// window, VoiceOver has to hear of that window first, or it takes the user back. If the element is still there,
 /// VoiceOver may read it again, and that would cut off an alert that came before.
 priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
-    if !mac_with(slot, { mut s => std.mem.replace(mut s.tells, false) }) { return }
+    let from = mac_with(slot) { mut s => s.tells }
+    if from == NEVER || mac_now() < from { return }
+    mac_with(slot) { mut s => s.tells = NEVER }
     let n = mac_with(slot) { mut s => s.windows.len() }
     for i in 0..n {
         let there: Option<(Obj, Obj)> = mac_with(slot) { mut s => if s.slots.open[i] { .Some((s.windows[i].window, s.windows[i].view)) } else { .None } }
@@ -228,7 +246,18 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
         let (arranged, says) = access_with(h) { mut a => (std.mem.replace(mut a.arranged, false), std.mem.take(mut a.says)) }
         // AppKit drops what is posted on a view that is no element itself.
         if arranged { CocoaAccess.announce(window, SAY_ARRANGED) }
-        for text in says { CocoaAccess.say(window, access_text(text)) }
+        for text in says { CocoaAccess.say(window, access_text(text), PRIORITY_HIGH) }
+        let .Some((id, at)) = access_with(h, { mut a => a.asks }) else { continue }
+        if mac_now() < at {
+            mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
+            continue
+        }
+        // It may be gone again.
+        let text = access_with(h) { mut a =>
+            a.asks = .None
+            if a.mirror.contains(id) { a.mirror.message(id) } else { "" }
+        }
+        if !text.is_empty() { CocoaAccess.say(window, access_text(text), PRIORITY_MEDIUM) }
     }
 }
 
@@ -450,6 +479,8 @@ priv fn access_subrole(this: Obj) -> Option<Obj> needs { Cocoa, CocoaAccess, Acc
 pub fn mac_access_description(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { std.Unsafe } { provide { Cocoa, CocoaAccess, AccessNames } {
         let .Some(role) = access_role(this) else { return .None }
+        // AppKit has the word only for a window of its own.
+        if access_entry(this) is .Some(e) && e.role is .Dialog { return CocoaAccess.describe_role(AccessNames.window().read(), .Some(AccessNames.dialog_subrole().read())) }
         CocoaAccess.describe_role(role, access_subrole(this))
     } }
 }
