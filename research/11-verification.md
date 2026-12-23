@@ -26,6 +26,7 @@ Release builds: `lab.testing_ui.main TASKS` and `lab.testing_toy.main SWITCHES`.
 
 - **In `blood test` the same work takes about 4 times as long**, because it builds without optimization: 5 tasks take 3.8 s. For a larger component use `blood test --release`.
 - **Size grows by multiplication.** One more task means 4 to 6 times as many states. Explore a dialog, a menu or a list with three rows, not a whole window. All flaws in this report showed with 1 to 6 rows.
+- **Give the rows of a list a height in whole pixels.** A list moves by whole pixels and keeps the part that is left over, which differs with the way there. With rows 30 points high, dragging cards took 6,990 states. With 30.3 points it was not done after 200,000 states, 40 s and 6.3 GB. The states do differ: a row is drawn at -40 in one and at -40.22 in another. (`lab.testing_hunt.main 32 99 200000 0`)
 - **A hand-written model reaches several hundred times further**, but checks only the model. Use it for a protocol, and exploring for the interface.
 
 ## What a test looks like
@@ -155,6 +156,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - What a screen reader heard of changes against what a new one is told: 120 setups, 100 walks of 40 steps and more in each, no difference (`CASE 94 WALKS STEPS`).
 - Moves that are interrupted at any moment against springs worked out in steps of a millisecond, the glyph atlas against a list of rectangles, and an old window against a new one, pixel by pixel. These are tests in `pkg/motion`, `pkg/text` and `lab/testing_pixels`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
+- Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
 
 ## What the runtime has to guarantee
@@ -250,6 +252,7 @@ GPUI runs a test under many seeds (`gpui/crates/gpui_macros/src/test.rs:48`), wh
 - Two equal jobs that wait at the same time can be confused. Exploring notices this and says "passed".
 - A copy of a target that `targets` does not name can hide a screen. So can a list that goes to another target and back within one event.
 - **A handler that does half of the work, with the rest after it, is not noticed.** To run the view on past the handler and compare finds it, but also ends the test of correct apps: the handler removes a row, and the view goes on with the old count (`files.blood`, `books.blood`, `menu.blood`). If steps that remove something are left out, a view that picks its rows before the button that hides some still stops. A trap cannot be caught in a test, so there is no check.
+- **One correct app fails its test.** Scrolling by less than a pixel, such as from 81 to an end at 81.25, moves the thumb of the scroll bar and leaves the content. `Ui` does not ask for a picture then, on purpose, and the test says "the picture changed, but the app did not ask for a new one".
 - A trap in the app ends the test before anything is printed. Set `trace: true`, and the last line shows the way.
 - "Escape closes the top dialog" does not fit a dialog that has to be answered. Leave that rule out there.
 

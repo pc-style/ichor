@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` shows plain text whose lines wrap. It has no syntax colors or bold text, and one caret.
+- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text and cannot mark errors.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
@@ -218,6 +218,8 @@ A **document** is the text together with the caret, the selection and what can b
 The editor fills the height that it is given, so the column around it needs one. Long lines wrap, and only the lines near the visible part are drawn, so a text may have a hundred thousand of them.
 
 For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
+
+Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. The others are made for a dark background, so a light editor has to set all of them. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
@@ -694,6 +696,18 @@ test "whatever the user does, no rule breaks" {
 ```
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
+
+## 15. Build it for others
+
+While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
+
+```sh
+blood build --release --lto full guide.books.main -o books
+```
+
+On a Mac, `--lto full` made the CPU part of a picture 7% to 17% faster in [eight test screens](../research/12-performance.md), and the finished app of this guide a little smaller. From an empty cache its build took 9 seconds instead of 4.
+
+The program still reads its font from the path in `main`, starting at the folder it is run in. So give the font along with it.
 
 ## Mistakes that the compiler does not catch
 
