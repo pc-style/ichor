@@ -7,10 +7,10 @@ pub enum FontError {
     NotAFont
     /// A collection has no face with that number.
     NoSuchFace
-    /// A table the engine needs is missing, or too short to read.
+    /// A table the engine needs is missing or too short, or, for `cmap`, maps no character it can read.
     MissingTable { tag: u32 }
-    /// It has no outlines the engine can read. A font of pictures (`sbix`) counts, though it can have boxes
-    /// that stand in for them.
+    /// It has no glyphs, or no outlines the engine can read. A font of pictures (`sbix`) counts, though it can
+    /// have boxes that stand in for them.
     NoGlyphs
 }
 
@@ -24,6 +24,8 @@ priv struct Table {
 /// One font face: the file's bytes and what was read from them when it was loaded.
 pub struct Face {
     priv data: Vec<u8>
+    /// Where its table directory starts in `data`.
+    priv directory: u64
     priv units_per_em: f32
     priv glyph_count: u32
     /// Vertical metrics in font units, `y` up.
@@ -115,6 +117,16 @@ priv fn need_table(d: [u8], font: u64, tag: u32, least: u64) -> Table fails { Fo
 }
 
 /// Reads face `index` of a font file, which is 0 unless the file is a collection.
+///
+/// It fails when no text could be drawn with the font: the file is not a font or was cut before its
+/// directory ends, `head`, `hhea`, `maxp`, `hmtx` or `cmap` is missing or runs past the end of the file, no
+/// character has a glyph, or there are no outlines. Any other damage is left out and the rest of the font
+/// works. A broken glyph draws nothing. Broken kerning, ligatures and marks are skipped, and lookups that
+/// would never end are dropped for that script, or for the whole font if all its text is slow. Sizes that no
+/// font has are replaced by usual ones.
+///
+/// What a glyph, a run and all of a font's text may cost is limited by `GLYPH_STEPS`, `RUN_STEPS`,
+/// `EARNED_STEPS` and the constants beside them. `research/08-text.md` has the slowest cases.
 pub fn Face.load(move data: Vec<u8>, index: u32) -> Face fails { FontError } {
     let font: u64 = if u32_at(data, 0) == 0x74746366 {
         if index >= u32_at(data, 8) { fail .NoSuchFace }
@@ -138,7 +150,8 @@ pub fn Face.load(move data: Vec<u8>, index: u32) -> Face fails { FontError } {
     let units = u16_at(data, head.at + 18)
 
     let face = Face {
-        units_per_em: if units == 0 { 1000.0 } else { units.to_f32() },
+        // OpenType allows 16 to 16,384.
+        units_per_em: if units < 16 || units > 16384 { 1000.0 } else { units.to_f32() },
         glyph_count,
         ascent: i16_at(data, hhea.at + 4).to_f32(),
         descent: i16_at(data, hhea.at + 6).to_f32(),
@@ -165,13 +178,17 @@ pub fn Face.load(move data: Vec<u8>, index: u32) -> Face fails { FontError } {
         color: colr.len >= 14 && cpal.len >= 14,
         colr,
         cpal,
+        directory: font,
         data: move data,
     }
+    // Without `loca` there is no telling where a glyph starts.
+    if face.loca.len == 0 { face.glyf = Table {} }
     let pictures = find_table(face.data, font, TAG_SBIX).len > 0 && !face.color
-    if pictures || (face.glyf.len == 0 && face.cff.glyphs.count == 0) { fail .NoGlyphs }
+    if glyph_count == 0 || pictures || (face.glyf.len == 0 && face.cff.glyphs.count == 0) { fail .NoGlyphs }
     face.read_vertical(os2, post)
     face.read_advances(hhea, hmtx)
     face.read_cmap(cmap)
+    if face.cmap_pages.len() == 256 { fail .MissingTable { tag: TAG_CMAP } }
     face.cell = shared_advance(face)
     face.map_classes()
     face.map_pairs()
@@ -225,6 +242,9 @@ priv fn shared_advance(f: Face) -> u32 {
     f.advances[first].to_u32()
 }
 
+/// The most characters a `cmap` can map: all of Unicode, each once.
+priv const MAX_MAPPED: u64 = 0x11_0000
+
 /// Unpacks the best Unicode subtable (format 12, then 4, 6 or 0) into pages.
 priv fn Face.read_cmap(mut f: Face, cmap: Table) {
     f.cmap_blocks = Vec.filled(0x1100, 0)
@@ -247,6 +267,7 @@ priv fn Face.read_cmap(mut f: Face, cmap: Table) {
             symbol = platform == 3 && encoding == 0
         }
     }
+    let left = MAX_MAPPED
     if best_rank == 4 {
         let groups = u32_at(f.data, best + 12).to_u64()
         for g in 0..std.num.min(groups, f.data.len() / 12) {
@@ -255,9 +276,10 @@ priv fn Face.read_cmap(mut f: Face, cmap: Table) {
             let hi = std.num.min(u32_at(f.data, at + 4), 0x10FFFF)
             let glyph = u32_at(f.data, at + 8)
             let c = lo
-            while c <= hi && glyph.to_u64() + (c - lo).to_u64() < f.glyph_count.to_u64() {
+            while c <= hi && glyph.to_u64() + (c - lo).to_u64() < f.glyph_count.to_u64() && left > 0 {
                 f.map(c, glyph + (c - lo))
                 c += 1
+                left -= 1
             }
         }
     } else if best_rank == 3 {
@@ -269,7 +291,8 @@ priv fn Face.read_cmap(mut f: Face, cmap: Table) {
             let offset_at = best + 16 + segments * 6 + s * 2
             let offset = u16_at(f.data, offset_at).to_u64()
             let c = lo
-            while c <= hi && c != 0xFFFF {
+            while c <= hi && c != 0xFFFF && left > 0 {
+                left -= 1
                 let glyph: u32 = if offset == 0 { (c + delta) & 0xFFFF } else {
                     let raw = u16_at(f.data, offset_at + offset + (c - lo).to_u64() * 2)
                     if raw == 0 { 0 } else { (raw + delta) & 0xFFFF }
