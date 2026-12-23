@@ -1,0 +1,189 @@
+/// What a document knows about its colors, compared to a lexer that reads the whole text.
+namespace ichor.edit.tests
+
+/// Pieces that open and close what goes on in the next line, in one language or another.
+priv const PIECES: [str; 21] = ["/*", "*/", "\"\"\"", "'''", "`", "${", "}", "(", ")", "{", "'", "\"", "\\", "//", "#", "<<EOF", "EOF", "let x", " ", "日", "\n", "\r\n"]
+priv const LANGUAGES: [str; 7] = ["blood", "tsx", "python", "bash", "c", "rust", "json"]
+
+priv fn some_code(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) {
+        out.push(PIECES[t.pick(PIECES.len())])
+        if t.pick(3) == 0 { out.push("\n") }
+    }
+    out
+}
+
+/// How each line begins, and where, found by reading all of them.
+priv fn all_starts(d: ichor.edit.Document, language: str) -> Vec<(u32, syntax.Lexer)> {
+    let l = syntax.start(language)
+    let out: Vec<(u32, syntax.Lexer)> = []
+    let spans: Vec<syntax.Span> = []
+    let line = ""
+    for n in 0..d.text().lines() {
+        out.push((d.text().line_start(n), l))
+        d.text().line(n, mut line)
+        syntax.lex_line(mut l, line, mut spans)
+    }
+    out
+}
+
+/// Asks about some lines as a picture does, from a line on, and with little time now and then.
+priv fn asks_right(mut d: ichor.edit.Document, language: str, mut t: std.Tape) -> bool {
+    let all = all_starts(d, language)
+    let colors = d.take_colors()
+    let left: u32 = if t.pick(3) == 0 { t.pick(40).to_u32() } else { 1_000_000 }
+    let plenty = left == 1_000_000
+    let n = t.pick(all.len())
+    for _ in 0..t.pick(12) {
+        let had = left
+        match colors.start_of(d.text(), all[n].0, mut left) {
+            .Some(l) => if l != all[n].1 { return false }
+            // It gives up only when it has read as much as it may.
+            .None => if plenty || left > 0 { return false }
+        }
+        if left > had { return false }
+        // Now and then a row that is away from the others.
+        n = if t.pick(6) == 0 { t.pick(all.len()) } else { std.num.min(n + 1, all.len() - 1) }
+    }
+    d.keep_colors(move colors)
+    true
+}
+
+test "a document knows how each line begins, whatever was changed since it looked" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t => knows_starts(mut t) }
+}
+
+priv fn knows_starts(mut t: std.Tape) -> bool {
+    let language = LANGUAGES[t.pick(LANGUAGES.len())]
+    let d = ichor.edit.Document.new(some_code(mut t, 60), language: language.clone())
+    for _ in 0..t.pick(30) {
+        // Some changes come between two pictures.
+        for _ in 0..t.pick(3) {
+            let len = d.text().len().to_u64()
+            match t.pick(6) {
+                0 => { let _ = d.undo() }
+                1 => { let _ = d.redo() }
+                2 => {
+                    d.place(t.pick(len + 1).to_u32())
+                    d.insert(PIECES[t.pick(PIECES.len())], true)
+                }
+                3 => {
+                    d.place(t.pick(len + 1).to_u32())
+                    let _ = d.delete(.Back)
+                }
+                4 => {
+                    let text = d.read()
+                    let from = text.floor_char_boundary(t.pick(len + 1))
+                    let to = text.floor_char_boundary(from + t.pick(len - from + 1))
+                    d.edit([ichor.buffer.Edit { at: from.to_u32(), cut: (std.num.max(from, to) - from).to_u32(), add: some_code(mut t, 8) }])
+                }
+                _ => {
+                    let text = d.read()
+                    let from = text.floor_char_boundary(t.pick(len + 1))
+                    d.edit([ichor.buffer.Edit { at: 0, add: some_code(mut t, 3) }, ichor.buffer.Edit { at: from.to_u32(), add: some_code(mut t, 3) }])
+                }
+            }
+        }
+        if !asks_right(mut d, language, mut t) { return false }
+    }
+    true
+}
+
+/// How many bytes it reads to say how the last line begins.
+priv fn read_for_last(mut d: ichor.edit.Document) -> u32 {
+    let left: u32 = 1_000_000
+    let c = d.take_colors()
+    let _ = c.start_of(d.text(), d.text().line_start(d.text().lines() - 1), mut left)
+    d.keep_colors(move c)
+    1_000_000 - left
+}
+
+test "a letter costs a look at its line, and a comment that opens and closes no more than was looked at" {
+    let text = ""
+    for k in 0..1000 { text.push("let x$k = 1\n") }
+    let d = ichor.edit.Document.new(text, language: "rust")
+    assert read_for_last(mut d) == d.text().len() && read_for_last(mut d) == 0
+    d.place(d.text().line_start(500))
+    d.insert("a", true)
+    assert read_for_last(mut d) == 14
+    // Also when the last change was further down.
+    d.place(d.text().line_start(100))
+    d.insert("a", true)
+    assert read_for_last(mut d) == 14
+    d.place(d.text().line_start(500) + 1)
+    d.insert_break()
+    assert read_for_last(mut d) == 15
+    // What is known of the lines below comes back once the comment is closed, whatever was typed in it.
+    d.insert("/*", true)
+    let left: u32 = 100
+    let c = d.take_colors()
+    assert c.start_of(d.text(), d.text().line_start(800), mut left) is .None && left == 0
+    d.keep_colors(move c)
+    d.insert(" a word ", true)
+    d.insert("*/", true)
+    assert read_for_last(mut d) < 300
+}
+
+/// Whether it knows all lines.
+priv fn starts_right(mut d: ichor.edit.Document, language: str) -> bool {
+    let left = std.u32.MAX
+    let c = d.take_colors()
+    for (at, begins) in all_starts(d, language) { if c.start_of(d.text(), at, mut left) != .Some(begins) { return false } }
+    d.keep_colors(move c)
+    true
+}
+
+test "it looks at everything again after more changes than the buffer remembers" {
+    let d = ichor.edit.Document.new("a\n/*\nb\n*/\nc\n/*\nd\n", language: "rust")
+    assert starts_right(mut d, "rust")
+    let long = "x".repeat(2_100_000)
+    for _ in 0..2 {
+        d.edit([ichor.buffer.Edit { at: 0, add: long.clone() }])
+        d.edit([ichor.buffer.Edit { at: 0, cut: 2_100_000 }])
+    }
+    d.edit([ichor.buffer.Edit { at: 0, add: "/*\n" }])
+    assert starts_right(mut d, "rust") && read_for_last(mut d) == 0
+}
+
+test "a line of more than 20,000 bytes changes nothing for the next one" {
+    for opens in [true, false] {
+        let d = ichor.edit.Document.new("/*${" ".repeat(if opens { 19_998 } else { 19_999 })}\n\nlet", language: "rust")
+        let left: u32 = 100_000
+        let c = d.take_colors()
+        let begins = c.start_of(d.text(), d.text().line_start(2), mut left)
+        assert (begins != .Some(syntax.start("rust"))) == opens && left == (if opens { 79_998 } else { 99_999 })
+    }
+}
+
+/// Types a comment of one line and takes it out again. Returns how often looking at the last line after each
+/// letter allocates. What can be undone grows meanwhile, and does not count.
+priv fn comment_out(mut d: ichor.edit.Document) -> u64 {
+    let spent: u64 = 0
+    d.place(d.text().line_start(500))
+    for k in 0..10 {
+        if k < 5 { d.insert(["/", "*", " ", "*", "/"][k]) } else { let _ = d.delete(.Back) }
+        let before = std.perf.heap_allocs()
+        let _ = read_for_last(mut d)
+        spent += std.perf.heap_allocs() - before
+    }
+    spent
+}
+
+test "keeping up with typing allocates nothing once the lists have grown" {
+    let text = ""
+    for k in 0..1000 { text.push(if k % 7 == 0 { "/* a comment\n" } else if k % 7 == 2 { "of two lines */\n" } else { "let x = 1\n" }) }
+    let d = ichor.edit.Document.new(text, language: "rust")
+    assert comment_out(mut d) > 0 && comment_out(mut d) == 0
+}
+
+priv fn new(language: str) -> ichor.edit.Document { ichor.edit.Document.new("let", language: language.clone()) }
+
+test "documents in two languages are different, and one that nobody knows is plain" {
+    assert new("blood") == new("Blood") && new("blood") != new("rust") && new("blood") != new("") && new("ts") != new("tsx")
+    assert new("klingon") == new("")
+    let (plain, rust) = (new("klingon"), new("rs"))
+    assert plain.take_colors().is_plain() && !rust.take_colors().is_plain()
+    for known in ["blood", "Rust", "rs", "tsx", "C++", "json"] { assert ichor.edit.knows_language(known) }
+    for unknown in ["klingon", "", ".rs", "main.rs", "txt"] { assert !ichor.edit.knows_language(unknown) }
+}
