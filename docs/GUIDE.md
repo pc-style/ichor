@@ -885,7 +885,7 @@ s.finish("write /a.txt", .Failed("The disk is full."))
 s.click(.Button, "Save", within: "Save changes?")
 ```
 
-The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
+While the window waits, nothing tells the user why it is still there. So show a word such as "Saving" while `me.saving.waiting()`. The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
 
 On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
 
