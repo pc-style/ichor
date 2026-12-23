@@ -170,7 +170,7 @@ Before, the window showed first and stood empty until that frame. Ten openings o
 
 | Program | Opened empty before | After | On the screen before | After |
 |---|---|---|---|---|
-| `lab/guide_window`, light | 8 of 10, white | 0 of 10 | 128 ms | 141 ms |
+| `lab/guide_window`, light | 8 of 10, white | 0 of 10 | 129 ms | 141 ms |
 | `lab/studio` | 10 of 10, gray | 0 of 10 | 131 ms | 141 ms |
 | Second window of `lab/language_windows` | 0 of 9 | 0 of 10 | | |
 | `Books.app` from the guide, by `open` | 1 of 10 | 0 of 10 | | |
