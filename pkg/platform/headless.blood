@@ -21,6 +21,8 @@ pub service HeadlessControl {
     fn send(event: ichor.event.Event)
     /// The window's state, or `.None` when it is closed.
     fn window(id: ichor.event.WindowId) -> Option<WindowState>
+    /// What an assistive tool would find in the window, or `.None` when it is closed.
+    fn mirror(id: ichor.event.WindowId) -> Option<ichor.access.Mirror>
     fn open_count() -> u64
     fn set_appearance(appearance: ichor.event.Appearance)
 }
@@ -28,6 +30,7 @@ pub service HeadlessControl {
 priv struct HeadlessState {
     slots: Slots
     windows: Vec<WindowState>
+    mirrors: Vec<ichor.access.Mirror>
     /// What the script sends, in order.
     queue: Queue
     /// Frames of the refresh that is happening.
@@ -43,7 +46,7 @@ priv struct HeadlessState {
 
 priv fn headless_new(period: u64) -> Shared<Mutex<HeadlessState>> {
     Shared.new_mutex(HeadlessState {
-        slots: slots_new(), windows: [], queue: queue_new(), frames: queue_new(), now: 0, period, appearance: .Light
+        slots: slots_new(), windows: [], mirrors: [], queue: queue_new(), frames: queue_new(), now: 0, period, appearance: .Light
         clipboard: .None, woken: false, pumping: false, over: false
     })
 }
@@ -53,7 +56,13 @@ priv fn platform_check(ok: bool) requires ok {}
 priv fn headless_open(mut s: HeadlessState, options: WindowOptions) -> ichor.event.WindowId {
     let id = slots_take(mut s.slots)
     let w = WindowState { title: options.title.clone(), metrics: ichor.event.Metrics { size: options.size }, min_size: options.min_size }
-    if id.slot < s.windows.len() { s.windows[id.slot] = w } else { s.windows.push(w) }
+    if id.slot < s.windows.len() {
+        s.windows[id.slot] = w
+        s.mirrors[id.slot] = ichor.access.Mirror.new()
+    } else {
+        s.windows.push(w)
+        s.mirrors.push(ichor.access.Mirror.new())
+    }
     id
 }
 
@@ -159,6 +168,9 @@ pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
     fn request_frame(window: Window) {
         Shared.with_mutex(state, { mut s => s.windows[window.id.slot].wants_frame = true })
     }
+    fn publish(window: Window, changes: ichor.access.Changes) {
+        Shared.with_mutex(state, { mut s => s.mirrors[window.id.slot].apply(changes) })
+    }
     fn clipboard() -> Option<str> { Shared.with_mutex(state, { mut s => s.clipboard.clone() }) }
     fn set_clipboard(text: str) { Shared.with_mutex(state, { mut s => s.clipboard = .Some(text.clone()) }) }
     fn appearance() -> ichor.event.Appearance { Shared.with_mutex(state, { mut s => s.appearance }) }
@@ -182,6 +194,9 @@ pub layer Platform.Headless(period: u64): Platform, HeadlessControl, Waker {
 
     fn send(event: ichor.event.Event) { Shared.with_mutex(state, { mut s => queue_push(mut s.queue, event.clone()) }) }
     fn window(id: ichor.event.WindowId) -> Option<WindowState> { Shared.with_mutex(state, { mut s => headless_window(s, id) }) }
+    fn mirror(id: ichor.event.WindowId) -> Option<ichor.access.Mirror> {
+        Shared.with_mutex(state, { mut s => if slots_has(s.slots, id) { .Some(s.mirrors[id.slot].clone()) } else { .None } })
+    }
     fn open_count() -> u64 {
         Shared.with_mutex(state, { mut s =>
             let n: u64 = 0
