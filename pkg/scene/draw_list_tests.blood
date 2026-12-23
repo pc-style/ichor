@@ -21,6 +21,12 @@ priv fn planned(s: Scene) -> DrawList {
     d.build(s, 2.0)
     d
 }
+/// The pixels that each draw call fills, box by box.
+priv fn boxes(s: Scene, d: DrawList) -> Vec<PixelBox> {
+    let out: Vec<PixelBox> = []
+    for b in d.batches { for i in 0..b.count { out.push(d.slot(s, b, i).pixels) } }
+    out
+}
 
 test "an empty scene is one pass that draws nothing" {
     let d = planned(Scene.new(ichor.Size { w: 200.0, h: 100.0 }))
@@ -92,19 +98,44 @@ test "a clip cuts the pixels of what it holds, also inside another clip" {
     // Of a run with a letter at the corner, one out of sight and one at half the size.
     let run: [Glyph; 3] = [letter(0), Glyph { x: -50.0, ..letter(0) }, Glyph { x: 14.0, y: -4.0, texel: 0.25, ..letter(0) }]
     s.glyph_run(inner, ichor.Point { x: -4.0, y: 16.0 }, run)
-    let d = planned(s)
-    assert d.slots.len() == 4
-    assert d.slots[0].pixels == PixelBox { x0: 60, y0: 20, x1: 120, y1: 40 }
-    assert d.slots[1].pixels == PixelBox { x0: 112, y0: 20, x1: 120, y1: 30 }
-    assert d.slots[2].pixels == PixelBox { x0: 60, y0: 32, x1: 72, y1: 40 }
-    assert d.slots[3].pixels == PixelBox { x0: 80, y0: 24, x1: 90, y1: 34 }
+    let all = boxes(s, planned(s))
+    assert all.len() == 4
+    assert all[0] == PixelBox { x0: 60, y0: 20, x1: 120, y1: 40 }
+    assert all[1] == PixelBox { x0: 112, y0: 20, x1: 120, y1: 30 }
+    assert all[2] == PixelBox { x0: 60, y0: 32, x1: 72, y1: 40 }
+    assert all[3] == PixelBox { x0: 80, y0: 24, x1: 90, y1: 34 }
 }
 
 test "a glyph snaps to whole pixels and may hang over the window's edge" {
     let s = Scene.new(ichor.Size { w: 200.0, h: 100.0 })
     write(mut s, ScopeId.window(), -3.1, 7.3, 0)
+    assert boxes(s, planned(s)) == [PixelBox { x0: 0, y0: 15, x1: 14, y1: 35 }]
+}
+
+test "glyphs take no slots while the runs of a draw call follow each other and none fades" {
+    let s = Scene.new(ichor.Size { w: 400.0, h: 100.0 })
+    let root = ScopeId.window()
+    let page = BatchKind.Glyphs(TextureId.mask_page(0))
+    write(mut s, root, 10.0, 10.0, 0)
+    s.quad(root, box(100.0, 10.0, 20.0, 20.0))
+    write(mut s, s.clipped(root, ichor.Rect { x: 40.0, y: 10.0, w: 5.0, h: 20.0 }, Corners {}), 38.0, 10.0, 0)
     let d = planned(s)
-    assert d.slots[0].pixels == PixelBox { x0: 0, y0: 15, x1: 14, y1: 35 }
+    assert d.batches[1] == Batch { kind: page, first: 0, count: 2, direct: true } && d.slots.len() == 1
+    assert boxes(s, d)[1..] == [PixelBox { x0: 20, y0: 20, x1: 40, y1: 40 }, PixelBox { x0: 80, y0: 20, x1: 90, y1: 40 }]
+    // A run from another page lies between them, and takes a draw call of its own.
+    write(mut s, root, 200.0, 10.0, 1)
+    write(mut s, root, 230.0, 10.0, 0)
+    d.build(s, 2.0)
+    assert d.batches[1..] == [Batch { kind: page, first: 1, count: 3 }, Batch { kind: .Glyphs(TextureId.mask_page(1)), first: 2, count: 1, direct: true }]
+    assert [it.index for it in d.slots[1..]] == [0u32, 1, 3]
+    // One that fades needs a slot to say so.
+    s.begin(ichor.Size { w: 400.0, h: 100.0 })
+    write(mut s, root, 10.0, 10.0, 0)
+    s.begin_group(0.5)
+    write(mut s, root, 40.0, 10.0, 0)
+    s.end_group()
+    d.build(s, 2.0)
+    assert d.batches == [Batch { kind: page, first: 0, count: 2 }] && [it.opacity for it in d.slots] == [1.0f32, 0.5]
 }
 
 test "a group fades one by one when flat, and as one picture when its items overlap" {
@@ -361,9 +392,10 @@ test "items that share a pixel keep painter's order in every pass" {
             let boxes: Vec<PixelBox> = []
             for b in p.first_batch..p.first_batch + p.batch_count {
                 let batch = d.batches[b]
-                for i in batch.first..batch.first + batch.count {
-                    places.push(painted_at(s, d, batch.kind, d.slots[i].index))
-                    boxes.push(d.slots[i].pixels)
+                for i in 0..batch.count {
+                    let slot = d.slot(s, batch, i)
+                    places.push(painted_at(s, d, batch.kind, slot.index))
+                    boxes.push(slot.pixels)
                 }
             }
             for late in 0..places.len() {

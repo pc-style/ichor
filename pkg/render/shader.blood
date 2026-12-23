@@ -281,6 +281,9 @@ priv const FUNCTIONS: str = """
     // slot has no pixel that such an edge only grazes.
     static bool whole(float4 edges) { return all(abs(edges - round(edges)) < 0.001f); }
 
+    // `Bounds.pixels`.
+    static float4 pixels_of(float4 b) { return float4(floor(b.xy + 0.00390625f), ceil(b.zw - 0.00390625f)); }
+
     static bool square(Corners r) { return r.tl == 0.0f && r.tr == 0.0f && r.br == 0.0f && r.bl == 0.0f; }
 
     // Whether clip `id` and those around it cut only between pixels. The slot is already cut to them.
@@ -354,6 +357,43 @@ priv const FUNCTIONS: str = """
         float2 at = float2(snap((t.a * g.x + t.tx) * pass.scale), snap((t.d * g.y + t.ty) * pass.scale));
         return PlainVarying { place(s, corner, pass), s.index, s.opacity, uint(plain), tint(g.color, 1.0f) * s.opacity,
                               float2(g.tile.u, g.tile.v) - at + float2(pass.x, pass.y) };
+    }
+
+    // Finds the slot of a glyph that has none: the pixels it touches, cut to the clips around it. A turned clip
+    // cuts it only in the fragment shader. What is hidden gets an empty box.
+    vertex PlainVarying direct_vertex(uint corner [[vertex_id]], uint instance [[instance_id]],
+                                      constant PassInfo &pass [[buffer(0)]], const device Glyph *glyphs [[buffer(2)]],
+                                      const device ScopeRow *scopes [[buffer(3)]], const device Clip *clips [[buffer(4)]]) {
+        Glyph g = glyphs[instance];
+        ScopeRow scope = scopes[g.scope];
+        Transform t = scope.to_window;
+        bool native = is_native(g, t, pass.scale);
+        bool plain = (g.texture >> 30) == 0 && native;
+        float2 size = float2(g.tile.w, g.tile.h);
+        float2 at = float2(snap((t.a * g.x + t.tx) * pass.scale), snap((t.d * g.y + t.ty) * pass.scale));
+        float4 box = float4(at, at + size);
+        if (!native) {
+            size *= g.texel;
+            float2 p = apply(t, float2(g.x, g.y));
+            float2 across = float2(t.a, t.b) * size.x;
+            float2 down = float2(t.c, t.d) * size.y;
+            box = pixels_of(float4(p + min(across, 0.0f) + min(down, 0.0f), p + max(across, 0.0f) + max(down, 0.0f)) * pass.scale);
+        }
+        for (ClipId id = scope.clip; id != 0; ) {
+            Clip c = clips[id];
+            Transform m = c.to_local;
+            if (m.b == 0.0f && m.c == 0.0f) {
+                float4 edges = float4((c.x - m.tx) / m.a, (c.y - m.ty) / m.d, (c.x + c.w - m.tx) / m.a, (c.y + c.h - m.ty) / m.d) * pass.scale;
+                plain = plain && square(c.radii) && whole(edges);
+                float4 cut = pixels_of(float4(min(edges.xy, edges.zw), max(edges.xy, edges.zw)));
+                box = float4(max(box.xy, cut.xy), min(box.zw, cut.zw));
+            } else plain = false;
+            id = c.parent;
+        }
+        box.zw = max(box.xy, box.zw);
+        float2 p = float2((corner & 1) != 0 ? box.z : box.x, (corner & 2) != 0 ? box.w : box.y) - float2(pass.x, pass.y);
+        return PlainVarying { float4(p.x / pass.w * 2.0 - 1.0, 1.0 - p.y / pass.h * 2.0, 0.0, 1.0), instance, 1.0f, uint(plain),
+                              tint(g.color, 1.0f), float2(g.tile.u, g.tile.v) - at + float2(pass.x, pass.y) };
     }
 
     fragment float4 shadow_fragment(Varying in [[stage_in]], constant PassInfo &pass [[buffer(0)]],
