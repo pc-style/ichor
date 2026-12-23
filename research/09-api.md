@@ -215,7 +215,7 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
 - **Short names:** `Color`, `Edges`, `Point`, `Size` and `Rect` are in `ichor`, next to `Style`. `ichor.scene`, `ichor.layout` and `ichor.core` declare them there, because those packages need them too and Blood has no aliases.
-- **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
+- **Tokens:** constants. A color in them can be a name, such as `ichor.TEXT` or `ichor.Color.own(0)`, and `ui.theme` says what it is in a light and in a dark window.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
 **`align_x` and `align_y` place the text of a text or a button too**, each line of it. One pair of names does for both, because nothing has children and text of its own. `BUTTON` and `TAB` center theirs, and an `ENTRY` of a menu starts at the left. Layout decides how far down the text starts (`Layout.content_span`), so the letters, the caret, the selection, clicks and the baseline of a row all go by one rule.
@@ -224,7 +224,7 @@ In a box that is too short, centered text sticks out as far above as below. Text
 
 A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. What `on_pointer` holds, such as a slider or a divider, keeps both until the button is up, wherever the pointer goes, and nothing beside it lights up meanwhile. A button goes out when the pointer leaves it, because letting go there does not press it. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
-The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+Named colors are looked up when the window is painted, and not by the renderer, which the lab also tried. A theme change therefore runs the view once. That costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
 ## A menu closes when an entry is picked
 
