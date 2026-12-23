@@ -17,6 +17,8 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Never assume a feature works because another language has it. Compile it. Mark each claim in a report as verified (with the experiment) or unverified.
 - Logical points are `f32`. Device pixels exist only in the renderer.
 - Code that runs every frame allocates nothing once warm, and a test proves it.
+- Whatever new thing `Ui` remembers between events goes into `Ui.kept` (`pkg/ichor/inspect.blood`). If it is missing there, exploring takes two different screens for one and says nothing.
+- `blood test --seeds` and `--fuzz` remember a failure only on the machine that found it. Write the case down as a test, or every other machine stays green.
 - Commit tests for behavior callers rely on. Delete scratch experiments, or keep them in `lab/` when a report cites them.
 - Follow `~/ref/blood/docs/blood-style.md`: `pub` on exports, `priv` on helpers, a `///` doc on each public item.
 
