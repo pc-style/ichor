@@ -17,6 +17,9 @@ priv struct Canvas {
     priv stops: Vec<Stop>
     /// Paints drawn so far, to stop a damaged font.
     priv count: u32
+    /// The color of the text, which some layers ask for, and whether one did.
+    priv ink: [u8; 3]
+    priv inked: bool
     /// Only find out how far the glyph reaches, for a font that does not say.
     priv measuring: bool
     priv reach: PixelBox
@@ -44,13 +47,13 @@ priv struct Clip {
 /// Paints may nest this deep, and one glyph may draw this many.
 priv const MAX_PAINT_DEPTH: u32 = 32
 priv const MAX_PAINTS: u32 = 20000
-/// The palette entry that means the color of the text. It is drawn black: no font in use here needs it.
+/// The palette entry that means the color of the text.
 priv const TEXT_COLOR: u32 = 0xFFFF
 priv const SRC_OVER: u32 = 3
 
 priv fn new_canvas() -> Canvas {
     Canvas {
-        w: 0, h: 0, left: 0, top: 0, texels: [], masks: [], stops: [], count: 0, measuring: false,
+        w: 0, h: 0, left: 0, top: 0, texels: [], masks: [], stops: [], count: 0, ink: [0; 3], inked: false, measuring: false,
         reach: PixelBox { left: 0, top: 0, w: 0, h: 0 },
     }
 }
@@ -171,7 +174,7 @@ priv fn paint_glyph(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Cli
     for i in 0..u16_at(d, row + 4).to_u64() {
         let mark = r.canvas.masks.len()
         if cut_out(f, mut r, u16_at(d, first + i * 4), m, clip) is .Some(inner) {
-            fill(mut r.canvas, inner, solid(palette_color(f, u16_at(d, first + i * 4 + 2), 1.0)))
+            fill(mut r.canvas, inner, solid(palette_color(f, mut r.canvas, u16_at(d, first + i * 4 + 2), 1.0)))
         }
         r.canvas.masks.truncate(mark)
     }
@@ -251,10 +254,13 @@ priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth:
                 paint(f, mut r, list + u32_at(d, list + 4 + i * 4).to_u64(), m, clip, depth + 1)
             }
         }
-        2 => fill(mut r.canvas, clip, solid(palette_color(f, u16_at(d, at + 1), f2dot14(d, at + 3)))),
+        2 => {
+            let color = palette_color(f, mut r.canvas, u16_at(d, at + 1), f2dot14(d, at + 3))
+            fill(mut r.canvas, clip, solid(color))
+        }
         4 | 6 | 8 => {
             if r.canvas.measuring { return }
-            read_stops(f, mut r.canvas.stops, child, varies)
+            read_stops(f, mut r.canvas, child, varies)
             if gradient(d, at, format, m, r.canvas, u8_at(d, child)) is .Some(shade) { fill(mut r.canvas, clip, shade) }
         }
         10 => {
@@ -324,10 +330,14 @@ priv fn transform(d: [u8], at: u64, format: u32) -> Affine {
 }
 
 /// An entry of the font's first palette with its alpha scaled.
-priv fn palette_color(f: Face, index: u32, alpha: f32) -> [f32; 4] {
+priv fn palette_color(f: Face, mut c: Canvas, index: u32, alpha: f32) -> [f32; 4] {
     let d: [u8] = f.data
     let scale = std.f32.max(0.0, std.f32.min(1.0, alpha))
-    if index == TEXT_COLOR || index >= u16_at(d, f.cpal.at + 2) { return [0.0, 0.0, 0.0, scale] }
+    if index == TEXT_COLOR {
+        c.inked = true
+        return [c.ink[0].to_f32() / 255.0, c.ink[1].to_f32() / 255.0, c.ink[2].to_f32() / 255.0, scale]
+    }
+    if index >= u16_at(d, f.cpal.at + 2) { return [0.0, 0.0, 0.0, scale] }
     let at = f.cpal.at + u32_at(d, f.cpal.at + 8).to_u64() + (u16_at(d, f.cpal.at + 12) + index).to_u64() * 4
     [
         u8_at(d, at + 2).to_f32() / 255.0, u8_at(d, at + 1).to_f32() / 255.0, u8_at(d, at).to_f32() / 255.0,
@@ -336,19 +346,20 @@ priv fn palette_color(f: Face, index: u32, alpha: f32) -> [f32; 4] {
 }
 
 /// Reads a color line's stops in order of their place on it.
-priv fn read_stops(f: Face, mut stops: Vec<Stop>, line: u64, varies: bool) {
+priv fn read_stops(f: Face, mut c: Canvas, line: u64, varies: bool) {
     let d: [u8] = f.data
-    stops.clear()
+    c.stops.clear()
     let size: u64 = if varies { 10 } else { 6 }
     for i in 0..u16_at(d, line + 1).to_u64() {
         let at = line + 3 + i * size
         if at + size > d.len() { return }
-        stops.push(Stop { at: f2dot14(d, at), color: palette_color(f, u16_at(d, at + 2), f2dot14(d, at + 4)) })
-        let k = stops.len() - 1
-        while k > 0 && stops[k - 1].at > stops[k].at {
-            let before = stops[k - 1]
-            stops[k - 1] = stops[k]
-            stops[k] = before
+        let color = palette_color(f, mut c, u16_at(d, at + 2), f2dot14(d, at + 4))
+        c.stops.push(Stop { at: f2dot14(d, at), color })
+        let k = c.stops.len() - 1
+        while k > 0 && c.stops[k - 1].at > c.stops[k].at {
+            let before = c.stops[k - 1]
+            c.stops[k - 1] = c.stops[k]
+            c.stops[k] = before
             k -= 1
         }
     }
