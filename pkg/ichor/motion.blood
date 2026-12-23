@@ -1,0 +1,287 @@
+/// What moves by itself. A view says once how a box comes, goes and travels, and the frames in between
+/// are drawn without running it.
+///
+/// Boxes, hit testing and focus are always those of the last build. Only the picture lags behind, so a
+/// click goes to where a control is going. Each picture is compared with the one before it, so what
+/// changed twice between two pictures moves once.
+namespace ichor
+
+/// How a box comes, goes and travels.
+@derive(Copy)
+pub struct Motion {
+    /// How the box looks just before it comes. With `.None` it is there at once.
+    pub enter: Option<ichor.motion.Look> = .None
+    /// How the box looks once it is gone. Until then it is still drawn where it was, but the layout,
+    /// the pointer, the focus and `Ui.find` no longer see it. With `.None` it is gone at once.
+    pub exit: Option<ichor.motion.Look> = .None
+    /// Whether the box travels to a new place and size in its parent. What is inside it does the same,
+    /// unless it has a motion of its own. When the window changes size everything goes to its place at
+    /// once, because the edge of the window does so too.
+    pub moves: bool = false
+    pub how: ichor.motion.Transition = ichor.motion.Transition {}
+}
+
+/// Says how the container that a view is inside of comes, goes and travels. It keeps to that until it is
+/// told something else. A text or a button that needs a motion of its own needs a box around it.
+///
+/// ```text
+/// ui.column(style) { ui =>
+///     ui.animate(enter: .Some(ichor.motion.Look { opacity: 0.0 }), moves: true)
+///     ..
+/// }
+/// ```
+pub fn Ui.animate(mut ui: Ui, motion: Motion = Motion {}) {
+    let id = ui.tree.current()
+    if id != ui.tree.root() { ui.tree.set_linger(id.slot, motion.exit.is_some()) }
+    let at = ui.mover.item(id)
+    ui.mover.items[at].how = motion
+    ui.mover.items[at].inherited = false
+}
+
+/// Turns reduced motion on or off. While it is on, nothing travels, grows or shrinks, and fades are
+/// short.
+pub fn Ui.reduce_motion(mut ui: Ui, on: bool) {
+    ui.mover.tracks.set_reduced(on)
+    ui.dirty = true
+}
+
+/// No entry in `Mover.of`.
+priv const NO_ITEM: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Item {
+    id: ichor.core.NodeId
+    how: Motion = Motion {}
+    /// It got `how` from the box around it.
+    inherited: bool = false
+    /// Where the last picture had the box in its parent, or on its way to. `.None` before the first.
+    box: Option<ichor.core.Rect> = .None
+    /// The last picture had it on its way out.
+    leaving: bool = false
+}
+
+/// The fill of a node that fades, as the picture with this number was to show it in the end.
+@derive(Copy)
+priv struct Painted {
+    gen: u32 = 0
+    picture: u64 = 0
+    fill: ichor.scene.Color = ichor.scene.Color {}
+}
+
+/// Everything that `Ui` keeps for motion.
+priv struct Mover {
+    tracks: ichor.motion.Tracks
+    /// The boxes that have a motion, and by slot where each is in that list.
+    items: Vec<Item>
+    of: Vec<u32>
+    /// Boxes came, went or were placed since the last picture, so `items` has to be compared with it.
+    stale: bool
+    /// By slot, for nodes that fade.
+    fills: Vec<Painted>
+    /// Counts the pictures.
+    picture: u64
+    /// While painting: the nodes around the current one that fade as a whole, outermost first.
+    fading: Vec<u32>
+    gone: Vec<ichor.core.NodeId>
+}
+
+fn new_mover() -> Mover {
+    Mover { tracks: ichor.motion.Tracks.new(), items: [], of: [], stale: true, fills: [], picture: 1, fading: [], gone: [] }
+}
+
+/// Where `id` is in `items`. It is added if it is not there yet.
+priv fn Mover.item(mut m: Mover, id: ichor.core.NodeId) -> u64 {
+    while m.of.len() <= id.slot.to_u64() { m.of.push(NO_ITEM) }
+    if m.of[id.slot] == NO_ITEM {
+        m.of[id.slot] = m.items.len().to_u32()
+        m.items.push(Item { id })
+        m.stale = true
+    }
+    m.of[id.slot].to_u64()
+}
+
+/// Where the node in `slot` is in `items`, or `NO_ITEM`.
+@inline
+priv fn Mover.find(m: Mover, slot: u32) -> u32 { if slot.to_u64() < m.of.len() { m.of[slot] } else { NO_ITEM } }
+
+/// Drops everything about a node that is gone for good.
+fn forget_motion(mut m: Mover, id: ichor.core.NodeId) {
+    if m.tracks.len() > 0 { m.tracks.remove(id) }
+    let at = m.find(id.slot)
+    if at == NO_ITEM { return }
+    let last = m.items[m.items.len() - 1]
+    m.items[at] = last
+    m.of[last.id.slot] = at
+    m.of[id.slot] = NO_ITEM
+    m.items.truncate(m.items.len() - 1)
+}
+
+/// Has the next picture show every box where it is now, without a journey there.
+fn Ui.skip_moves(mut ui: Ui) {
+    for it in mut ui.mover.items {
+        if it.box.is_some() { it.box = .Some(ui.layout.rect(it.id)) }
+    }
+}
+
+/// Sets in motion what changed since the last picture, and lets go of what has left by `at`. Without a
+/// time, everything is where it comes to rest.
+fn Ui.advance(mut ui: Ui, at: Option<u64>) {
+    ui.mover.picture += 1
+    ui.mover.gone.clear()
+    if ui.mover.stale { ui.start_motion(at ?? 0) }
+    ui.mover.tracks.retire(at ?? std.u64.MAX)
+    ui.mover.gone.append_copy(ui.mover.tracks.gone)
+    if ui.mover.gone.is_empty() { return }
+    ui.tree.release(ui.mover.gone)
+    ui.tell_followers()
+}
+
+priv fn Ui.start_motion(mut ui: Ui, start: u64) {
+    ui.mover.stale = false
+    for k in 0..ui.mover.items.len() {
+        if ui.mover.items[k].inherited { ui.mover.items[k].how = ui.motion_around(ui.mover.items[k].id.slot) }
+    }
+    for it in mut ui.mover.items {
+        let leaving = ui.tree.is_leaving(it.id.slot)
+        let box = ui.layout.rect(it.id)
+        if leaving {
+            // What came and went between two pictures was never seen.
+            if it.box is .Some(_) && it.how.exit is .Some(look) {
+                if !it.leaving { ui.mover.tracks.exit(it.id, look, it.how.how, start) }
+            } else { ui.mover.gone.push(it.id) }
+        } else if it.leaving || it.box is .None {
+            let from = if it.leaving { it.how.exit } else { it.how.enter }
+            if from is .Some(look) { ui.mover.tracks.enter(it.id, look, it.how.how, start) }
+        }
+        if !leaving && it.how.moves && it.box is .Some(was) && was != box { ui.mover.tracks.moved(it.id, was, box, it.how.how, start) }
+        it.box = .Some(box)
+        it.leaving = leaving
+    }
+}
+
+/// Goes with `place`: works out the boxes of what is leaving. It keeps its place in its parent and
+/// moves along with it.
+fn Ui.place_leaving(mut ui: Ui) {
+    ui.mover.stale = true
+    for k in 0..ui.mover.items.len() {
+        let top = ui.mover.items[k].id.slot
+        if !ui.tree.is_leaving(top) { continue }
+        let slot = top
+        loop {
+            let i = slot.to_u64()
+            let up = ui.tree.parent_of(slot).to_u64()
+            let from = ui.boxes[up]
+            let box = ui.layout.rect(ui.tree.id_at(slot))
+            box.x += from.x - ui.scrolls[up].x
+            box.y += from.y - ui.scrolls[up].y
+            ui.boxes[i] = box
+            ui.clips[i] = if ui.nodes[i].style.scroll_x || ui.nodes[i].style.scroll_y { box.intersect(ui.clips[up]) } else { ui.clips[up] }
+            let next = ui.tree.first_drawn(slot)
+            while next == ichor.tree.NONE && slot != top {
+                next = ui.tree.next_drawn(slot)
+                slot = ui.tree.parent_of(slot)
+            }
+            if next == ichor.tree.NONE { break }
+            slot = next
+        }
+    }
+}
+
+/// What the node in `slot` takes over from the nearest box around it that a view gave a motion.
+priv fn Ui.motion_around(ui: Ui, slot: u32) -> Motion {
+    let at = ui.mover.find(ui.tree.parent_of(slot))
+    while at != NO_ITEM && ui.mover.items[at].inherited { at = ui.mover.find(ui.tree.parent_of(ui.mover.items[at].id.slot)) }
+    if at == NO_ITEM { return Motion {} }
+    Motion { moves: ui.mover.items[at].how.moves, how: ui.mover.items[at].how.how }
+}
+
+/// Whether the node in `slot`, which is in `up`, has a motion or may take over the one around it.
+@inline
+fn Ui.has_motion(ui: Ui, slot: u32, up: u32) -> bool { ui.mover.find(slot) != NO_ITEM || ui.mover.find(up) != NO_ITEM }
+
+/// Changes `scope`, which also holds for what is inside the node, and `box` to where the node is drawn
+/// at `at`.
+fn Ui.enter_motion(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32, mut scope: ichor.scene.ScopeId, mut box: ichor.core.Rect, at: Option<u64>) {
+    let id = ui.tree.id_at(slot)
+    if ui.mover.find(slot) == NO_ITEM {
+        // It travels from the next picture on, if the box around it does.
+        if ui.motion_around(slot).moves {
+            let k = ui.mover.item(id)
+            ui.mover.items[k].inherited = true
+            ui.mover.items[k].box = .Some(ui.layout.rect(id))
+        }
+        return
+    }
+    let .Some(now) = at else { return }
+    if ui.mover.tracks.opacity(id, now) is .Some(opacity) {
+        scene.begin_group(opacity)
+        ui.mover.fading.push(slot)
+    }
+    if ui.mover.tracks.size(id, now) is .Some(size) {
+        box.w = size.w
+        box.h = size.h
+    }
+    let by = ui.mover.tracks.offset(id, now) ?? ichor.core.Point {}
+    let scale = ui.mover.tracks.scale(id, now) ?? 1.0
+    if by.x == 0.0 && by.y == 0.0 && scale == 1.0 { return }
+    // It grows and shrinks around its middle.
+    let shift = 1.0 - scale
+    scope = scene.transformed(scope, ichor.scene.Transform {
+        a: scale
+        d: scale
+        tx: by.x + (box.x + box.w / 2.0) * shift
+        ty: by.y + (box.y + box.h / 2.0) * shift
+    })
+}
+
+/// The node to paint after `slot`: `Ui.after`, with what is leaving still in its place. It ends the
+/// fades of the nodes that it steps out of.
+fn Ui.next_painted(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32) -> u32 {
+    // The usual case, where the plain walk gives the same order for less.
+    if ui.mover.fading.is_empty() && !ui.tree.has_leaving() { return ui.after(slot) }
+    let next = ui.tree.first_drawn(slot)
+    let at = slot
+    while next == ichor.tree.NONE && at != ichor.tree.NONE {
+        let n = ui.mover.fading.len()
+        if n > 0 && ui.mover.fading[n - 1] == at {
+            scene.end_group()
+            ui.mover.fading.truncate(n - 1)
+        }
+        next = ui.tree.next_drawn(at)
+        at = ui.tree.parent_of(at)
+    }
+    next
+}
+
+/// Changes the fill of `style`, which the node in `slot` has now, to the one to draw on the way there
+/// from the fill in the last picture.
+fn Ui.fade_fill(mut ui: Ui, slot: u32, mut style: Style, at: Option<u64>) {
+    let id = ui.tree.id_at(slot)
+    while ui.mover.fills.len() <= slot.to_u64() { ui.mover.fills.push(Painted {}) }
+    let was = ui.mover.fills[slot]
+    let to = style.fill
+    ui.mover.fills[slot] = Painted { gen: id.gen, picture: ui.mover.picture, fill: to }
+    let .Some(now) = at else { return }
+    if was.gen == id.gen && was.picture + 1 == ui.mover.picture && was.fill != to {
+        ui.mover.tracks.animate(id, .Color { from: lanes(was.fill), to: lanes(to) }, ichor.motion.Transition.fade(style.fade), now)
+    }
+    if ui.mover.tracks.color(id, now) is .Some(c) { style.fill = from_lanes(c) }
+}
+
+/// Whether the picture painted for `at` is not the last one.
+fn Ui.goes_on(ui: Ui, at: Option<u64>) -> bool {
+    match at { .Some(now) => ui.mover.tracks.wake(now) != .Idle, .None => false }
+}
+
+/// A color as motion mixes it: a fade from clear then keeps its hue.
+priv fn lanes(c: ichor.scene.Color) -> ichor.motion.Color {
+    let x = c.channels()
+    ichor.motion.Color { r: x[0] * x[3], g: x[1] * x[3], b: x[2] * x[3], a: x[3] }
+}
+
+priv fn from_lanes(c: ichor.motion.Color) -> ichor.scene.Color {
+    if !(c.a > 0.0) { return ichor.scene.Color {} }
+    ichor.scene.Color.rgba8(level(c.r / c.a), level(c.g / c.a), level(c.b / c.a), level(c.a))
+}
+
+priv fn level(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
