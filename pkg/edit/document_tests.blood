@@ -1,0 +1,346 @@
+namespace ichor.edit_tests
+
+/// Clusters that a document is made of, and whether each is a letter, a space, a line break or a sign.
+priv const LETTERS: [(str, u64); 13] = [("a", 0), ("é", 0), ("日", 0), ("_", 0), (" ", 1), ("\t", 3), ("\u{A0}", 1), ("\n", 2), ("\r\n", 2), (",", 3), ("🇯🇵", 3), ("👩🏽‍💻", 3), ("'", 3)]
+
+/// A document as a plain list of clusters, with the caret and the other end of the selection between them.
+@derive(Eq)
+priv struct Plain { cells: Vec<u64>, anchor: u64, caret: u64 }
+
+priv fn Plain.text(p: Plain) -> str {
+    let out = ""
+    for c in p.cells { out.push(LETTERS[c].0) }
+    out
+}
+
+priv fn Plain.byte(p: Plain, i: u64) -> u32 {
+    let n: u64 = 0
+    for k in 0..i { n += LETTERS[p.cells[k]].0.len() }
+    n.to_u32()
+}
+
+priv fn Plain.ends_line(p: Plain, i: u64) -> bool { i == p.cells.len() || LETTERS[p.cells[i]].1 == 2 }
+
+priv fn Plain.is_word(p: Plain, i: u64) -> bool {
+    // An apostrophe between letters is part of the word.
+    let c = p.cells[i]
+    LETTERS[c].1 == 0 || (c == 12 && i > 0 && i + 1 < p.cells.len() && LETTERS[p.cells[i - 1]].1 == 0 && LETTERS[p.cells[i + 1]].1 == 0)
+}
+
+priv fn Plain.reach(p: Plain, from: u64, by: ichor.edit.Step) -> u64 {
+    let i = from
+    match by {
+        .Back => if i > 0 { i -= 1 }
+        .Forward => if i < p.cells.len() { i += 1 }
+        .Start => while i > 0 && !p.ends_line(i - 1) { i -= 1 }
+        .End => while !p.ends_line(i) { i += 1 }
+        .WordBack => {
+            while i > 0 && !p.is_word(i - 1) { i -= 1 }
+            while i > 0 && p.is_word(i - 1) { i -= 1 }
+        }
+        .WordForward => {
+            while i < p.cells.len() && !p.is_word(i) { i += 1 }
+            while i < p.cells.len() && p.is_word(i) { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn Plain.replace(mut p: Plain, from: u64, to: u64, new: Vec<u64>) {
+    let out: Vec<u64> = []
+    for k in 0..from { out.push(p.cells[k]) }
+    for c in new { out.push(c) }
+    for k in to..p.cells.len() { out.push(p.cells[k]) }
+    p.cells = move out
+    p.anchor = from + new.len()
+    p.caret = p.anchor
+}
+
+priv fn Plain.kind(p: Plain, i: u64) -> u64 { if p.is_word(i) { 0 } else { LETTERS[p.cells[i]].1 } }
+
+/// What a press at a place selects around it: the line with its break, or the clusters of one kind.
+priv fn Plain.around(p: Plain, i: u64, before: bool, line: bool) -> (u64, u64) {
+    let (from, to) = (p.reach(i, .Start), p.reach(i, .End))
+    if line {
+        if before && from == i && i > 0 { return p.around(i - 1, false, true) }
+        return (from, std.num.min(to + 1, p.cells.len()))
+    }
+    if from == to { return (i, i) }
+    let c = if i > from && (before || i == to) { i - 1 } else { i }
+    let (a, b) = (c, c + 1)
+    while a > from && p.kind(a - 1) == p.kind(c) { a -= 1 }
+    while b < to && p.kind(b) == p.kind(c) { b += 1 }
+    (a, b)
+}
+
+priv fn Plain.choose(mut p: Plain, anchor: u64, caret: u64) {
+    p.anchor = anchor
+    p.caret = caret
+}
+
+priv fn agrees(p: Plain, d: ichor.edit.Document) -> bool {
+    let s = d.selection()
+    d.read() == p.text() && s.anchor == p.byte(p.anchor) && s.caret == p.byte(p.caret)
+}
+
+/// Clusters that stay apart whatever stands next to them.
+priv fn any_cells(mut t: std.Tape, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..t.pick(most + 1) { out.push(t.pick(LETTERS.len())) }
+    out
+}
+
+/// The line break that the document gives a new line.
+priv fn breaks(d: ichor.edit.Document) -> u64 { if d.text().line_break() == "\n" { 7 } else { 8 } }
+
+test "a document is edited as a plain list of clusters is" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t => runs_alike(mut t) }
+}
+
+priv fn runs_alike(mut t: std.Tape) -> bool {
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    let p = Plain { cells: any_cells(mut t, 20), anchor: 0, caret: 0 }
+    let d = ichor.edit.Document.new(p.text())
+    t.show("text", p.text())
+    let past: Vec<(Plain, Plain)> = []
+    let undone: Vec<(Plain, Plain)> = []
+    let stamps: Vec<(u64, str)> = []
+    for _ in 0..t.pick(30) {
+        let was = p.clone()
+        let edited = false
+        let (from, to) = (std.num.min(p.anchor, p.caret), std.num.max(p.anchor, p.caret))
+        let by = steps[t.pick(6)]
+        let back = by is .Back | .WordBack | .Start
+        match t.pick(9) {
+            0 | 1 => {
+                let extend = t.pick(2) == 0
+                t.show("go", by)
+                t.show("extend", extend)
+                d.go(by, extend)
+                let start = if extend { p.caret } else if back { from } else { to }
+                p.caret = if !extend && from != to && by is .Back | .Forward { start } else { p.reach(start, by) }
+                if !extend { p.anchor = p.caret }
+            }
+            2 => {
+                t.show("delete", by)
+                let end = p.reach(p.caret, by)
+                if end == p.caret { end = p.reach(p.caret, if back { .Back } else { .Forward }) }
+                let (a, b) = if from == to { (std.num.min(from, end), std.num.max(from, end)) } else { (from, to) }
+                if d.delete(by) != (a != b) { return false }
+                edited = a != b
+                if edited { p.replace(a, b, []) }
+            }
+            3 | 4 => {
+                let new = any_cells(mut t, 3)
+                let text = ""
+                for c in new { text.push(LETTERS[c].0) }
+                t.show("insert", text)
+                for c in mut new { if LETTERS[c].1 == 2 { c = breaks(d) } }
+                d.insert(text)
+                edited = from != to || !new.is_empty()
+                if edited { p.replace(from, to, new) }
+            }
+            5 => {
+                let new = breaks(d)
+                t.show("enter", new)
+                d.insert_break()
+                p.replace(from, to, [new])
+                edited = true
+            }
+            6 => {
+                let i = t.pick(p.cells.len() + 1)
+                let unit = [ichor.edit.Unit.Place, .Word, .Line][t.pick(3)]
+                let extend = t.pick(2) == 0
+                let before = t.pick(2) == 0
+                t.show("press", i)
+                t.show("unit", unit)
+                t.show("extend", extend)
+                t.show("before", before)
+                d.press(p.byte(i), unit, before: before, extend: extend)
+                let line = unit is .Line
+                if unit is .Place { p.choose(if extend { p.anchor } else { i }, i) } else {
+                    let (a, b) = p.around(i, before, line)
+                    let (x, y) = p.around(p.anchor, p.caret < p.anchor, line)
+                    if !extend { p.choose(a, b) } else if a < x { p.choose(y, a) } else { p.choose(x, std.num.max(y, b)) }
+                }
+            }
+            7 => {
+                t.show("undo", past.len())
+                if d.undo() != !past.is_empty() { return false }
+                if past.is_empty() { continue }
+                // It goes back over one edit, or over several of the same kind.
+                let k = past.len() - 1
+                while !agrees(past[k].0, d) {
+                    if k == 0 { return false }
+                    k -= 1
+                }
+                undone.push((past[k].0.clone(), past[past.len() - 1].1.clone()))
+                past.truncate(k)
+                p = undone[undone.len() - 1].0.clone()
+                continue
+            }
+            _ => {
+                t.show("redo", undone.len())
+                if d.redo() != !undone.is_empty() { return false }
+                if (try undone.pop()) is .Ok(step) {
+                    p = step.1.clone()
+                    if !agrees(p, d) { return false }
+                    past.push(step)
+                }
+                continue
+            }
+        }
+        if !agrees(p, d) { return false }
+        if edited {
+            past.push((was, p.clone()))
+            undone.clear()
+        }
+        // One stamp never stands for two texts, and it only changes with the text.
+        let now = d.read()
+        for (stamp, text) in stamps { if stamp == d.stamp() && text != now { return false } }
+        stamps.push((d.stamp(), now))
+    }
+    true
+}
+
+priv fn document(text: str, anchor: u32, caret: u32) -> ichor.edit.Document {
+    let d = ichor.edit.Document.new(text)
+    d.place(anchor)
+    d.place(caret, extend: true)
+    d
+}
+
+test "what is pasted gets the line breaks of the text, and loses its control characters" {
+    for (text, want) in [("<\r\n>", "<a\r\nb\r\n\r\nc\td\r\n\r\n>"), ("<\n>", "<a\nb\n\nc\td\n\n>"), ("<>", "<a\nb\n\nc\td\n>")] {
+        let d = document(text, 1, 1)
+        d.insert("a\r\nb\u{7}\n\rc\td\u{2028}\u{1B}")
+        assert d.read() == want
+    }
+}
+
+test "a place inside a cluster or a line break moves to one where the caret can be" {
+    let d = ichor.edit.Document.new("e\u{0301}\r\nx")
+    for (at, want) in [(0u32, 0u32), (1, 3), (2, 3), (3, 3), (4, 3), (5, 5), (6, 6), (99, 6)] {
+        d.place(at)
+        assert d.selection() == ichor.buffer.Selection { anchor: want, caret: want }
+    }
+    // The letter joins the accent that begins the line.
+    let e = document("a\n\u{0301}", 0, 2)
+    e.insert("e")
+    assert e.read() == "e\u{0301}" && e.selection().caret == 3
+    assert e.undo() && e.selection() == ichor.buffer.Selection { anchor: 0, caret: 2 }
+}
+
+test "what an input method wrote over a selection is undone at once, and so is a word" {
+    let d = document("say\nhello now", 1, 9)
+    d.drop_selection()
+    assert d.read() == "s now"
+    d.insert("日本", true)
+    assert d.read() == "s日本 now" && d.undo() && d.read() == "say\nhello now" && d.selected() == (1, 9)
+    assert !d.undo() && d.redo() && d.read() == "s日本 now" && !d.has_selection()
+    for c in ["x", "y", " ", "z"] { d.insert(c) }
+    d.insert("two words")
+    assert d.undo() && d.read() == "s日本xy z now" && d.undo() && d.read() == "s日本xy now"
+}
+
+test "a new line is undone with the word after it, and what was deleted forward apart from what was deleted back" {
+    let d = document("", 0, 0)
+    for c in ["a", "b"] { d.insert(c) }
+    d.insert_break()
+    d.insert("c")
+    assert d.undo() && d.read() == "ab"
+    let e = document("abcdef", 3, 3)
+    for by in [ichor.edit.Step.Back, .Back, .Forward, .Forward] { let _ = e.delete(by) }
+    assert e.read() == "af" && e.undo() && e.read() == "adef"
+    // Afterwards the caret belongs to the text before it, wherever it was in between.
+    e.place(2)
+    assert e.undo() && e.read() == "abcdef" && e.before
+    // A letter that joined an accent is there again behind the accent.
+    let f = document("\u{0301}", 0, 0)
+    f.insert("e")
+    assert f.undo() && f.redo() && f.selection().caret == 3
+}
+
+test "the program's changes move the caret along and can be undone" {
+    let d = document("one\ntwo\n", 4, 6)
+    let saved = d.stamp()
+    d.edit([ichor.buffer.Edit { at: 0, add: "zero\n" }, ichor.buffer.Edit { at: 6, cut: 1 }])
+    assert d.read() == "zero\none\ntw\n" && d.selected() == (9, 11) && d.stamp() != saved
+    assert d.undo() && d.read() == "one\ntwo\n" && d.selected() == (4, 6) && d.stamp() == saved
+    // One that leaves the caret inside a cluster moves it out.
+    let e = document("ab\u{0301}", 1, 1)
+    e.edit([ichor.buffer.Edit { at: 1, cut: 1 }])
+    assert e.read() == "a\u{0301}" && e.selected() == (3, 3)
+}
+
+test "documents are equal by text and selection, however they came about" {
+    let a = document("one two", 3, 3)
+    let b = ichor.edit.Document.new("one")
+    b.go(.End)
+    for c in [" ", "t", "w", "o"] { b.insert(c) }
+    for _ in 0..4 { b.go(.Back) }
+    a.go(.Forward)
+    a.go(.Back)
+    assert a == b && Hash.hash(a) == Hash.hash(b) && a.stamp() != b.stamp()
+    b.go(.Forward, true)
+    assert a != b && Hash.hash(a) != Hash.hash(b)
+    a.go(.Forward)
+    assert a != b
+    // At the end of a line that wraps, the caret is on one line or on the next.
+    a.place(3, before: true)
+    b.place(3)
+    assert a != b && !ichor.edit.Document.new("").selects_all()
+}
+
+priv fn meaning(k: ichor.event.Key, mac: bool) -> Option<ichor.edit.TextKey> { ichor.edit.text_key_of(k, mac: mac) }
+
+test "keys for several lines" {
+    let none = ichor.event.Mods {}
+    let shift = ichor.event.Mods { shift: true }
+    let ctrl = ichor.event.Mods { ctrl: true }
+    let meta = ichor.event.Mods { meta: true }
+    let alt = ichor.event.Mods { alt: true }
+    for mac in [false, true] {
+        assert meaning(press(.Up), mac) == .Some(.GoLine { down: false, extend: false })
+        assert meaning(press(.Down, shift), mac) == .Some(.GoLine { down: true, extend: true })
+        assert meaning(press(.PageDown, shift), mac) == .Some(.GoPage { down: true, extend: true })
+        assert meaning(press(.PageUp), mac) == .Some(.GoPage { down: false, extend: false })
+        for m in [none, shift, alt] { assert meaning(press(.Enter, m), mac) == .Some(.Break) }
+        // Those send a message, move the focus or close something.
+        for m in [ctrl, meta, ichor.event.Mods { ctrl: true, shift: true }] { assert meaning(press(.Enter, m), mac) is .None }
+        for k in [press(.Tab), press(.Escape), press(.PageUp, ctrl), press(.Up, alt), press(.Char, none, "p"), ichor.event.Key { down: false, name: .Up }] { assert meaning(k, mac) is .None }
+        let (own, other) = if mac { (meta, ctrl) } else { (ctrl, meta) }
+        assert meaning(press(.End, own), mac) == .Some(.GoFar { end: true, extend: false })
+        assert meaning(press(.Home, ichor.event.Mods { shift: true, ..own }), mac) == .Some(.GoFar { end: false, extend: true })
+        assert meaning(press(.Down, other), mac) is .None && meaning(press(.Home, other), mac) is .None
+        assert meaning(press(.Home), mac) == .Some(.Go { by: .Start, extend: false })
+        assert meaning(press(.Backspace), mac) == .Some(.Delete(.Back))
+        // Repeats count, so that a key that is held goes on.
+        assert meaning(ichor.event.Key { repeat: true, ..press(.Enter) }, mac) == .Some(.Break)
+    }
+    assert meaning(press(.Up, meta), true) == .Some(.GoFar { end: false, extend: false }) && meaning(press(.Up, ctrl), false) is .None
+    assert meaning(press(.Char, ctrl, "n"), true) == .Some(.GoLine { down: true, extend: false }) && meaning(press(.Char, ctrl, "n"), false) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn walk_and_type(mut d: ichor.edit.Document) {
+    for by in [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End] { d.go(by, true) }
+    d.press(40, .Word)
+    d.press(90, .Line, extend: true)
+    d.place(60)
+    d.insert("x")
+    let _ = d.delete(.Back)
+}
+
+test "moving and typing allocate nothing once the lists have grown" {
+    let text = ""
+    for k in 0..200 { text.push("line $k of a text with some words\n") }
+    let d = ichor.edit.Document.new(text)
+    for _ in 0..70 {
+        d.place(60)
+        d.insert("x")
+        let _ = d.delete(.Back)
+    }
+    walk_and_type(mut d)
+    assert d.read() == text
+}

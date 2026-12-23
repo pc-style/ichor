@@ -14,8 +14,8 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- There is no multi-line text editor. `ui.field` holds one line.
-- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- `ui.editor` shows plain text whose lines wrap. It has no syntax colors, bold text or line numbers, and one caret.
+- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
@@ -128,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6, 7 and 10. `blood test app` runs the tests.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6, 7 and 11. `blood test app` runs the tests.
 
 ## 4. Take text
 
@@ -458,7 +458,44 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 10. Let a test look for trouble
+## 10. Ask before unsaved work is lost
+
+The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
+
+```blood lab/guide/unsaved.blood
+ui.before_close(mut me.leaving, me.text != me.saved)
+if me.leaving is .Asks { ask(mut ui, mut me)? }
+```
+
+`ui.before_close` says whether there is unsaved work. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+
+```blood lab/guide/unsaved.blood
+fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
+    ui.modal("Save changes?") { ui =>
+        ui.on_dismiss() { me.leaving = .No }?
+        ui.text("Your changes are lost if you don't save them.")
+        ui.row(gap: 8.0) { ui =>
+            ui.button("Save") { me.save() }?
+            ui.button("Don't Save") { me.leaving = .Yes }?
+            ui.button("Cancel") { me.leaving = .No }?
+        }
+    }
+}
+```
+
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+
+The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
+
+A test closes the window like this:
+
+```blood lab/guide/unsaved.blood
+s.close()
+s.click(.Button, "Cancel")
+assert !s.closed()
+```
+
+## 11. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 

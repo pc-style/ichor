@@ -1,0 +1,71 @@
+namespace lab.text_oracle
+
+/// `edits FILE SEED LINES EDITS FONT...`: types at random into long lines made of the lines of a file, and checks after
+/// each change that a `TextCache`, which shapes only what is near it, has the same as an engine that shapes the whole
+/// line. Prints how many texts were compared and how many of them were shaped in part.
+fn edits(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.text.FontError } {
+    let source = std.sys.Fs.read_text(args[1])?
+    let lines: Vec<str> = []
+    for line in source.lines() { if !line.is_empty() { lines.push(line.clone()) } }
+    let seed = std.num.parse_f64(args[2])?.to_u64()
+    let count = std.num.parse_f64(args[3])?.to_u64()
+    let steps = std.num.parse_f64(args[4])?.to_u64()
+    let fonts = ichor.text.Fonts.new()
+    for i in 5..args.len() {
+        let id = fonts.add(std.sys.Fs.read(args[i])?, 0)?
+        if i > 5 { fonts.add_fallback(id) }
+    }
+    let rng = std.rand.seeded(seed)
+    let engine = ichor.text.TextEngine.new()
+    let want = ichor.text.Shaped.new()
+    let cache = ichor.text.TextCache.new()
+    let compared: u64 = 0
+    for n in 0..count {
+        let style = ichor.text.Style {
+            size: 14.0, letter_spacing: if n % 4 == 1 { 0.3 } else { 0.0 },
+            features: if n % 4 == 2 { ichor.text.Features { bits: std.u32.MAX } } else { ichor.text.Features.DEFAULT },
+        }
+        let direction: ichor.text.Direction = if n % 4 == 3 { .Rtl } else { .Auto }
+        let text = ""
+        while text.len() < 600 { text.push(lines[rng.below(lines.len())]) }
+        for _ in 0..steps {
+            let old = text.clone()
+            let at = text.floor_char_boundary(rng.below(text.len() + 1))
+            let end = text.floor_char_boundary(std.num.min(text.len(), at + (if rng.below(2) == 0 { 0 } else { rng.below(12) })))
+            // One to three characters of the font, which stand next to each other in some line.
+            let from = lines[rng.below(lines.len())]
+            let a = from.floor_char_boundary(rng.below(from.len()))
+            let b = from.floor_char_boundary(std.num.min(from.len(), a + 1 + rng.below(9)))
+            let typed = if rng.below(4) == 0 { "" } else { from[a..std.num.max(a, b)] }
+            text = "${old[..at]}$typed${old[std.num.max(at, end)..]}"
+            let spans = [ichor.text.Span { end: text.len().to_u32(), style }]
+            cache.begin_frame()
+            let id = cache.text(fonts, text, spans, direction)
+            let size = cache.size(ichor.text.SizeRequest { text: id, options: ichor.text.LineOptions {} })
+            let got = cache.paragraph(size.lines).shaped
+            engine.shape(fonts, text, spans, direction, mut want)
+            compared += 1
+            let bad = difference(got, want)
+            if bad != "" {
+                std.sys.Stdio.write_out("DIFFERENT, $bad, after byte $at in line $n: replaced \"${old[at..std.num.max(at, end)]}\" by \"$typed\" in\n$old\n")?
+                return
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$compared same, ${cache.mended()} in part\n")?
+}
+
+/// What differs between two shaped texts, or nothing.
+fn difference(a: ichor.text.Shaped, b: ichor.text.Shaped) -> str {
+    if a.level != b.level || a.runs.len() != b.runs.len() || a.clusters.len() != b.clusters.len() || a.glyphs.len() != b.glyphs.len() {
+        return "levels ${a.level.to_u32()} ${b.level.to_u32()}, runs ${a.runs.len()} ${b.runs.len()}, clusters ${a.clusters.len()} ${b.clusters.len()}, glyphs ${a.glyphs.len()} ${b.glyphs.len()}"
+    }
+    for i in 0..a.runs.len() { if a.runs[i] != b.runs[i] { return "run $i" } }
+    for i in 0..a.clusters.len() {
+        let x = a.clusters[i]
+        let y = b.clusters[i]
+        if x != y { return "cluster $i at ${x.start} ${y.start}, x ${x.x.to_f64()} ${y.x.to_f64()}, width ${x.width.to_f64()} ${y.width.to_f64()}, flags ${x.flags} ${y.flags}" }
+    }
+    for i in 0..a.glyphs.len() { if a.glyphs[i] != b.glyphs[i] { return "glyph $i at ${a.glyphs[i].byte}: ${a.glyphs[i].id} ${b.glyphs[i].id}" } }
+    ""
+}

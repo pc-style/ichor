@@ -15,15 +15,17 @@ pub trait Windows<W> {
     fn list_windows(me: Self, mut out: Vec<OpenWindow<W>>)
     /// The view of one window. It runs only while `list_windows` lists that window.
     fn view_window(mut me: Self, mut ui: ichor.Ui, at: W)
-    /// The user wants to close a window. It closes when `list_windows` stops listing it, so a program
-    /// can keep it open and ask about unsaved work first.
+    /// The user closes a window, and its view has no more questions about unsaved work: those belong into
+    /// `ichor.Ui.before_close`, because quitting asks them too. The window closes when `list_windows` stops
+    /// listing it. Quitting does not come here.
     fn close_window(mut me: Self, at: W)
 }
 
 pub struct OpenWindow<W> { pub at: W, pub options: ichor.platform.WindowOptions }
 
 /// Like `run`, for a program with several windows and one state. It returns the state when no window is
-/// left or the user quits.
+/// left or the user quits. Quitting asks one window after the other whether it may close, and closes none
+/// before all agreed.
 ///
 /// Every window shows the same state, so a handler in one of them builds the others again too. Each has
 /// its own fonts and glyphs, and `setup.start` runs once for each. `draw` gets the surface of the window
@@ -33,7 +35,7 @@ pub struct OpenWindow<W> { pub at: W, pub options: ichor.platform.WindowOptions 
 pub fn run_windows<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(
     move state: S
     move setup: Setup
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
     let w: Windowed<S, W> = Windowed { app: move state, names: [], at: 0, want: [], runs: 0 }
     let all = Shells { shown: [], orphans: [], quit: false }
@@ -48,7 +50,7 @@ pub fn run_windows_jobs<S: Windows<W> + ichor.work.Program<J, R> + std.Storable,
     move state: S
     move setup: Setup
     mut desk: ichor.work.Desk<J, R>
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
     let w: Windowed<S, W> = Windowed { app: move state, names: [], at: 0, want: [], runs: 0 }
     let all = Shells { shown: [], orphans: [], quit: false }
@@ -100,17 +102,13 @@ fn Windowed.lists<S, W: std.Eq>(w: Windowed<S, W>, i: u64) -> bool {
     false
 }
 
-/// Tells the program that the user wants to close the window at `i`.
-fn Windowed.ask_to_close<S: Windows<W> + std.Storable, W: std.Clone + std.Storable>(mut w: Windowed<S, W>, i: u64) {
-    let name = w.names[i].clone()
-    Windows.close_window(mut w.app, name)
-}
-
 struct Shown {
     title: str
     /// The state does not list it any more. Its view must not run again, because what it shows may be
     /// gone. It closes once the pump returns.
     gone: bool
+    /// The user wants this one closed, and not only the program.
+    closes: bool = false
     shell: Shell
 }
 
@@ -118,6 +116,8 @@ linear struct Shells {
     shown: Vec<Shown>
     /// Requests of windows that closed.
     orphans: Vec<ichor.state.Ticket>
+    /// The user wants to quit, and not every window has agreed yet.
+    quits: bool = false
     quit: bool
 }
 
@@ -187,7 +187,7 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
     mut w: Windowed<S, W>
     until: u64
     woken: (mut Shells, mut Windowed<S, W>) -> ()
-    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> Drawn
 ) needs { ichor.platform.Platform } {
     let first = until
     for i in 0..all.shown.len() {
@@ -195,9 +195,14 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
         first = all.shown[i].shell.due(first)
     }
     ichor.platform.Platform.pump(first, { e =>
+        // See `Shell.turn`.
+        if all.quit { return }
         match e {
             .App { what, at } => {
-                if what is .QuitRequested { all.quit = true }
+                if what is .QuitRequested {
+                    all.quits = true
+                    if all.waits() is .Some(i) { ichor.platform.Platform.raise(all.shown[i].shell.window) }
+                }
                 if what is .ReduceMotion(on) { for i in 0..all.shown.len() { all.shown[i].shell.ui.reduce_motion(on) } }
                 if what is .Wake {
                     for i in 0..all.shown.len() { all.wake(mut w, i, at) }
@@ -209,19 +214,87 @@ fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storabl
                     if all.shown[i].gone || all.shown[i].shell.window.id() != id { continue }
                     let runs = w.runs
                     w.at = i
-                    if what is .CloseRequested {
-                        w.ask_to_close(i)
-                        all.refresh(mut w, ichor.platform.NEVER)
-                    } else {
-                        all.shown[i].shell.take(mut w, at, what, show<S, W>, draw)
-                        if w.runs != runs { all.refresh(mut w, i) }
-                    }
+                    if what is .CloseRequested { all.shown[i].closes = true }
+                    all.shown[i].shell.take(mut w, at, what, show<S, W>, draw)
+                    if w.runs != runs { all.refresh(mut w, i) }
                 }
             }
         }
-        // See `Shell.turn`.
+        all.settle_leave(mut w)
         for i in 0..all.shown.len() { if !all.shown[i].gone { all.shown[i].shell.ask_frame() } }
     })
+}
+
+/// Carries out what came of the wishes to close windows.
+priv fn Shells.settle_leave<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>) needs { ichor.platform.Platform } {
+    if all.quit { return }
+    let acted = false
+    for i in 0..all.shown.len() {
+        if all.shown[i].gone { continue }
+        if all.shown[i].shell.ui.acted { acted = true }
+        match all.shown[i].shell.ui.take_leave() {
+            .None | .Waits => {}
+            .Refused => all.stay(mut w, i)
+            // While the others are asked, a window that would only close with them stays.
+            .Agreed => if all.shown[i].closes || !all.quits { all.leave(mut w, i) }
+        }
+    }
+    if !all.quits { return }
+    // A handler can change what any window shows, so this does not go by the window it ran in.
+    if acted {
+        for i in 0..all.shown.len() {
+            if all.shown[i].gone { continue }
+            w.at = i
+            all.shown[i].shell.ui.ask_again(mut w, show<S, W>)
+        }
+        all.refresh(mut w, ichor.platform.NEVER)
+    }
+    if all.waits().is_some() { return }
+    // From the beginning each time, because the user can go on in a window that has agreed.
+    for i in 0..all.shown.len() {
+        if all.shown[i].gone { continue }
+        w.at = i
+        all.shown[i].shell.ask_to_close(mut w, ichor.platform.Platform.now(), show<S, W>)
+        all.refresh(mut w, i)
+        match all.shown[i].shell.ui.take_leave() {
+            .None | .Agreed => {}
+            .Waits => return
+            .Refused => return all.stay(mut w, i)
+        }
+    }
+    all.quit = true
+}
+
+/// The window whose view asks the user.
+priv fn Shells.waits(all: Shells) -> Option<u64> {
+    for i in 0..all.shown.len() { if !all.shown[i].gone && all.shown[i].shell.ui.leave is .Waits { return .Some(i) } }
+    .None
+}
+
+/// The window at `i` closes, unless the program goes on listing it.
+priv fn Shells.leave<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, i: u64) needs { ichor.platform.Platform } {
+    all.shown[i].closes = false
+    let name = w.names[i].clone()
+    Windows.close_window(mut w.app, name)
+    all.mark(mut w)
+    if !all.shown[i].gone { all.take_back(mut w, i) }
+    all.refresh(mut w, ichor.platform.NEVER)
+}
+
+/// The user goes on in the window at `i`, so nobody quits. A question that quitting opened goes away, and a
+/// window where the user said "Don't Save" keeps its work.
+priv fn Shells.stay<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, i: u64) needs { ichor.platform.Platform } {
+    all.shown[i].closes = false
+    all.quits = false
+    for j in 0..all.shown.len() { if !all.shown[j].gone && !all.shown[j].closes { all.take_back(mut w, j) } }
+    all.refresh(mut w, ichor.platform.NEVER)
+    ichor.platform.Platform.refuse_quit()
+}
+
+/// The view of the window at `i` no longer asks. A refresh has to follow.
+priv fn Shells.take_back<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, i: u64) {
+    w.at = i
+    all.shown[i].shell.ui.stay(mut w, show<S, W>)
 }
 
 /// Lets time pass in one window.

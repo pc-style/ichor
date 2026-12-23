@@ -1,0 +1,390 @@
+/// An editor against a plain list of characters, with lines that are cut after every tenth one.
+namespace ichor.editor_tests
+
+priv const LETTERS: [str; 5] = ["a", "é", " ", ",", "\n"]
+priv const BREAK: u64 = 4
+priv const FIT: u64 = 10
+
+priv struct Plain { cells: Vec<u64>, anchor: u64 = 0, caret: u64 = 0, before: bool = false, goal: Option<(u64, u32)> = .None }
+
+/// A line on the screen: the characters in it, and whether the text line goes on in the next one.
+@derive(Copy)
+priv struct Shown { from: u64, to: u64, goes_on: bool, line: u64 }
+
+priv fn Plain.text(p: Plain) -> str {
+    let out = ""
+    for c in p.cells { out.push(LETTERS[c]) }
+    out
+}
+
+priv fn Plain.byte(p: Plain, i: u64) -> u32 {
+    let n: u64 = 0
+    for k in 0..i { n += LETTERS[p.cells[k]].len() }
+    n.to_u32()
+}
+
+priv fn Plain.lines(p: Plain) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let from: u64 = 0
+    let line: u64 = 0
+    for i in 0..p.cells.len() + 1 {
+        if i < p.cells.len() && p.cells[i] != BREAK { continue }
+        while i - from > FIT {
+            out.push(Shown { from, to: from + FIT, goes_on: true, line })
+            from += FIT
+        }
+        out.push(Shown { from, to: i, goes_on: false, line })
+        from = i + 1
+        line += 1
+    }
+    out
+}
+
+/// Where the caret is on the screen: its line and column.
+priv fn Plain.place(p: Plain, i: u64, before: bool) -> (u64, u64) {
+    let all = p.lines()
+    for k in 0..all.len() {
+        let s = all[k]
+        if i > s.to || i < s.from { continue }
+        if i == s.to && s.goes_on && !before { continue }
+        return (k, i - s.from)
+    }
+    (0, 0)
+}
+
+priv fn Plain.put(mut p: Plain, at: u64, before: bool, extend: bool) {
+    p.caret = at
+    p.before = before
+    if !extend { p.anchor = at }
+}
+
+priv fn Plain.ends(p: Plain) -> (u64, u64) { (std.num.min(p.anchor, p.caret), std.num.max(p.anchor, p.caret)) }
+
+priv fn Plain.replace(mut p: Plain, from: u64, to: u64, new: Vec<u64>) {
+    let out: Vec<u64> = []
+    for k in 0..from { out.push(p.cells[k]) }
+    for c in new { out.push(c) }
+    for k in to..p.cells.len() { out.push(p.cells[k]) }
+    p.cells = move out
+    p.put(from + new.len(), true, false)
+}
+
+/// The place on line `k` nearest to a column.
+priv fn Plain.at_column(p: Plain, k: u64, column: u64) -> (u64, bool) {
+    let s = p.lines()[k]
+    let i = std.num.min(s.from + column, s.to)
+    (i, i == s.to && i > s.from)
+}
+
+priv fn Plain.go_down(mut p: Plain, by: i64, extend: bool) {
+    let (from, to) = p.ends()
+    let at = if extend { p.caret } else if by > 0 { to } else { from }
+    let (line, column) = p.place(at, p.before)
+    // It is for the place that the last such key went to, and not for the other end of the selection.
+    let goal = if p.goal is .Some((it, byte)) && byte == p.byte(at) { it } else { column }
+    let want = line.to_i64() + by
+    let count = p.lines().len().to_i64()
+    if want < 0 { p.put(0, false, extend) } else if want >= count { p.put(p.cells.len(), true, extend) } else {
+        let (i, before) = p.at_column(want.to_u64(), goal)
+        p.put(i, before, extend)
+    }
+    p.goal = .Some((goal, p.byte(p.caret)))
+}
+
+/// Whether the editor shows the text that the model has, in its place, and is not scrolled past an end.
+priv fn shows(mut d: Pad, p: Plain) -> str {
+    let s = d.me.body.selection()
+    if d.me.body.read() != p.text() { return "text" }
+    if s.anchor != p.byte(p.anchor) || s.caret != p.byte(p.caret) { return "selection ${s.anchor} ${s.caret}, not ${p.byte(p.anchor)} ${p.byte(p.caret)}" }
+    if d.me.body.before != p.before && s.anchor == s.caret && p.caret > 0 { return "before" }
+    let text = d.me.body.text()
+    let all = p.lines()
+    let top: f32 = 1000.0
+    let bottom: f32 = -1000.0
+    let first: u64 = 0
+    let last: u64 = 0
+    for r in d.ui.lists[0].rows {
+        let label = d.ui.label(d.ui.tree.first_child(r.id.slot))
+        let line = ""
+        text.line(r.index.to_u32(), mut line)
+        if text.len() > 0 && label != line { return "row ${r.index} says $label" }
+        let box = d.ui.rect(r.id)
+        if top == 1000.0 { top = box.y; first = r.index } else if box.y != bottom { return "row ${r.index} is not below the one before" }
+        bottom = box.y + box.h
+        last = r.index
+    }
+    if top > 0.0 { return "nothing is drawn above" }
+    if first > 0 && top > 0.0 || last + 1 < text.lines().to_u64() && bottom < d.me.tall { return "nothing is drawn below" }
+    if bottom < d.me.tall && !(first == 0 && top == 0.0) { return "scrolled past the end" }
+    // Where the caret and the selection are drawn.
+    let above: u64 = 0
+    while above < all.len() && all[above].line < first { above += 1 }
+    let y_of = top - above.to_f32() * 15.0
+    let caret = d.caret()
+    let (k, column) = p.place(p.caret, p.before)
+    let y = y_of + k.to_f32() * 15.0
+    if p.anchor == p.caret {
+        let near = y > -15.0 && y < d.me.tall
+        if near && caret != .Some((column.to_f32() * 5.0, y)) { return "caret" }
+        if near { return "" }
+    } else if caret.is_some() { return "a caret beside a selection" }
+    let want: Vec<(f32, f32, f32)> = []
+    let (from, to) = p.ends()
+    for i in 0..all.len() {
+        let s = all[i]
+        if s.line < first || s.line > last { continue }
+        let a = std.num.max(from, s.from)
+        let b = std.num.min(to, s.to)
+        let top = y_of + i.to_f32() * 15.0
+        // A line break is 3 points wide, in one box with the letters before it.
+        let breaks = !s.goes_on && from <= s.to && to > s.to
+        if a < b || breaks { want.push(((std.num.min(a, b) - s.from).to_f32() * 5.0, top, (b - std.num.min(a, b)).to_f32() * 5.0 + (if breaks { 3.0 } else { 0.0 }))) }
+    }
+    // What is far out of view is not drawn at all.
+    let got = d.marked()
+    for w in want { if w.1 > -15.0 && w.1 < d.me.tall && !got.contains(w) { return "selection is not drawn" } }
+    for g in got { if !want.contains(g) { return "too much is selected" } }
+    ""
+}
+
+test "an editor does what a plain list of characters says, and keeps in view what should be" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t => edits_alike(mut t) }
+}
+
+fn edits_alike(mut t: std.Tape) -> bool {
+    let p = Plain { cells: [] }
+    let long = t.pick(3) == 0
+    for _ in 0..t.pick(400) { p.cells.push(if t.pick(if long { 60 } else { 6 }) == 0 { BREAK } else { t.pick(4) }) }
+    let d = pad(p.text())
+    d.press(.Tab)
+    d.ui.mac_keys = false
+    for _ in 0..t.pick(40) {
+        let extend = t.pick(3) == 0
+        let mods = ichor.event.Mods { shift: extend }
+        let far = ichor.event.Mods { shift: extend, ctrl: true }
+        let (from, to) = p.ends()
+        // Whether the caret has to be in view afterwards.
+        let follows = true
+        let held = first_whole(d)
+        let what = t.pick(16)
+        if what < 6 || what > 9 && what < 13 || what > 14 { p.goal = .None }
+        match what {
+            0 | 1 => {
+                let c = t.pick(5)
+                t.show("write", LETTERS[c])
+                if c == BREAK { d.press(.Enter) } else { d.write(LETTERS[c]) }
+                p.replace(from, to, [c])
+            }
+            2 => {
+                t.show("press", "Backspace")
+                d.press(.Backspace)
+                if from != to { p.replace(from, to, []) } else if from > 0 { p.replace(from - 1, from, []) } else { follows = false }
+            }
+            3 => {
+                t.show("press", "Delete")
+                d.press(.Delete)
+                if from != to { p.replace(from, to, []) } else if from < p.cells.len() { p.replace(from, from + 1, []) } else { follows = false }
+            }
+            4 => {
+                t.show("Left", extend)
+                d.press(.Left, mods)
+                let at = if from != to && !extend { from } else { p.caret - std.num.min(p.caret, 1) }
+                p.put(at, false, extend)
+            }
+            5 => {
+                t.show("Right", extend)
+                d.press(.Right, mods)
+                let at = if from != to && !extend { to } else { std.num.min(p.caret + 1, p.cells.len()) }
+                p.put(at, true, extend)
+            }
+            6 => {
+                t.show("Up", extend)
+                d.press(.Up, mods)
+                p.go_down(-1, extend)
+            }
+            7 => {
+                t.show("Down", extend)
+                d.press(.Down, mods)
+                p.go_down(1, extend)
+            }
+            8 => {
+                t.show("PageUp", extend)
+                d.press(.PageUp, mods)
+                p.go_down(-3, extend)
+            }
+            9 => {
+                t.show("PageDown", extend)
+                d.press(.PageDown, mods)
+                p.go_down(3, extend)
+            }
+            10 => {
+                let end = t.pick(2) == 1
+                t.show("the line's end", end)
+                t.show("extend", extend)
+                d.press(if end { .End } else { .Home }, mods)
+                let (k, _) = p.place(if extend { p.caret } else if end { to } else { from }, p.before)
+                let (at, before) = p.at_column(k, if end { FIT } else { 0 })
+                p.put(at, before, extend)
+            }
+            11 => {
+                let end = t.pick(2) == 1
+                t.show("the text's end", end)
+                d.press(if end { .End } else { .Home }, far)
+                p.put(if end { p.cells.len() } else { 0 }, end, extend)
+            }
+            12 => {
+                // Anywhere in the editor, with Shift or then dragged to somewhere else.
+                let row = t.pick(4)
+                let column = t.pick(11)
+                t.show("click row", row)
+                t.show("column", column)
+                let y = row.to_f32() * 15.0 + 7.0
+                let (i, before) = under(d, p, column, y)
+                let box = d.ui.rect(d.editor())
+                let e = ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: ichor.Point { x: box.x + column.to_f32() * 5.0, y: box.y + y }, mods }
+                d.send(.Pointer(e))
+                // Where the caret already is, a press does not scroll, even if the line is cut off.
+                follows = i != p.caret
+                p.put(i, before, extend)
+                if t.pick(2) == 0 {
+                    let row = t.pick(4)
+                    let column = t.pick(11)
+                    t.show("drag to row", row)
+                    t.show("column", column)
+                    let y = row.to_f32() * 15.0 + 7.0
+                    let (i, before) = under(d, p, column, y)
+                    d.point(.Move, column.to_f32() * 5.0, y)
+                    follows = follows || i != p.caret
+                    p.put(i, before, true)
+                }
+                d.point(.Up { button: .Left }, 0.0, 0.0)
+            }
+            13 => {
+                let by = t.pick(200).to_f32() - 100.0
+                t.show("wheel", by.to_i64())
+                d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: by, unit: .Points, phase: .Notch }))
+                follows = false
+            }
+            14 => {
+                // The program changes the text somewhere, and what is in view stays there.
+                let at = t.pick(p.cells.len() + 1)
+                let cut = std.num.min(t.pick(4), p.cells.len() - at)
+                let add: Vec<u64> = [t.pick(5) for _ in 0..t.pick(4)]
+                let text = ""
+                for c in add { text.push(LETTERS[c]) }
+                t.show("the program at", at)
+                t.show("cuts", cut)
+                t.show("adds", text)
+                let (anchor, caret, before) = (p.anchor, p.caret, p.before)
+                d.me.body.edit([ichor.buffer.Edit { at: p.byte(at), cut: p.byte(at + cut) - p.byte(at), add: move text }])
+                d.ui.build(mut d.me, note)
+                let start = p.start_of(held.0)
+                p.replace(at, at + cut, add)
+                if !stays(d, p, p.line_of(moved(start, at, cut, add.len())), held.1) {
+                    t.show("the text in view moved", true)
+                    return false
+                }
+                p.anchor = moved(anchor, at, cut, add.len())
+                p.caret = moved(caret, at, cut, add.len())
+                p.before = before
+                follows = false
+            }
+            _ => {
+                t.show("select all", true)
+                d.ask("a")
+                p.put(0, false, false)
+                p.put(p.cells.len(), true, true)
+                follows = false
+            }
+        }
+        let wrong = shows(mut d, p)
+        if !wrong.is_empty() {
+            t.show("wrong", wrong)
+            return false
+        }
+        if follows && !in_view(mut d, p) {
+            t.show("the caret is out of view", true)
+            return false
+        }
+        d.ui.dirty = false
+        d.ui.build(mut d.me, note)
+        // A build of the same state changes nothing.
+        if d.ui.dirty {
+            t.show("dirty", true)
+            return false
+        }
+    }
+    true
+}
+
+priv fn moved(i: u64, at: u64, cut: u64, add: u64) -> u64 { if i < at { i } else if i <= at + cut { at + add } else { i + add - cut } }
+
+/// The place under a point in the editor.
+priv fn under(d: Pad, p: Plain, column: u64, y: f32) -> (u64, bool) {
+    let box = d.ui.rect(d.editor())
+    let all = p.lines()
+    let k = all.len() - 1
+    for r in d.ui.lists[0].rows {
+        let top = d.ui.rect(r.id).y - box.y
+        let i: u64 = 0
+        while all[i].line < r.index { i += 1 }
+        while i < all.len() && all[i].line == r.index {
+            if y >= top && y < top + 15.0 { k = i }
+            top += 15.0
+            i += 1
+        }
+    }
+    p.at_column(k, column)
+}
+
+/// Whether the whole line of the caret is in the editor.
+priv fn in_view(mut d: Pad, p: Plain) -> bool {
+    let (k, _) = p.place(p.caret, p.before)
+    let r = d.ui.lists[0].rows[0]
+    let above: u64 = 0
+    for s in p.lines() { if s.line < r.index { above += 1 } }
+    let y = d.ui.rect(r.id).y + (k.to_f32() - above.to_f32()) * 15.0
+    y >= 0.0 && y + 15.0 <= d.me.tall
+}
+
+/// The first line that begins in view, or the last one before that, and where it is.
+priv fn first_whole(d: Pad) -> (u64, f32) {
+    let out: (u64, f32) = (0, 0.0)
+    for r in d.ui.lists[0].rows {
+        out = (r.index, d.ui.rect(r.id).y)
+        if out.1 >= 0.0 { break }
+    }
+    // One that begins further down does not count while a line reaches over the whole editor.
+    if out.1 >= d.me.tall && out.0 > 0 { return (out.0 - 1, 0.0 - std.f32.INFINITY) }
+    out
+}
+
+priv fn Plain.start_of(p: Plain, line: u64) -> u64 {
+    let k = line
+    for i in 0..p.cells.len() {
+        if k == 0 { return i }
+        if p.cells[i] == BREAK { k -= 1 }
+    }
+    p.cells.len()
+}
+
+priv fn Plain.line_of(p: Plain, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..at { if p.cells[i] == BREAK { n += 1 } }
+    n
+}
+
+/// Whether a line is at `y` now, or as near as the ends of the text allow.
+priv fn stays(d: Pad, p: Plain, line: u64, y: f32) -> bool {
+    if y < -100_000.0 { return true }
+    let rows = d.ui.lists[0].rows
+    let top = d.ui.rect(rows[0].id)
+    let end = d.ui.rect(rows[rows.len() - 1].id)
+    if rows[0].index == 0 && top.y == 0.0 || rows[rows.len() - 1].index == p.line_of(p.cells.len()) && end.y + end.h <= d.me.tall { return true }
+    let at = top.y
+    for s in p.lines() {
+        if s.line >= rows[0].index && s.line < line { at += 15.0 }
+        if s.line < rows[0].index && s.line >= line { at -= 15.0 }
+    }
+    at == y
+}

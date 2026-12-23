@@ -138,8 +138,36 @@ Each was compiled.
 - Traits cannot declare `needs`, and there are no trait objects.
 - With `entry:` in a manifest, any other `main` in that package fails to build with `unsupported generics`.
 
+## Scroll bars
+
+What scrolls shows a thin bar while it moves, for a second after, and while the pointer is on it. `Ui.bars` lists the bars that show, so there is no node for one and no work while the list is empty. `Style.bar` is the color of the thumb, and a clear color leaves the bar out, as a text field does (`pkg/ichor/bars.blood`).
+
+**The thumb of a list counts rows.** Its top edge is at the first row in view and its bottom edge at the last one, on a track of `count` rows, each with the part of the row that is cut off. No height of a row out of view goes into that. A thumb that went by the average height would jump whenever other rows are drawn. Rows of equal height put it where a column has it, to 0.1 points. With mixed heights it differs from a column, because it goes by rows. Only padding and the gap that is missing after the last row count with the average height.
+
+**During a drag the thumb stays under the pointer and keeps its length, and the content gives way.** The list looks for the place where the rows above and below the view stand in the same proportion as the track above and below the thumb. It jumps near that place by the average height, draws rows there, and looks again among their real heights. In 1,000,000 rows of 6 to 95 points a step took 1 to 4 runs of the view. In 26,397 random steps through 400 lists it took at most 5, and the thumb was never more than 0.00002 points from the pointer. When the user lets go, the thumb gets the length that it should have at that place, which can differ from before in a short list with mixed heights.
+
+Those two exceptions are all that is left of the guess. In lists of rows that are 3 or 700 points tall, the rows were at most 0.004 rows away from what the thumb said without a gap or padding, and up to 1.6 rows with them.
+
+Instructions per frame, callgrind, `--release --lto full`. For `ui.list`, "without" is a clear `Style.bar`. For the other two it is `main` at 83c3098:
+
+| | Without | With scroll bars |
+|---|---:|---:|
+| `ui.list` with 1,000,000 rows, 20 points of wheel and a picture | 138,000 | 146,000 (+5%) |
+| The same list, one step of a drag, with one run of the view | | 1,208,000 |
+| `settings-scroll`, a column of 5,283 nodes, the whole frame | 3,194,000 | 3,357,000 (+5%) |
+| `scroll-list`, which never has a bar | 1,580,000 | 1,590,000 (+0.7%) |
+
+`scroll-list` is a plain column whose rows the model picks, so it only shows what the feature costs where nothing scrolls. In `settings-scroll` nearly all of the difference is in paint: while a bar shows, the walk looks after each node whether it has left the one with the bar, for about 30 instructions a node. Leaving out the nodes that do not scroll made it slower.
+
+**To show the bars all the time**, as a setting of macOS does, three things are missing. `ichor.platform` has to report the setting, as it does for less motion. `Ui.place` has to list every node that has something to scroll to, since nothing lists those now, and those bars must not go. Such a bar takes room from the content on a Mac, so layout has to add its width to the padding of the node, and a node whose content only just fits must not switch back and forth. Where the thumb is, how it is drawn, and how the pointer moves it stay as they are.
+
+## Known gap: a modal whose list has no control in view
+
+**A modal opens with nothing focused when the rows that its list draws have no control.** In a column the first control gets the focus, because the column draws every row. The list does not look further when the modal opens. The first Tab does look, and goes to the first control of the list. It needs a modal with a list of more rows than fit, whose first ones are plain text. Give such a modal a control outside the list.
+
 ## Not verified
 
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
+- Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
 - Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.

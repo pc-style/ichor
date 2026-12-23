@@ -19,6 +19,8 @@ pub struct TextEngine {
     priv scripts: Vec<u8>
     priv missing: Vec<u32>
     priv ordering: LineOrder
+    /// The part of a changed text that was shaped again.
+    priv fresh: Shaped
 }
 
 /// The most characters without a font that are remembered.
@@ -27,7 +29,7 @@ priv const MAX_MISSING: u64 = 256
 pub fn TextEngine.new() -> TextEngine {
     TextEngine {
         shaper: Shaper.new(), revision: 0, bidi: Bidi.new(), breaker: LineBreaker.new(), scalars: [], offsets: [],
-        levels: [], breaks: [], clusters: [], fonts: [], scripts: [], missing: [], ordering: new_line_order(),
+        levels: [], breaks: [], clusters: [], fonts: [], scripts: [], missing: [], ordering: new_line_order(), fresh: Shaped.new(),
     }
 }
 
@@ -39,7 +41,7 @@ pub fn TextEngine.clear_missing(mut e: TextEngine) { e.missing.clear() }
 pub fn Shaped.new() -> Shaped {
     Shaped {
         text: [], level: 0, runs: [], clusters: [], glyphs: [], ellipsis: 0, ascent: 0.0, descent: 0.0, line_gap: 0.0,
-        space: 0.0,
+        space: 0.0, tracked: false, revision: 0, drops: 0, plain: false, scripted: 0, pens: [], places: [],
     }
 }
 
@@ -53,11 +55,8 @@ pub fn TextEngine.shape(mut e: TextEngine, fonts: Fonts, text: str, spans: [Span
         e.revision = fonts.revision()
     }
     let bytes: [u8] = text
-    out.text.clear()
+    clear_shaped(mut out)
     out.text.push_bytes(bytes)
-    out.runs.clear()
-    out.clusters.clear()
-    out.glyphs.clear()
     let first = spans[0].style
     let metrics = fonts.metrics(first.font, first.size)
     out.ascent = metrics.ascent
@@ -65,21 +64,40 @@ pub fn TextEngine.shape(mut e: TextEngine, fonts: Fonts, text: str, spans: [Span
     out.line_gap = metrics.line_gap
     let main = fonts.face(first.font)
     out.space = main.advance(main.glyph(' ')) * first.size / main.units_per_em
-    read_text(mut e, bytes)
+    e.shaper.buffer.tracks = bytes.len() >= MEND_FROM
+    e.shaper.buffer.strained = false
+    let drops = e.shaper.drops
+    read_text(mut e, bytes, 0, bytes.len())
     out.level = resolve_levels(mut e, direction)
+    out.plain = e.bidi.plain && out.level == 0
     e.breaker.breaks(e.scalars, mut e.breaks)
     split_clusters(mut e, bytes)
-    choose_scripts(mut e)
+    out.scripted = choose_scripts(mut e, SCRIPT_COMMON)
     choose_fonts(mut e, fonts, spans)
-    shape_runs(mut e, fonts, spans, mut out)
+    shape_runs(mut e, fonts, spans, 0, e.clusters.len() - 1, (false, false), mut out)
     push_ellipsis(fonts, first, mut out)
+    out.tracked = e.shaper.buffer.tracks && !e.shaper.buffer.strained && drops == e.shaper.drops
+    out.revision = fonts.revision()
+    out.drops = drops
 }
 
-priv fn read_text(mut e: TextEngine, bytes: [u8]) {
+/// Empties a text and keeps its memory.
+priv fn clear_shaped(mut s: Shaped) {
+    s.text.clear()
+    s.runs.clear()
+    s.clusters.clear()
+    s.glyphs.clear()
+    s.pens.clear()
+    s.places.clear()
+    s.tracked = false
+}
+
+/// Reads the characters in bytes `from..to`. The phases after it work on these.
+priv fn read_text(mut e: TextEngine, bytes: [u8], from: u64, to: u64) {
     e.scalars.clear()
     e.offsets.clear()
-    let at: u64 = 0
-    while at < bytes.len() {
+    let at = from
+    while at < to {
         e.offsets.push(at.to_u32())
         let b = bytes[at].to_u32()
         if b < 0x80 {
@@ -97,7 +115,7 @@ priv fn read_text(mut e: TextEngine, bytes: [u8]) {
             at += 4
         }
     }
-    e.offsets.push(bytes.len().to_u32())
+    e.offsets.push(to.to_u32())
 }
 
 /// Resolves each stretch between paragraph separators on its own, all with one base direction.
@@ -137,8 +155,9 @@ priv fn find_direction(scalars: [u32]) -> u8 {
 }
 
 /// Finds the grapheme clusters, as indices of characters.
-priv fn split_clusters(mut e: TextEngine, bytes: [u8]) {
+priv fn split_clusters(mut e: TextEngine, all: [u8]) {
     e.clusters.clear()
+    let bytes = all[..e.offsets[e.scalars.len()].to_u64()]
     let i: u64 = 0
     while i < e.scalars.len() {
         e.clusters.push(i.to_u32())
@@ -150,20 +169,24 @@ priv fn split_clusters(mut e: TextEngine, bytes: [u8]) {
 }
 
 /// Gives each cluster its script. Spaces, digits and punctuation take the script before them, or the
-/// first one after them at the start of the text (UAX 24, 5.1).
-priv fn choose_scripts(mut e: TextEngine) {
+/// first one after them at the start of the text (UAX 24, 5.1). `before` is the script before the characters that
+/// were read. Returns the first cluster with a script of its own, or the number of clusters.
+priv fn choose_scripts(mut e: TextEngine, before: u8) -> u64 {
     e.scripts.clear()
-    let now: u8 = SCRIPT_COMMON
+    let now = before
+    let first = e.clusters.len() - 1
     for k in 0..e.clusters.len() - 1 {
         let own = script_of(e.scalars[e.clusters[k]])
         if own != SCRIPT_COMMON && own != SCRIPT_INHERITED {
             if now == SCRIPT_COMMON {
                 for j in 0..k { e.scripts[j] = own }
             }
+            if k < first { first = k }
             now = own
         }
         e.scripts.push(now)
     }
+    first
 }
 
 priv fn choose_fonts(mut e: TextEngine, fonts: Fonts, spans: [Span]) {
@@ -212,11 +235,11 @@ priv fn choose_fonts(mut e: TextEngine, fonts: Fonts, spans: [Span]) {
 @inline
 priv fn is_newline(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x0B || c == 0x0C || c == 0x85 || c == 0x2028 || c == 0x2029 }
 
-/// Cuts the text where the font, style, script or direction changes, and shapes each piece.
-priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shaped) {
-    let count = e.clusters.len() - 1
+/// Cuts clusters `from..count` where the font, style, script or direction changes, and shapes each piece. `joins` says
+/// whether the first and the last piece belong to runs whose other letters join.
+priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], from: u64, count: u64, joins: (bool, bool), mut out: Shaped) {
     let span: u64 = 0
-    let k: u64 = 0
+    let k = from
     while k < count {
         let first = e.clusters[k].to_u64()
         while span + 1 < spans.len() && spans[span].end <= e.offsets[first] { span += 1 }
@@ -246,7 +269,7 @@ priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shap
             }
             end += 1
         }
-        shape_run(mut e, fonts, k, end, style, font, level, cells, mut out)
+        shape_run(mut e, fonts, k, end, style, font, level, cells, (k == from && joins.0) || (end == count && joins.1), mut out)
         k = end
     }
 }
@@ -260,11 +283,12 @@ priv fn push_control(e: TextEngine, fonts: Fonts, k: u64, style: Style, kind: Ru
     let flags: u32 = if kind == .Tab { Cluster.TAB | Cluster.SPACE } else { Cluster.NEWLINE | Cluster.SPACE }
     if e.breaks[first] != BREAK_NO { flags |= Cluster.BREAK }
     out.clusters.push(Cluster { start, glyph: glyphs, x: 0.0, width: 0.0, flags })
+    if e.shaper.buffer.tracks { out.pens.push(0) }
     let m = fonts.metrics(style.font, style.size)
     out.runs.push(Run {
         kind, level: e.levels[first], font: style.font, size: style.size, start, end: e.offsets[e.clusters[k + 1]],
         glyph_start: glyphs, glyph_end: glyphs, cluster_start: clusters, cluster_end: clusters + 1, width: 0.0,
-        ascent: m.ascent, descent: m.descent,
+        ascent: m.ascent, descent: m.descent, script: e.scripts[k],
     })
 }
 
@@ -301,7 +325,7 @@ priv fn cells_of(fonts: Fonts, style: Style, font: FontId, c: u32) -> u32 {
 
 /// Shapes clusters `from..to` as one run and adds its glyphs and clusters. Each takes `cells` cells of
 /// the style's font, or its own width when that is 0.
-priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, cells: u32, mut out: Shaped) {
+priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, cells: u32, joins: bool, mut out: Shaped) {
     let rtl = (level & 1) == 1
     let face = fonts.face(font)
     let features = style.features
@@ -309,8 +333,9 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
     // Characters with cells of their own neither merge nor kern. The parts of an emoji still have to.
     if cells > 0 && !face.color { features = features.without(Features.LIGATURES.with(Features.CONTEXTUAL).with(Features.KERN)) }
     shape_glyphs(mut e.shaper, face, e.scalars, ShapeRequest {
-        font, from: e.clusters[from].to_u64(), to: e.clusters[to].to_u64(), script: e.scripts[from], rtl, features,
+        font, from: e.clusters[from].to_u64(), to: e.clusters[to].to_u64(), script: e.scripts[from], rtl, features, joins,
     })
+    let tracks = e.shaper.buffer.tracks
     let k = style.size / face.units_per_em
     // The room for one cluster, and the way to the next.
     let own = fonts.face(style.font)
@@ -331,6 +356,8 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
     let i: u64 = 0
     let spaced: f32 = 0.0
     let joined = false
+    // The letters since the start of the last ligature.
+    let follow: i64 = 0
     for c in from..to {
         let first = e.clusters[c].to_u64()
         let end = e.clusters[c + 1]
@@ -349,6 +376,12 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         if hangs(scalar) && end.to_u64() == first + 1 { flags |= Cluster.SPACE }
         if count == 0 && c > from { flags |= Cluster.LIGATED }
         if joined { flags |= JOINED }
+        if tracks {
+            follow = if (flags & Cluster.LIGATED) != 0 { follow - 1 } else { 0 }
+            out.pens.push(if follow < 0 { PART_PEN + follow } else { pen })
+            if c > from && count > 0 && cells == 0 && !joined
+                && can_cut(e.shaper.buffer.slots[if rtl { n - 1 - i } else { i }], first.to_u32(), scalar) { flags |= CUT }
+        }
         // A coding font draws an arrow as an empty glyph and then one that covers both cells.
         joined = count == 1 && own_glyph != face.glyph(scalar) && is_blank(face, own_glyph)
         let width = advance.to_f32() * k + (if (flags & Cluster.LIGATED) == 0 { style.letter_spacing } else { 0.0 })
@@ -373,7 +406,7 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         kind: .Text, level, font, size, start: e.offsets[e.clusters[from]], end: e.offsets[e.clusters[to]],
         glyph_start: glyph_start.to_u32(), glyph_end: out.glyphs.len().to_u32(),
         cluster_start: cluster_start.to_u32(), cluster_end: out.clusters.len().to_u32(),
-        width, ascent: m.ascent, descent: m.descent,
+        width, ascent: m.ascent, descent: m.descent, script: e.scripts[from], cells, joins: e.shaper.buffer.joins, units: pen,
     })
 }
 
@@ -440,6 +473,7 @@ priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u
                 out.glyphs.push(Glyph {
                     id: s.glyph, byte: offsets[s.cluster], x: left + (pen + s.x.to_i64()).to_f32() * k, y: 0.0 - s.y.to_f32() * k,
                 })
+                if b.tracks { out.places.push(pen + s.x.to_i64()) }
             }
             pen += s.advance.to_i64()
         }

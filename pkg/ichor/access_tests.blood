@@ -470,3 +470,72 @@ test "a tool finds the rows of a list where they are once a menu or a modal in a
         }
     }
 }
+
+/// Things that a tool has to hear of although no node comes or goes: a field that shows the end of its
+/// text, a box that takes text only now and then, and rows that are too few for how far they are scrolled.
+struct Subtle { text: str = "", writes: bool = false, rows: u64 = 9 }
+
+fn subtle(mut ui: ichor.Ui, mut me: Subtle) {
+    try {
+        ui.field("Note", mut me.text, style: ichor.Style { width: .Fixed(40.0), height: .Fixed(20.0) })?
+        ui.row(width: .Fixed(50.0), height: .Fixed(20.0)) { ui => if me.writes { ui.on_text(ichor.Rect {}) { _ => {} }? } }
+        ui.column(height: .Fixed(60.0), scroll_y: true) { ui =>
+            for i in 0..me.rows { ui.keyed(i) { ui => ui.button("Row $i", style: ichor.Style { height: .Fixed(20.0) }) { me.rows = i }? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// A window, and whether a tool listens to it from the beginning.
+priv struct Heard { ui: ichor.Ui, me: Subtle }
+
+priv fn Heard.build(mut h: Heard) { h.ui.build(mut h.me, subtle) }
+priv fn Heard.take(mut h: Heard, e: ichor.event.WindowEvent) { h.ui.handle(mut h.me, 0, e, subtle) }
+
+priv fn new_heard(listens: bool) -> Heard {
+    let h = Heard { ui: ichor.Ui.new(WINDOW), me: Subtle {} }
+    h.build()
+    if listens { h.take(.Access(.Listen)) }
+    h
+}
+
+test "a tool that heard only of changes knows what one that comes now is told" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t =>
+        let sides = [new_heard(true), new_heard(false)]
+        let old = ichor.access.Mirror.new()
+        for _ in 0..12 {
+            let (what, n, k) = (t.pick(6), t.pick(10), t.pick(4))
+            for s in mut sides {
+                match what {
+                    0 => { s.me.writes = !s.me.writes }
+                    1 => { s.me.rows = n }
+                    2 => { s.me.text = if n < 3 { "" } else { "a long text" } }
+                    3 => {
+                        let at = ichor.Point { x: 10.0, y: 70.0 }
+                        s.take(.Wheel(ichor.event.Wheel { at, dx: 0.0, dy: if n < 5 { 45.0 } else { -45.0 }, unit: .Points, phase: .Notch }))
+                    }
+                    4 => { if s.ui.find(.TextField, "Note") is .Some(id) { s.take(.Access(.Act { node: id, action: .Focus })) } }
+                    _ => s.take(.Key(ichor.event.Key { down: true, name: [ichor.event.KeyName.End, .Home, .Tab, .Enter][k] }))
+                }
+                s.build()
+            }
+            t.show("step", (what, n, k))
+            // Now and then it hears of several changes at once.
+            if t.pick(3) == 0 { continue }
+            let _ = hear(mut sides[0].ui, mut old)
+            let new = ichor.access.Mirror.new()
+            let other = sides[1].clone()
+            other.take(.Access(.Listen))
+            let _ = hear(mut other.ui, mut new)
+            if old.focused() != new.focused() { return false }
+            for slot in 0..other.ui.tree.slots() {
+                let id = other.ui.tree.id_at(slot.to_u32())
+                if !other.ui.tree.contains(id) { continue }
+                if old.frame(id) != new.frame(id) || old.entry(id).to_owned() != new.entry(id).to_owned() {
+                    t.show("differs", (old.frame(id), new.frame(id)))
+                    return false
+                }
+            }
+        }
+        true
+    }
+}

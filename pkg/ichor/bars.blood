@@ -1,0 +1,319 @@
+/// Scroll bars. What scrolls shows a thin one at its edge while it moves and for a moment after, above its
+/// content and without taking room from it.
+///
+/// A bar is not a node. `Bars.shown` lists those that show, so one that does not costs nothing.
+///
+/// The thumb of a column goes by points. That of a list goes by rows: its edges are at the first and the
+/// last row in view, on a track of all rows. Nobody knows how tall the rows out of view are, and a thumb that
+/// went by a guess would move whenever the guess does.
+///
+/// While the user drags a thumb it stays under the pointer and keeps its length, and the content follows,
+/// because a thumb that slid away from the pointer would make the next movement unpredictable. It gets the
+/// length that it should have when he lets go.
+namespace ichor
+
+/// How thick a thumb is, also under the pointer, and how far it stays from the edges of its node.
+priv const THIN: f32 = 6.0
+priv const THICK: f32 = 9.0
+priv const RIM: f32 = 2.0
+/// How far from the edge the pointer reaches a bar.
+priv const STRIP: f32 = 13.0
+priv const SHORTEST: f32 = 20.0
+/// How much of the view a press beside the thumb moves by. The rest helps the eye to find its place.
+priv const LEAP: f32 = 0.875
+/// How long a bar stays after the last movement, and how long it takes to come and to go, in nanoseconds.
+priv const STAY: u64 = 1_000_000_000
+priv const COME: u64 = 100_000_000
+priv const GO: u64 = 250_000_000
+
+/// Names a bar: the node that scrolls, and whether this is the bar that moves it sideways.
+@derive(Copy, Eq)
+struct BarId { node: ichor.core.NodeId, across: bool }
+
+@derive(Copy)
+priv struct ShownBar {
+    id: BarId
+    /// When it began to come, and when it begins to go.
+    from: u64
+    until: u64
+}
+
+/// The thumb that the user drags.
+@derive(Copy)
+struct Grab {
+    id: BarId
+    /// The pointer on the thumb, measured from its start.
+    at: f32
+    /// The thumb on its track.
+    start: f32
+    length: f32
+}
+
+struct Bars {
+    priv shown: Vec<ShownBar> = []
+    /// The one under the pointer. It does not go.
+    priv over: Option<BarId> = .None
+    grab: Option<Grab> = .None
+}
+
+/// Along the track of a bar: where that begins in the window, how long it is, and where the thumb is on it.
+@derive(Copy)
+priv struct Thumb { from: f32, room: f32, start: f32, length: f32 }
+
+priv fn Bars.holds(b: Bars, id: BarId) -> bool { b.over == .Some(id) || (b.grab is .Some(g) && g.id == id) }
+
+/// Shows the bars of a node whose content goes from `was` to `to`.
+fn Ui.show_bars(mut ui: Ui, slot: u32, was: ichor.Point, to: ichor.Point) {
+    if to.x != was.x { ui.show_bar(slot, true) }
+    if to.y != was.y { ui.show_bar(slot, false) }
+}
+
+fn Ui.show_bar(mut ui: Ui, slot: u32, across: bool) {
+    // The letters of a text stay where they are.
+    if ui.nodes[slot.to_u64()].style.bar.is_clear() || ui.nodes[slot.to_u64()].flow is .Measured { return }
+    let id = BarId { node: ui.tree.id_at(slot), across }
+    for b in mut ui.bars.shown {
+        if b.id != id { continue }
+        // One that is on its way out turns around where it is.
+        if b.until <= ui.now {
+            let gone = std.num.min(ui.now - b.until, GO)
+            b.from = ui.now.saturating_sub(COME - COME * gone / GO)
+        }
+        b.until = ui.now + STAY
+        return
+    }
+    ui.bars.shown.push(ShownBar { id, from: ui.now, until: ui.now + STAY })
+}
+
+/// Drops the bars of nodes that are gone, and lets go of a thumb whose node takes no more input.
+fn Ui.prune_bars(mut ui: Ui) {
+    if ui.bars.shown.is_empty() { return }
+    let i: u64 = 0
+    while i < ui.bars.shown.len() {
+        if ui.tree.contains(ui.bars.shown[i].id.node) { i += 1 } else { let _ = ui.bars.shown.swap_remove(i) ?? return }
+    }
+    if ui.bars.over is .Some(id) && !ui.targets.contains(id.node) { ui.bars.over = .None }
+    if ui.bars.grab is .Some(g) && !ui.targets.contains(g.id.node) { ui.bars.grab = .None }
+}
+
+// ---- Time
+
+/// How much of the bar shows at `at`, from 0 to 1.
+priv fn Ui.bar_opacity(ui: Ui, b: ShownBar, at: u64) -> f32 {
+    let held = ui.bars.holds(b.id)
+    if ui.still { return if held || at < b.until { 1.0 } else { 0.0 } }
+    let come = part_of(at.saturating_sub(b.from), COME)
+    if held || at <= b.until { come } else { std.f32.min(come, 1.0 - part_of(at - b.until, GO)) }
+}
+
+priv fn part_of(time: u64, all: u64) -> f32 { std.f32.min(time.to_f32() / all.to_f32(), 1.0) }
+
+/// Drops the bars that have gone by `at`.
+fn Ui.retire_bars(mut ui: Ui, at: u64) {
+    let i: u64 = 0
+    while i < ui.bars.shown.len() {
+        let b = ui.bars.shown[i]
+        if ui.bars.holds(b.id) || at < b.until + (if ui.still { 0 } else { GO }) { i += 1 } else { let _ = ui.bars.shown.swap_remove(i) ?? return }
+    }
+}
+
+/// Whether a bar is on its way in or out in a picture for `at`.
+fn Ui.bars_go_on(ui: Ui, at: u64) -> bool {
+    if ui.still { return false }
+    for b in ui.bars.shown { if at < b.from + COME || at >= b.until && !ui.bars.holds(b.id) { return true } }
+    false
+}
+
+/// When the next bar begins to go.
+fn Ui.bars_wake(ui: Ui) -> Option<u64> {
+    let first: Option<u64> = .None
+    for b in ui.bars.shown { if b.until > ui.now && !ui.bars.holds(b.id) { first = .Some(std.num.min(b.until, first ?? b.until)) } }
+    first
+}
+
+/// Has the bars drawn again whose time is over by now.
+fn Ui.age_bars(mut ui: Ui) {
+    for b in ui.bars.shown { if b.until <= ui.now && !ui.bars.holds(b.id) { ui.dirty = true } }
+}
+
+fn Bars.rebase(mut b: Bars, now: u64) {
+    for s in mut b.shown {
+        s.from = s.from.saturating_sub(now)
+        s.until = s.until.saturating_sub(now)
+    }
+}
+
+// ---- Where the thumb is
+
+/// Which part of what is out of view lies before it, and which part of all is in view. `.None` when nothing
+/// is out of view.
+priv fn Ui.share(ui: Ui, id: BarId) -> Option<(f64, f64)> {
+    let i = id.node.slot.to_u64()
+    let style = ui.nodes[i].style
+    if !(if id.across { style.scroll_x } else { style.scroll_y }) { return .None }
+    if !id.across && ui.list_at(id.node) is .Some(k) {
+        let (above, shown, below) = ui.lists[k].spread(ui.track_of(k), 0.0)
+        let out = above + below
+        if out * ui.lists[k].stride.to_f64() < 0.5 { return .None }
+        return .Some((std.f64.clamp(above / out, 0.0, 1.0), shown / (out + shown)))
+    }
+    let (box, content, at) = (ui.layout.rect(id.node), ui.layout.content_size(id.node), ui.scrolls[i])
+    let (view, all, before) = if id.across { (box.w, content.w, at.x) } else { (box.h, content.h, at.y) }
+    if all - view < 0.5 { return .None }
+    .Some((std.f64.clamp((before / (all - view)).to_f64(), 0.0, 1.0), (view / all).to_f64()))
+}
+
+/// The thumb of a bar whose node has this box in the window.
+priv fn Ui.thumb(ui: Ui, id: BarId, box: ichor.Rect) -> Option<Thumb> {
+    let .Some((at, shown)) = ui.share(id) else { return .None }
+    let room = (if id.across { box.w } else { box.h }) - RIM * 2.0
+    // Two bars leave the corner to neither.
+    if ui.share(BarId { across: !id.across, ..id }).is_some() { room -= STRIP - RIM }
+    if room <= 0.0 { return .None }
+    let from = (if id.across { box.x } else { box.y }) + RIM
+    if ui.bars.grab is .Some(g) && g.id == id {
+        let length = std.f32.min(g.length, room)
+        return .Some(Thumb { from, room, start: std.f32.min(g.start, room - length), length })
+    }
+    let length = std.f32.clamp((room.to_f64() * shown).to_f32(), std.f32.min(SHORTEST, room * 0.5), room)
+    .Some(Thumb { from, room, start: ((room - length).to_f64() * at).to_f32(), length })
+}
+
+/// Draws the bars of what the walk steps out of on its way from `slot` to `next`, or to the end of the layer
+/// that starts at `top`.
+fn Ui.paint_bars_until(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32, next: u32, top: u32, now: Option<u64>) {
+    let end = if next == ichor.tree.NONE { ui.tree.parent_of(top) } else { ui.tree.parent_of(next) }
+    let at = slot
+    while at != end {
+        for k in 0..ui.bars.shown.len() { if ui.bars.shown[k].id.node.slot == at { ui.paint_bars(mut scene, at, now); break } }
+        at = ui.tree.parent_of(at)
+    }
+}
+
+/// Draws the bars of the node in `slot`, once all that is in it is drawn. Without a time only those show that
+/// the pointer holds.
+fn Ui.paint_bars(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32, now: Option<u64>) {
+    let node = ui.tree.id_at(slot)
+    for k in 0..ui.bars.shown.len() {
+        let b = ui.bars.shown[k]
+        if b.id.node != node { continue }
+        let held = ui.bars.holds(b.id)
+        let opacity: f32 = match now { .Some(at) => ui.bar_opacity(b, at), .None => if held { 1.0 } else { 0.0 } }
+        if opacity <= 0.0 { continue }
+        let box = ui.boxes[slot.to_u64()]
+        if now is .Some(at) && ui.mover.tracks.size(node, at) is .Some(size) {
+            box.w = size.w
+            box.h = size.h
+        }
+        let .Some(t) = ui.thumb(b.id, box) else { continue }
+        let wide: f32 = if held { THICK } else { THIN }
+        let r = if b.id.across {
+            ichor.Rect { x: t.from + t.start, y: box.y + box.h - RIM - wide, w: t.length, h: wide }
+        } else {
+            ichor.Rect { x: box.x + box.w - RIM - wide, y: t.from + t.start, w: wide, h: t.length }
+        }
+        let color = ui.nodes[slot.to_u64()].style.bar
+        scene.quad(ui.scopes[slot.to_u64()], ichor.scene.Quad {
+            radii: ichor.scene.Corners.all(wide * 0.5)
+            fill: .Solid(color.with_alpha(color.channels()[3] * opacity))
+            ..ichor.scene.Quad.at(r)
+        })
+    }
+}
+
+// ---- The pointer
+
+/// The bar on top at `p`, if nothing lies in front of it. One that is on its way out does not count.
+fn Ui.bar_at(ui: Ui, p: ichor.Point) -> Option<BarId> {
+    let found: Option<BarId> = .None
+    for b in ui.bars.shown {
+        let slot = b.id.node.slot
+        if b.until <= ui.now && !ui.bars.holds(b.id) || !ui.clips[slot.to_u64()].contains(p) { continue }
+        let box = ui.boxes[slot.to_u64()]
+        let near = if b.id.across { p.y >= box.y + box.h - STRIP } else { p.x >= box.x + box.w - STRIP }
+        if !near { continue }
+        let .Some(t) = ui.thumb(b.id, box) else { continue }
+        let along = (if b.id.across { p.x } else { p.y }) - t.from
+        if along > t.room { continue }
+        let .Some(hit) = ui.targets.hit(p) else { continue }
+        if !ui.holds(slot, hit.slot) || ui.layer_of(hit.slot) != ui.layer_of(slot) { continue }
+        // That of the outer one is drawn later.
+        if found is .Some(f) && ui.holds(f.node.slot, slot) { continue }
+        found = .Some(b.id)
+    }
+    found
+}
+
+/// Hands a pointer event to the bar that it is for. Returns whether there is one, and then what lies behind
+/// the bar has no pointer over it.
+fn Ui.point_bar<S: std.Storable>(mut ui: Ui, mut state: S, p: ichor.event.Pointer, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if ui.bars.grab is .Some(g) {
+        match p.kind {
+            .Move => {
+                ui.drag_thumb(mut state, g, p.at, view)
+                return true
+            }
+            .Up { button: .Left } | .Cancel => ui.let_go()
+            // It goes on outside the window, and other buttons mean nothing.
+            _ => return true
+        }
+    }
+    // A press that began on the content goes on across a bar.
+    if ui.bars.shown.is_empty() || ui.input.state.held != 0 { return false }
+    if p.kind is .Leave | .Cancel {
+        ui.point_over(.None)
+        for b in mut ui.bars.shown { b.until = std.num.min(b.until, ui.now) }
+        ui.dirty = true
+        return false
+    }
+    let at = ui.bar_at(p.at)
+    ui.point_over(at)
+    let .Some(id) = at else { return false }
+    if p.kind is .Down { button: .Left, .. } { ui.press_bar(id, p.at) }
+    true
+}
+
+priv fn Ui.point_over(mut ui: Ui, to: Option<BarId>) {
+    let was = ui.bars.over
+    if was == to { return }
+    ui.bars.over = to
+    ui.dirty = true
+    if was is .Some(id) { ui.show_bar(id.node.slot, id.across) }
+}
+
+priv fn Ui.let_go(mut ui: Ui) {
+    let .Some(g) = ui.bars.grab else { return }
+    ui.bars.grab = .None
+    ui.dirty = true
+    ui.show_bar(g.id.node.slot, g.id.across)
+}
+
+/// Takes hold of the thumb, or moves by a page towards a press beside it.
+priv fn Ui.press_bar(mut ui: Ui, id: BarId, p: ichor.Point) {
+    let box = ui.boxes[id.node.slot.to_u64()]
+    let .Some(t) = ui.thumb(id, box) else { return }
+    let at = (if id.across { p.x } else { p.y }) - t.from - t.start
+    if at >= 0.0 && at <= t.length {
+        ui.bars.grab = .Some(Grab { id, at, start: t.start, length: t.length })
+        ui.dirty = true
+        return
+    }
+    let page = (if id.across { box.w } else { box.h }) * (if at < 0.0 { LEAP } else { 0.0 - LEAP })
+    ui.put_scroll(id.node, ui.moved(id.node, if id.across { ichor.Point { x: page } } else { ichor.Point { y: page } }))
+}
+
+/// Keeps the thumb under the pointer, and brings the content to where that says.
+priv fn Ui.drag_thumb<S: std.Storable>(mut ui: Ui, mut state: S, g: Grab, p: ichor.Point, view: fn(mut Ui, mut S) -> ()) {
+    let node = g.id.node
+    let .Some(t) = ui.thumb(g.id, ui.boxes[node.slot.to_u64()]) else { return }
+    let end = std.f32.max(t.room - g.length, 0.0)
+    let start = std.f32.clamp((if g.id.across { p.x } else { p.y }) - t.from - g.at, 0.0, end)
+    if start == g.start { return }
+    ui.bars.grab = .Some(Grab { start, ..g })
+    ui.dirty = true
+    let at = if end > 0.0 { start.to_f64() / end.to_f64() } else { 0.0 }
+    if !g.id.across && ui.list_at(node).is_some() { return ui.go_to_share(mut state, node, at, view) }
+    let (box, content, to) = (ui.layout.rect(node), ui.layout.content_size(node), ui.scrolls[node.slot.to_u64()])
+    if g.id.across { to.x = (at * (content.w - box.w).to_f64()).to_f32() } else { to.y = (at * (content.h - box.h).to_f64()).to_f32() }
+    ui.put_scroll(node, ui.within_ends(node, to))
+}
