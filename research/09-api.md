@@ -215,15 +215,15 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
-- **States:** `hover`, `pressed` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view.
+- **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
 A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
-## Proposed: the rows that Page Up and Page Down go to
+## Page Up and Page Down ask the list for a row
 
-**`ui.page(at)` would say which rows lie one page before and after row `at`.** Only the list knows how many rows fit, so `lab/api_examples/files.blood` moves by 10, whatever the size of the window. The lead accepted this form, and it is not built yet.
+**`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
 
 ```blood
 let page = ui.page(me.at)
@@ -235,8 +235,12 @@ ui.on_key() { k => me.key(k, page) }?
 
 - **It answers with rows, not with a count,** because rows differ in height. `down` is the last row that is wholly in view. If `at` is that row or is out of view, `down` is the row one viewport further. The list knows the heights of the rows it drew and takes the average for others, so among tall rows a page can pass one that was never in view. Both stop at the ends of the list.
 - **It asks the list inside the container around the call,** as `ui.on_key` belongs to that container. Arrow keys can only move through one list, so its keys already have a container of their own. With several lists it is the first. Asking by the `ListTarget` fails, because two lists can hold equal ones.
-- **It comes before the handler,** because a handler cannot use `ui` (`call_aliases`). I compiled both orders with a stub.
+- **It comes before the handler,** because a handler cannot use `ui` (`call_aliases`).
 - It tells what the last build drew, so it is for handlers and not for text on the screen. Before the first build both rows are `at`.
+
+## A handler moves the focus through the state
+
+**`me.to_password.focus()` in a handler, and `target: me.to_password` on the field.** A `FocusTarget` only counts calls, and the interface remembers which call was answered at which place in the view. It goes by place and not by node, or a field that comes back into a list would take the focus for an old call. Blood has no counter that all targets could share, and `@caller` is refused in the default of a struct field, so two records' targets can look the same. A field that goes on to another record therefore needs `ui.keyed` with that record's key.
 
 ## Not verified
 
@@ -247,4 +251,4 @@ ui.on_key() { k => me.key(k, page) }?
 
 ## Next
 
-`docs/GUIDE.md`, with code taken from the examples. Thread 07 builds `ui.page`.
+`docs/GUIDE.md`, with code taken from the examples.
