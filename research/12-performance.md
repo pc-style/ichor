@@ -81,7 +81,7 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 
 1. Mark every helper that takes a closure `@inline`.
 2. Put integer math that runs per element in a small `@overflow(wrap)` function, and state why it cannot overflow.
-3. Bind views of a table's vectors before the loop.
+3. Bind views of a table's vectors before the loop. Mark small functions that a walk over all nodes calls `@inline(always)`, because plain `@inline` is only a hint (section 3).
 4. Index by slot. Keep maps, `Vec.get` and string formatting out of the frame.
 5. Prove the frame allocates nothing: warm it up, then call it through a wrapper with `@budget(max_heap_allocs: 0)`.
 
@@ -183,7 +183,7 @@ Not measured: the first frame, memory, and whole applications.
 
 ## 3. Why the phases became dearer between 972d0d5 and eb5fe7d
 
-**Part of it was never work: the compiler inlined other functions. The rest is five features, and small changes take most of it back.** `bench/` of today ran with `--lto full` on every merge that touched the framework, and on 22 of them also without. From one of those 22 to the next, 38% of all phases moved by more than 3% without LTO, up and down. With it 12% did, most of them `place`, which jumps between two levels 7% apart.
+**Part of it was never work: the compiler inlined other functions. The rest is five features, and small changes took most of it back in input and place.** `bench/` of today ran with `--lto full` on every merge that touched the framework, and on 22 of them also without. From one of those 22 to the next, 38% of all phases moved by more than 3% without LTO, up and down. With it 12% did, most of them `place`, which jumps between two levels 7% apart.
 
 | Phase, thousand instructions | Default build | `--lto full` | What the extra work buys |
 |---|---:|---:|---|
@@ -192,22 +192,26 @@ Not measured: the first frame, memory, and whole applications.
 | Place of `settings-scroll` | 1,476 → 1,652 | 1,017 → 1,136 | Layers above the rest (68a7465) |
 | Paint of `settings-same` | 2,582 → 2,708 | 1,994 → 2,023 | Nothing: all but 1.5% was inlining |
 
-- **Input** is one function. `Ui.list_controls` visits all 2,202 nodes whenever a row comes or goes, and went from 133 to 262 instructions a node. It asks of each node whether it is disabled (78), and only then whether it has the focus, which one node can have. It also looks for scopes (33), though only a layer opens one.
+- **Input** is one function. `Ui.list_controls` visits all 2,202 nodes whenever a row comes or goes, and went from 133 to 262 instructions a node. It asked of each node whether it is disabled (78), and only then whether it has the focus, which one node can have. It also looked for scopes (33), though only a layer opens one.
 - **View** compares each node's style with the last one, field by field with a branch for each: 143 instructions a node. Every feature above added a field.
-- **Place** copies each node to read a few fields, and asks three times whether it is in the tree.
+- **Place** copied each node to read a few fields, and asked three times whether it is in the tree.
 
-`lab/perf-fixes/nodes.patch` changes these three places, and all tests of the workspace pass with it. A frame gets up to 11% cheaper and in no workload more than 0.2% dearer. Measured on 0dbf6e8 with `--lto full`:
+Input and place are fixed in `pkg/ichor`. Measured against fe3ed2f with `--lto full`, in thousand instructions:
 
-| Phase | `scroll-code` | `settings-scroll`, or `settings-same` for the view |
-|---|---:|---:|
-| Input | 503 → 304 | |
-| View | 1,394 → 1,276 | 3,309 → 3,011 |
-| Place | 579 → 392 | 1,225 → 956 |
+| Phase | `scroll-code` | `settings-scroll` | `deep-change` |
+|---|---:|---:|---:|
+| Input | 504 → 192 | | |
+| Place | 553 → 401 | 1,145 → 967 | 1,281 → 929 |
 
-- **The change to the view has a risk.** Its comparison is written by hand, and nothing notices when a new field is missing in it: Blood 0.0.19 also accepts a pattern that leaves fields out. It happened here: a merge added `Node.closes` while this was being measured.
-- **Input went on growing after eb5fe7d,** from 441 to 503. `list_controls` now also asks every list about every node (`Ui.pass_lists`), so its cost is nodes times lists.
+- **Input asks the rare questions first:** which node has the focus, and whether a layer or a modal is open at all. It had cost 373 before the merge of the controls (58cadc3), which changed nothing in it: the compiler only stopped inlining three helpers.
+- **Its cost no longer is nodes times lists.** `list_controls` asked every list about every node. Now the lists around the current node are a stack. On f30887d, a program with 2,000 rows in 200 lists took 231 million instructions instead of 808, and with all rows in one list 183 instead of 201.
+- **The old and new walks agree.** Both ran side by side in all tests of the workspace and stopped at the first difference. Two lists that end at the same place now end innermost first.
 
-**`--lto full` alone gives more than the patch.** It makes a frame 9% to 26% cheaper over the twelve workloads. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
+- **`@inline(always)` keeps such costs in place, `@inline` does not.** With `@inline` on the helpers of both walks, a change to the style comparison moved input by 29% and place by 14%. With `@inline(always)` it moved them by at most 1.3%. Use it for a small function that a walk over all nodes calls.
+
+**For the view there is a proposal, not in `pkg/ichor` yet.** A handwritten comparison without branches saves 9% of it, but nothing notices when a new field is missing in it. `Node` got two while this was being measured (`closes`, `part`), and Blood 0.0.19 accepts a pattern that leaves fields out. `lab/perf-differs` has a trait whose `@deriver` writes the comparison from the list of fields, so none can be missing. On `Style`, `Node` and `Tint` it takes the view of `settings-same` from 3,342 to 3,088 and that of `scroll-code` from 1,405 to 1,301. The order matters: numbers and colors joined first, enums and flags after. With all of them in one chain it saved 1%.
+
+**`--lto full` gives more than these fixes.** It makes a frame 9% to 26% cheaper over the twelve workloads. A build of `bench/` from an empty cache takes 26 to 33 s with full LTO, 6 to 19 s with thin and 5 to 11 s without. Thin LTO gives most of the gain but was not checked for stability.
 
 `bench/` therefore builds with `--lto full` now and reports a phase only when it got more than 3% dearer. The smaller changes are in its table.
 

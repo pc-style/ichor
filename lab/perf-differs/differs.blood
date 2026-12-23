@@ -1,0 +1,47 @@
+/// Whether two structs differ, without a branch for each field. The compiler writes it from the list of
+/// fields, so a new field cannot be left out.
+namespace lab.perf_differs
+
+@deriver(derive_differs)
+pub trait Differs {
+    /// 0 if both are the same. Unlike `==` it tells -0 from 0 and takes a NaN for equal to itself.
+    fn differs(a: Self, b: Self) -> u32
+}
+
+/// Joins the fields that have `Differs` first. Only if they are the same, `==` compares the others.
+@budget(max_steps: 500000)
+fn derive_differs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "Differs is for structs" }
+    }
+    let b = std.meta.builder(s)
+    let (x, y) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let words = quote { 0u32 }
+    let rest = quote { true }
+    for f in fields {
+        let name = f.name.clone()
+        if std.meta.has_impl(s, f.ty) { words = quote { $words | $(s.trait_def).differs($x.$name, $y.$name) } } else { rest = quote { $rest && $x.$name == $y.$name } }
+    }
+    let all = quote { if $words != 0u32 { 1u32 } else if $rest { 0u32 } else { 1u32 } }
+    std.meta.emit(b, [std.meta.ImplFn { name: "differs", overflow: .Default, body: all, always_inline: true }])
+}
+
+impl Differs for f32 { @inline fn differs(a: f32, b: f32) -> u32 { a.to_bits() ^ b.to_bits() } }
+impl Differs for u32 { @inline fn differs(a: u32, b: u32) -> u32 { a ^ b } }
+
+@derive(Copy, Eq)
+enum Kind { Plain, Tall(f32) }
+
+@derive(Copy, Eq, Differs)
+struct Inner { w: f32, n: u32 }
+
+@derive(Copy, Eq, Differs)
+struct Outer { a: f32, on: bool, kind: Kind, inner: Inner }
+
+test "every field counts, also in a struct inside and in a type without the trait" {
+    let o = Outer { a: 1.0, on: false, kind: .Tall(2.0), inner: Inner { w: 3.0, n: 4 } }
+    assert Differs.differs(o, o) == 0
+    for p in [Outer { a: 1.5, ..o }, Outer { on: true, ..o }, Outer { kind: .Tall(2.5), ..o }, Outer { kind: .Plain, ..o }, Outer { inner: Inner { w: 3.5, n: 4 }, ..o }, Outer { inner: Inner { w: 3.0, n: 5 }, ..o }] {
+        assert Differs.differs(o, p) != 0
+    }
+}
