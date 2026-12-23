@@ -441,7 +441,7 @@ fn book(mut ui: ichor.Ui, me: Books, i: u64, cells: ichor.Cells) {
 
 `ui.write_cell` is for a text that is put together, such as a number. `ui.cell_box(cells, 0) { ui => .. }` takes anything else, such as a checkbox. The style `ROW` has `width: .Fill(1.0)`, so the cells line up with the header.
 
-**Ichor does not sort your books.** A click on a name only changes `me.columns`, and the `catch` sorts, as with the select in section 8. A second click on the same name turns the order around:
+**Ichor does not sort your books.** A click on a name only changes `me.columns`, and the `catch` sorts, as with the select in section 8. A second click on the same name turns the order around. A table that shows its first rows shows the first rows of the new order, too:
 
 ```blood lab/guide/sorting.blood
 fn Books.sort(mut me: Books) {
