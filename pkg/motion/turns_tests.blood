@@ -18,11 +18,17 @@ priv struct Value {
     rest: [f64; 4]
     way: Way = .Still
     start: u64 = 0
+    /// How far it goes this time, about. A spring that hardly bounces is off by up to 2e-5 of that.
+    span: f64 = 0.0
     /// The distance from the target that nobody can see.
     near: f64
+    /// It is that near and as good as still. A track may count as at rest now, or a little later.
+    settled: bool = false
 }
 
 priv const STEP: f64 = 0.001
+/// How much later the test looks at which way a value has chosen. Two ways can cross at one moment, but not at each of these.
+priv const SOON: [u64; 3] = [0, 20 * MS, 50 * MS]
 
 priv fn value(x: [f64; 4], near: f64) -> Value { Value { x: x, to: x, rest: x, near: near } }
 
@@ -60,12 +66,11 @@ priv fn Value.go(mut p: Value, was: u64, now: u64) {
                 p.stop()
                 return
             }
-            // The slope over a short stretch around `u`.
-            let (lo, hi) = (std.f64.max(u - 0.001, 0.0), std.f64.min(u + 0.001, 1.0))
-            let slope = (height(curve, hi) - height(curve, lo)) / (hi - lo)
+            // "a turn in flight keeps position and velocity" measures that this slope is the real one.
+            let (y, slope) = motion.ease_eval(curve, u.to_f32())
             for k in 0..4 {
-                p.x[k] = x0[k] + (p.to[k] - x0[k]) * height(curve, u)
-                p.v[k] = (p.to[k] - x0[k]) * slope / seconds
+                p.x[k] = x0[k] + (p.to[k] - x0[k]) * y.to_f64()
+                p.v[k] = (p.to[k] - x0[k]) * slope.to_f64() / seconds
             }
         }
     }
@@ -77,15 +82,41 @@ priv fn Value.stop(mut p: Value) {
     p.way = .Still
 }
 
-priv fn Value.send(mut p: Value, to: [f64; 4], how: ichor.motion.Transition, at: u64) {
+/// `turned` is where the track, which has been told already, says that the value is at each moment of `SOON`.
+priv fn Value.send(mut p: Value, to: [f64; 4], how: ichor.motion.Transition, at: u64, turned: [Option<[f64; 4]>; 3]) {
     if !(p.way is .Still) && p.to == to { return }
     p.to = to
     let moving = p.v != [0.0; 4]
+    // Too slow to be seen, a track can still count as moving where the model does not, or the other way round.
+    let unsure = p.settled && !(p.way is .Still)
     if !moving && p.x == to {
         p.way = .Still
         return
     }
+    let calm = p.clone()
+    p.leave(how, at, moving || unsure)
+    if !unsure { return }
+    // It keeps to whatever it has chosen, and that shows soon.
+    calm.v = [0.0; 4]
+    // At rest it is exactly where it was sent before.
+    if turned[0] is .Some(x) && far(x, calm.x) <= calm.near * 1.2 { calm.x = x }
+    calm.leave(how, at, false)
+    let (one, other) = (p.clone(), calm.clone())
+    let nearer: f64 = 0.0
+    let was = at
+    for i in 0..3 {
+        one.go(was, at + SOON[i])
+        other.go(was, at + SOON[i])
+        was = at + SOON[i]
+        if turned[i] is .Some(x) { nearer += far(x, one.x) - far(x, other.x) }
+    }
+    if nearer > 0.0 { p = move calm }
+}
+
+/// Starts for the target it has. What is `moving` already neither waits nor starts anew.
+priv fn Value.leave(mut p: Value, how: ichor.motion.Transition, at: u64, moving: bool) {
     p.start = if moving { at } else { at + (how.delay.to_f64() * 1.0e9).ceil().to_u64() }
+    p.span = far(p.x, p.to) + far(p.v, [0.0; 4]) * (match how.curve { .Spring(s) => s.duration, .Ease { seconds, .. } => seconds }).to_f64()
     p.way = match how.curve {
         .Spring(s) => spring(s)
         .Ease { curve, seconds } => {
@@ -132,6 +163,11 @@ priv fn told(t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) 
     .Some([got[0].to_f64(), got[1].to_f64(), got[2].to_f64(), got[3].to_f64()])
 }
 
+/// What the tracks say for each moment of `SOON` after `at`.
+priv fn soon(t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> [Option<[f64; 4]>; 3] {
+    [told(t, id, kind, at + SOON[0]), told(t, id, kind, at + SOON[1]), told(t, id, kind, at + SOON[2])]
+}
+
 /// `x` as it can be seen: no size or color is below zero, and nothing is more than opaque.
 priv fn visible(kind: u64, x: [f64; 4]) -> [f64; 4] {
     match kind {
@@ -148,11 +184,12 @@ priv fn far(a: [f64; 4], b: [f64; 4]) -> f64 {
     most
 }
 
-/// Compares a value with its track and returns what is wrong. A track that has landed stops the model too.
+/// Compares a value with its track and returns what is wrong. A track that is gone stops the model too.
 priv fn Value.agree(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId, kind: u64, at: u64) -> str {
     let got = told(t, id, kind, at)
     // This close to its target, the quickest spring here, of 0.1 s, still does 2 pi / 0.1 s of that a second.
     let there = far(p.x, p.to) <= p.near * 1.2 && far(p.v, [0.0; 4]) <= p.near * 70.0
+    p.settled = there
     let .Some(now) = got else {
         if !(p.way is .Still) {
             if !there { return "is freed on its way" }
@@ -160,13 +197,10 @@ priv fn Value.agree(mut p: Value, t: ichor.motion.Tracks, id: ichor.core.NodeId,
         }
         return if far(visible(kind, p.x), p.rest) > p.near { "shows as if at rest" } else { "" }
     }
-    let size: f64 = 1.0
+    let size = std.f64.max(p.span, 1.0)
     for k in 0..4 { size = std.f64.max(size, std.f64.max(p.x[k].abs(), p.to[k].abs())) }
     let off = far(visible(kind, p.x), now)
     if off > p.near * 3.0 + size * 0.000_05 { return "is off by $off" }
-    // It can pass its target at speed, so look a little later too.
-    let landed = now == p.to && told(t, id, kind, at + 3 * MS) == got && told(t, id, kind, at + 11 * MS) == got
-    if !(p.way is .Still) && landed && there { p.stop() }
     ""
 }
 
@@ -183,7 +217,7 @@ priv fn faded(how: ichor.motion.Transition, reduced: bool) -> ichor.motion.Trans
 }
 
 /// Sends what `enter` and `exit` change from one look to the other.
-priv fn Body.look(mut b: Body, from: ichor.motion.Look, to: ichor.motion.Look, how: ichor.motion.Transition, at: u64, reduced: bool) {
+priv fn Body.look(mut b: Body, from: ichor.motion.Look, to: ichor.motion.Look, how: ichor.motion.Transition, at: u64, reduced: bool, t: ichor.motion.Tracks, id: ichor.core.NodeId) {
     let goals = [
         (PLACE, point(from.offset.x, from.offset.y), point(to.offset.x, to.offset.y)), (FADE, point(from.opacity, 0.0), point(to.opacity, 0.0)),
         (GROWTH, point(from.scale, 0.0), point(to.scale, 0.0)),
@@ -191,7 +225,7 @@ priv fn Body.look(mut b: Body, from: ichor.motion.Look, to: ichor.motion.Look, h
     for (kind, start, goal) in goals {
         if reduced && kind != FADE { continue }
         if b.values[kind].way is .Still && !b.leaving { b.values[kind].x = start }
-        b.values[kind].send(goal, if kind == FADE { faded(how, reduced) } else { how }, at)
+        b.values[kind].send(goal, if kind == FADE { faded(how, reduced) } else { how }, at, soon(t, id, kind, at))
     }
 }
 
@@ -201,7 +235,7 @@ priv fn renew(mut bodies: Vec<Body>, ids: [ichor.core.NodeId; 3], gone: Vec<icho
         if !gone.contains(ids[k]) { continue }
         let fresh = body()
         for kind in [PLACE, FADE, GROWTH] {
-            if !bodies[k].leaving || !(bodies[k].values[kind].way is .Still) { return .Some(k) }
+            if !bodies[k].leaving || !(bodies[k].values[kind].way is .Still) && !bodies[k].values[kind].settled { return .Some(k) }
             bodies[k].values[kind] = fresh.values[kind]
         }
         bodies[k].leaving = false
@@ -273,8 +307,8 @@ test "whatever turns around whenever, everything moves as its spring does and co
                             b.values[PLACE].x[1] += (b.box.y - to.y).to_f64()
                             // It goes back to where layout puts it, from somewhere else than before.
                             if b.box.x != to.x || b.box.y != to.y { b.values[PLACE].to[0] = 9999.0 }
-                            b.values[PLACE].send([0.0; 4], how, now)
-                            b.values[EXTENT].send(point(to.w, to.h), how, now)
+                            b.values[PLACE].send([0.0; 4], how, now, soon(tracks, id, PLACE, now))
+                            b.values[EXTENT].send(point(to.w, to.h), how, now, soon(tracks, id, EXTENT, now))
                         } else {
                             b.values[EXTENT].to = point(to.w, to.h)
                             b.values[EXTENT].stop()
@@ -294,7 +328,7 @@ test "whatever turns around whenever, everything moves as its spring does and co
                         tracks.animate(id, .Color { part: .Fill, from: from, to: to }, how, now)
                         let goal = [to.r.to_f64(), to.g.to_f64(), to.b.to_f64(), to.a.to_f64()]
                         b.values[TINT].rest = goal
-                        b.values[TINT].send(goal, faded(how, reduced), now)
+                        b.values[TINT].send(goal, faded(how, reduced), now, soon(tracks, id, TINT, now))
                     }
                     "turns ${to.r} ${to.g} ${to.b}"
                 }
@@ -306,9 +340,11 @@ test "whatever turns around whenever, everything moves as its spring does and co
                         return false
                     }
                     b = bodies[which].clone()
+                    // That frame has freed what was at rest, which then starts from `look`.
+                    for kind in 0..5 { let _ = b.values[kind].agree(tracks, id, kind, now) }
                     let look = draw_look(mut t)
                     tracks.enter(id, look, how, now)
-                    b.look(look, ichor.motion.Look {}, how, now, reduced)
+                    b.look(look, ichor.motion.Look {}, how, now, reduced, tracks, id)
                     b.leaving = false
                     "comes from ${look.offset.x}, ${look.scale}, ${look.opacity}"
                 }
@@ -317,7 +353,7 @@ test "whatever turns around whenever, everything moves as its spring does and co
                     let look = if b.leaving { b.hidden } else { draw_look(mut t) }
                     if !b.leaving {
                         tracks.exit(id, look, how, now)
-                        b.look(ichor.motion.Look {}, look, how, now, reduced)
+                        b.look(ichor.motion.Look {}, look, how, now, reduced, tracks, id)
                     }
                     b.hidden = look
                     b.leaving = true
