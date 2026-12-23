@@ -1,0 +1,330 @@
+/// Closing windows with unsaved work, and quitting with them. The user acts at set times, in thousands on
+/// the clock of the headless platform.
+namespace ichor.app.tests
+
+struct Paper {
+    id: u64
+    text: str = "new"
+    saved: str = ""
+    leaving: ichor.Leaving = .No
+    /// A worker saves it, and the last one could not.
+    saving: ichor.work.Fetch<bool> = .Idle
+    failed: bool = false
+}
+
+struct Papers {
+    papers: Vec<Paper>
+    /// The program keeps its windows open, whatever the user wants.
+    stubborn: bool = false
+    asks: ichor.work.Asks<Save>
+    log: str = ""
+}
+fn Papers.of(unsaved: [bool]) -> Papers {
+    Papers { papers: [Paper { id: i + 1, text: if unsaved[i] { "new" } else { "" } } for i in 0..unsaved.len()], asks: ichor.work.Asks.new() }
+}
+
+fn paper(mut ui: ichor.Ui, mut d: Papers, i: u64) {
+    let id = d.papers[i].id
+    try {
+        ui.before_close(mut d.papers[i].leaving, d.papers[i].text != d.papers[i].saved)
+        ui.column() { ui =>
+            ui.on_key() { k =>
+                if k.down && k.name is .End { d.papers[i].text.push("er"); d.log.push("write$id ") }
+                if k.name is .Home { d.papers.retain { p => p.id == id } }
+                k.name is .End | .Home
+            }?
+            ui.button("Hold") {}?
+            ui.text(d.papers[i].text)
+            if d.papers[i].failed { ui.text("failed") }
+            if d.papers[i].leaving is .Asks {
+                ui.modal("Save changes?") { ui =>
+                    ui.on_dismiss() { d.log.push("no$id "); d.papers[i].leaving = .No }?
+                    ui.button("Save") { d.log.push("save$id "); d.papers[i].saved = d.papers[i].text.clone() }?
+                    ui.button("Don't Save") { d.log.push("drop$id "); d.papers[i].leaving = .Yes }?
+                    ui.button("Save elsewhere") { d.papers[i].saving.ask(mut d.asks, Save { id }) }?
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+fn first_paper(mut ui: ichor.Ui, mut d: Papers) { paper(mut ui, mut d, 0) }
+
+impl ichor.app.Windows<u64> for Papers {
+    fn list_windows(me: Papers, mut out: Vec<ichor.app.OpenWindow<u64>>) {
+        for p in me.papers { out.push(ichor.app.OpenWindow { at: p.id, options: PAPER }) }
+    }
+    fn view_window(mut me: Papers, mut ui: ichor.Ui, at: u64) {
+        for i in 0..me.papers.len() { if me.papers[i].id == at { return paper(mut ui, mut me, i) } }
+    }
+    fn close_window(mut me: Papers, at: u64) {
+        me.log.push("close$at ")
+        if !me.stubborn { me.papers.retain { p => p.id != at } }
+    }
+}
+
+const PAPER: ichor.platform.WindowOptions = ichor.platform.WindowOptions { title: "Paper", size: ichor.Size { w: 300.0, h: 200.0 } }
+
+@derive(Copy, Eq)
+enum Do { Quit, Close, Save, Drop, Cancel, Elsewhere, Write, OnlyThis }
+
+/// Lets the user do something at `at` thousand in the window that opened as number `n`, from 1.
+priv fn then(at: u64, n: u32, what: Do) needs { ichor.platform.HeadlessControl } {
+    let time = at * 1_000
+    if what is .Quit { return ichor.platform.HeadlessControl.send(.App { at: time, what: .QuitRequested }) }
+    let id = ichor.event.WindowId { slot: n - 1, gen: 1 }
+    if what is .Close { return ichor.platform.HeadlessControl.send(.Window { id, at: time, what: .CloseRequested }) }
+    let keys: Vec<ichor.event.KeyName> = match what {
+        .Save => [.Enter]
+        .Drop => [.Tab, .Enter]
+        .Elsewhere => [.Tab, .Tab, .Enter]
+        .Write => [.Tab, .End]
+        .OnlyThis => [.Tab, .Home]
+        _ => [.Escape]
+    }
+    for name in keys { for down in [true, false] { ichor.platform.HeadlessControl.send(.Window { id, at: time, what: .Key(ichor.event.Key { down, name }) }) } }
+}
+
+/// How a program ended.
+struct End {
+    papers: Papers
+    log: str
+    refusals: u64
+    /// The windows that came to the front, by number.
+    raised: str
+}
+
+/// Notes the window at the front when it is another one than before.
+priv fn note_raised(mut raised: str, mut last: u32) needs { ichor.platform.HeadlessControl } {
+    if ichor.platform.HeadlessControl.raised() is .Some(w) && w.slot + 1 != last {
+        last = w.slot + 1
+        raised.push("$last")
+    }
+}
+
+/// Writes in every window long after the script, which the log shows if one is still there.
+priv fn write_late() needs { ichor.platform.HeadlessControl } { for n in 1u32..=3 { then(99, n, .Write) } }
+
+priv fn run_one(move start: Papers) -> End needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let raised = ""
+    let last: u32 = 0
+    write_late()
+    let papers = ichor.app.run(PAPER, move start, first_paper, ichor.app.Setup {}) { _, _, _, _, _ => note_raised(mut raised, mut last); .Shown }?
+    End { log: papers.log.clone(), papers: move papers, refusals: ichor.platform.HeadlessControl.refusals(), raised }
+}
+
+priv fn run_all(move start: Papers) -> End needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let raised = ""
+    let last: u32 = 0
+    write_late()
+    let papers = ichor.app.run_windows<Papers, u64>(move start, ichor.app.Setup {}) { _, _, _, _, _ => note_raised(mut raised, mut last); .Shown }?
+    End { log: papers.log.clone(), papers: move papers, refusals: ichor.platform.HeadlessControl.refusals(), raised }
+}
+
+test "a window without unsaved work closes and quits at once" {
+    for how in [Do.Close, Do.Quit] {
+        provide { ichor.platform.Platform.Headless(10) } {
+            then(1, 1, how)
+            let end = run_one(Papers.of([false]))?
+            assert end.log == "" && end.refusals == 0 && end.raised == ""
+        }
+    }
+}
+
+test "every request to close is one question, and a no answers everybody who asked to quit" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Close)
+        then(2, 1, .Quit)
+        then(3, 1, .Quit)
+        then(4, 1, .Cancel)
+        // Nothing is left to answer.
+        then(5, 1, .Save)
+        then(6, 1, .Quit)
+        then(7, 1, .Save)
+        let end = run_one(Papers.of([true]))?
+        assert end.log == "no1 save1 " && end.refusals == 2 && end.raised == "1"
+    }
+}
+
+test "quitting asks one window after the other, closes none before all agreed, and a no keeps all their work" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 1, .Drop)
+        then(3, 2, .Cancel)
+        // The first window kept what the user would have dropped, and asks about it again.
+        then(4, 1, .Close)
+        then(5, 1, .Save)
+        then(6, 1, .Quit)
+        then(7, 2, .Drop)
+        let end = run_all(Papers.of([true, true, false]))?
+        assert end.log == "drop1 no2 save1 close1 drop2 " && end.refusals == 1 && end.raised == "1212"
+        assert end.papers.papers.len() == 2 && end.papers.papers[0].text == "new" && end.papers.papers[0].leaving == .Yes
+    }
+}
+
+test "work that comes up in a window that has agreed is asked about too" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        // The second window asks. The user goes on in the first one, which had nothing to save.
+        then(2, 1, .Write)
+        then(3, 2, .Save)
+        then(4, 1, .Save)
+        let end = run_all(Papers.of([false, true]))?
+        assert end.log == "write1 save2 save1 " && end.refusals == 0
+    }
+}
+
+test "what the user writes after a Don't Save is asked about, whichever window it was written in" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 1, .Drop)
+        // The second window asks. The user goes on in the first one, and then drops the work of the second.
+        then(3, 1, .Write)
+        then(4, 2, .Drop)
+        then(5, 1, .Save)
+        let end = run_all(Papers.of([true, true]))?
+        assert end.log == "drop1 write1 drop2 save1 " && end.refusals == 0 && end.raised == "121"
+        assert end.papers.papers[0].saved == "newer"
+    }
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 1, .Drop)
+        // A handler can change any document, and nobody knows which one this did.
+        then(3, 3, .Write)
+        then(4, 2, .Save)
+        then(5, 1, .Drop)
+        then(6, 3, .Save)
+        let end = run_all(Papers.of([true, true, false]))?
+        assert end.log == "drop1 write3 save2 drop1 save3 " && end.refusals == 0
+    }
+}
+
+test "while one window asks because of quitting, another one closes on its own" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 2, .Close)
+        then(3, 1, .Cancel)
+        then(4, 3, .Write)
+        then(5, 1, .Close)
+        then(6, 1, .Drop)
+        then(7, 3, .Quit)
+        then(8, 3, .Save)
+        let end = run_all(Papers.of([true, false, false]))?
+        assert end.log == "close2 no1 write3 drop1 close1 save3 " && end.refusals == 1
+    }
+}
+
+test "a no in a window that closes on its own stops quitting too, and the question that quitting opened goes" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Close)
+        then(2, 2, .Close)
+        // Both ask already, so quitting only shows where to answer first.
+        then(3, 2, .Quit)
+        then(4, 2, .Cancel)
+        // The first window was asked for itself, so its question stays.
+        then(5, 1, .Save)
+        then(6, 2, .Save)
+        then(7, 2, .Close)
+        then(8, 2, .Save)
+        let end = run_all(Papers.of([true, true]))?
+        assert end.log == "no2 save1 close1 save2 close2 " && end.refusals == 1 && end.raised == "1212"
+    }
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 2, .Close)
+        then(3, 2, .Cancel)
+        // Nothing asks here any more.
+        then(4, 1, .Save)
+        then(5, 1, .Close)
+        then(6, 1, .Drop)
+        then(7, 2, .Close)
+        then(8, 2, .Drop)
+        let end = run_all(Papers.of([true, true]))?
+        assert end.log == "no2 drop1 close1 drop2 close2 " && end.refusals == 1
+    }
+}
+
+test "quitting goes on when a window goes away while it asks" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 2, .OnlyThis)
+        let end = run_all(Papers.of([true, false, true]))?
+        assert end.log == "" && end.refusals == 0
+    }
+    provide { ichor.platform.Platform.Headless(10) } {
+        then(1, 1, .Quit)
+        then(2, 2, .OnlyThis)
+        then(3, 2, .Save)
+        let end = run_all(Papers.of([true, true]))?
+        assert end.log == "save2 " && end.refusals == 0 && end.raised == "12"
+    }
+}
+
+test "a window that the program goes on listing stays, and asks again the next time" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let papers = Papers.of([true])
+        papers.stubborn = true
+        then(1, 1, .Close)
+        then(2, 1, .Drop)
+        then(3, 1, .Write)
+        then(4, 1, .Close)
+        then(5, 1, .Drop)
+        then(6, 1, .Quit)
+        then(7, 1, .Drop)
+        let end = run_all(move papers)?
+        assert end.log == "drop1 close1 write1 drop1 close1 drop1 "
+    }
+}
+
+// ---- A worker saves
+
+@derive(Eq, Hash)
+struct Save { id: u64 }
+struct Saved { ok: bool }
+
+impl ichor.work.Program<Save, Saved> for Papers {
+    fn take_asks(mut me: Papers) -> ichor.work.Asks<Save> { me.asks.take() }
+    fn land(mut me: Papers, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Saved) {
+        for i in 0..me.papers.len() {
+            if !me.papers[i].saving.land(ticket, answer.ok) { continue }
+            me.log.push(if answer.ok { "saved " } else { "failed " })
+            me.papers[i].failed = !answer.ok
+            if answer.ok { me.papers[i].saved = me.papers[i].text.clone() }
+        }
+    }
+}
+
+/// The user quits, has a worker save, and tries once more when "failed" shows. Without fonts that is a box
+/// for each letter. `boxes` has the number of them in each picture until then.
+priv fn press_on(mut boxes: Vec<u64>, now: u64) needs { ichor.platform.HeadlessControl } {
+    if boxes.is_empty() { then(0, 1, .Quit) }
+    if boxes.len() == 1 { then(0, 1, .Elsewhere) }
+    if boxes.len() < 2 { boxes.push(now) } else if boxes.len() == 2 && now >= boxes[1] + "failed".len() {
+        boxes.push(now)
+        // The focus is still on "Save elsewhere".
+        then(0, 1, .Save)
+    }
+}
+
+/// Runs a program with one unsaved paper, whose worker fails the first time.
+priv fn quit_with_worker(windows: bool) -> (str, u64) needs { ichor.platform.Platform, ichor.platform.HeadlessControl, ichor.platform.Waker, std.tasks.Tasks } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let tries = std.sync.Atomic<u64>.new(0)
+    let boxes: Vec<u64> = []
+    let end = ichor.work.staff<Save, Saved, Papers>({ orders, done =>
+        ichor.work.serve(1, orders, done) { move _job, _stop => Saved { ok: tries.fetch_add(1, .AcqRel) > 0 } }
+    }) { desk =>
+        if windows {
+            ichor.app.run_windows_jobs<Papers, u64, Save, Saved>(Papers.of([true]), ichor.app.Setup {}, mut desk) { _, scene, _, _, _ => press_on(mut boxes, scene.quads.len()); .Shown }?
+        } else {
+            ichor.app.run_jobs(PAPER, Papers.of([true]), first_paper, ichor.app.Setup {}, mut desk) { _, scene, _, _, _ => press_on(mut boxes, scene.quads.len()); .Shown }?
+        }
+    }
+    (end.log.clone(), ichor.platform.HeadlessControl.refusals())
+}
+
+test "a window waits for the worker that saves, and the user can choose again when that fails" {
+    for windows in [false, true] {
+        provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+            assert quit_with_worker(windows)? == ("failed saved ", 0)
+        }
+    }
+}

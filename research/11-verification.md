@@ -56,7 +56,7 @@ on screen
 
 It also refuses a control that is disabled, out of sight or behind something that takes the pointer there, and an answer that nobody waits for.
 
-Other steps are `press`, `drag`, `hold`, `move_to`, `drop_on`, `wheel`, `scroll_to`, `compose` and `commit` for input methods, `resize`, `leave` and `come_back`. Time stands still except in `wait`. (`lab/testing_ui/parts_tests.blood`, `lab/testing_toy/search_tests.blood`)
+Other steps are `press`, `drag`, `hold`, `move_to`, `drop_on`, `wheel`, `scroll_to`, `compose` and `commit` for input methods, `resize`, `leave` and `come_back`, and `close`, after which `closed` says whether the view let the window go. Time stands still except in `wait`. (`lab/testing_ui/parts_tests.blood`, `lab/testing_toy/search_tests.blood`)
 
 Two more entries need no list of steps:
 

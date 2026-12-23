@@ -1,0 +1,602 @@
+/// Scroll bars, seen from outside: the thumb is read from the picture and moved with the pointer.
+namespace ichor.bars_tests
+
+priv const VIEW: ichor.Size = ichor.Size { w: 200.0, h: 200.0 }
+/// The color of the thumbs, and of nothing else here.
+priv const BAR: ichor.Color = ichor.Color { rgba: 0xff123456 }
+priv const INNER: ichor.Color = ichor.Color { rgba: 0xff654321 }
+priv const BOX: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges { top: 7.0, bottom: 11.0 }, gap: 4.0, bar: BAR }
+priv const MS: u64 = 1_000_000
+
+/// Rows named by their index, all of one height or from 6 to 95 points tall.
+@derive(Copy)
+struct Rows { count: u64, tall: f32 = 20.0, mixed: bool = false, column: bool = false, gone: bool = false, runs: u64 = 0, clicks: u64 = 0 }
+
+priv fn Rows.height(r: Rows, i: u64) -> f32 { if r.mixed { 6.0 + (i * 7919 % 90).to_f32() } else { r.tall } }
+
+priv fn row(mut ui: ichor.Ui, mut me: Rows, i: u64) fails { ichor.Done } {
+    ui.button("$i", style: ichor.Style { width: .Fill(1.0), height: .Fixed(me.height(i)) }) { me.clicks += 1 }?
+}
+
+fn rows(mut ui: ichor.Ui, mut me: Rows) {
+    me.runs += 1
+    if me.gone { return ui.text("gone") }
+    try {
+        if me.column {
+            ui.column(ichor.Style { scroll_y: true, ..BOX }) { ui =>
+                for i in 0..me.count { ui.keyed(i) { ui => ui.column(width: .Fill(1.0)) { ui => row(mut ui, mut me, i)? } } }
+            }
+        } else { ui.list(mut me, me.count, { _, i => i }, style: BOX) { ui, me, i => row(mut ui, mut me, i)? } }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Show { ui: ichor.Ui, me: Rows, scene: ichor.scene.Scene, at: u64 = 1_000_000_000 }
+
+priv fn show(move me: Rows) -> Show {
+    let s = Show { ui: ichor.Ui.new(VIEW), me, scene: ichor.scene.Scene.new(VIEW) }
+    s.ui.build(mut s.me, rows)
+    s
+}
+
+priv fn send(mut s: Show, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, s.at, what, rows) }
+priv fn wheel(mut s: Show, dy: f32) { send(mut s, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 50.0, y: 100.0 }, dx: 0.0, dy, unit: .Points, phase: .Notch })) }
+priv fn point(mut s: Show, kind: ichor.event.PointerKind, x: f32, y: f32) { send(mut s, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } })) }
+priv const DOWN: ichor.event.PointerKind = ichor.event.PointerKind.Down { button: .Left, clicks: 1 }
+priv const UP: ichor.event.PointerKind = ichor.event.PointerKind.Up { button: .Left }
+/// Where the pointer is on a bar.
+priv const ON: f32 = 195.0
+
+/// The thumbs of this color in a picture for `at`, and how solid each is.
+priv fn thumbs(ui: ichor.Ui, at: u64, color: ichor.Color = BAR) -> Vec<(ichor.Rect, f32)> {
+    let copy = ui.clone()
+    let scene = ichor.scene.Scene.new(VIEW)
+    copy.paint(mut scene, .Some(at))
+    let out: Vec<(ichor.Rect, f32)> = []
+    for q in scene.quads {
+        if q.fill is .Solid(c) && c.with_alpha(1.0) == color { out.push((ichor.Rect { x: q.x, y: q.y, w: q.w, h: q.h }, c.channels()[3])) }
+    }
+    out
+}
+
+/// The one thumb there is, once it has come.
+priv fn thumb(s: Show) -> ichor.Rect needs { std.test.Asserts } {
+    let all = thumbs(s.ui, s.at + 200 * MS)
+    assert all.len() == 1
+    all[0].0
+}
+
+priv fn near(a: f32, b: f32, by: f32 = 0.1) -> bool { (a - b).abs() <= by }
+
+/// The rows in view, each with its top.
+priv fn seen(s: Show) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let slot = s.ui.after(0)
+    while slot != ichor.tree.NONE {
+        let r = s.ui.rect(s.ui.tree.id_at(slot))
+        if s.ui.node(slot).role is .Button && r.y < VIEW.h && r.y + r.h > 0.0 { out.push((std.num.parse_u64(s.ui.label(slot).to_owned()) ?? 0, r.y)) }
+        slot = s.ui.after(slot)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+test "the thumb of a list is where that of a column is, through wheel, drags and presses beside it" {
+    for start in 1..=6u64 {
+        let seed = start
+        let count = 12 + next(mut seed) % 250
+        let a = show(Rows { count, column: true })
+        let b = show(Rows { count })
+        for _ in 0..60 {
+            let far = (next(mut seed) % 500).to_f32()
+            let to = (next(mut seed) % 240).to_f32() - 20.0
+            let what = next(mut seed) % 4
+            both(mut a, what, far, to)
+            both(mut b, what, far, to)
+            let (x, y) = (seen(a), seen(b))
+            assert x.len() == y.len()
+            for i in 0..x.len() { assert x[i].0 == y[i].0 && near(x[i].1, y[i].1) }
+            let (p, q) = (thumbs(a.ui, a.at + 200 * MS), thumbs(b.ui, b.at + 200 * MS))
+            assert p.len() == q.len()
+            for i in 0..p.len() { assert p[i].0.x == q[i].0.x && near(p[i].0.y, q[i].0.y) && near(p[i].0.h, q[i].0.h) }
+        }
+    }
+}
+
+/// The wheel, a drag of the thumb to `to`, or a press at `to` on the track.
+priv fn both(mut s: Show, what: u64, far: f32, to: f32) {
+    match what {
+        0 => wheel(mut s, far)
+        1 => wheel(mut s, 0.0 - far)
+        2 => {
+            let all = thumbs(s.ui, s.at)
+            if all.is_empty() { return }
+            point(mut s, DOWN, ON, all[0].0.y + all[0].0.h * 0.5)
+            point(mut s, .Move, ON, to)
+            point(mut s, UP, ON, to)
+        }
+        _ => {
+            point(mut s, DOWN, ON, to)
+            point(mut s, UP, ON, to)
+        }
+    }
+}
+
+test "with rows of mixed heights the thumb only goes the way the content does, and reaches both ends" {
+    for count in [9u64, 40, 3000] {
+        let s = show(Rows { count, mixed: true })
+        wheel(mut s, -3.0)
+        let was = thumb(s)
+        assert was.y < 6.0
+        for _ in 0..400 {
+            wheel(mut s, -23.0)
+            let now = thumb(s)
+            // Both edges, as other rows are drawn with heights that nobody knew before.
+            assert now.y >= was.y - 0.05 && now.y + now.h >= was.y + was.h - 0.05
+            was = now
+        }
+        wheel(mut s, -1.0e9)
+        assert near(thumb(s).y + thumb(s).h, 198.0)
+        wheel(mut s, 1.0e9)
+        assert near(thumb(s).y, 2.0)
+    }
+}
+
+test "in a million rows the thumb stays under the pointer, and the rows are those it points at" {
+    for mixed in [false, true] {
+        let s = show(Rows { count: 1_000_000, mixed })
+        wheel(mut s, -30.0)
+        // Its shortest length.
+        assert thumb(s).h == 20.0 && near(thumb(s).y, 2.0)
+        point(mut s, DOWN, ON, 7.0)
+        for to in [8.0f32, 9.0, 60.0, 61.0, 60.5, 150.0, 180.0, 100.0, 12.0] {
+            let runs = s.me.runs
+            point(mut s, .Move, ON, to)
+            assert near(thumb(s).y, to - 5.0) && thumb(s).h == 20.0
+            let share = (to - 7.0) / 176.0
+            let rows = seen(s)
+            assert near(rows[0].0.to_f32(), share * 1.0e6, 40.0) && s.me.runs - runs <= 4
+            // The view is full.
+            let last = rows[rows.len() - 1]
+            assert rows[0].1 <= 4.0 && last.1 + s.me.height(last.0) >= 196.0
+            // The content alone says the same as the pointer.
+            let free = s.clone()
+            point(mut free, UP, ON, to)
+            assert near(thumb(free).y, to - 5.0)
+        }
+        point(mut s, .Move, ON, 500.0)
+        assert seen(s)[seen(s).len() - 1].0 == 999_999
+        point(mut s, .Move, ON, -500.0)
+        assert seen(s)[0] == (0, 7.0)
+        point(mut s, UP, ON, -500.0)
+    }
+}
+
+test "there is a bar only where something can scroll, also for a single row" {
+    for column in [false, true] {
+        let small = show(Rows { count: 5, column })
+        wheel(mut small, -50.0)
+        assert thumbs(small.ui, small.at + 200 * MS).is_empty()
+        let empty = show(Rows { count: 0, column })
+        wheel(mut empty, -50.0)
+        assert thumbs(empty.ui, empty.at + 200 * MS).is_empty()
+        // A quarter of 800 and the padding is in view.
+        let tall = show(Rows { count: 1, tall: 782.0, column })
+        wheel(mut tall, -300.0)
+        assert near(thumb(tall).h, 49.0) && near(thumb(tall).y, 75.5)
+        // It goes when the rest does.
+        tall.me.tall = 50.0
+        tall.ui.build(mut tall.me, rows)
+        assert thumbs(tall.ui, tall.at + 200 * MS).is_empty()
+    }
+}
+
+test "rows that come and go during a drag leave the thumb under the pointer" {
+    for column in [false, true] {
+        let s = show(Rows { count: 200, column })
+        wheel(mut s, -30.0)
+        let from = thumb(s).y + 3.0
+        point(mut s, DOWN, ON, from)
+        point(mut s, .Move, ON, from + 50.0)
+        let was = thumb(s)
+        for count in [400u64, 20, 3, 0, 300] {
+            s.me.count = count
+            s.ui.build(mut s.me, rows)
+            // With 3 rows or none there is nothing to scroll, and no thumb.
+            assert thumbs(s.ui, s.at + 200 * MS).len() == (if count < 10 { 0 } else { 1 })
+            if count >= 10 { assert thumb(s) == was }
+            point(mut s, .Move, ON, from + 60.0)
+            point(mut s, .Move, ON, from + 50.0)
+        }
+        assert near(thumb(s).y, was.y)
+        point(mut s, UP, ON, from + 50.0)
+        // Nothing is held any more.
+        let top = seen(s)[0]
+        point(mut s, .Move, ON, from + 90.0)
+        assert seen(s)[0] == top
+    }
+}
+
+test "the pointer is free when the node goes away during a drag" {
+    let s = show(Rows { count: 200 })
+    wheel(mut s, -30.0)
+    point(mut s, DOWN, ON, 5.0)
+    assert s.ui.kept().bar.is_some()
+    s.me.gone = true
+    s.ui.build(mut s.me, rows)
+    assert s.ui.kept().bar is .None && s.ui.next_wake() is .None
+    point(mut s, .Move, ON, 90.0)
+    point(mut s, UP, ON, 90.0)
+    s.me.gone = false
+    s.ui.build(mut s.me, rows)
+    point(mut s, DOWN, 50.0, 90.0)
+    point(mut s, UP, 50.0, 90.0)
+    assert s.me.clicks == 1
+}
+
+test "Escape, another button and leaving the window do not end a drag, and losing the pointer does" {
+    let s = show(Rows { count: 200 })
+    wheel(mut s, -30.0)
+    point(mut s, DOWN, ON, 5.0)
+    send(mut s, .Key(ichor.event.Key { down: true, name: .Escape }))
+    point(mut s, .Down { button: .Right, clicks: 1 }, ON, 5.0)
+    point(mut s, .Up { button: .Right }, ON, 5.0)
+    point(mut s, .Leave, 0.0, 0.0)
+    point(mut s, .Move, 900.0, 105.0)
+    assert near(thumb(s).y, 102.0, 2.0)
+    s.at += 5000 * MS
+    assert s.ui.next_wake() is .None && thumbs(s.ui, s.at)[0].1 == 1.0
+    point(mut s, .Cancel, 0.0, 0.0)
+    let top = seen(s)[0]
+    point(mut s, .Move, ON, 5.0)
+    assert seen(s)[0] == top
+}
+
+priv const MENU_BAR: ichor.Color = ichor.Color { rgba: 0xff0000aa }
+
+/// A field, and a page 200 wide with a list in it that has a menu. Both scroll, and their right edges meet.
+struct Desk { text: str = "", menu: bool = false, wide: bool = false, hits: u64 = 0 }
+
+priv fn desk(mut ui: ichor.Ui, mut me: Desk) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true, bar: BAR) { ui =>
+            ui.field("Name", mut me.text)?
+            ui.column(width: .Fill(1.0), height: .Fixed(100.0), scroll_y: true, bar: INNER) { ui =>
+                for i in 0..20u64 { ui.keyed(i) { ui => ui.button("$i", style: ichor.Style { width: .Fill(1.0), height: .Fixed(20.0) }) { me.hits += 1 }? } }
+                if me.menu {
+                    ui.popover(focus: true, style: ichor.Style { width: if me.wide { .Fill(1.0) } else { .Fixed(100.0) }, height: .Fixed(50.0), scroll_y: true, bar: MENU_BAR }) { ui =>
+                        ui.on_dismiss() { me.menu = false }?
+                        for i in 0..9u64 { ui.keyed(i) { ui => ui.button("entry $i", style: ichor.Style { height: .Fixed(20.0) }) {}? } }
+                    }
+                }
+            }
+            ui.column(height: .Fixed(500.0)) { _ => }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn at_desk(mut ui: ichor.Ui, mut me: Desk, kind: ichor.event.PointerKind, at: ichor.Point) { ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at }), desk) }
+priv fn roll(mut ui: ichor.Ui, mut me: Desk, at: ichor.Point, dy: f32) { ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at, dx: 0.0, dy, unit: .Points, phase: .Notch }), desk) }
+
+test "only what the wheel moves shows its bar, and the one of the outer node lies on top" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Desk {}
+    ui.build(mut me, desk)
+    let list = ichor.Point { x: 50.0, y: 80.0 }
+    roll(mut ui, mut me, list, -30.0)
+    assert thumbs(ui, 200 * MS, INNER).len() == 1 && thumbs(ui, 200 * MS, BAR).is_empty()
+    // At its end the page moves instead.
+    roll(mut ui, mut me, list, -1000.0)
+    let inner = thumbs(ui, 200 * MS, INNER)
+    roll(mut ui, mut me, list, -10.0)
+    assert thumbs(ui, 200 * MS, BAR).len() == 1
+    let (page, box) = (thumbs(ui, 200 * MS, BAR)[0].0, thumbs(ui, 200 * MS, INNER)[0].0)
+    assert box.y == inner[0].0.y - 10.0 && box.x == page.x
+    // Where both are, a press takes the one that is drawn last.
+    let on = ichor.Point { x: 195.0, y: 50.0 }
+    assert on.y > page.y && on.y < page.y + page.h && on.y < box.y
+    at_desk(mut ui, mut me, DOWN, on)
+    at_desk(mut ui, mut me, .Move, ichor.Point { y: on.y + 9.0, ..on })
+    assert near(thumbs(ui, 200 * MS, BAR)[0].0.y, page.y + 9.0) && me.hits == 0
+    at_desk(mut ui, mut me, UP, on)
+
+    // Also when that one came up first.
+    let again = ichor.Ui.new(VIEW)
+    again.build(mut me, desk)
+    let top = again.tree.id_at(again.tree.first_child(0))
+    again.scroll_to(top, 0.0, 10.0)
+    roll(mut again, mut me, list, -30.0)
+    assert thumbs(again, 200 * MS, INNER).len() == 1
+    at_desk(mut again, mut me, DOWN, on)
+    at_desk(mut again, mut me, .Move, ichor.Point { y: on.y + 9.0, ..on })
+    assert again.scroll(top).y > 20.0
+}
+
+test "a press on a bar leaves the focus where it is, and closes a menu only from outside" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Desk {}
+    ui.build(mut me, desk)
+    at_desk(mut ui, mut me, DOWN, ichor.Point { x: 20.0, y: 10.0 })
+    at_desk(mut ui, mut me, UP, ichor.Point { x: 20.0, y: 10.0 })
+    let field = ui.focused()
+    assert field.is_some()
+    roll(mut ui, mut me, ichor.Point { x: 50.0, y: 80.0 }, -30.0)
+    let bar = thumbs(ui, 200 * MS, INNER)[0].0
+    let on = ichor.Point { x: bar.x, y: bar.y + 2.0 }
+    for kind in [DOWN, UP] { at_desk(mut ui, mut me, kind, on) }
+    assert ui.focused() == field && me.hits == 0
+
+    // The bar of the menu itself does not close it.
+    me.menu = true
+    ui.build(mut me, desk)
+    let entry = ui.rect(ui.find(.Button, "entry 1") ?? ui.tree.root())
+    roll(mut ui, mut me, ichor.Point { x: entry.x + 5.0, y: entry.y + 5.0 }, -20.0)
+    let own = thumbs(ui, 200 * MS, MENU_BAR)
+    assert own.len() == 1
+    let focus = ui.focused()
+    for kind in [DOWN, UP] { at_desk(mut ui, mut me, kind, ichor.Point { x: own[0].0.x + 1.0, y: own[0].0.y + 1.0 }) }
+    assert me.menu && ui.focused() == focus
+    // One outside it does what every press there does: it closes the menu, and nothing else.
+    let before = thumbs(ui, 200 * MS, INNER)
+    let free = ichor.Point { x: 195.0, y: before[0].0.y + before[0].0.h - 1.0 }
+    if ui.hit(free) is .Some(id) && ui.layer_of(id.slot) == 0 {
+        for kind in [DOWN, UP] { at_desk(mut ui, mut me, kind, free) }
+        assert !me.menu && thumbs(ui, 200 * MS, INNER)[0].0.y == before[0].0.y
+    } else { assert false }
+}
+
+test "a bar lies above all of its content and below a menu" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Desk { menu: true }
+    ui.build(mut me, desk)
+    let entry = ui.rect(ui.find(.Button, "entry 1") ?? ui.tree.root())
+    roll(mut ui, mut me, ichor.Point { x: entry.x + 5.0, y: entry.y + 5.0 }, -20.0)
+    ui.scroll_to(ui.tree.id_at(ui.tree.first_child(0)), 0.0, 5.0)
+    let row = ui.find(.Button, "3") ?? ui.tree.root()
+    ui.scroll_to(ui.tree.id_at(ui.tree.parent_of(row.slot)), 0.0, 5.0)
+    let scene = ichor.scene.Scene.new(VIEW)
+    ui.paint(mut scene, .Some(200 * MS))
+    let order: Vec<u32> = []
+    for q in scene.quads { if q.fill is .Solid(c) { order.push(if c.with_alpha(1.0) == BAR { 2 } else if c.with_alpha(1.0) == INNER { 1 } else if c.with_alpha(1.0) == MENU_BAR { 3 } else { 0 }) } }
+    // The rows of the list, its bar, that of the page, the entries, and the bar of the menu.
+    assert [k for k in order if k != 0] == [1, 2, 3] && order[order.len() - 1] == 3
+}
+
+test "a menu that covers a bar takes the pointer from it" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Desk { menu: true, wide: true }
+    ui.build(mut me, desk)
+    let page = ui.tree.id_at(ui.tree.first_child(0))
+    ui.scroll_to(page, 0.0, 10.0)
+    let menu = ui.rect(ui.tree.id_at(ui.tree.parent_of((ui.find(.Button, "entry 1") ?? ui.tree.root()).slot)))
+    let on = ichor.Point { x: menu.x + menu.w - 1.0, y: menu.y + 5.0 }
+    assert on.x > 188.0 && thumbs(ui, 200 * MS).len() == 1
+    at_desk(mut ui, mut me, DOWN, on)
+    assert ui.scroll(page).y == 10.0 && ui.kept().bar is .None && me.menu
+}
+
+test "what is under a bar gets no hover and no click while it shows, and both once it is gone" {
+    let s = show(Rows { count: 200 })
+    point(mut s, .Move, ON, 100.0)
+    assert !s.ui.input.state.hover.is_empty()
+    // It comes up under the pointer.
+    send(mut s, .Wheel(ichor.event.Wheel { at: ichor.Point { x: ON, y: 100.0 }, dx: 0.0, dy: -30.0, unit: .Points, phase: .Notch }))
+    assert s.ui.input.state.hover.is_empty()
+    s.at += 9000 * MS
+    assert thumbs(s.ui, s.at)[0].1 == 1.0 && s.ui.next_wake() is .None
+    point(mut s, DOWN, ON, 100.0)
+    point(mut s, UP, ON, 100.0)
+    assert s.me.clicks == 0
+    // Beside it the row has the pointer again, and the bar goes in its time.
+    point(mut s, .Move, 150.0, 100.0)
+    assert !s.ui.input.state.hover.is_empty() && s.ui.next_wake() == .Some(s.at + 1000 * MS)
+    s.at += 1001 * MS
+    point(mut s, DOWN, ON, 100.0)
+    point(mut s, UP, ON, 100.0)
+    assert s.me.clicks == 1
+}
+
+test "a press that began on the content crosses a bar without it" {
+    let s = show(Rows { count: 200 })
+    wheel(mut s, -30.0)
+    point(mut s, DOWN, 50.0, 100.0)
+    point(mut s, .Move, ON, 100.0)
+    point(mut s, UP, ON, 100.0)
+    assert s.me.clicks == 1
+}
+
+test "a bar comes, stays a second and goes, and with less motion it does so at once" {
+    let s = show(Rows { count: 200 })
+    s.ui.paint(mut s.scene, .Some(s.at))
+    assert s.ui.next_wake() is .None && !s.ui.dirty
+    let runs = s.me.runs
+    wheel(mut s, -30.0)
+    let at = s.at
+    assert thumbs(s.ui, at + 50 * MS)[0].1 == 0.5019608 && thumbs(s.ui, at + 1000 * MS)[0].1 == 1.0
+    assert near(thumbs(s.ui, at + 1125 * MS)[0].1, 0.5, 0.01) && thumbs(s.ui, at + 1250 * MS).is_empty()
+    // Without a time everything is at rest.
+    s.ui.paint(mut s.scene)
+    assert !s.scene.quads.any({ q => q.fill is .Solid(c) && c.with_alpha(1.0) == BAR })
+
+    s.ui.paint(mut s.scene, .Some(at + 50 * MS))
+    assert s.ui.dirty
+    s.ui.paint(mut s.scene, .Some(at + 100 * MS))
+    assert !s.ui.dirty && s.ui.next_wake() == .Some(at + 1000 * MS)
+    s.ui.wake(mut s.me, at + 1000 * MS, rows)
+    assert s.ui.dirty && s.ui.next_wake() is .None
+    // Halfway out it turns around, and does not jump.
+    s.ui.paint(mut s.scene, .Some(at + 1125 * MS))
+    s.at = at + 1125 * MS
+    wheel(mut s, -30.0)
+    assert near(thumbs(s.ui, s.at)[0].1, 0.5, 0.01) && thumbs(s.ui, s.at + 50 * MS)[0].1 == 1.0
+    s.ui.wake(mut s.me, s.at + 1000 * MS, rows)
+    s.ui.paint(mut s.scene, .Some(s.at + 1250 * MS))
+    assert !s.ui.dirty && s.ui.bars.shown.is_empty()
+    assert s.me.runs == runs
+
+    s.ui.reduce_motion(true)
+    wheel(mut s, -30.0)
+    assert thumbs(s.ui, s.at)[0].1 == 1.0 && thumbs(s.ui, s.at + 999 * MS)[0].1 == 1.0 && thumbs(s.ui, s.at + 1000 * MS).is_empty()
+    s.ui.paint(mut s.scene, .Some(s.at))
+    assert !s.ui.dirty
+}
+
+test "the content that keeps its place or its end shows no bar, and a call for a row does" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Log { count: 100, follow: true }
+    ui.build(mut me, log)
+    for _ in 0..5 {
+        me.count += 3
+        ui.build(mut me, log)
+        assert thumbs(ui, 200 * MS).is_empty()
+    }
+    me.target.row(10)
+    ui.build(mut me, log)
+    assert thumbs(ui, 200 * MS).len() == 1
+    let same = ui.bars.shown[0].until
+    ui.handle(mut me, 5000 * MS, .Focused(false), log)
+    ui.build(mut me, log)
+    assert ui.bars.shown[0].until == same
+
+    let end = ichor.Ui.new(VIEW)
+    let n: u64 = 50
+    for _ in 0..4 {
+        end.build(mut n, tail)
+        assert thumbs(end, 200 * MS).is_empty()
+        n += 3
+    }
+}
+
+/// A column that asks for its end in every run.
+priv fn tail(mut ui: ichor.Ui, mut n: u64) {
+    ui.column(ichor.Style { scroll_y: true, ..BOX }) { ui =>
+        ui.scroll_to(ui.here(), 0.0, 1.0e9)
+        for i in 0..n { ui.keyed(i) { ui => ui.text("$i", height: .Fixed(20.0)) } }
+    }
+}
+
+@derive(Copy)
+struct Log { count: u64, follow: bool, target: ichor.ListTarget = ichor.ListTarget.new() }
+
+priv fn log(mut ui: ichor.Ui, mut me: Log) {
+    ui.list(mut me, me.count, { _, i => i }, style: BOX, follow: me.follow, show: me.target) { ui, _, i => ui.text("$i", height: .Fixed(20.0)) }
+}
+
+/// Wide and tall, and with one color or none for its bars.
+priv fn sheet(mut ui: ichor.Ui, mut plain: bool) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_x: true, scroll_y: true, bar: if plain { ichor.Color {} } else { BAR }) { ui =>
+        ui.column(width: .Fixed(800.0), height: .Fixed(400.0)) { _ => }
+    }
+}
+
+/// Text whose letters stay where they are, although its box is too small for them.
+priv fn cramped(mut ui: ichor.Ui, mut runs: u64) {
+    runs += 1
+    ui.text("one two three four five six seven eight", width: .Fixed(40.0), height: .Fixed(30.0), scroll_y: true, bar: BAR)
+}
+
+test "text has no bar" {
+    let ui = ichor.Ui.new(VIEW)
+    let runs: u64 = 0
+    ui.build(mut runs, cramped)
+    ui.scroll_to(ui.tree.id_at(ui.tree.first_child(0)), 0.0, 15.0)
+    assert ui.scroll(ui.tree.id_at(ui.tree.first_child(0))).y == 15.0 && thumbs(ui, 200 * MS).is_empty()
+}
+
+test "content that is wide and tall has a bar for each way, and a clear color leaves both out" {
+    for clear in [false, true] {
+        let plain = clear
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut plain, sheet)
+        let id = ui.tree.id_at(ui.tree.first_child(0))
+        ui.scroll_to(id, 600.0, 200.0)
+        let all = thumbs(ui, 200 * MS)
+        if plain {
+            assert all.is_empty()
+            continue
+        }
+        assert all.len() == 2
+        // At both ends, and clear of each other.
+        let (x, y) = (all[0].0, all[1].0)
+        assert x.y == y.x && near(x.x + x.w, 187.0) && near(y.y + y.h, 187.0) && x.intersect(y).is_empty()
+        // The one at the bottom moves the content sideways only.
+        for (kind, to) in [(DOWN, x.x + 5.0), (ichor.event.PointerKind.Move, 7.0), (UP, 7.0)] {
+            ui.handle(mut plain, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: to, y: 195.0 } }), sheet)
+        }
+        assert ui.scroll(id) == ichor.Point { x: 0.0, y: 200.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm(mut s: Show) {
+    s.at += 5000 * MS
+    wheel(mut s, -300.0)
+    s.ui.paint(mut s.scene, .Some(s.at + 50 * MS))
+    point(mut s, DOWN, ON, thumb_y(s) + 5.0)
+    for to in [60.0f32, 61.0, 180.0, 5.0] {
+        point(mut s, .Move, ON, to)
+        s.ui.paint(mut s.scene, .Some(s.at + 200 * MS))
+    }
+    point(mut s, UP, 50.0, 100.0)
+    s.ui.wake(mut s.me, s.at + 1001 * MS, rows)
+    s.ui.paint(mut s.scene, .Some(s.at + 1100 * MS))
+    s.ui.paint(mut s.scene, .Some(s.at + 3000 * MS))
+}
+
+priv fn thumb_y(s: Show) -> f32 {
+    for q in s.scene.quads { if q.fill is .Solid(c) && c.with_alpha(1.0) == BAR { return q.y } }
+    0.0
+}
+
+test "a bar allocates nothing once warm, from the first wheel event until it is gone" {
+    let s = show(Rows { count: 1_000_000, mixed: true })
+    for _ in 0..4 { warm_up(mut s) }
+    warm(mut s)
+    assert s.ui.bars.shown.is_empty()
+}
+
+priv fn warm_up(mut s: Show) {
+    s.at += 5000 * MS
+    wheel(mut s, -300.0)
+    s.ui.paint(mut s.scene, .Some(s.at + 50 * MS))
+    point(mut s, DOWN, ON, thumb_y(s) + 5.0)
+    for to in [60.0f32, 61.0, 180.0, 5.0] {
+        point(mut s, .Move, ON, to)
+        s.ui.paint(mut s.scene, .Some(s.at + 200 * MS))
+    }
+    point(mut s, UP, 50.0, 100.0)
+    s.ui.wake(mut s.me, s.at + 1001 * MS, rows)
+    s.ui.paint(mut s.scene, .Some(s.at + 3000 * MS))
+}
+
+test "a drag is kept, and a bar that shows makes no difference once the pointer has left" {
+    let s = show(Rows { count: 200 })
+    let quiet = s.clone()
+    // In the same place, but the bar has gone already.
+    wheel(mut s, -100.0)
+    quiet.at += 5000 * MS
+    wheel(mut quiet, -100.0)
+    quiet.ui.paint(mut quiet.scene, .Some(quiet.at + 2000 * MS))
+    assert quiet.ui.bars.shown.is_empty()
+    point(mut s, .Leave, 0.0, 0.0)
+    point(mut quiet, .Leave, 0.0, 0.0)
+    assert s.ui.kept(s.at) == quiet.ui.kept(quiet.at)
+    let (a, b) = (s.clone(), quiet.clone())
+    for kind in [DOWN, UP] {
+        point(mut a, kind, ON, 100.0)
+        point(mut b, kind, ON, 100.0)
+    }
+    assert a.me.clicks == 1 && b.me.clicks == 1
+
+    wheel(mut s, -1.0)
+    wheel(mut quiet, -1.0)
+    let y = thumb(s).y + 4.0
+    point(mut s, DOWN, ON, y)
+    assert s.ui.kept(s.at) != quiet.ui.kept(quiet.at)
+    point(mut quiet, DOWN, ON, y)
+    assert s.ui.kept(s.at) == quiet.ui.kept(quiet.at)
+}
