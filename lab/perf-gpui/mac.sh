@@ -9,7 +9,8 @@
 #
 # CASES="wheel one" in front of the last three takes only those cases.
 # `lab.perf_gpui.main table offscreen|window DIR` then prints the table, on any machine.
-# Needs Xcode, cargo and blood 0.0.19. Leave the machine alone while it measures.
+# Needs Xcode, cargo and blood 0.0.19. Leave the machine alone while it measures. `ichor.patch` fits the
+# renderer of 299ba41, so check that out first.
 set -eu
 out="$HOME/ichor-gpui"
 

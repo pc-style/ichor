@@ -1,0 +1,92 @@
+namespace ichor.render
+
+/// A small generator, so a failing history can be built again from its seed.
+@derive(Copy)
+priv struct Rolls { state: u32 }
+@overflow(wrap)
+priv fn Rolls.below(mut r: Rolls, n: u32) -> u32 {
+    r.state = r.state * 1664525 + 1013904223
+    (r.state >> 16) % n
+}
+
+/// Two atlas pages and an image that come, change size, get texels and go.
+priv fn any_changes(mut r: Rolls, mut sizes: [u32; 3]) -> ichor.scene.TextureUpdates {
+    let u = ichor.scene.TextureUpdates.new()
+    for _ in 0..r.below(6) {
+        let which = r.below(3)
+        let id = if which < 2 { ichor.scene.TextureId.mask_page(which) } else { ichor.scene.TextureId.image(0) }
+        let size = sizes[which]
+        match r.below(8) {
+            0 => {
+                sizes[which] = 4 * (1 + r.below(3))
+                u.create(id, sizes[which], sizes[which])
+            }
+            1 => {
+                sizes[which] = 0
+                u.remove(id)
+            }
+            _ if size > 0 => {
+                // Few choices, so that writes often hit the same tile or a part of it.
+                let (x, y) = (r.below(size / 4) * 4, r.below(size / 4) * 4)
+                let tile = if r.below(3) == 0 { ichor.scene.Tile { u: 0, v: 0, w: size.to_u16(), h: size.to_u16() } } else { ichor.scene.Tile { u: x.to_u16(), v: y.to_u16(), w: 4, h: 4 } }
+                let texels = Vec.zeroed_u8(tile.w.to_u64() * tile.h.to_u64() * id.kind().texel_bytes())
+                for i in 0..texels.len() { texels[i] = r.below(256).to_u8() }
+                u.write(id, tile, texels)
+            }
+            _ => {}
+        }
+    }
+    u
+}
+
+/// Applies `u` as a GPU does, for which a write outside its texture is a mistake. When the GPU fails, the
+/// textures themselves still come and go, but nothing clears them and no texel reaches them.
+priv fn apply(mut c: CpuRenderer, u: ichor.scene.TextureUpdates, fails: bool) {
+    for change in u.changes {
+        if fails && change is .Write { .. } { continue }
+        let one = ichor.scene.TextureUpdates { changes: [change], bytes: u.bytes.clone() }
+        if change is .Write { id, tile, .. } && c.textures.lookup(id) is .Some(t) {
+            assert tile.u.to_u32() + tile.w.to_u32() <= t.w && tile.v.to_u32() + tile.h.to_u32() <= t.h
+        }
+        c.update(one)
+        if fails && change is .Create { id, width, height } {
+            let junk = Texture { w: width, h: height, texel_bytes: id.kind().texel_bytes(), texels: Vec.filled(width.to_u64() * height.to_u64() * id.kind().texel_bytes(), 238u8) }
+            c.textures.insert(id, move junk)
+        }
+    }
+}
+
+test "texture changes that a frame lost are made again, whatever came after them" {
+    for seed in 1..200u32 {
+        let r = Rolls { state: seed * 7919 }
+        let sizes: [u32; 3] = [0; 3]
+        let want = CpuRenderer.new()
+        let got = CpuRenderer.new()
+        let lost = ichor.scene.TextureUpdates.new()
+        // Frame 3 fails, and the GPU still draws the two after it.
+        for frame in 0..6u32 {
+            let u = any_changes(mut r, mut sizes)
+            apply(mut want, u, false)
+            apply(mut got, u, frame == 3)
+            if frame >= 3 { add_changes(mut lost, u.changes, u.bytes) }
+        }
+        apply(mut got, lost, false)
+        for id in [ichor.scene.TextureId.mask_page(0), ichor.scene.TextureId.mask_page(1), ichor.scene.TextureId.image(0)] {
+            match (want.textures.lookup(id), got.textures.lookup(id)) {
+                (.Some(a), .Some(b)) => assert a.w == b.w && a.h == b.h && a.texels == b.texels
+                (a, b) => assert a is .None && b is .None
+            }
+        }
+    }
+}
+
+test "a picture that changes all the time is lost once, not once a frame" {
+    let lost = ichor.scene.TextureUpdates.new()
+    let id = ichor.scene.TextureId.image(0)
+    for n in 0..100u32 {
+        let u = ichor.scene.TextureUpdates.new()
+        u.write(id, ichor.scene.Tile { u: 0, v: 0, w: 1, h: 1 }, [n.to_u8(), 0, 0, 255])
+        add_changes(mut lost, u.changes, u.bytes)
+    }
+    assert lost.changes.len() == 1
+}
