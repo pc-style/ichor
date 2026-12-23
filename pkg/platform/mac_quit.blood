@@ -1,0 +1,44 @@
+/// Quitting for somebody else: the Dock, a script, a logout or a shutdown sends an Apple event and waits
+/// for its answer. AppKit would answer at once, "cancelled" unless the process ends right there, and then
+/// macOS tells the user that the program interrupted the logout. So the event is ours: the program hears
+/// `QuitRequested`, and the answer waits until the platform closes. macOS waits 45 seconds for it.
+///
+/// Command-Q takes the other way, through `mac_should_quit`, since nobody waits for an answer to it.
+namespace ichor.platform
+
+/// `aevt` and `quit`.
+priv const CORE_EVENT: u32 = 0x6165_7674
+priv const QUIT_EVENT: u32 = 0x7175_6974
+
+/// The addresses of the functions below.
+priv extern service QuitMethods {
+    @c_symbol("ichor_mac_quit_event") fn quit_event() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj) -> ()>;
+}
+
+/// What `IchorDelegate` adds.
+priv fn mac_quit_methods(mut b: objc.ClassBuilder) needs { QuitMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    mac_method(mut b, c"ichorQuit:reply:", QuitMethods.quit_event(), "v@:@@")
+}
+
+/// Takes the event from AppKit, which has its own handler for it once the application launched.
+priv fn mac_quit_start(delegate: Obj) needs { Cocoa } {
+    Cocoa.on_apple_event(Cocoa.apple_events(Cocoa.ns_apple_events()), delegate, Cocoa.selector(c"ichorQuit:reply:"), CORE_EVENT, QUIT_EVENT)
+}
+
+@c_fn("ichor_mac_quit_event")
+pub fn mac_quit_event(this: Obj, cmd: objc.ObjcSel, event: Obj, reply: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        if Cocoa.suspend_event(Cocoa.apple_events(Cocoa.ns_apple_events())) is .Some(asked) { mac_with(slot) { mut s => s.quits.push(asked) } }
+        mac_push(slot, .App { at: mac_now(), what: .QuitRequested })
+    }
+}
+
+/// The program is done with its windows, so everybody who asked it to quit gets a yes.
+priv fn mac_quit_stop(quits: Vec<Obj>) needs { Cocoa } {
+    let events = Cocoa.apple_events(Cocoa.ns_apple_events())
+    // It does not retain the delegate.
+    Cocoa.off_apple_event(events, CORE_EVENT, QUIT_EVENT)
+    for asked in quits { Cocoa.resume_event(events, asked) }
+}
