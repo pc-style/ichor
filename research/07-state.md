@@ -183,6 +183,10 @@ A table is a header above a `ui.list`, both in a container that scrolls sideways
 
 **While a menu is open over the rows, no key chooses any of them.** Shift with an arrow and "Select All" used to reach the table behind the menu of a row, and "Remove" then took rows that the user never chose. Thread 11 found this with random tests. The entry "Select All" is disabled as long as the menu has the focus.
 
+**A menu that the program scrolls out of sight closes once the focus goes on from it** (`Ui.close_hidden`). It used to wait there and show again later without the focus, for a row that was no longer the chosen one. A popover that loses the focus because it goes out of sight remembers where that went (`Trace` in `above.blood`). If the focus is still there when the popover is back in sight, it takes the focus again. If the focus moves on, `on_dismiss` runs once, also when the view then leaves the popover open. A row of a table has nothing in it that could have the focus, so it goes to the table and the menu closes at once. A popover that never had the focus stays, and so does one with an open question in it.
+
+**The entry of a menu goes by a copy of `Chosen`**, made when the menu opens. A screen reader can select rows behind an open menu, and so can the program. `lab/state_table/search.blood` and the guide show it.
+
 **Dragging an edge does not end the pass**, so the `catch` around `ui.heads` runs only for another order. It used to sort all rows for each point that the edge moved. A drag that is broken off gives every column back the width that the user had made it, or none.
 
 What Blood refuses, and so shaped this:

@@ -408,6 +408,182 @@ test "Escape and a press outside close a menu that is out of sight" {
     assert !d.me.menu && d.me.log == "status "
 }
 
+/// Scrolls the list back to where it was, as the program does.
+priv fn carry_back(mut d: FileDesk) {
+    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, 0.0)
+    d.ui.build(mut d.me, files)
+    assert box_of(d, "File").y == 50.0
+}
+
+test "a menu that the program scrolled out of sight closes once the focus goes on, but not before" {
+    // The focus is still where the menu left it, so it takes that again.
+    let d = carried_away()
+    carry_back(mut d)
+    assert d.me.menu && focus_is_on(d, "New") && box_of(d, "New").y == 84.0
+    // It works as if it had never been away.
+    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, 90.0)
+    d.ui.build(mut d.me, files)
+    assert d.me.menu && focus_is_on(d, "File")
+    d.ui.handle(mut d.me, 0, .Key(TAB.clone()), files)
+    assert !d.me.menu && focus_is_on(d, "Status")
+    carry_back(mut d)
+    assert !d.me.menu && d.ui.find(.Button, "New").is_none() && focus_is_on(d, "Status")
+}
+
+struct Aside {
+    shown: bool = true
+    /// Whether the view does what the user wants.
+    obeys: bool = true
+    asked: u64 = 0
+    /// Whether the popover takes the focus. If not, it is like suggestions below a field.
+    takes: bool = true
+    query: str = ""
+    /// Whether the popover holds a question.
+    asking: bool = false
+}
+
+/// A list that scrolls, 100 tall. In it is a row with a field, a button and a popover that belongs to both.
+fn aside(mut ui: ichor.Ui, mut me: Aside) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fixed(100.0), scroll_y: true) { ui =>
+            ui.row(height: .Fixed(40.0)) { ui =>
+                ui.field("Search", mut me.query)?
+                ui.button("Go", style: PLAIN) {}?
+                if me.shown {
+                    ui.popover(focus: me.takes, style: BARE) { ui =>
+                        ui.on_dismiss() { me.asked += 1; if me.obeys { me.shown = false } }?
+                        ui.button("First", style: PLAIN) {}?
+                        if me.asking {
+                            ui.modal("Sure?") { ui =>
+                                ui.on_dismiss() { me.asking = false }?
+                                ui.button("Yes", style: PLAIN) {}?
+                                ui.button("No", style: PLAIN) {}?
+                            }
+                        }
+                    }
+                }
+            }
+            ui.column(height: .Fixed(500.0)) { _ => }
+        }
+        ui.button("Status", style: PLAIN) {}?
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct AsideDesk { ui: ichor.Ui, me: Aside }
+
+/// With the focus in the field before the popover opens.
+priv fn aside_desk(move me: Aside) -> AsideDesk {
+    let shown = me.shown
+    me.shown = false
+    let d = AsideDesk { ui: ichor.Ui.new(SPACE), me }
+    d.ui.build(mut d.me, aside)
+    d.key(TAB)
+    assert d.holder() == "Search"
+    d.me.shown = shown
+    d.ui.build(mut d.me, aside)
+    d
+}
+
+fn AsideDesk.key(mut d: AsideDesk, k: ichor.event.Key) { d.ui.handle(mut d.me, 0, .Key(k.clone()), aside) }
+
+fn AsideDesk.holder(d: AsideDesk) -> str { match d.ui.focused() { .Some(id) => d.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// Moves the focus as a tool does, which scrolls nowhere.
+fn AsideDesk.go_to(mut d: AsideDesk, name: str) { d.ui.handle(mut d.me, 0, .Access(.Act { node: d.ui.find(.Button, name) ?? d.ui.tree.root(), action: .Focus }), aside) }
+
+/// Scrolls as the program does.
+fn AsideDesk.carry(mut d: AsideDesk, y: f32) {
+    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, y)
+    d.ui.build(mut d.me, aside)
+}
+
+test "a view hears once that a menu out of sight has to go, also when it leaves the menu open" {
+    // The button is in the same row, so to go there by key brings the menu back into view as well.
+    for (by_key, to) in [(true, "Go"), (false, "Go"), (false, "Status")] {
+        let d = aside_desk(Aside { obeys: false })
+        assert d.holder() == "First"
+        d.carry(90.0)
+        assert d.holder() == "Search" && d.me.asked == 0
+        if by_key { d.key(TAB) } else { d.go_to(to) }
+        for _ in 0..3 {
+            assert d.holder() == to && d.me.asked == 1 && d.me.shown
+            d.ui.build(mut d.me, aside)
+            d.key(ichor.event.Key { down: true, name: .Up })
+        }
+        if to == "Go" { continue }
+        // The focus stays outside, whatever comes into view.
+        for y in [0.0f32, 90.0, 0.0] {
+            d.carry(y)
+            assert d.holder() == "Status" && d.me.asked == 1 && d.me.shown
+        }
+    }
+    // When the user scrolls it away, the view hears of it then, and not again for the focus.
+    let d = aside_desk(Aside { obeys: false })
+    d.ui.handle(mut d.me, 0, .Wheel(ichor.event.Wheel { at: spot(300.0, 50.0), dx: 0.0, dy: -90.0, unit: .Points, phase: .Notch }), aside)
+    assert d.holder() == "Search" && d.me.asked == 1
+    d.go_to("Status")
+    assert d.holder() == "Status" && d.me.asked == 1 && d.me.shown
+}
+
+test "suggestions that never had the focus stay open while they are out of sight and the focus goes on" {
+    let d = aside_desk(Aside { takes: false })
+    assert d.holder() == "Search"
+    d.carry(90.0)
+    d.key(TAB)
+    d.carry(90.0)
+    d.key(TAB)
+    assert d.me.asked == 0 && d.me.shown
+    d.carry(0.0)
+    assert d.me.asked == 0 && d.me.shown && d.ui.find(.Button, "First").is_some()
+}
+
+test "a question asked from a menu stays, and the menu around it, while its row is out of sight" {
+    let d = aside_desk(Aside { asking: true })
+    assert d.holder() == "Yes"
+    d.carry(90.0)
+    assert d.holder() == "Yes"
+    for name in ["No", "Yes", "No"] {
+        d.key(TAB)
+        assert d.holder() == name && d.me.asking && d.me.shown && d.me.asked == 0
+    }
+    // The answer gives the focus back to the field, and the list goes there, so the menu is back as well.
+    d.key(ESCAPE)
+    assert !d.me.asking && d.me.shown && d.me.asked == 0 && d.holder() == "First"
+}
+
+/// A button "Hide" that is there only while the menu is open.
+fn fleeting(mut ui: ichor.Ui, mut me: Aside) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fixed(100.0), scroll_y: true) { ui =>
+            ui.row(height: .Fixed(40.0)) { ui =>
+                ui.button("Go", style: PLAIN) {}?
+                if me.shown { ui.popover(focus: true, style: BARE) { ui =>
+                    ui.on_dismiss() { me.shown = false }?
+                    ui.button("First", style: PLAIN) {}?
+                } }
+            }
+            ui.column(height: .Fixed(500.0)) { _ => }
+        }
+        if me.shown { ui.button("Hide", style: PLAIN) {}? }
+        ui.button("Status", style: PLAIN) {}?
+    } catch { ichor.Done {} => {} }
+}
+
+test "the focus goes on when a menu that closes out of sight takes along what has it" {
+    let me = Aside { shown: false }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, fleeting)
+    ui.handle(mut me, 0, .Key(TAB.clone()), fleeting)
+    me.shown = true
+    ui.build(mut me, fleeting)
+    ui.scroll_to(ui.tree.id_at(ui.tree.first_child(0)), 0.0, 90.0)
+    ui.build(mut me, fleeting)
+    assert ui.focused() == ui.find(.Button, "Go")
+    ui.handle(mut me, 0, .Access(.Act { node: ui.find(.Button, "Hide") ?? ui.tree.root(), action: .Focus }), fleeting)
+    assert !me.shown && ui.find(.Button, "Hide").is_none()
+    assert ui.focused() == ui.find(.Button, "Status")
+}
+
 struct LongDesk { menu: Option<u64> = .None, log: str = "" }
 
 /// A list of 200 rows, 20 tall each. A row opens a menu.
