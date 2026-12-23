@@ -13,7 +13,7 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 ## Rules
 
 - The framework is written in Blood. Foreign code is limited to thin platform bridges and shaders, and `docs/FOREIGN.md` lists every such file with its reason.
-- No dependency on `pkg/ui`, GPUI or Rune. Low-level Blood packages such as `objc`, `gpu`, `shader`, `verify` and `motion` are fine when the reason is written down.
+- No dependency on `pkg/ui`, GPUI or Rune. Low-level Blood packages such as `objc`, `gpu`, `shader`, `verify` and `motion` are fine when the reason is written down. `vt`, a terminal emulator in pure Blood, and `pty`, which starts a program on a pseudo-terminal, are allowed only in `lab/terminal`: they spare us writing both again, and an app built with Ichor must not get them. `vt` brings Blood's `ui.tokens` with it, which our code does not use.
 - Never assume a feature works because another language has it. Compile it. Mark each claim in a report as verified (with the experiment) or unverified.
 - A type that views write by name, such as `ichor.Color`, is declared in the namespace `ichor`, whichever package it is in.
 - Logical points are `f32`. Device pixels exist only in the renderer.
