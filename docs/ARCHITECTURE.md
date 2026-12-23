@@ -52,6 +52,10 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **Keys become actions.** An application lists its actions in an enum, ties chords to them with `ui.bind` before the first build, and says in the view who does them: `ui.on_action(Act.Save) { file.save() }?`. The innermost container around the focus that has a handler runs it. A key that begins a chord and also means something alone is held back for one second at most, so a loop of its own has to call `Ui.wake` at `Ui.deadline`.
 
+**Keys, text and presses reach a view the same way as clicks.** `ui.on_key() { k => .. }?`, `ui.on_text(caret) { t => .. }?` and `ui.on_pointer() { p => .. }?` belong to the container they are called in. A key goes to the keymap first, then from the focus outwards, to each node as a key and then as the text it types. Tab, Enter and Space act only when nobody took them. A drag stays with the box it began on. A view cannot call the system, so copying, pasting and the place of the input method are requests that `ichor.app.run` carries out after each event.
+
+**A container says what it is** with `ui.role(.Checkbox, task.title, value: .Checked(task.done))`. Screen readers and tests read the same entry, so a test finds a control by the name a user hears. `ichor.access.Role` is the only list of roles.
+
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
 `Ui` is one concrete, owned struct. An earlier plan (H1, in `lab/h1` and `lab/api_h1`) made it a service. Passing it explicitly won on every point we measured, in `lab/explicit` and `lab/language_cost`:
@@ -64,7 +68,7 @@ Input is routed by `NodeId`, along the ancestors of the topmost region under the
 | A view passed to the runtime | Only as a closure written inside `provide` | An ordinary function |
 | Purity | A view can use any service | The compiler refuses a view that uses one |
 
-The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads the clock, a file or the network does not compile, even inside a closure. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
+The last row is a guarantee other frameworks lack. A view is passed as a `fn` value, and those "capture no environment or ambient services". A view that reads a file, the network or `std.sys.Clock` does not compile, even inside a closure. There is one known hole: `std.perf.now_ns()` is an ordinary function, so a view can call it and differ from one build to the next. Services remain the way to reach the outside world, in the code that carries out requests and in tests that replace it.
 
 **A handler is a block that ends the input pass.** `ui.button("Remove") { items.remove(i) }?` runs the block when the button is clicked and then leaves every view by way of `fails { Done }`. The build that follows is the first code to see the changed state, so a list that shrank or an index that went stale cannot stop the program. Thread 09 wrote five small applications in three forms (`lab/api_stop`, `lab/api_ui`):
 

@@ -1,0 +1,276 @@
+/// Handlers for keys, text and the pointer. Each runs in the container that it is called in, and ends
+/// the pass like `on_click`.
+///
+/// ```text
+/// ui.row() { ui =>
+///     ui.on_key() { k => list.move_by(k) }?
+///     ui.on_text(caret) { t => line.edit(t) }?
+///     ui.on_pointer() { p => slider.set(p.at.x) }?
+/// }
+/// ```
+namespace ichor
+
+/// Text for the node that has the focus.
+@derive(Eq)
+pub enum Typed {
+    /// Insert this. It was typed, pasted, or is what a composition became. It may hold line breaks.
+    Insert(str)
+    /// The unfinished text of the input method, in place of the one before. Empty text ends the
+    /// composition and leaves nothing behind.
+    Compose(ichor.event.Composition)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PressKind {
+    Down
+    /// The pointer moved with the button held, inside the box or outside it.
+    Drag
+    Up
+    /// The system took the pointer away. Go back to what was before `Down`.
+    Cancel
+}
+
+/// A button that went down on a box, and what follows until it is up again.
+@derive(Copy, Eq)
+pub struct Press {
+    pub kind: PressKind
+    pub button: ichor.event.Button
+    /// From the top-left corner of the box.
+    pub at: ichor.core.Point
+    /// 2 for a double click. The same from `Down` to `Up`.
+    pub clicks: u8
+    pub mods: ichor.event.Mods
+}
+
+/// What the `Event` steps of a window event are about.
+enum News {
+    Nothing
+    Pointer(ichor.event.Pointer)
+    Wheel(ichor.event.Wheel)
+    Text(Typed)
+}
+
+/// What a node has handlers for, one bit for each `Delivery`.
+@derive(Copy)
+priv struct Wants {
+    /// As of the last build.
+    bits: u8 = 0
+    /// In the build that is running, if `run` is its number.
+    next: u8 = 0
+    run: u32 = 0
+}
+
+/// The node that took a press gets the rest of it, wherever the pointer is.
+@derive(Copy)
+priv struct Grip {
+    node: ichor.core.NodeId
+    button: ichor.event.Button
+    clicks: u8
+}
+
+@derive(Copy)
+priv struct Caret {
+    node: ichor.core.NodeId
+    at: ichor.core.Rect
+}
+
+/// Where typed text goes.
+@derive(Copy, Eq)
+pub struct TextPlace {
+    /// Changes when an unfinished composition must not go on, because the focus moved or a press ended
+    /// it. Turn the text input off and on again then.
+    pub session: u32
+    /// In window points.
+    pub caret: ichor.core.Rect
+}
+
+/// Runs `act` for a key while the focus is in the container around this call. `act` returns whether it
+/// used the key. **If it returns false it must not have changed anything:** the key goes on to
+/// `on_text`, to the containers further out, and then to Tab, Enter and Space.
+@inline
+pub fn Ui.on_key(mut ui: Ui, act: (ichor.event.Key) -> bool) fails { Done } {
+    let id = ui.tree.current()
+    if ui.takes(id, .Key) && act(ui.key) { ui.done()? }
+}
+
+/// Runs `act` for text while the focus is in the container around this call, and lets the container
+/// have the focus. `caret` is where the text goes, from the top-left corner of the box. The input
+/// method shows its candidates there. The key for pasting brings the text of the clipboard here too.
+@inline
+pub fn Ui.on_text(mut ui: Ui, caret: ichor.core.Rect, act: (Typed) -> ()) fails { Done } {
+    let id = ui.tree.current()
+    ui.set_caret(id, caret)
+    if ui.asks_for(code_of(Edit.Paste)) {
+        ui.wants_paste = true
+        ui.done()?
+    }
+    if ui.takes(id, .Text) {
+        act(ui.typed)
+        ui.done()?
+    }
+}
+
+/// Runs `act` when `button` goes down on the container around this call, and for all that follows until
+/// it is up. A control inside the container keeps its own clicks, and lets other buttons through. No
+/// click follows a press that `act` heard.
+@inline
+pub fn Ui.on_pointer(mut ui: Ui, button: ichor.event.Button = .Left, act: (Press) -> ()) fails { Done } {
+    let id = ui.tree.current()
+    if ui.takes(id, .Pointer) && ui.press.button == button {
+        act(ui.press)
+        ui.done()?
+    }
+}
+
+/// Whether the focus is on the node or inside it. The view runs again when the focus moves.
+pub fn Ui.has_focus(mut ui: Ui, id: ichor.core.NodeId) -> bool {
+    if ui.pass is .Build { ui.follows_focus = true }
+    ui.input.state.focus.contains(id)
+}
+
+/// Notes in a build that the node has a handler for `what`, and says in an input pass whether it has
+/// to run.
+fn Ui.takes(mut ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
+    if ui.pass is .Build {
+        let i = id.slot.to_u64()
+        if ui.wants[i].run != ui.run {
+            ui.wants[i] = Wants { bits: ui.wants[i].bits, next: 0, run: ui.run }
+            ui.listeners.push(id)
+        }
+        ui.wants[i].next |= bit_of(what)
+    }
+    ui.hears(id, what)
+}
+
+priv fn bit_of(what: Delivery) -> u8 { match what { .Click => 1, .Action => 2, .Key => 4, .Text => 8, .Pointer => 16 } }
+
+/// Whether the node had a handler for `what` in the last build.
+fn Ui.listens(ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
+    ui.tree.contains(id) && ui.wants[id.slot.to_u64()].bits & bit_of(what) != 0
+}
+
+/// Ends the notes of a build. What can have the focus and where the pointer stops follow from them.
+fn Ui.settle_listeners(mut ui: Ui) {
+    for id in ui.listened { if ui.wants[id.slot.to_u64()].run != ui.run { ui.set_wants(id, 0) } }
+    for id in ui.listeners { ui.set_wants(id, ui.wants[id.slot.to_u64()].next) }
+    std.mem.swap(mut ui.listeners, mut ui.listened)
+    ui.listeners.clear()
+}
+
+priv fn Ui.set_wants(mut ui: Ui, id: ichor.core.NodeId, bits: u8) {
+    let i = id.slot.to_u64()
+    if ui.wants[i].bits == bits { return }
+    ui.wants[i].bits = bits
+    ui.relist = true
+    ui.unplaced = true
+    ui.watch.changed([id.slot])
+}
+
+/// Says where the caret of a node that takes text is, from the top-left corner of its box. Each build
+/// forgets it, and it can be set again after the boxes are placed.
+fn Ui.set_caret(mut ui: Ui, id: ichor.core.NodeId, at: ichor.core.Rect) {
+    for c in mut ui.carets {
+        if c.node == id {
+            c.at = at
+            return
+        }
+    }
+    ui.carets.push(Caret { node: id, at })
+}
+
+/// Where typed text goes, or none when nothing around the focus takes any.
+pub fn Ui.text_input(ui: Ui) -> Option<TextPlace> {
+    let n = ui.input.state.focus.len()
+    while n > 0 {
+        n -= 1
+        let id = ui.input.state.focus[n]
+        if !ui.listens(id, .Text) { continue }
+        let box = ui.boxes[id.slot.to_u64()]
+        let at = ichor.core.Rect { h: box.h }
+        for c in ui.carets { if c.node == id { at = c.at } }
+        return .Some(TextPlace { session: ui.session, caret: ichor.core.Rect { x: box.x + at.x, y: box.y + at.y, w: at.w, h: at.h } })
+    }
+    .None
+}
+
+/// Hands a key to the nodes around the focus, innermost first. A node hears the key and then what it
+/// types, before the next node hears of either. Returns whether one took it.
+fn Ui.type_key<S: std.Storable>(mut ui: Ui, mut state: S, move k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) -> bool {
+    ui.key = k
+    while ui.input.visit() is .Some(v) {
+        if v.phase is .Capture { continue }
+        if ui.listens(v.node, .Key) && ui.deliver(mut state, v.node, .Key, view) { return true }
+        if !ui.key.down || ui.key.text.is_empty() || !ui.listens(v.node, .Text) { continue }
+        ui.typed = .Insert(ui.key.text.clone())
+        if ui.deliver(mut state, v.node, .Text, view) { return true }
+    }
+    false
+}
+
+/// Hands text from the input method or the clipboard to the innermost node that takes it.
+fn Ui.type_text<S: std.Storable>(mut ui: Ui, mut state: S, t: Typed, view: fn(mut Ui, mut S) -> ()) {
+    let unfinished: view str = match t { .Compose(c) => c.text, .Insert(_) => "" }
+    // The end of a composition that a press or the focus has already ended.
+    if t is .Compose(_) && unfinished.is_empty() && ui.composing is .None { return }
+    ui.composing = .None
+    while ui.input.visit() is .Some(v) {
+        if v.phase is .Capture || !ui.listens(v.node, .Text) { continue }
+        ui.typed = t.clone()
+        if !ui.deliver(mut state, v.node, .Text, view) { continue }
+        if !unfinished.is_empty() {
+            ui.composing = .Some(v.node)
+            ui.composed.clear()
+            ui.composed.push(unfinished)
+        }
+        return
+    }
+}
+
+/// Keeps the text of an unfinished composition, as if it had been typed.
+fn Ui.finish_composition<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(id) = ui.composing else { return }
+    ui.composing = .None
+    ui.session += 1
+    if !ui.listens(id, .Text) { return }
+    ui.typed = .Insert(ui.composed.clone())
+    let _ = ui.deliver(mut state, id, .Text, view)
+}
+
+/// Hands a pointer event to the node that holds the press, or finds the one that takes it.
+fn Ui.point<S: std.Storable>(mut ui: Ui, mut state: S, p: ichor.event.Pointer, view: fn(mut Ui, mut S) -> ()) {
+    if ui.grip is .Some(g) {
+        let (kind, ends): (PressKind, bool) = match p.kind {
+            .Move => (.Drag, false)
+            .Up { button } if button == g.button => (.Up, true)
+            .Cancel => (.Cancel, true)
+            // Other buttons mean nothing during a drag.
+            _ => return
+        }
+        if ends { ui.grip = .None }
+        // Nobody inherits the press of a node that is gone.
+        if ui.listens(g.node, .Pointer) { let _ = ui.press_on(mut state, g, kind, p, view) }
+        return
+    }
+    while ui.input.visit() is .Some(v) {
+        if v.phase is .Capture { continue }
+        match p.kind {
+            .Down { button, clicks } => {
+                let g = Grip { node: v.node, button, clicks }
+                if ui.listens(v.node, .Pointer) && ui.press_on(mut state, g, .Down, p, view) {
+                    ui.grip = .Some(g)
+                    return
+                }
+                // A control keeps the button that clicks it, and lets the others through.
+                if button is .Left && ui.is_clickable(v.node) { return }
+            }
+            .Up { button: .Left } => if ui.input.clicks(v.node) && ui.activate(mut state, v.node, view) { return }
+            _ => return
+        }
+    }
+}
+
+priv fn Ui.press_on<S: std.Storable>(mut ui: Ui, mut state: S, g: Grip, kind: PressKind, p: ichor.event.Pointer, view: fn(mut Ui, mut S) -> ()) -> bool {
+    let box = ui.rect(g.node)
+    ui.press = Press { kind, button: g.button, at: ichor.core.Point { x: p.at.x - box.x, y: p.at.y - box.y }, clicks: g.clicks, mods: p.mods }
+    ui.deliver(mut state, g.node, .Pointer, view)
+}

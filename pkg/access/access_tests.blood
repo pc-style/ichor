@@ -58,25 +58,29 @@ fn Screen.report(mut s: Screen) {
 @derive(Copy)
 struct Found { id: ichor.core.NodeId, parent: ichor.core.NodeId, frame: ichor.core.Rect, clip: ichor.core.Rect }
 
-fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, x: f32, y: f32, clip: ichor.core.Rect, mut out: Vec<Found>) {
+/// `named` says that the control around `slot` has a name, which a tool reads in place of the text inside.
+fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, named: bool, x: f32, y: f32, clip: ichor.core.Rect, mut out: Vec<Found>) {
     let at = s.tree.first_child(slot)
     while at != ichor.tree.NONE {
         let e = s.entries[at].clone()
         let p = s.places[at]
         let frame = ichor.core.Rect { x: x + p.box.x, y: y + p.box.y, w: p.box.w, h: p.box.h }
         let inner = parent
-        if !(e.role is .Group) || e.name != "" {
+        let plain = !e.can.press && !e.can.focus
+        let left_out = if e.role is .Group { e.name == "" && !e.clips } else { e.role is .Text && named }
+        if !(plain && left_out) {
             inner = s.tree.id_at(at)
             out.push(Found { id: inner, parent, frame, clip })
         }
-        walk(s, at, inner, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { clip.intersect(frame) } else { clip }, mut out)
+        let names = if e.role is .Button | .Checkbox | .Switch | .Slider { e.name != "" } else { named && plain }
+        walk(s, at, inner, names, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { clip.intersect(frame) } else { clip }, mut out)
         at = s.tree.next_sibling(at)
     }
 }
 
 fn expected(s: Screen) -> Vec<Found> {
     let out: Vec<Found> = []
-    walk(s, 0, s.tree.root(), 0.0, 0.0, s.places[0].box, mut out)
+    walk(s, 0, s.tree.root(), false, 0.0, 0.0, s.places[0].box, mut out)
     out
 }
 
@@ -106,6 +110,15 @@ fn agrees(s: Screen, at: ichor.core.Point) -> bool {
     m.hit(at) == top
 }
 
+/// A group that may take a press, or something with a role that may have no name.
+fn any_control(group: bool, mut t: std.Tape) -> ichor.access.Entry {
+    let can = ichor.access.Can { press: t.pick(3) == 0 }
+    if group { return ichor.access.Entry { can } }
+    let roles = [ichor.access.Role.Button, .Checkbox, .Switch, .Slider, .Item]
+    let n = t.pick(4)
+    ichor.access.Entry { role: roles[t.pick(5)], name: if n == 0 { "" } else { "row $n" }, can }
+}
+
 /// A few sections in any order, each with rows. Some sections are skipped, as a component whose input
 /// did not change would be.
 fn run_any(mut s: Screen, mut t: std.Tape) {
@@ -116,17 +129,20 @@ fn run_any(mut s: Screen, mut t: std.Tape) {
         let role = ichor.access.Role.Group
         let name = ""
         if key == 1 { role = .List } else if key == 2 { name = "tools" } else if key == 3 {
-            role = .Scroll
             place.scroll.y = t.pick(4).to_f32() * 10.0
         }
         let fresh = s.open(key, ichor.access.Entry { role, name, clips: key == 3 && t.pick(4) > 0 }, place)
         if !fresh && t.pick(3) == 0 { s.tree.keep() } else {
             for _ in 0..t.pick(5) {
                 let row = t.pick(7)
-                let _ = s.open(row, ichor.access.Entry { role: if row == 0 { .Group } else { .Button }, name: if row == 0 { "" } else { "row ${t.pick(3)}" } }, box(5, row.to_i32() * 15, 90, 20))
-                if row < 2 {
-                    let _ = s.open(9, ichor.access.Entry { role: .Text, name: "text" }, box(t.pick(2).to_i32() * 80, 0, 40, 10))
+                let _ = s.open(row, any_control(row == 0, mut t), box(5, row.to_i32() * 15, 90, 20))
+                if row < 3 {
+                    let deeper = t.pick(3) == 0
+                    if deeper { let _ = s.open(8, any_control(t.pick(2) == 0, mut t), box(0, 0, 80, 15)) }
+                    let can = ichor.access.Can { press: t.pick(6) == 0 }
+                    let _ = s.open(9, ichor.access.Entry { role: .Text, name: "text ${t.pick(2)}", can }, box(t.pick(2).to_i32() * 80, 0, 40, 10))
                     s.tree.close()
+                    if deeper { s.tree.close() }
                 }
                 s.tree.close()
             }
@@ -145,7 +161,12 @@ test "a tool finds what is on screen after any runs" (seed: u64) {
         let ok = true
         for _ in 0..6 {
             for _ in 0..tape.pick(4) { run_any(mut s, mut tape) }
+            let before: Vec<ichor.core.NodeId> = []
+            let after: Vec<ichor.core.NodeId> = []
+            if s.mirror.contains(s.mirror.root()) { collect(s.mirror, s.mirror.root(), mut before) }
             s.report()
+            collect(s.mirror, s.mirror.root(), mut after)
+            if before != after && !s.mirror.notices.contains(.Arranged) { ok = false }
             let at = ichor.core.Point { x: tape.pick(300).to_f32(), y: tape.pick(300).to_f32() }
             if !agrees(s, at) { ok = false }
         }
@@ -158,10 +179,10 @@ fn run_rows(mut s: Screen, n: u64, on: u64, scroll: f32) {
     s.tree.begin()
     let list = box(0, 0, 100, 100)
     list.scroll.y = scroll
-    let _ = s.open(1, ichor.access.Entry { role: .Scroll, name: "rows", clips: true }, list)
+    let _ = s.open(1, ichor.access.Entry { role: .List, name: "rows", clips: true }, list)
     for i in 0..n {
-        let value = ichor.access.Value.Check(if i == on { .On } else { .Off })
-        let _ = s.open(ichor.tree.key_of(2, i), ichor.access.Entry { role: .Switch, name: "row", value, can: ichor.access.Can { press: true } }, box(0, i.to_i32() * 20, 100, 20))
+        let state = ichor.access.State { value: .Checked(i == on) }
+        let _ = s.open(ichor.tree.key_of(2, i), ichor.access.Entry { role: .Switch, name: "row", state, can: ichor.access.Can { press: true } }, box(0, i.to_i32() * 20, 100, 20))
         s.tree.close()
     }
     s.tree.close()
@@ -235,4 +256,35 @@ test "the focus falls back to the window when its node goes" {
     run_rows(mut s, 0, 0, 0.0)
     s.report()
     assert s.mirror.focused() == s.mirror.root()
+}
+
+/// A checkbox with a text in it, and what a tool finds in the checkbox after hearing of it.
+fn run_tick(mut s: Screen, name: str, mark: str, press: bool = false) -> u64 {
+    s.tree.begin()
+    let _ = s.open(1, ichor.access.Entry { role: .Checkbox, name: name.clone(), can: ichor.access.Can { press: true } }, box(0, 0, 100, 20))
+    let _ = s.open(2, ichor.access.Entry { role: .Text, name: mark.clone(), can: ichor.access.Can { press } }, box(0, 0, 20, 20))
+    s.tree.close()
+    s.tree.close()
+    s.finish()
+    s.report()
+    let found: Vec<ichor.core.NodeId> = []
+    s.mirror.children(s.tree.id_at(s.tree.first_child(0)), mut found)
+    found.len()
+}
+
+test "the name of a control stands for the text in it, and a tool hears when that changes" {
+    let s = new_screen()
+    s.listen()
+    assert run_tick(mut s, "Milk", "off") == 0
+    let tick = s.tree.id_at(s.tree.first_child(0))
+    // Nothing is said about text that the tool cannot find.
+    assert run_tick(mut s, "Milk", "on") == 0
+    assert s.out.entries.len() == 1 && s.mirror.notices.is_empty()
+    assert run_tick(mut s, "", "on") == 1
+    assert s.mirror.notices == [ichor.access.Notice.Named(tick), .Arranged]
+    assert run_tick(mut s, "Milk", "on") == 0
+    assert s.mirror.notices == [ichor.access.Notice.Named(tick), .Arranged]
+    // Text that takes a press is a control of its own.
+    assert run_tick(mut s, "Milk", "on", true) == 1
+    assert s.mirror.notices == [ichor.access.Notice.Arranged]
 }

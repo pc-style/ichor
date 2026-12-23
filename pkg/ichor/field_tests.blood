@@ -1,0 +1,278 @@
+namespace ichor.tests
+
+struct Form { name: str = "", city: str = "", wide: f32 = 100.0, locked: bool = false }
+
+/// Two fields with letters 5 points wide, in lines 15 points tall. There is no padding or border.
+fn form(mut ui: ichor.Ui, mut me: Form) {
+    try {
+        ui.column(text_size: 10.0) { ui =>
+            ui.field("Name", mut me.name, style: ichor.Style { width: .Fixed(me.wide) }, disabled: me.locked)?
+            ui.field("City", mut me.city, style: ichor.Style { width: .Fixed(100.0) })?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Writer { ui: ichor.Ui, me: Form, scene: ichor.scene.Scene }
+
+priv fn writer(move me: Form) -> Writer {
+    let ui = ichor.Ui.new(WINDOW)
+    let form_state = move me
+    ui.build(mut form_state, form)
+    Writer { ui: move ui, me: move form_state, scene: ichor.scene.Scene.new(WINDOW) }
+}
+
+/// The field around a text that is on the screen.
+priv fn field_of(d: Writer, shown: str) -> ichor.core.NodeId {
+    let text = d.ui.find(.Text, shown) ?? d.ui.tree.root()
+    d.ui.tree.id_at(d.ui.tree.parent_of(d.ui.tree.parent_of(text.slot)))
+}
+
+priv fn Writer.send(mut d: Writer, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, e, form) }
+
+/// A pointer event at `x` points into the field that shows `shown`.
+priv fn Writer.point(mut d: Writer, shown: str, kind: ichor.event.PointerKind, x: f32) {
+    let box = d.ui.rect(field_of(d, shown))
+    d.send(mouse(kind, box.x + x, box.y + 5.0))
+}
+
+priv fn down(clicks: u8 = 1) -> ichor.event.PointerKind { .Down { button: .Left, clicks } }
+
+/// A whole click.
+priv fn Writer.click(mut d: Writer, shown: str, x: f32, clicks: u8 = 1) {
+    d.point(shown, down(clicks), x)
+    d.point(shown, .Up { button: .Left }, x)
+}
+
+priv fn Writer.press(mut d: Writer, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.send(key(ichor.event.Key { down: true, name, mods }))
+}
+
+priv fn Writer.enter(mut d: Writer, text: str) { d.send(.Commit(text.clone())) }
+
+/// Presses the key for copying, cutting, pasting or selecting all.
+priv fn Writer.ask(mut d: Writer, letter: str) {
+    let mac = std.os.target() is .MacOs
+    d.send(key(ichor.event.Key { down: true, name: .Char, base: letter.clone(), mods: ichor.event.Mods { ctrl: !mac, meta: mac } }))
+}
+
+/// The boxes that are drawn in a color, letters aside.
+priv fn Writer.drawn(mut d: Writer, fill: ichor.scene.Color, h: f32) -> Vec<ichor.core.Rect> {
+    d.ui.paint(mut d.scene)
+    [ichor.core.Rect { x: q.x, y: q.y, w: q.w, h: q.h } for q in d.scene.quads if q.fill == .Solid(fill) && q.h == h]
+}
+
+priv const LETTERS: ichor.scene.Color = ichor.scene.Color.hex(0xe6e6e6)
+priv const MARKED: ichor.scene.Color = ichor.scene.Color.hex(0x2f4f8f)
+
+/// Where the caret is drawn, or none.
+priv fn Writer.caret(mut d: Writer) -> Option<f32> {
+    let found = d.drawn(LETTERS, 15.0)
+    assert found.len() < 2
+    if found.is_empty() { .None } else { .Some(found[0].x) }
+}
+
+test "a field shows its name while it is empty, and what is typed goes into the application's text" {
+    let d = writer(Form {})
+    assert d.ui.find(.Text, "Name").is_some() && d.caret() is .None
+    d.click("Name", 60.0)
+    assert d.caret() == .Some(0.0)
+    d.send(key(letter("A")))
+    d.enter("da")
+    assert d.me.name == "Ada" && d.me.city == "" && d.caret() == .Some(15.0)
+    assert d.ui.find(.Text, "Name").is_none() && d.ui.find(.Text, "Ada").is_some()
+    d.press(.Backspace)
+    d.press(.Left)
+    assert d.me.name == "Ad" && d.caret() == .Some(5.0)
+    // Tab is not the field's.
+    d.press(.Tab)
+    d.enter("Rome")
+    assert d.me.name == "Ad" && d.me.city == "Rome"
+}
+
+test "a press puts the caret between the nearest letters, and a drag selects" {
+    let d = writer(Form { name: "one two" })
+    d.point("one two", down(), 12.6)
+    assert d.caret() == .Some(15.0)
+    d.point("one two", .Up { button: .Left }, 12.6)
+    // The right button is for a menu.
+    d.point("one two", .Down { button: .Right, clicks: 1 }, 30.0)
+    d.point("one two", .Up { button: .Right }, 30.0)
+    assert d.caret() == .Some(15.0)
+    d.point("one two", down(), 12.6)
+    d.point("one two", .Move, 27.0)
+    // While something is selected there is no caret.
+    assert d.caret() is .None
+    assert d.drawn(MARKED, 15.0) == [ichor.core.Rect { x: 15.0, y: 0.0, w: 10.0, h: 15.0 }]
+    // A press that the system takes away leaves the selection, wherever the pointer went.
+    d.point("one two", .Cancel, 0.0)
+    assert d.drawn(MARKED, 15.0)[0].w == 10.0
+    d.enter("s ")
+    assert d.me.name == "ones wo"
+    d.point("ones wo", down(2), 2.0)
+    assert d.drawn(MARKED, 15.0) == [ichor.core.Rect { x: 0.0, y: 0.0, w: 20.0, h: 15.0 }]
+    d.point("ones wo", .Move, 34.0)
+    assert d.drawn(MARKED, 15.0)[0].w == 35.0
+    d.point("ones wo", .Up { button: .Left }, 34.0)
+    d.click("ones wo", 2.0, 3)
+    d.enter("x")
+    assert d.me.name == "x"
+}
+
+test "text longer than the field scrolls to keep the caret in sight" {
+    let d = writer(Form { name: "0123456789", wide: 30.0 })
+    d.click("0123456789", 0.0)
+    assert d.caret() == .Some(0.0)
+    d.press(.End)
+    // The text is 50 points wide and has room for the caret behind it.
+    assert d.caret() == .Some(28.5)
+    d.press(.Left)
+    d.press(.Left)
+    assert d.caret() == .Some(18.5)
+    // A press counts from what is in sight there.
+    d.click("0123456789", 9.0)
+    d.enter("x")
+    assert d.me.name == "012345x6789"
+    d.press(.Home)
+    assert d.caret() == .Some(0.0)
+}
+
+test "a caret that is scrolled out of sight stays there until it moves" {
+    let d = writer(Form { name: "0123456789", wide: 30.0 })
+    d.click("0123456789", 0.0)
+    let row = d.ui.tree.id_at(d.ui.tree.first_child(field_of(d, "0123456789").slot))
+    d.ui.scroll_to(row, 20.0, 0.0)
+    d.ui.build(mut d.me, form)
+    assert d.ui.scroll(row).x == 20.0
+    d.press(.Right)
+    assert d.ui.scroll(row).x == 5.0
+}
+
+test "unfinished text is underlined at the caret and not in the application's text" {
+    let d = writer(Form { name: "ab" })
+    d.click("ab", 5.0)
+    d.send(.Compose(ichor.event.Composition { text: "xyz", from: 1, to: 1 }))
+    assert d.me.name == "ab" && d.ui.find(.Text, "axyzb").is_some()
+    assert d.caret() == .Some(10.0)
+    assert d.drawn(LETTERS, 1.0) == [ichor.core.Rect { x: 5.0, y: 13.0, w: 15.0, h: 1.0 }]
+    d.enter("Q")
+    assert d.me.name == "aQb" && d.caret() == .Some(10.0) && d.drawn(LETTERS, 1.0).is_empty()
+    // A press elsewhere in the text keeps what was not finished, and lands where the pointer is.
+    d.send(.Compose(ichor.event.Composition { text: "zz", from: 2, to: 2 }))
+    d.click("aQzzb", 0.0)
+    assert d.me.name == "aQzzb" && d.caret() == .Some(0.0)
+}
+
+test "the input method hears where the caret is, also when only the text under it moves" {
+    let d = writer(Form { name: "abc", city: "0123456789", wide: 60.0 })
+    assert d.ui.text_input() is .None
+    d.click("abc", 10.0)
+    assert d.ui.text_input() is .Some(at) && at.caret == ichor.core.Rect { x: 10.0, y: 0.0, w: 1.5, h: 15.0 }
+    d.me.wide = 30.0
+    d.me.name = "0123456789"
+    d.ui.build(mut d.me, form)
+    let row = d.ui.tree.id_at(d.ui.tree.first_child(field_of(d, "0123456789").slot))
+    d.ui.scroll_to(row, 5.0, 0.0)
+    assert d.ui.text_input() is .Some(at) && at.caret.x == 5.0
+}
+
+test "copying and cutting need a selection, and a paste is one line" {
+    let d = writer(Form { name: "one two" })
+    d.click("one two", 0.0)
+    d.ask("c")
+    d.ask("x")
+    assert d.ui.copied is .None && d.me.name == "one two"
+    d.click("one two", 0.0, 2)
+    d.ask("c")
+    assert d.ui.copied == .Some("one") && d.me.name == "one two"
+    d.ask("x")
+    assert d.ui.copied == .Some("one") && d.me.name == " two"
+    d.ask("v")
+    assert d.ui.wants_paste
+    d.send(.Paste("a\nb\n"))
+    assert d.me.name == "a b two"
+    d.ask("a")
+    d.ask("x")
+    assert d.ui.copied == .Some("a b two") && d.me.name == ""
+}
+
+test "each field keeps its own caret, and only the one with the focus shows it" {
+    let d = writer(Form { name: "abc", city: "defg" })
+    d.click("abc", 10.0)
+    d.click("defg", 20.0)
+    let carets = d.drawn(LETTERS, 15.0)
+    assert carets.len() == 1 && carets[0].x == 20.0 && carets[0].y == 15.0
+    // Back by keyboard, which leaves the caret where it was.
+    d.press(.Tab, ichor.event.Mods { shift: true })
+    assert d.caret() == .Some(10.0)
+}
+
+test "the program may change the text under the caret" {
+    let d = writer(Form { name: "a long name" })
+    d.click("a long name", 90.0)
+    d.me.name = "é"
+    d.ui.build(mut d.me, form)
+    assert d.caret() == .Some(5.0)
+    d.enter("!")
+    assert d.me.name == "é!"
+}
+
+test "a disabled field takes no focus and no text" {
+    let d = writer(Form { name: "abc", locked: true })
+    d.click("abc", 5.0)
+    d.enter("x")
+    assert d.me.name == "abc" && d.caret() is .None && d.ui.focused() is .None
+    d.press(.Tab)
+    d.enter("x")
+    assert d.me.city == "x"
+}
+
+test "a screen reader hears a field's name and text, and can replace the text" {
+    let d = writer(Form { name: "one two", locked: true })
+    let id = d.ui.find(.TextField, "Name") ?? d.ui.tree.root()
+    let e = d.ui.entry(id.slot)
+    assert e.role is .TextField && e.text == "one two" && e.disabled && !e.can.edit && !e.can.focus
+    d.send(.Access(.Act { node: id, action: .Write("no") }))
+    assert d.me.name == "one two"
+    // It hears the text once: nothing in the field shows up on its own.
+    let m = ichor.access.Mirror.new()
+    let inside: Vec<ichor.core.NodeId> = []
+    d.send(.Access(.Listen))
+    let _ = hear(mut d.ui, mut m)
+    m.children(id, mut inside)
+    assert inside.is_empty()
+
+    d.me.locked = false
+    d.ui.build(mut d.me, form)
+    let _ = hear(mut d.ui, mut m)
+    m.children(id, mut inside)
+    assert inside.is_empty() && m.entry(id).text == "one two"
+    assert !d.ui.entry(id.slot).disabled && d.ui.entry(id.slot).can.edit && d.ui.entry(id.slot).can.focus
+    d.send(.Access(.Act { node: id, action: .Write("three\nfour") }))
+    assert d.me.name == "three four" && d.ui.entry(id.slot).text == "three four" && d.me.city == ""
+    // A button has no text to replace, and neither does what is gone.
+    d.send(.Access(.Act { node: d.ui.tree.root(), action: .Write("no") }))
+    assert d.me.name == "three four"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Writer.frames(mut d: Writer) {
+    for _ in 0..3 {
+        d.ui.build(mut d.me, form)
+        d.ui.paint(mut d.scene)
+    }
+}
+
+test "a field with a selection allocates nothing in a build and a frame once warm" {
+    provide { std.sys.Host } {
+        let d = writer(Form { name: "a name that is longer than twenty-three bytes" })
+        d.ui.add_font(.Sans, 400, font("Inter")?)?
+        d.click("a name that is longer than twenty-three bytes", 40.0, 2)
+        for _ in 0..4 {
+            d.ui.build(mut d.me, form)
+            d.ui.paint(mut d.scene)
+        }
+        d.ui.textures.clear()
+        d.frames()
+        assert d.drawn(MARKED, 15.0).len() == 1
+    }
+}

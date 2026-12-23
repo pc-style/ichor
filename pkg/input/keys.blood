@@ -33,6 +33,14 @@ pub fn Input.rebase(mut i: Input, now: u64) {
 /// Whether the key can be part of a chord. Releases and modifiers cannot, and they do not end one.
 priv fn is_stroke(k: ichor.event.Key) -> bool { k.down && !(k.name is .Shift | .Ctrl | .Alt | .Meta | .CapsLock) }
 
+/// Whether `k` is the release of a key that waits. It then waits behind it, so that nobody hears of a
+/// release before the press.
+priv fn follows_press(i: Input, k: ichor.event.Key) -> bool {
+    if k.down { return false }
+    for w in i.state.waiting { if w.down && w.code == k.code && w.name == k.name && w.base == k.base { return true } }
+    false
+}
+
 /// Points the route at the focus, or at the modal or the root when nothing has it.
 priv fn aim_at_focus(mut i: Input, t: Targets) {
     let to = i.focused()
@@ -62,7 +70,14 @@ priv fn keys_step<A>(mut i: Input, t: Targets, m: Keymap<A>) -> Option<Step> {
         return offer_from(mut i, m, o.count, o.rank)
     }
     while (try i.feed.pop()).ok() is .Some(fed) {
-        if press(mut i, m, move fed) is .Some(step) { return .Some(step) }
+        if fed.key.down {
+            if press(mut i, m, move fed) is .Some(step) { return .Some(step) }
+        } else if follows_press(i, fed.key) {
+            i.state.waiting.push(fed.key)
+        } else {
+            i.reach = i.route.len() * 2
+            return .Some(.Key(fed.key))
+        }
     }
     let late = i.state.deadline is .Some(at) && at <= i.now
     if i.state.waiting.is_empty() || !(late || i.draining) { return .None }
@@ -106,6 +121,10 @@ priv fn offer_from<A>(mut i: Input, m: Keymap<A>, count: u64, below: u64) -> Opt
     let n = count
     let limit = below
     while n > 0 {
+        if !i.state.waiting[n - 1].down {
+            n -= 1
+            continue
+        }
         let rank = find(m, i.state.waiting[0..n], i.placed, limit).exact
         if is_bound(m, rank) {
             i.offer = .Some(Offer { count: n, rank })
@@ -126,12 +145,13 @@ priv fn feed_rest(mut i: Input, count: u64) {
     i.state.deadline = .None
 }
 
-/// Uses up the keys of an action that a node took in the last step.
+/// Uses up the keys of an action that a node took in the last step. Their releases still go out.
 priv fn finish_offer(mut i: Input) {
     let .Some(o) = i.offer else { return }
     if !i.stopped { return }
     i.offer = .None
-    i.state.spent = o.count > 1
     feed_rest(mut i, o.count)
-    i.state.waiting.clear()
+    let strokes: u32 = 0
+    while (try i.state.waiting.pop()).ok() is .Some(key) { if key.down { strokes += 1 } else { i.feed.push(Fed { key, due: .None }) } }
+    i.state.spent = strokes > 1
 }
