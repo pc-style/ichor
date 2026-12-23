@@ -1,0 +1,126 @@
+/// Jobs in tests: the clock, the answers and their order belong to the test.
+namespace lab.testing_ui.tests
+
+fn finding() -> ichor.testing.JobApp<lab.testing_ui.Finder, lab.testing_ui.Job, lab.testing_ui.Answer> {
+    ichor.testing.job_app(lab.testing_ui.finder, lab.testing_ui.job_name, lab.testing_ui.answer, WINDOW, "Finder")
+}
+
+priv fn text_after(s: ichor.testing.Snapshot, start: str) -> Option<str> {
+    for n in s.nodes { if n.role == .Text && n.name.starts_with(start) { return .Some(n.name[start.len()..].clone()) } }
+    .None
+}
+
+fn results_fit_the_query(_before: ichor.testing.Snapshot, _step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    let .Some(shown) = text_after(after, "Results for ") else { return .None }
+    let asked = text_after(after, "Query: ") ?? ""
+    if shown == asked { return .None }
+    .Some("the box says \"$asked\" and the results are for \"$shown\"")
+}
+
+/// A save that fails leaves an earlier "Saved" as it is.
+fn saved_is_what_was_sent(before: ichor.testing.Snapshot, step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    let .Finish { what, .. } = step else { return .None }
+    if before.find(role: .Text, name: "Saved") is .Some(_) || after.find(role: .Text, name: "Saved") is .None { return .None }
+    let asked = text_after(after, "Query: ") ?? ""
+    if what == "save $asked" { return .None }
+    .Some("it says that \"$asked\" is saved after \"$what\"")
+}
+
+fn finder_rules() -> Vec<ichor.testing.Rule> {
+    let all = ichor.testing.basics()
+    all.push(ichor.testing.Rule { name: "results fit the query", check: results_fit_the_query })
+    all.push(ichor.testing.Rule { name: "saved is what was sent", check: saved_is_what_was_sent })
+    all
+}
+
+/// What somebody would think of testing.
+fn check_finder(slip: lab.testing_ui.Slip) needs { std.test.Asserts } {
+    let s = ichor.testing.show_jobs(lab.testing_ui.finder, lab.testing_ui.finder_with(slip), lab.testing_ui.job_name, lab.testing_ui.answer, WINDOW)
+    s.click(.TextField, "Find")
+    s.type_text("a")
+    s.wait(200)
+    s.type_text("b")
+    s.wait(299)
+    assert s.now().pending.is_empty()
+    s.wait(1)
+    s.finish("find ab", .Failed("no network"))
+    s.see(.Text, "no network")
+    s.click(.Button, "Try again")
+    s.wait(300)
+    s.finish("find ab", .Done(""))
+    s.see(.Text, "Results for ab")
+    s.click(.Button, "Save")
+    s.finish("save ab", .Done(""))
+    s.see(.Text, "Saved")
+}
+
+test "a click test passes with both flaws in place" {
+    check_finder(.None)
+    check_finder(.KeepsAsking)
+    check_finder(.SavesTheWrongOne)
+}
+
+test "exploring finds what goes wrong while a job is out, and proves the correct app" {
+    let app = finding()
+    let o = ichor.testing.Explore { keys: ["a", "Backspace"] }
+    let .Broken(a) = ichor.testing.try_explore(app, app.start(lab.testing_ui.finder_with(.KeepsAsking)), finder_rules(), o) else { return assert false }
+    assert a.rule == "results fit the query" && a.shortest && a.steps.len() == 5
+    let .Broken(b) = ichor.testing.try_explore(app, app.start(lab.testing_ui.finder_with(.SavesTheWrongOne)), finder_rules(), o) else { return assert false }
+    assert b.rule == "saved is what was sent" && b.shortest && b.steps.len() == 6
+    ichor.testing.prove(app, app.start(lab.testing_ui.finder_with(.None)), finder_rules(), o)
+}
+
+/// Two places that can wait for the same answer, and a shorter wait beside them. Nobody asks once the
+/// other place has its answer.
+@derive(Eq, Hash)
+struct Pair {
+    asks: ichor.work.Asks<lab.testing_ui.Job>
+    left: ichor.work.Fetch<lab.testing_ui.Hits> = .Idle
+    right: ichor.work.Fetch<lab.testing_ui.Hits> = .Idle
+    nap: ichor.work.Fetch<lab.testing_ui.Hits> = .Idle
+}
+
+impl ichor.work.Program<lab.testing_ui.Job, lab.testing_ui.Answer> for Pair {
+    fn take_asks(mut me: Pair) -> ichor.work.Asks<lab.testing_ui.Job> { me.asks.take() }
+    fn land(mut me: Pair, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: lab.testing_ui.Answer) {
+        let hits = match move answer { .Found(h) => move h, .Saved(h) => move h }
+        if me.left.land(ticket, hits.clone()) || me.right.land(ticket, hits.clone()) { return }
+        let _ = me.nap.land(ticket, move hits)
+    }
+}
+
+@derive(Copy, Hash, ichor.Action)
+enum Ask { Left, Right, Nap }
+
+fn pair(mut ui: ichor.Ui, mut me: Pair) {
+    try {
+        if me.left == .Idle && !(me.right is .Ready(_)) { ui.on_action(Ask.Left) { me.left.ask(mut me.asks, .Find("x"), after: 300) }? }
+        if me.right == .Idle && !(me.left is .Ready(_)) { ui.on_action(Ask.Right) { me.right.ask(mut me.asks, .Find("x"), after: 300) }? }
+        if me.nap == .Idle { ui.on_action(Ask.Nap) { me.nap.ask(mut me.asks, .Save("nap"), after: 100) }? }
+        if me.left.waiting() && me.right is .Ready(_) { ui.text("Right was first") }
+    } catch { ichor.Done {} => {} }
+}
+
+fn bind_pair(mut ui: ichor.Ui) {
+    let keys: [(u32, Ask); 3] = [('l', .Left), ('r', .Right), ('n', .Nap)]
+    for (key, ask) in keys { ui.bind([ichor.input.Stroke { key: .Char(key) }], ask) }
+}
+
+/// Breaks only when the right one was asked first and answered before the job of the left one began.
+fn left_begins_first(_before: ichor.testing.Snapshot, _step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    if after.find(role: .Text, name: "Right was first") is .None || !after.pending.is_empty() || after.due is .None { return .None }
+    .Some("the left one has not begun")
+}
+
+test "exploring does not say that it proved an app in which equal screens can go on in two ways" {
+    let app = ichor.testing.job_app(pair, lab.testing_ui.job_name, lab.testing_ui.answer, WINDOW, "Pair", bind_pair)
+    let start = app.start(Pair { asks: ichor.work.Asks.new() })
+    let o = ichor.testing.Explore { keys: ["l", "r", "n"] }
+    let .Passed { states, .. } = ichor.testing.try_explore(app, start, [], o) else { return assert false }
+    assert states < o.states
+    let rules: Vec<ichor.testing.Rule> = [ichor.testing.Rule { name: "left begins first", check: left_begins_first }]
+    // The screen on the way there equals one that was visited before, so only the random runs get past it.
+    assert ichor.testing.try_explore(app, start, rules, keys: ["l", "r", "n"], walks: 0) is .Passed { .. }
+    let .Broken(b) = ichor.testing.try_explore(app, start, rules, o) else { return assert false }
+    assert !b.shortest
+}

@@ -1,0 +1,434 @@
+namespace ichor.edit_tests
+
+priv fn at(anchor: u32, caret: u32) -> ichor.edit.Line {
+    let l = Default.default<ichor.edit.Line>()
+    l.anchor = anchor
+    l.caret = caret
+    l
+}
+
+/// The places that the same step visits, until it stays where it is.
+priv fn walk(text: str, from: u32, by: ichor.edit.Step) -> Vec<u32> {
+    let l = at(from, from)
+    let out: Vec<u32> = []
+    loop {
+        let old = l.caret
+        l.go(text, by)
+        if l.caret == old { break }
+        out.push(l.caret)
+    }
+    out
+}
+
+test "a step goes around a whole accent, emoji or flag" {
+    // é as two characters, x, a person with a skin tone and a laptop, two flags.
+    let text = "e\u{0301}x👩🏽‍💻🇯🇵🇺🇸"
+    let forward: Vec<u32> = [3, 4, 19, 27, 35]
+    let back: Vec<u32> = [27, 19, 4, 3, 0]
+    assert walk(text, 0, .Forward) == forward
+    assert walk(text, 35, .Back) == back
+}
+
+test "words end before signs, and an apostrophe between letters is part of one" {
+    let forward: Vec<u32> = [5, 10, 17]
+    let back: Vec<u32> = [12, 6, 0]
+    assert walk("don't stop, café", 0, .WordForward) == forward
+    assert walk("don't stop, café", 17, .WordBack) == back
+    let quoted: Vec<u32> = [4, 12, 13]
+    let quoted_back: Vec<u32> = [6, 0]
+    assert walk("it's 'quoted'", 0, .WordForward) == quoted
+    assert walk("it's 'quoted'", 13, .WordBack) == quoted_back
+}
+
+test "without Shift a selection collapses to the end the key points at" {
+    for l in [at(2, 5), at(5, 2)] {
+        let (a, b, c) = (l.clone(), l.clone(), l.clone())
+        a.go("ab cdefg hi", .Back)
+        b.go("ab cdefg hi", .Forward)
+        c.go("ab cdefg hi", .WordForward)
+        assert a == at(2, 2)
+        assert b.caret == 5 && b.anchor == 5
+        assert c.caret == 8 && c.anchor == 8
+    }
+    let l = at(2, 5)
+    l.go("ab cdefg hi", .Start, true)
+    assert l.selected() == (0, 2)
+}
+
+test "typing replaces the selection and leaves the caret after a whole cluster" {
+    let text = "one two"
+    let l = at(7, 4)
+    l.insert(mut text, "2")
+    assert text == "one 2" && l.caret == 5 && !l.has_selection()
+
+    // The letter joins the accent that follows it.
+    let accent = "\u{0301}x"
+    let m = at(0, 0)
+    m.insert(mut accent, "e")
+    assert m.caret == 3
+
+    // Deleting the space joins two halves of a flag.
+    let flag = "🇯 🇵"
+    let n = at(5, 5)
+    assert n.delete(mut flag, .Back)
+    assert flag == "🇯🇵" && n.caret == 8
+}
+
+test "pasted text stays one line" {
+    for (pasted, kept) in [("a\r\nb\n", "a b"), ("a\n\n\nb", "a b"), ("x\ty", "x y"), ("\n\u{7}bell", "bell"), ("a\u{2028}é", "a é")] {
+        let text = "<>"
+        let l = at(1, 1)
+        l.insert(mut text, pasted)
+        assert text == "<$kept>" && l.caret.to_u64() == 1 + kept.len()
+    }
+}
+
+test "a deletion says whether there was anything to delete" {
+    let text = "one two"
+    let l = at(0, 0)
+    assert !l.delete(mut text, .Back) && !l.delete(mut text, .WordBack) && text == "one two"
+    assert l.delete(mut text, .WordForward) && text == " two"
+    l.select_all(text)
+    // A selection goes as it is, however far the key reaches.
+    l.go(text, .Back, true)
+    assert l.delete(mut text, .Start) && text == "o"
+    assert l.delete(mut text, .Forward) && text.is_empty() && !l.delete(mut text, .End)
+}
+
+test "a caret survives a text that the program changed" {
+    let text = "👩🏽‍💻"
+    let l = at(30, 5)
+    l.fit(text)
+    assert l.caret == 15 && l.anchor == 15
+    let empty = ""
+    l.insert(mut empty, "a")
+    assert empty == "a" && l.caret == 1
+}
+
+test "unfinished text is shown but not in the text until it is inserted" {
+    let text = "say hello now"
+    let l = at(4, 9)
+    let shown = ""
+    l.compose(mut text, ichor.event.Composition { text: "にほ", from: 3, to: 6 })
+    assert text == "say  now" && l.caret == 4
+    l.show(text, mut shown)
+    assert shown == "say にほ now" && l.composed_from == 3 && l.composed_to == 6
+
+    let given_up = l.clone()
+    given_up.compose(mut text, ichor.event.Composition { text: "" })
+    given_up.show(text, mut shown)
+    assert shown == "say  now"
+
+    l.insert(mut text, "日本")
+    l.show(text, mut shown)
+    assert text == "say 日本 now" && shown == text && l.caret == 10
+}
+
+test "a double click selects a word and a drag adds whole words on either side" {
+    let text = "one two, three"
+    let l = at(0, 0)
+    // On the right half of the `o` in "two", the nearest place is after it.
+    l.select_word(text, 7, true)
+    assert l.selected() == (4, 7)
+    l.drag_word(text, 10, false)
+    assert l.anchor == 4 && l.caret == 14
+    l.drag_word(text, 1, false)
+    assert l.anchor == 7 && l.caret == 0
+    l.drag_word(text, 5, false)
+    assert l.anchor == 4 && l.caret == 7
+    l.select_word(text, 7, false)
+    assert l.selected() == (7, 8)
+    l.select_word("", 3, true)
+    assert l.selected() == (0, 0)
+}
+
+priv fn press(name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}, base: str = "") -> ichor.event.Key {
+    ichor.event.Key { down: true, name, mods, base: base.clone() }
+}
+
+/// Where a key leaves the selection in "one two three", from the end of "two", or none if it is not one
+/// of the line's.
+priv fn after(k: ichor.event.Key, mac: bool, rtl: bool = false) -> Option<(u32, u32)> {
+    let text = "one two three"
+    let l = at(7, 7)
+    if l.key(mut text, k, rtl: rtl, mac: mac) { .Some((l.anchor, l.caret)) } else { .None }
+}
+
+/// What a key leaves of "one two three", with the caret at the end of "two".
+priv fn left_by(k: ichor.event.Key, mac: bool) -> str {
+    let text = "one two three"
+    let l = at(7, 7)
+    let _ = l.key(mut text, k, mac: mac)
+    text
+}
+
+test "movement keys of macOS" {
+    let alt = ichor.event.Mods { alt: true }
+    let meta = ichor.event.Mods { meta: true }
+    let ctrl = ichor.event.Mods { ctrl: true }
+    assert after(press(.Left), true) == .Some((6, 6))
+    assert after(press(.Left, alt), true) == .Some((4, 4))
+    assert after(press(.Right, ichor.event.Mods { alt: true, shift: true }), true) == .Some((7, 13))
+    assert after(press(.Left, meta), true) == .Some((0, 0))
+    assert after(press(.Char, ctrl, "e"), true) == .Some((13, 13))
+    assert after(press(.Left, ctrl), true) is .None
+    assert left_by(press(.Backspace, alt), true) == "one  three"
+    assert left_by(press(.Backspace, meta), true) == " three"
+    assert left_by(press(.Char, ctrl, "k"), true) == "one two"
+    assert left_by(press(.Delete, ichor.event.Mods { shift: true }), true) == "one twothree"
+}
+
+test "movement keys of Windows and Linux" {
+    let ctrl = ichor.event.Mods { ctrl: true }
+    assert after(press(.Left, ctrl), false) == .Some((4, 4))
+    assert after(press(.Home, ichor.event.Mods { shift: true }), false) == .Some((7, 0))
+    assert after(press(.Left, ichor.event.Mods { alt: true }), false) is .None
+    assert after(press(.Char, ctrl, "e"), false) is .None
+    assert left_by(press(.Backspace, ctrl), false) == "one  three"
+    // Shift+Delete is Cut there.
+    assert after(press(.Delete, ichor.event.Mods { shift: true }), false) is .None
+}
+
+test "keys that belong to what is around the line" {
+    for name in [ichor.event.KeyName.Up, .Down, .Enter, .Escape, .Tab] { assert after(press(name), true) is .None && after(press(name), false) is .None }
+    assert after(ichor.event.Key { down: false, name: .Left }, true) is .None
+    let empty = ""
+    let l = at(0, 0)
+    assert !l.key(mut empty, press(.Backspace), mac: true)
+}
+
+test "Left moves on the screen, and Home in the text" {
+    assert after(press(.Left), true, true) == .Some((8, 8))
+    assert after(press(.Right, ichor.event.Mods { meta: true }), true, true) == .Some((0, 0))
+    assert after(press(.Home), true, true) == .Some((0, 0))
+}
+
+/// Every place a caret can be, found from the start of the text.
+priv fn places(text: str) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    let p: u64 = 0
+    while p < text.len() {
+        p = text.next_grapheme(p)
+        out.push(p.to_u32())
+    }
+    out
+}
+
+/// Which of the places `at` is. A caret anywhere else fails the test.
+priv fn index_of(all: Vec<u32>, at: u32) -> u64 {
+    for i in 0..all.len() { if all[i] == at { return i } }
+    assert false
+    0
+}
+
+test "no edit leaves the caret inside a cluster" {
+    // Pieces that join each other in many ways: marks, joiners, flags, Hangul, Devanagari, skin tones.
+    let pieces = ["a", " ", "\u{0301}", "\u{200D}", "🇯", "🇵", "👩", "🏽", "💻", "\u{1100}", "\u{1161}", "क", "्", "ष", "'", "日"]
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    let seed: u64 = 7
+    let text = ""
+    let l = at(0, 0)
+    for round in 0..4000 {
+        seed = std.rand.splitmix_word(7, round)
+        let pick = (seed >> 8) % 6
+        let extend = (seed >> 16) % 3 == 0
+        let by = steps[pick]
+        match seed % 4 {
+            0 | 1 => {
+                let piece = pieces[(seed >> 24) % pieces.len()]
+                let (from, to) = l.selected()
+                let want = "${text[..from.to_u64()]}$piece${text[to.to_u64()..]}"
+                l.insert(mut text, piece)
+                assert text == want
+            }
+            2 => {
+                let all = places(text)
+                let (from, to) = l.selected()
+                let old = l.caret
+                l.go(text, by, extend)
+                let plain = from == to || extend
+                if by is .Forward { assert l.caret == (if plain { all[std.num.min(index_of(all, old) + 1, all.len() - 1)] } else { to }) }
+                if by is .Back { assert l.caret == (if plain { all[index_of(all, old).saturating_sub(1)] } else { from }) }
+            }
+            _ => if text.len() > 40 || pick < 2 { let _ = l.delete(mut text, by) }
+        }
+        let all = places(text)
+        let _ = index_of(all, l.caret)
+        let _ = index_of(all, l.anchor)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_everywhere(text: str) -> u32 {
+    let sum: u32 = 0
+    for at in 0..text.len().to_u32() + 2 {
+        for by in [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End] { sum += ichor.edit.reach(text, at, by) }
+        sum += ichor.edit.word_at(text, at, true).0 + ichor.edit.word_at(text, at, false).1
+    }
+    sum
+}
+
+test "the rules take any byte, also inside a cluster or past the end, and allocate nothing" {
+    // The emoji is bytes 1 to 16, and its first character bytes 1 to 5.
+    for at in 2u32..17u32 { assert ichor.edit.settle("a👩🏽‍💻b", at) == 16 && ichor.edit.reach("a👩🏽‍💻b", at, .Back) == 1 }
+    assert ichor.edit.settle("a👩🏽‍💻b", 1) == 1 && ichor.edit.settle("é", 1) == 2 && ichor.edit.settle("é", 0) == 0
+    assert ichor.edit.word_at("one two", 99, false) == (4, 7)
+    assert step_everywhere("don't stop, café 👩🏽‍💻 ok") > 0 && step_everywhere("") == 0
+}
+
+/// Types a text one character after the other.
+priv fn type_in(mut l: ichor.edit.Line, mut text: str, new: str) {
+    for c in new.chars() {
+        let one = ""
+        one.push_char(c)
+        l.insert(mut text, one)
+    }
+}
+
+/// What the text is after each undo, until there is none left, and after each redo.
+priv fn unwind(mut l: ichor.edit.Line, mut text: str) -> (Vec<str>, Vec<str>) {
+    let back: Vec<str> = []
+    let again: Vec<str> = []
+    while l.undo(mut text) { back.push(text.clone()) }
+    while l.redo(mut text) { again.push(text.clone()) }
+    (back, again)
+}
+
+test "undo takes back a word at a time, and each way of deleting on its own" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "one two  six")
+    assert unwind(mut l, mut text) == (["one two", "one", ""], ["one", "one two", "one two  six"])
+    for _ in 0..3 { assert l.delete(mut text, .Back) }
+    l.go(text, .Start)
+    for _ in 0..2 { assert l.delete(mut text, .Forward) }
+    assert text == "e two  "
+    assert l.undo(mut text) && text == "one two  " && l.caret == 0
+    assert l.undo(mut text) && text == "one two  six" && l.caret == 12
+    assert l.undo(mut text) && text == "one two"
+    // Something new ends what could be done again.
+    type_in(mut l, mut text, "x")
+    assert !l.redo(mut text) && text == "one twox"
+}
+
+test "typing after an undo is a new step, and so is a deletion that is not beside the last one" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "ab cd")
+    assert l.undo(mut text) && text == "ab"
+    type_in(mut l, mut text, "x")
+    assert l.undo(mut text) && text == "ab"
+
+    // Without the space the two halves are one flag, and the caret goes behind it.
+    let flag = "🇯 🇵"
+    let m = at(5, 5)
+    assert m.delete(mut flag, .Back) && m.delete(mut flag, .Back) && flag.is_empty()
+    assert m.undo(mut flag) && flag == "🇯🇵" && m.undo(mut flag) && flag == "🇯 🇵"
+}
+
+test "a caret that moved, a paste and a replaced selection are steps of their own" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "ab")
+    l.go(text, .Back)
+    l.go(text, .Forward)
+    type_in(mut l, mut text, "c")
+    l.insert(mut text, "pasted")
+    type_in(mut l, mut text, "d")
+    assert unwind(mut l, mut text).0 == ["abcpasted", "abc", "ab", ""]
+    let old = "say hello now"
+    let m = at(9, 4)
+    type_in(mut m, mut old, "hi")
+    assert old == "say hi now" && m.undo(mut old) && old == "say hello now"
+    // The selection is back too, with the caret at the same end.
+    assert m.anchor == 9 && m.caret == 4
+    assert m.redo(mut old) && old == "say hi now" && m.caret == 6 && !m.has_selection()
+}
+
+test "what an input method wrote over a selection is one step" {
+    let text = "say hello now"
+    let l = at(4, 9)
+    l.compose(mut text, ichor.event.Composition { text: "に", from: 3, to: 3 })
+    // Not while the text is unfinished.
+    assert !l.undo(mut text)
+    l.compose(mut text, ichor.event.Composition { text: "にほ", from: 6, to: 6 })
+    l.insert(mut text, "日本")
+    assert text == "say 日本 now" && l.undo(mut text) && text == "say hello now" && l.selected() == (4, 9)
+    assert l.redo(mut text) && text == "say 日本 now" && l.caret == 10
+}
+
+test "undo does nothing to a text that the program changed" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "abc")
+    text = "xyz"
+    assert !l.undo(mut text) && text == "xyz"
+    type_in(mut l, mut text, "!")
+    assert unwind(mut l, mut text).0 == ["xyz"]
+}
+
+test "a long history forgets its oldest steps and keeps the others whole" {
+    let text = ""
+    let l = at(0, 0)
+    let piece = ""
+    for i in 0..100 { piece.push("${i % 10}") }
+    for _ in 0..1000 {
+        l.insert(mut text, piece)
+        l.select_all(text)
+        l.insert(mut text, "")
+    }
+    let steps: u64 = 0
+    while l.undo(mut text) {
+        assert text.is_empty() || text == piece
+        steps += 1
+    }
+    assert steps > 200 && steps < 700
+}
+
+/// A text of `n` letters.
+fn letters_of(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("a") }
+    out
+}
+
+test "the last step can be undone whenever it fits, however long it is" {
+    // The second paste makes the history too long. It alone is more than half of what may stay.
+    let text = ""
+    let l = at(0, 0)
+    l.insert(mut text, letters_of(30_000))
+    l.insert(mut text, letters_of(40_000))
+    assert l.undo(mut text) && text.len() == 30_000 && !l.undo(mut text)
+    assert l.redo(mut text) && text.len() == 70_000
+    // One that does not fit takes the others with it, because they lie under it.
+    l.insert(mut text, letters_of(66_000))
+    assert !l.undo(mut text) && text.len() == 136_000
+    l.insert(mut text, "b")
+    assert l.undo(mut text) && text.len() == 136_000 && !l.undo(mut text)
+}
+
+test "undoing everything and doing it again gives the same texts for random edits" {
+    let pieces = ["a", " ", "\u{0301}", "🇯", "🇵", "👩🏽‍💻", "\u{1100}", "\u{1161}", "日本", "two words"]
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    for seed in 0..40 {
+        let start = "zero 🇯🇵 one"
+        let text = start.clone()
+        let l = at(0, 0)
+        for round in 0..60 {
+            let r = std.rand.splitmix_word(seed, round)
+            match r % 5 {
+                0 | 1 => l.insert(mut text, pieces[(r >> 24) % pieces.len()])
+                2 => l.go(text, steps[(r >> 8) % 6], (r >> 16) % 2 == 0)
+                3 => { let _ = l.delete(mut text, steps[(r >> 8) % 6]) }
+                _ => { let _ = l.undo(mut text) }
+            }
+        }
+        while l.redo(mut text) {}
+        let last = text.clone()
+        let (back, again) = unwind(mut l, mut text)
+        assert text == last
+        if back.is_empty() { assert last == start } else { assert back[back.len() - 1] == start }
+        // Each text on the way back is met again on the way forward.
+        for i in 1..back.len() { assert again[i - 1] == back[back.len() - 1 - i] }
+    }
+}

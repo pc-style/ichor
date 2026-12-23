@@ -1,0 +1,238 @@
+# 11. Verification: how an Ichor app is tested
+
+**An Ichor app can be explored by itself: `ichor.testing` presses everything on screen in every order, checks rules after each step, and prints the shortest way to a failure as a test.** On the real `ichor.Ui` it checks a component with 15,000 to 25,000 different screens completely in about ten seconds. It has found seven bugs in Ichor's own fields, lists and menus, all fixed now.
+
+This works because Blood keeps views pure and Ichor keeps all of its state in one value that can be copied and compared. Most of this report is about what that allows, what it costs, and where a green result says less than it seems to.
+
+Blood 0.0.19, 8-vCPU orb, x64 Linux. A claim without a mark was run here, and the experiment is named beside it. **Read** means it comes from source code only. **Unverified** means neither. Times are single runs, and `research/12-performance.md` shows that the same binary varies by up to 2 times.
+
+## The largest component we can check completely
+
+`states` are screens that differ in anything that can matter later. `steps` are the inputs tried.
+
+| What | States | Steps | Time | Memory |
+|---|---:|---:|---:|---:|
+| Real `Ui`, 5 tasks with 2 buttons each | 3,273 | 38,119 | 0.9 s | 91 MB |
+| **Real `Ui`, 6 tasks** | **15,583** | **209,707** | **5.4 s** | **493 MB** |
+| Real `Ui`, 7 tasks | 91,785 | 1,389,207 | 41 s | 3.0 GB |
+| Real `Ui`, file search with 3 files | 2,332 | 34,536 | 1.4 s | 94 MB |
+| Real `Ui`, file search with 4 files | 23,035 | 359,650 | 16.3 s | 1.0 GB |
+| Toy interface, 12 switches | 61,441 | 991,248 | 5.9 s | 25 MB |
+| Toy interface, 13 switches | 131,073 | 2,244,625 | 14.1 s | 66 MB |
+| `verify` model, state in bits | 14,155,776 | | 8.0 s | 1.5 GB |
+| `verify` model, state with a `Vec` | 3,145,728 | | 4.4 s | 0.7 GB |
+
+Release builds: `lab.testing_ui.main TASKS`, `lab.testing_files.main FILES STATES`, `lab.testing_toy.main SWITCHES`. The two model rows come from an earlier program, now `lab/testing/panel_tests.blood` with a smaller size.
+
+- **In `blood test` the same work takes about 4 times as long**, because it builds without optimization: 5 tasks take 3.8 s. For a larger component use `blood test --release`.
+- **Size grows by multiplication.** One more task means 4 to 6 times as many states. Explore a dialog, a menu or a list with three rows, not a whole window. All flaws in this report showed with 1 to 6 rows.
+- **A hand-written model reaches several hundred times further**, but checks only the model. Use it for a protocol, and exploring for the interface.
+
+## What a test looks like
+
+```blood
+let s = open_notes(.None)          // ichor.testing.show(view, state, size) for an app on ichor.Ui
+s.click(.Button, "Rename", within: "Rent")
+s.type_text("Bills")
+s.click(.Button, "Save")
+s.finish("rename to Bills", .Failed("Offline"))
+s.see(.Alert, "Offline")
+s.press("Escape")
+s.gone(.Dialog, "Rename")
+s.wait(3000)
+```
+
+A control is found by its role and the name that a screen reader says. `within:` and `nth:` choose among several. No step takes a position or a test ID. A step that cannot be done says why and shows the screen, here for a misspelled name:
+
+```text
+no button "Renam" within "Rent"; there is "Rename", "Delete", "Rename", "Delete", "Add"
+on screen
+  window "Notes" 0,0 320x240
+    list "Notes" 8,8 176x56
+      item "Milk" 8,8 176x24
+        text "Milk" 8,8 32x20
+        button "Rename" 48,8 64x24
+```
+
+It also refuses a control that is disabled, out of sight or behind something that takes the pointer there, and an answer that nobody waits for.
+
+Other steps are `press`, `drag`, `hold`, `move_to`, `drop_on`, `wheel`, `scroll_to`, `compose` and `commit` for input methods, `resize`, `leave` and `come_back`. Time stands still except in `wait`. (`lab/testing_ui/parts_tests.blood`, `lab/testing_toy/search_tests.blood`)
+
+Two more entries need no list of steps:
+
+```blood
+ichor.testing.explore(app, app.start(state), rules)   // fails when a rule breaks
+ichor.testing.prove(app, app.start(state), rules)     // also fails when it could not visit every screen
+```
+
+**Every step is also checked for mistakes that no rule names:**
+
+| Mistake | Where it is planted and found |
+|---|---|
+| Work after a handler that never runs, because the handler ends the pass | `tasks_tests.blood` |
+| A view that changes something when it is only drawn again | `draws_tests.blood` |
+| Two rows with one key | `parts_tests.blood` |
+| The picture changed and nobody asked for a new one. Not checked while exploring | No test. With every redraw request taken out of `ichor`, 22 of 38 tests failed with this message |
+
+`basics()` holds five rules for every app: controls have names, focus is never lost, Escape closes the top dialog, a dialog blocks what is behind it, and nothing overflows. An app adds its own as a function of the screen before, the step, and the screen after.
+
+## Exploring finds what a click test misses
+
+The notes app in `lab/testing_toy` has three planted flaws. One ordinary click test passes with each of them in place (`a click test passes with every flaw in place`). Exploring finds all three, the worst in 6 steps, and prints this:
+
+```text
+answers match the draft: the answer to "rename to a" closed a dialog that said ""
+This is the shortest way there:
+
+test "answers match the draft" {
+    let s = open_notes(flaw)
+    s.always(notes_rules())
+    s.click(.Button, "Rename", within: "Milk")
+    s.type_text("a")
+    s.click(.Button, "Save")
+    s.click(.Button, "Cancel")
+    s.click(.Button, "Rename", within: "Milk")
+    s.finish("rename to a", .Done("rename to a"))
+}
+```
+
+The first two lines come from the `setup:` option. The tree of the last screen follows. The printed test is in `notes_tests.blood` line for line: it passes on the correct app and fails on the flawed one at the last step. The corrected app is proved.
+
+It works the same on the real `Ui`:
+
+| App | Planted flaw | Steps to it | Correct app |
+|---|---|---:|---|
+| Tasks | A task counts twice | 2 | proved |
+| Finder, with jobs | Deleting the last letter keeps the old results | 5 | proved, 480 states |
+| Finder, with jobs | Saves what is typed when the answer comes, not what was sent | 6 | the same |
+| Drawer that fades out | Opens again with its old content | 4 | proved |
+| File search of `lab/api_examples` | The chosen result is not brought into view | 2 | proved with up to 4 files |
+
+**How it searches.** It visits screens breadth first, so the first failure is also the shortest, and says so. If there are more screens than `states:` (5,000), random walks follow, and a failure is shrunk by leaving steps out. With breadth-first search cut to 20 states, 20 of 20 seeds shrank to the shortest 5 steps.
+
+**It can also show that code does nothing.** I took out the line of the file search that closes the menu when another result is chosen. Exploring again gave 2,332 states and no broken rule: with 3 files and these keys the framework already closes that menu.
+
+## Bugs found in Ichor itself
+
+`lab/testing_hunt` explores fields, lists and menus while rows are added, removed and locked from outside. Rules found the first six, and the comparison of a list with a column the last.
+
+| What a person saw | Steps | Fix |
+|---|---:|---|
+| A field that was disabled while composing kept the unfinished text for good | 3 | 44ac775 |
+| A dragged row vanished when it was scrolled out of view, and the app never heard the drag end | 3 | e7d56bc |
+| A menu that scrolled away with its row kept the keyboard, and Enter pressed an item nobody could see | 3 | 26d4469 |
+| Typing did not scroll the field back into view | 3 | a2f1573 |
+| Unfinished text came back when a popover was reopened before it had faded out | 4 | 97970ba |
+| Tab to a row that was not drawn yet left it out of view | 4 | c730630 |
+| The focus went back a row after the row above was removed | 5 | 915b740 |
+
+Each has a test in `lab/testing_ui/found_tests.blood`.
+
+**Comparing with something simpler finds more than rules do.** Three comparisons ran on current `main`:
+
+- A text field against a 40-line editor: every key in every state with up to 4 letters, 17,764 states and 249,020 steps, no difference (`lab.testing_hunt.main 4 96 30000 0`). The first version of this check missed a wrong editor on purpose. It needed probes that type after each step, because a wrong caret does not show.
+- A list against the same rows in a plain column: 229,968 steps, 40,249 of them with the dragged row out of sight, no difference. Before the fixes it failed after 744 steps. (`32 95 12000 40`)
+- Two equal states against each other, to test the explorer itself: 82,569 pairs in 20 setups did the same on every next step (`60 98 1500 0`).
+
+## What the runtime has to guarantee
+
+`Stage` in `pkg/testing/stage.blood` is the whole interface between testing and a runtime. The toy interface and `ichor.Ui` both implement it, and nothing else in `pkg/testing` knows which one it drives, apart from the two adapters `app.blood` and `jobs.blood`.
+
+1. **All state is one value that can be copied and compared**: the app's own state and what `Ui` keeps beside it. `Ui.kept` in `pkg/ichor/inspect.blood` lists the second part. A new thing that `Ui` remembers has to be added there, or exploring silently treats two different screens as one.
+2. **The same state and input give the same state.** Views are plain `fn` values, and Blood refuses one that reads a clock or a file.
+3. **Time comes in with each event**, and the next timer can be asked for.
+4. **Outside work is a value** that names what it asks for, and its answer is an input like a click.
+5. **Every control has a role, a name and a place**, from the same data that a screen reader gets.
+6. **Counters that only grow must not reach the comparison.** Undo history, request numbers and the calls of a `ListTarget` or `FocusTarget` each made exploring endless until they were left out or counted anew.
+
+The app adds two things. Its state needs `@derive(Eq, Hash)`. If it holds a `ListTarget` or a `FocusTarget`, the test names it:
+
+```blood
+app.targets = { me, calls => calls.list(mut me.results); calls.field(mut me.to_name) }
+```
+
+Without that, the file search with 1 file passed 3,000 states and went on. With it, it is proved in 48. Where the number of calls does matter, such as a list that changes to another target, exploring starts over with the real counts and says "passed", not "proved". (`lab/testing_ui/targets_tests.blood`)
+
+## Record and replay, and golden text
+
+Every test records its input events. `s.session()` can be saved as JSON and replayed, and each frame is compared by a hash of the scene. A replay on a changed app names the first input whose frame differs (`a session saved as JSON replays to the same frames`). The same holds on the real `Ui` (`tasks_tests.blood`).
+
+Tree, layout and scene each print as text, and `golden(got, want)` fails with the lines that differ:
+
+```text
+window "Search" 0,0 320x240
+  textfield "Query" = "a" focused 8,8 160x24
+  alert "Offline" 8,72 56x20
+  button "Try again" 8,100 88x24
+```
+
+A picture that differs while its text does not would be a renderer bug. Comparing pixels belongs to the renderer's tests.
+
+## What Blood gives us
+
+| Tool | Result | Use it for |
+|---|---|---|
+| Property test with `std.Tape` | Runs only on the VM, 8 cases by default. A rounding bug in a row layout **passed the default run** | Pure functions, with `--seeds` or `--fuzz` |
+| `--seeds 5000` | Found it at case 15, shrunk to six small numbers in 63 tries, 1.4 s in all | Before a push |
+| `--fuzz 10s` | 176,384 cases. Guided by coverage. Finds a lost update between two saves at case 2 | Parsers, layout, text |
+| `--replay TOKEN` | Repeats one printed case in 1.4 s | Debugging |
+| `verify.property` | Runs natively inside a plain test, 20,000 trials | The usual test run |
+| `verify` exploring | See the first table. Also 500,003 states of a small model in 0.9 s, unoptimized | Protocols |
+| `verify` liveness | 500,003 states in 1.0 s. Finds a save that never ends when errors are forgotten | "It ends at some point" |
+| `verify` statecharts | Draws the model as a Mermaid diagram | Documents |
+| `verify` `refine` | Holds an app against a model through its screen, in every state of the app. 163 states 0.08 s, 1,003 states 0.5 s, 5,003 states 3.4 s, unoptimized | An app that has to follow a protocol |
+| `verify` `conform` | The same, but starts over for each step: 163 states 1.9 s | Code that cannot save and restore its state |
+| Replaced clock, files, disk faults | Work. A 3,600 s sleep takes no time | Services and platform code |
+| Simulated network | Two answers came in the wrong order in 100 of 200 seeds, 26 us a run, the same each time | Clients |
+| `Tasks.Deterministic` | `fiber_seed` picks the order, but only on the VM. Native runs each task to its end | Races between tasks |
+| `@budget` | Heap allocations and steps both work, and the trap names the line | A warm frame allocates nothing |
+
+All in `lab/testing` and `lab/testing_toy/rename_model_tests.blood`. Things to know:
+
+- **A failure that `--seeds` or `--fuzz` finds is remembered on that machine.** The next plain `blood test` tries it first and fails, until the test changes or its entry in `.blood/store-main/test-witnesses` is removed. That folder is not in Git, so another machine stays green. Write the case down as a test.
+- A broken `@budget` ends the test process, so that it breaks cannot itself be a test. `std.test.expect_trap_kind` needs the `.Ffi` capability.
+- `refine` needs a value that can be saved, restored and compared. `NotesSut` in `rename_model_tests.blood` shows how to build one from `ichor.testing.Run`. A whole `Screen` does not work, because the compiler refuses to store the view in it.
+- A trait method cannot declare `needs`, so nothing generic can call a view that uses a service. A pure adapter can (`h1_tests.blood`), which we no longer need because `Ui` is a value.
+- `blood test --update` cannot rewrite a text block, so golden texts are pasted by hand.
+
+### A model of the race
+
+`rename_model_tests.blood` models a rename dialog that saves in the background, in four designs. The correct one is proved over all 13 states:
+
+- Accepting any answer while open breaks in 6 steps, the same way that exploring finds in the notes app.
+- **Accepting answers only while saving, which looks like a fix, still breaks**, in 8 steps: save, cancel, open, save again, and the first answer arrives.
+- Forgetting to handle an error keeps the rule but never ends, which only liveness shows.
+
+The notes app follows the correct model in every state, through its screen. With a flaw planted, `refine` finds the late answer in 6 steps and a dialog that ignores Escape in 5.
+
+## Compared with GPUI and Rune
+
+Read, not run. Ichor's column is verified above.
+
+| | GPUI | Rune | Ichor |
+|---|---|---|---|
+| Finds a control by | A position, or a debug name (`gpui/crates/gpui/src/app/test_context.rs:582`, `:639`) | A position, or an element's key (`rune/crates/rune-devtools/src/tooling/events.rs:11`) | Role and name |
+| Time and tasks | One seeded scheduler (`gpui/crates/gpui/src/test.rs:51`) | Fixed virtual clock in its headless tools (`rune/ARCHITECTURE.md:135`) | Virtual, moved by the test |
+| Tries things by itself | Random element trees, to test GPUI (`gpui/crates/gpui/src/randomized_element_tree.rs`) | Not found | Any app, with the shortest failure |
+| Can prove a rule for a component | Not found | Not found | Yes, within the sizes above |
+
+GPUI runs a test under many seeds (`gpui/crates/gpui_macros/src/test.rs:48`), which tries orders of tasks. Ichor treats each answer as a step, so exploring covers those orders without seeds.
+
+## Limits: what "proved" does not say
+
+"Proved" means every screen reachable **with the inputs tried**: one letter, a few keys, one wheel distance. Beyond that:
+
+- Exploring waits only until the next timer. It acts before and after an exit animation, not in the middle.
+- Positions of a running move or enter animation are not compared, nor the pointer, a held key, or an unfinished wheel gesture.
+- Two equal jobs that wait at the same time can be confused. Exploring notices this and says "passed".
+- A copy of a target that `targets` does not name can hide a screen. So can a list that goes to another target and back within one event.
+- A trap in the app ends the test before anything is printed. Set `trace: true`, and the last line shows the way.
+- "Escape closes the top dialog" does not fit a dialog that has to be answered. Leave that rule out there.
+
+**Not verified:**
+
+- Anything on macOS, or with a real input method, clipboard or screen reader. All of it is imitated.
+- Rows of different heights in the list comparison, and orders that sort rows during a drag. None of those setups was explored to its end.
+- Right-to-left text, emoji and accents in the field comparison, and placing the caret with the mouse there.
+- Most setups of the hunt were stopped at 1,500 to 40,000 states. They passed; they are not proved.
+- Whether other people can write good rules quickly. Only I have used this.

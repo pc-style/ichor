@@ -1,0 +1,62 @@
+/// Two searches over a simulated network, each on a connection of its own, as somebody types.
+namespace lab.testing.tests
+
+/// Asks for "t" and then for "tea", and answers with what the screen shows in the end and when. A box
+/// that is `careful` shows only the answer to what it asked last.
+fn search_twice(careful: bool) -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let (one, one_far) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move one)
+    defer std.sys.Net.close_quiet(move one_far)
+    let (two, two_far) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move two)
+    defer std.sys.Net.close_quiet(move two_far)
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, one.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut p, two.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    std.sys.Net.send(one_far, std.bytes.of_str("t"))?
+    std.sys.Net.send(two_far, std.bytes.of_str("tea"))?
+    let shown = "nothing"
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..2 {
+        if std.sys.Poll.wait(mut p, mut events, .Some(2_000_000_000))? == 0 { break }
+        for e in events {
+            let text = std.bytes.Bytes.new()
+            let last = e.token.raw == 2
+            if last { let _ = std.sys.Net.recv(two, mut text)? } else { let _ = std.sys.Net.recv(one, mut text)? }
+            if last || !careful { shown = text.to_str()? }
+        }
+    }
+    let at = std.sys.Clock.now()
+    std.sys.Poll.close(mut p)?;
+    (shown, at)
+}
+
+/// What `search_twice` gives under the faults and delays that `seed` picks.
+fn searched(seed: u64, careful: bool, faults: std.sim.NetFaults) -> (str, u64) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(faults)
+        search_twice(careful)?
+    }
+}
+
+test "a simulated network brings answers in the wrong order, the same way each time" {
+    let slow = std.sim.NetFaults { base_delay_ns: 20_000_000, max_jitter_ns: 80_000_000 }
+    let wrong: u64 = 0
+    let from = std.perf.now_ns()
+    for seed in 0u64..200 {
+        let (shown, at) = searched(seed, false, slow)?
+        assert searched(seed, false, slow)? == (shown.clone(), at)
+        if shown != "tea" { wrong += 1 }
+        assert searched(seed, true, slow)?.0 == "tea"
+    }
+    let _ = dbg("wrong order in $wrong of 200, ${(std.perf.now_ns() - from) / 600_000} us for each run")
+    assert wrong > 0 && wrong < 200
+}
+
+test "a lost answer ends in a timeout that takes no real time" {
+    let from = std.perf.now_ns()
+    let (shown, at) = searched(1, true, std.sim.NetFaults { drop_one_in: 1 })?
+    assert shown == "nothing" && at == 2_000_000_000
+    assert std.perf.now_ns() - from < 1_000_000_000
+}

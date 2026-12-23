@@ -44,6 +44,12 @@ priv fn mac_mods(flags: u64) -> ichor.event.Mods {
     ichor.event.Mods { shift: flags & FLAG_SHIFT != 0, ctrl: flags & FLAG_CTRL != 0, alt: flags & FLAG_ALT != 0, meta: flags & FLAG_META != 0 }
 }
 
+/// The same as `UCKeyTranslate` wants it: Command 1, Shift 2, Caps Lock 4, Option 8, Control 16.
+priv fn layout_mods(flags: u64) -> u32 {
+    let m = mac_mods(flags)
+    (if m.meta { 1 } else { 0 }) | (if m.shift { 2 } else { 0 }) | (if flags & FLAG_CAPS != 0 { 4 } else { 0 }) | (if m.alt { 8 } else { 0 }) | (if m.ctrl { 16 } else { 0 })
+}
+
 priv fn mac_point(view: Obj, e: Obj) -> ichor.core.Point needs { Cocoa } {
     let p = Cocoa.point_from_window(view, move Cocoa.location(e), .None)
     ichor.core.Point { x: p.x.to_f32(), y: p.y.to_f32() }
@@ -126,6 +132,22 @@ pub fn mac_on_appearance(this: Obj, cmd: objc.ObjcSel) {
     }
 }
 
+/// The user changed one of several settings, among them how much moves.
+@c_fn("ichor_mac_display_options")
+pub fn mac_display_options(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let on = mac_reduces_motion()
+        let changed = mac_with(slot) { mut s =>
+            let changed = s.reduce_motion != on
+            s.reduce_motion = on
+            changed
+        }
+        if changed { mac_push(slot, .App { at: mac_now(), what: .ReduceMotion(on) }) }
+    }
+}
+
 // Pointer and wheel.
 
 @c_fn("ichor_mac_mouse")
@@ -167,12 +189,19 @@ priv fn mac_track_press(mut s: MacState, view: Obj, at: ichor.core.Point, bit: u
     }
     let lost = held != 0 && (plain_move || (down && held & bit != 0))
     if lost { s.windows[i].pressed = 0 }
-    if down { s.windows[i].pressed |= bit }
+    if down {
+        s.windows[i].pressed |= bit
+        s.dead_key = 0
+    }
     (lost, true)
 }
 
+/// A pointer that comes to rest with its first step into the window sends no move of its own.
 @c_fn("ichor_mac_enter")
-pub fn mac_enter(this: Obj, cmd: objc.ObjcSel, e: Obj) { provide { Cocoa } { mac_hover(this, true) } }
+pub fn mac_enter(this: Obj, cmd: objc.ObjcSel, e: Obj) {
+    provide { Cocoa } { mac_hover(this, true) }
+    mac_mouse(this, cmd, e)
+}
 
 @c_fn("ichor_mac_exit")
 pub fn mac_exit(this: Obj, cmd: objc.ObjcSel, e: Obj) {
@@ -196,8 +225,8 @@ priv fn mac_hover(view: Obj, on: bool) needs { Cocoa } {
 
 /// Shows the window's cursor while the pointer is over it, and brings a hidden one back otherwise.
 priv fn mac_show_cursor(slot: u64, view: Obj) needs { Cocoa } {
-    let (cursor, was_hidden): (Option<Cursor>, bool) = mac_with(slot) { mut s =>
-        let cursor: Option<Cursor> = if mac_find(s, view) is .Some(i) && s.windows[i].hovered { .Some(s.windows[i].cursor) } else { .None }
+    let (cursor, was_hidden): (Option<ichor.event.Cursor>, bool) = mac_with(slot) { mut s =>
+        let cursor: Option<ichor.event.Cursor> = if mac_find(s, view) is .Some(i) && s.windows[i].hovered { .Some(s.windows[i].cursor) } else { .None }
         let was = s.cursor_hidden
         s.cursor_hidden = cursor is .Some(.Hidden)
         (cursor, was)
@@ -209,7 +238,7 @@ priv fn mac_show_cursor(slot: u64, view: Obj) needs { Cocoa } {
     if cursor is .Some(c) && !hide { Cocoa.cursor_set(mac_cursor(c)) }
 }
 
-priv fn mac_cursor(c: Cursor) -> Obj needs { Cocoa } {
+priv fn mac_cursor(c: ichor.event.Cursor) -> Obj needs { Cocoa } {
     let cls = Cocoa.ns_cursor()
     match c {
         .Arrow | .Hidden => Cocoa.cursor_arrow(cls)
@@ -289,6 +318,17 @@ priv fn mac_key(e: Obj, down: bool) -> ichor.event.Key needs { Cocoa } {
     }
 }
 
+/// What a key types without an input method. AppKit leaves dead keys to that, so Option-E and then E
+/// would give "e".
+priv fn mac_typed(slot: u64, e: Obj, again: bool) -> str needs { Cocoa } {
+    let alone = read_text(.Some(Cocoa.characters(e)))
+    if again { return alone }
+    let waited: u32 = mac_with(slot) { mut s => s.dead_key }
+    let typed = Cocoa.type_key(Cocoa.key_code(e), layout_mods(Cocoa.flags(e)), waited)
+    mac_with(slot) { mut s => s.dead_key = typed.waiting.to_u32() }
+    if waited == 0 && typed.waiting == 0 { alone } else { text_of_units(typed.units) }
+}
+
 @c_fn("ichor_mac_key_down")
 pub fn mac_key_down(this: Obj, cmd: objc.ObjcSel, e: Obj) {
     provide { Cocoa } {
@@ -306,12 +346,15 @@ pub fn mac_key_down(this: Obj, cmd: objc.ObjcSel, e: Obj) {
         let context: Option<Obj> = if direct { .None } else { Cocoa.input_context(this) }
         if context is .Some(c) {
             mac_with(slot) { mut s => s.typing = Typing { active: true, composing } }
-            let _ = Cocoa.handle_event(c, e)
+            let handled = Cocoa.handle_event(c, e)
             let t: Typing = mac_with(slot) { mut s => std.mem.replace(mut s.typing, Typing {}) }
-            if t.taken && !t.command { return }
+            // Closing its list of candidates, an input method uses a key without telling the view anything.
+            if !t.command && (t.taken || composing && handled) { return }
             key.text = t.text.clone()
         } else if !key.mods.meta {
-            key.text = typed_text(read_text(.Some(Cocoa.characters(e))))
+            // Backspace takes back an accent that still waits, and leaves the letter before it.
+            if key.name is .Backspace && mac_with(slot, { mut s => std.mem.replace(mut s.dead_key, 0) }) != 0 { return }
+            key.text = typed_text(mac_typed(slot, e, key.repeat))
         }
         mac_with(slot) { mut s => held_set(mut s.held, code, true) }
         mac_tell(slot, this, time, .Key(move key))
@@ -366,11 +409,11 @@ priv fn mac_ime_text(o: Obj) -> str needs { Cocoa } {
 }
 
 @c_fn("ichor_mac_insert_text")
-pub fn mac_insert_text(this: Obj, cmd: objc.ObjcSel, text: Obj, move replace: TextRange) {
+pub fn mac_insert_text(this: Obj, cmd: objc.ObjcSel, typed: Obj, move replace: TextRange) {
     provide { Cocoa } {
         let slot = mac_slot(this)
         if slot == 0 { return }
-        let text = mac_ime_text(text)
+        let text = mac_ime_text(typed)
         let commit = mac_with(slot) { mut s => mac_insert(mut s, this, text) }
         if commit { mac_tell(slot, this, mac_now(), .Commit(move text)) }
     }
@@ -382,8 +425,9 @@ priv fn mac_insert(mut s: MacState, view: Obj, text: str) -> bool {
     let .Some(i) = mac_find(s, view) else { return false }
     if s.windows[i].input is .None { return false }
     s.windows[i].marked = ""
-    if s.typing.active && !s.typing.composing && !s.typing.taken && s.typing.text.len() == 0 && typed_text(text).len() > 0 {
-        s.typing.text = text.clone()
+    if s.typing.active && !s.typing.composing && !s.typing.taken && s.typing.text.len() == 0 && text.len() > 0 {
+        // After Ctrl-Q macOS inserts even Escape or an arrow as a character. Such a key types nothing.
+        s.typing.text = typed_text(text)
         return false
     }
     s.typing.taken = true
@@ -391,11 +435,11 @@ priv fn mac_insert(mut s: MacState, view: Obj, text: str) -> bool {
 }
 
 @c_fn("ichor_mac_set_marked")
-pub fn mac_set_marked(this: Obj, cmd: objc.ObjcSel, text: Obj, move selected: TextRange, move replace: TextRange) {
+pub fn mac_set_marked(this: Obj, cmd: objc.ObjcSel, typed: Obj, move selected: TextRange, move replace: TextRange) {
     provide { Cocoa } {
         let slot = mac_slot(this)
         if slot == 0 { return }
-        let text = mac_ime_text(text)
+        let text = mac_ime_text(typed)
         let from = if selected.at == NOWHERE.at { text.len().to_u32() } else { utf16_to_byte(text, selected.at) }
         let to = if selected.at == NOWHERE.at { from } else { utf16_to_byte(text, selected.at + selected.len) }
         let changed = mac_with(slot) { mut s => mac_mark(mut s, this, text, from, to) }
@@ -527,7 +571,7 @@ pub fn mac_should_close(this: Obj, cmd: objc.ObjcSel, window: Obj) -> bool {
 }
 
 @c_fn("ichor_mac_key_window")
-pub fn mac_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) { provide { Cocoa } { mac_tell_window(this, Cocoa.notice_object(notice), .Focused(true)) } }
+pub fn mac_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) { provide { Cocoa } { mac_set_keyed(this, Cocoa.notice_object(notice), true) } }
 
 @c_fn("ichor_mac_not_key_window")
 pub fn mac_not_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
@@ -535,9 +579,21 @@ pub fn mac_not_key_window(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
         let slot = mac_slot(this)
         if slot == 0 { return }
         // The releases go to another window from here on.
-        mac_with(slot) { mut s => s.held = [0, 0] }
-        mac_tell_window(this, Cocoa.notice_object(notice), .Focused(false))
+        mac_with(slot) { mut s =>
+            s.held = [0, 0]
+            s.dead_key = 0
+        }
+        mac_set_keyed(this, Cocoa.notice_object(notice), false)
     }
+}
+
+/// The window got the keyboard or lost it.
+priv fn mac_set_keyed(delegate: Obj, window: Obj, on: bool) needs { Cocoa } {
+    let slot = mac_slot(delegate)
+    if slot == 0 { return }
+    mac_with(slot) { mut s => if mac_find_window(s, window) is .Some(i) { s.windows[i].keyed = on } }
+    mac_hide_keys(slot)
+    mac_tell_window(delegate, window, .Focused(on))
 }
 
 priv fn mac_tell_window(delegate: Obj, window: Obj, move what: ichor.event.WindowEvent) needs { Cocoa } {

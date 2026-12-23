@@ -29,8 +29,28 @@ priv fn derive_action(s: std.meta.Schema) -> std.meta.DerivePlan {
 pub struct ActionCode { priv id: u64 }
 
 @overflow(wrap)
-priv fn code_of<A: Action + Hash>(action: A) -> ActionCode {
+fn code_of<A: Action + Hash>(action: A) -> ActionCode {
     ActionCode { id: (Action.type_code<A>() ^ Hash.hash(action)) * 0x9E37_79B9_7F4A_7C15 }
+}
+
+/// What a key asks of text and lists. `Ui.new` binds the usual keys of the system to them. `on_copy`
+/// answers `Copy` and `Cut`, `on_text` answers `Paste`, and `on_action` answers the others.
+@derive(Copy, Hash, ichor.Action)
+pub enum Edit { Copy, Cut, Paste, SelectAll, Undo, Redo }
+
+fn Ui.bind_edits(mut ui: Ui) {
+    let mac = std.os.target() is .MacOs
+    let main = ichor.event.Mods { ctrl: !mac, meta: mac }
+    let letters: [(u32, Edit); 5] = [('c', .Copy), ('x', .Cut), ('v', .Paste), ('a', .SelectAll), ('z', .Undo)]
+    for (key, action) in letters {
+        ui.bind([ichor.input.Stroke { key: .Char(key), mods: main }], action)
+    }
+    ui.bind([ichor.input.Stroke { key: .Char('z'), mods: ichor.event.Mods { shift: true, ..main } }], Edit.Redo)
+    if mac { return }
+    ui.bind([ichor.input.Stroke { key: .Char('y'), mods: main }], Edit.Redo)
+    ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: main }], Edit.Copy)
+    ui.bind([ichor.input.Stroke { key: .Name(.Delete), mods: ichor.event.Mods { shift: true } }], Edit.Cut)
+    ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: ichor.event.Mods { shift: true } }], Edit.Paste)
 }
 
 /// A node with a handler for an action.
@@ -69,6 +89,19 @@ pub fn Ui.on_action<A: Action + Hash>(mut ui: Ui, action: A, act: () -> ()) fail
     }
 }
 
+/// Puts the text that `act` returns on the clipboard when a key asks for it while the focus is in the
+/// container around this call. With `Edit.Cut` it answers the key for cutting, and `act` also removes
+/// the text. Leave the call out while there is nothing to copy, and a container further out is asked.
+@inline
+pub fn Ui.on_copy(mut ui: Ui, edit: Edit = .Copy, act: () -> str) fails { Done } {
+    if ui.asks_for(code_of(edit)) {
+        // A block cannot reach `ui`, which is lent to this call.
+        let text = act()
+        ui.copied = .Some(move text)
+        ui.done()?
+    }
+}
+
 /// Notes the handler in a build, and says in an input pass whether it has to run.
 fn Ui.asks_for(mut ui: Ui, action: ActionCode) -> bool {
     let id = ui.tree.current()
@@ -76,22 +109,41 @@ fn Ui.asks_for(mut ui: Ui, action: ActionCode) -> bool {
     ui.hears(id, .Action) && ui.action == .Some(action)
 }
 
-/// Does the action of a binding if the node has a handler for it. The view only runs if it has.
+/// Whether the node had a handler for the action in the last build.
+fn Ui.answers_to(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> bool { ui.answers.contains(Answer { node, action }) }
+
+/// Does the action of a binding if the node has a handler for it and no layer is in the way. The view
+/// only runs if so.
 fn Ui.act<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, binding: u32, view: fn(mut Ui, mut S) -> ()) -> bool {
     let .Some(action) = ui.keymap.binding(binding).action else { return false }
-    if !ui.answers.contains(Answer { node, action }) { return false }
+    if !ui.answers_to(node, action) || ui.is_blocked(node, is_escape(ui.keymap.binding(binding))) || is_walk(ui.keymap.binding(binding)) && ui.is_outside_menu(node) { return false }
     ui.action = .Some(action)
-    ui.deliver(mut state, node, .Action, view)
+    if !ui.deliver(mut state, node, .Action, view) { return false }
+    // Copying changes nothing, so the user stays where he scrolled to.
+    if action != code_of(Edit.Copy) { ui.show_field(mut state, node, view) }
+    true
 }
 
 /// When to call `wake`, or none. Keys that begin a chord are held back until then.
 pub fn Ui.deadline(ui: Ui) -> Option<u64> { ui.input.deadline() }
 
-/// Moves the clock back by `now`, for tests that compare states reached at different times.
-pub fn Ui.rebase(mut ui: Ui, now: u64) { ui.input.rebase(now) }
+/// When to call `wake`, or none: at `deadline` or when the caret appears or disappears.
+pub fn Ui.next_wake(ui: Ui) -> Option<u64> {
+    if !ui.blinks() { return ui.deadline() }
+    .Some(if ui.deadline() is .Some(at) { std.num.min(at, ui.flip) } else { ui.flip })
+}
 
-/// Lets the time of `deadline` pass when no event does.
+/// Moves the clock back by `now`, for tests that compare states reached at different times.
+pub fn Ui.rebase(mut ui: Ui, now: u64) {
+    ui.input.rebase(now)
+    ui.now = ui.now.saturating_sub(now)
+    ui.flip = ui.flip.saturating_sub(now)
+}
+
+/// Lets the time of `next_wake` pass when no event does.
 pub fn Ui.wake<S: std.Storable>(mut ui: Ui, mut state: S, now: u64, view: fn(mut Ui, mut S) -> ()) {
+    ui.now = now
     ui.input.wake(now)
-    ui.follow(mut state, .None, view)
+    ui.blink()
+    ui.follow(mut state, .Nothing, view)
 }

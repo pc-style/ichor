@@ -11,6 +11,11 @@ namespace ichor.platform
 @derive(Copy, Eq)
 @repr(C) pub struct TextRange { pub at: u64, pub len: u64 }
 
+/// What a key types: up to four UTF-16 units, the first one lowest, and the dead key that now waits for
+/// a letter, 0 for none.
+@derive(Copy, Eq)
+@repr(C) pub struct TypedKey { pub units: u64, pub waiting: u64 }
+
 /// `NSNotFound`, for text there is none of.
 priv const NOWHERE: TextRange = TextRange { at: 0x7FFF_FFFF_FFFF_FFFF, len: 0 }
 
@@ -29,12 +34,19 @@ pub extern service Cocoa {
     @c_symbol("ichor_mac_common_modes")
     priv fn common_modes_addr() -> std.ffi.CFn<fn() -> Obj>;
     priv fn common_modes() -> Obj = "ichor_mac_common_modes";
+    @c_symbol("ichor_mac_type_key")
+    priv fn type_key_addr() -> std.ffi.CFn<fn(u16, u32, u32) -> TypedKey>;
+    priv fn type_key(code: u16, mods: u32, waiting: u32) -> TypedKey = "ichor_mac_type_key";
 
     priv fn pool_push() -> u64 = "objc_autoreleasePoolPush";
     priv fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
     priv fn selector(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName";
     priv fn class_named(name: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass";
     priv fn clock(id: u32) -> u64 = "clock_gettime_nsec_np";
+    /// Hides the keys of the whole system from other programs. The system counts these calls, so each
+    /// one that answers 0 needs one `keys_shown`.
+    priv fn keys_hidden() -> i32 = "EnableSecureEventInput";
+    priv fn keys_shown() -> i32 = "DisableSecureEventInput";
     priv fn get_word(o: Obj, name: std.ffi.CStr, mut word: u64) -> u64 = "object_getInstanceVariable";
     priv fn set_word(o: Obj, name: std.ffi.CStr, word: u64) -> u64 = "object_setInstanceVariable";
 
@@ -75,6 +87,13 @@ pub extern service Cocoa {
     @objc("postEvent:atStart:") priv fn post_event(app: Obj, event: Obj, first: bool);
     @objc("effectiveAppearance") priv fn effective_appearance(o: Obj) -> Obj;
     @objc("name") priv fn name(appearance: Obj) -> Obj;
+    @objc_class("NSWorkspace") priv fn ns_workspace() -> objc.ObjcClass;
+    @objc("sharedWorkspace") priv fn shared_workspace(cls: objc.ObjcClass) -> Obj;
+    @objc("accessibilityDisplayShouldReduceMotion") priv fn reduces_motion(workspace: Obj) -> bool;
+    /// The workspace has a centre of its own, and tells about its changes only there.
+    @objc("notificationCenter") priv fn notices(workspace: Obj) -> Obj;
+    @objc("addObserver:selector:name:object:") priv fn observe(center: Obj, who: Obj, what: objc.ObjcSel, name: Obj, from: Option<Obj>);
+    @objc("removeObserver:") priv fn stop_observing(center: Obj, who: Obj);
 
     // The menu bar
     @objc_class("NSProcessInfo") priv fn ns_process_info() -> objc.ObjcClass;
@@ -186,11 +205,25 @@ pub extern service Cocoa {
     @objc("setString:forType:") priv fn paste_set(board: Obj, text: Obj, kind: Obj) -> bool;
 }
 
-/// Constants that the system compares by address, so a string with the same text does not do.
+/// The system's own strings. It compares some by address, so one with the same text does not do.
 @target(os: "macos")
 priv extern service Constants {
     @c_symbol("NSRunLoopCommonModes")
     fn common_modes() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification")
+    fn display_options_changed() -> std.ffi.Ptr<Obj>;
+    @c_symbol("kTISPropertyUnicodeKeyLayoutData")
+    fn layout_data() -> std.ffi.Ptr<Obj>;
+}
+
+/// The user's keyboard layout. With an input method on, it is the layout that one uses.
+@target(os: "macos")
+priv extern service Layout {
+    fn current() -> Option<Obj> = "TISCopyCurrentKeyboardLayoutInputSource";
+    fn property(layout: Obj, key: Obj) -> Option<Obj> = "TISGetInputSourceProperty";
+    fn bytes(data: Obj) -> u64 = "CFDataGetBytePtr";
+    fn keyboard() -> u8 = "LMGetKbdType";
+    fn translate(layout: u64, code: u16, action: u16, mods: u32, keyboard: u32, options: u32, mut waiting: u32, room: u64, mut count: u64, mut units: u64) -> i32 = "UCKeyTranslate";
 }
 
 /// Runs a C function on the main thread from any other, also while AppKit runs a loop of its own.
@@ -211,6 +244,6 @@ priv fn ns_text(text: str) -> Obj needs { Cocoa } {
 }
 
 priv fn read_text(s: Option<Obj>) -> str needs { Cocoa } {
-    let .Some(s) = s else { return "" }
-    Cocoa.utf8(s) ?? ""
+    let .Some(found) = s else { return "" }
+    Cocoa.utf8(found) ?? ""
 }

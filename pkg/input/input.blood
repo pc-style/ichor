@@ -39,11 +39,13 @@ pub struct State {
     priv first: u32
     /// The focused node and its ancestors, or empty.
     pub focus: Vec<ichor.core.NodeId>
-    /// The position of the focus in tab order. When its control goes away and nothing takes the focus
-    /// over, Tab goes on from here.
+    /// The position of the focus in tab order, or of the last one. When its control goes away, the focus
+    /// goes on from here, and so does Tab while nothing has the focus.
     priv place: u64
     /// The user was last seen using the keyboard, so the focus is worth showing.
     pub keyboard: bool
+    /// The window has the keyboard. It counts as having it until it is told otherwise.
+    pub active: bool
     /// The node that is drawn as focused.
     priv ring: Option<ichor.core.NodeId>
     /// Modals that hold the focus, oldest first, and one after another in `behind` the paths that had
@@ -53,7 +55,7 @@ pub struct State {
     /// Who gets the wheel until the gesture ends, momentum included.
     priv wheel: Vec<ichor.core.NodeId>
     priv gesture: Gesture
-    /// Keys that begin a chord, and when they stop waiting for the rest of it.
+    /// Keys that begin a chord with their releases, and when they stop waiting for the rest of it.
     priv waiting: Vec<ichor.event.Key>
     priv deadline: Option<u64>
     /// The last key that was pressed ended a chord of several. Holding it down means nothing.
@@ -65,6 +67,8 @@ priv struct Trap {
     node: ichor.core.NodeId
     /// Where its path begins in `State.behind`.
     from: u32
+    /// `State.place` from before it.
+    place: u64
 }
 
 @derive(Copy, Eq, Hash)
@@ -85,12 +89,14 @@ pub enum Step {
     /// keys are delivered. `node` is the one the binding belongs to: the root if it names no tag.
     Action { binding: u32, node: ichor.core.NodeId }
     /// Deliver a key that is no action to the nodes that `Input.visit` returns. It may have been
-    /// pressed some time ago, and waited for the rest of a chord. Releases and modifiers never wait.
+    /// pressed some time ago, and waited for the rest of a chord. Its release then waited behind it.
     Key(ichor.event.Key)
     /// The nodes in `Input.changed` are hovered, pressed or shown as focused now, or no longer.
     Look
-    /// The focus moved. A node that lost it may be gone.
-    Focus { from: Option<ichor.core.NodeId>, to: Option<ichor.core.NodeId> }
+    /// The focus moved. A node that lost it may be gone. `lost` says that its control went away, with no
+    /// control around it, so that `to` is only the nearest one in the list. That is the one after it, or
+    /// with `back` the one before it, because none follows. `back` is true only together with `lost`.
+    Focus { from: Option<ichor.core.NodeId>, to: Option<ichor.core.NodeId>, lost: bool, back: bool }
 }
 
 /// On the way down to the target, or on the way back up.
@@ -127,6 +133,8 @@ pub struct Input {
     priv todo: Vec<Task>
     /// Requests in the order they were made.
     priv asked: Vec<Request>
+    /// Controls that want the focus: those that were asked, and then new ones in the order they appeared.
+    priv eager: Vec<ichor.core.NodeId>
     /// The time of the last event.
     priv now: u64
     /// The key of the current event, until its turn comes.
@@ -149,6 +157,8 @@ pub struct Input {
     /// The version of `Targets` last seen, and its count of control lists.
     priv seen: u64
     priv lists: u64
+    /// The tab order of that list, which `State.place` counts in.
+    priv order: Vec<ichor.core.NodeId>
     priv path: Vec<ichor.core.NodeId>
 }
 
@@ -165,6 +175,7 @@ pub fn Input.new() -> Input {
             focus: []
             place: 0
             keyboard: false
+            active: true
             ring: .None
             traps: []
             behind: []
@@ -181,6 +192,7 @@ pub fn Input.new() -> Input {
         stopped: false
         todo: []
         asked: []
+        eager: []
         now: 0
         typed: .None
         feed: []
@@ -193,6 +205,7 @@ pub fn Input.new() -> Input {
         look: false
         seen: 0
         lists: 0
+        order: []
         path: []
     }
 }
@@ -205,7 +218,7 @@ pub fn Input.start(mut i: Input, at: u64, e: ichor.event.WindowEvent) requires i
     // What comes after an unfinished chord must not overtake its keys.
     i.draining = match e {
         .Pointer(p) => p.kind is .Down { .. }
-        .Compose(_) | .Commit(_) => true
+        .Compose(_) | .Commit(_) | .Paste(_) => true
         .Focused(on) => !on
         _ => false
     }
@@ -224,7 +237,11 @@ pub fn Input.start(mut i: Input, at: u64, e: ichor.event.WindowEvent) requires i
             i.typed = .Some(k.clone())
             i.todo.push(.Type)
         }
-        .Compose(_) | .Commit(_) => i.todo.push(.Type)
+        .Compose(_) | .Commit(_) | .Paste(_) => i.todo.push(.Type)
+        .Focused(on) => {
+            i.state.active = on
+            i.look = true
+        }
         _ => {}
     }
 }
@@ -312,6 +329,10 @@ pub fn Input.next<A>(mut i: Input, t: Targets, m: Keymap<A>) -> Option<Step> {
                         i.feed.push(Fed { key: k, due: .None })
                         continue
                     }
+                    if follows_press(i, k) {
+                        i.state.waiting.push(k)
+                        continue
+                    }
                     aim_at_focus(mut i, t)
                     i.reach = i.route.len() * 2
                     if !i.route.is_empty() { return .Some(.Key(k)) }
@@ -340,7 +361,7 @@ pub fn Input.next<A>(mut i: Input, t: Targets, m: Keymap<A>) -> Option<Step> {
 /// Works out what a change of `targets` or a request for the focus leads to, or `.None` when all of it
 /// is dealt with. It only returns `.Look` and `.Focus`. A request waits while a chord is unfinished.
 pub fn Input.settle(mut i: Input, t: Targets) -> Option<Step> {
-    if t.version != i.seen {
+    if t.version != i.seen || !i.eager.is_empty() {
         i.seen = t.version
         i.look = true
         if cut_dead(t, mut i.state.press) { i.state.intact = false }
@@ -417,6 +438,13 @@ pub fn Input.focus(mut i: Input, t: Targets, node: Option<ichor.core.NodeId>) ->
     ok
 }
 
+/// Gives a control that has just appeared the focus, once `Targets` has it. In a modal that opens with it,
+/// it goes before the first control, and behind an open modal it gets nothing. The first of several counts.
+pub fn Input.focus_new(mut i: Input, node: ichor.core.NodeId) { i.eager.push(node) }
+
+/// Like `focus_new`, for a control that the program asked to take the focus. It goes before all others.
+pub fn Input.focus_asked(mut i: Input, node: ichor.core.NodeId) { i.eager.insert(0, node) ?? () }
+
 /// Asks for the focus on the next control in tab order, or on the one before. It goes around at the
 /// ends and stays inside a modal.
 pub fn Input.tab(mut i: Input, back: bool) { i.asked.push(.Tab { back }) }
@@ -424,7 +452,8 @@ pub fn Input.tab(mut i: Input, back: bool) { i.asked.push(.Tab { back }) }
 /// The node that has the focus.
 pub fn Input.focused(i: Input) -> Option<ichor.core.NodeId> { last_of(i.state.focus) }
 
-/// Whether to draw `node` as focused: it has the focus, and the user is using the keyboard.
+/// Whether to draw `node` as focused: it has the focus, the user is using the keyboard, and the window
+/// has it.
 pub fn Input.shows_focus(i: Input, node: ichor.core.NodeId) -> bool { i.state.ring == .Some(node) }
 
 /// Whether the pointer is over `node` or something inside it.
@@ -453,7 +482,7 @@ priv fn Input.update_look(mut i: Input, t: Targets) -> bool {
     for k in from..i.path.len() { i.changed.push(i.path[k]) }
     i.state.lit = held
     copy_path(i.path, mut i.state.hover)
-    let ring = if i.state.keyboard { last_of(i.state.focus) } else { Option<ichor.core.NodeId>.None }
+    let ring = if i.state.keyboard && i.state.active { last_of(i.state.focus) } else { Option<ichor.core.NodeId>.None }
     if ring != i.state.ring {
         for node in [i.state.ring, ring] {
             if node is .Some(n) && t.contains(n) && !i.changed.contains(n) { i.changed.push(n) }
@@ -483,7 +512,7 @@ priv fn Input.move_focus(mut i: Input, t: Targets, to: Option<ichor.core.NodeId>
     path_to(t, to, mut i.state.focus)
     i.remember_place(t)
     i.look = true
-    .Some(.Focus { from, to })
+    .Some(.Focus { from, to, lost: false, back: false })
 }
 
 /// A press moves the focus to the innermost control it lies in, if that control wants it.
@@ -491,7 +520,7 @@ priv fn Input.focus_pressed(mut i: Input, t: Targets) -> Option<Step> {
     let n = i.state.press.len()
     while n > 0 {
         n -= 1
-        if control_of(t, i.state.press[n]) is .Some(c) { return if c.press { i.move_focus(t, .Some(c.node)) } else { .None } }
+        if control_of(t, i.state.press[n]) is .Some(c) && !c.disabled { return if c.press { i.move_focus(t, .Some(c.node)) } else { .None } }
     }
     .None
 }
@@ -500,33 +529,48 @@ priv fn Input.focus_pressed(mut i: Input, t: Targets) -> Option<Step> {
 /// is gone.
 priv fn Input.settle_focus(mut i: Input, t: Targets) -> Option<Step> {
     let from = last_of(i.state.focus)
+    if t.lists != i.lists {
+        i.lists = t.lists
+        i.state.place = gap_now(t, i.order, i.state.place)
+        for trap in mut i.state.traps { trap.place = gap_now(t, i.order, trap.place) }
+        i.order.clear()
+        for k in t.tabs { i.order.push(t.controls[k.to_u64()].item.node) }
+    }
     // An older modal that is gone stays in the list until the ones after it are gone too, so that the
     // focus finds its way back through all of them.
     while i.trap() is .Some(node) && !is_trap(t, node) {
         let at = i.state.traps.len() - 1
         let start = i.state.traps[at].from.to_u64()
+        // If nothing had the focus before, Tab goes on from where the modal was.
+        if start < i.state.behind.len() { i.state.place = i.state.traps[at].place }
         i.state.focus.clear()
         for k in start..i.state.behind.len() { i.state.focus.push(i.state.behind[k]) }
         i.state.behind.truncate(start)
         i.state.traps.truncate(at)
     }
-    i.find_survivor(t)
+    let (lost, back) = i.find_survivor(t)
     for s in t.scopes {
         let node = s.item.node
         if !s.item.trap || !t.contains(node) || i.holds_focus(node) { continue }
-        i.state.traps.push(Trap { node, from: i.state.behind.len().to_u32() })
+        i.state.traps.push(Trap { node, from: i.state.behind.len().to_u32(), place: i.state.place })
         i.state.behind.append_copy(i.state.focus)
-        i.find_survivor(t)
+        // Its first control, wherever the modal is in the list.
+        i.state.place = 0
+        let _ = i.find_survivor(t)
+        lost = false
     }
+    for node in i.eager {
+        if !i.allows(t, .Some(node)) { continue }
+        path_to(t, .Some(node), mut i.state.focus)
+        i.remember_place(t)
+        lost = false
+        break
+    }
+    i.eager.clear()
     let to = last_of(i.state.focus)
-    if t.lists != i.lists {
-        i.lists = t.lists
-        i.state.place = gap_now(t, i.state.place)
-    }
-    i.remember_place(t)
     if from == to { return .None }
     i.look = true
-    .Some(.Focus { from, to })
+    .Some(.Focus { from, to, lost, back: lost && back })
 }
 
 priv fn Input.remember_place(mut i: Input, t: Targets) {
@@ -538,12 +582,19 @@ priv fn Input.holds_focus(i: Input, node: ichor.core.NodeId) -> bool {
     false
 }
 
-/// Moves a focus that is not allowed where it is to the nearest ancestor that may have it. In a modal
-/// it falls back to the first control.
-priv fn Input.find_survivor(mut i: Input, t: Targets) {
+/// Moves a focus that cannot stay where it is to the nearest ancestor that may have it, or else to
+/// the control that is next to its place now. Only a modal gives the focus to someone when nobody had it.
+/// Returns whether it came to the control next to it, and whether that is the one before.
+priv fn Input.find_survivor(mut i: Input, t: Targets) -> (bool, bool) {
     let trap = i.trap()
-    while last_of(i.state.focus) is .Some(node) && !can_focus(t, node, trap) { i.state.focus.truncate(i.state.focus.len() - 1) }
-    if i.state.focus.is_empty() && trap is .Some(_) { path_to(t, tab_from(t, .None, 0, false, trap), mut i.state.focus) }
+    let had = !i.state.focus.is_empty()
+    let stays = i.focused() is .Some(node) && can_keep_focus(t, node, trap)
+    while !stays && last_of(i.state.focus) is .Some(node) && !can_focus(t, node, trap) { i.state.focus.truncate(i.state.focus.len() - 1) }
+    let lost = had && i.state.focus.is_empty()
+    if i.state.focus.is_empty() && (had || trap is .Some(_)) { path_to(t, tab_near(t, i.state.place, trap), mut i.state.focus) }
+    let back = i.focused() is .Some(node) && place_in_tabs(t, node) is .Some(at) && at < i.state.place
+    i.remember_place(t)
+    (lost, back)
 }
 
 priv fn last_of(path: Vec<ichor.core.NodeId>) -> Option<ichor.core.NodeId> {

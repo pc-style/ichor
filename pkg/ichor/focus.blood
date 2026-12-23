@@ -2,25 +2,45 @@
 /// into view.
 namespace ichor
 
-/// Tells input which nodes can hold the focus, in reading order.
+/// Tells input which nodes can hold the focus, in reading order, if that may have changed. Once for each
+/// change on screen, however often the view ran for it: input finds the place of a focus that vanished
+/// by comparing with the list before. A disabled control is only among them while it has the focus, or
+/// gets it back from a modal.
 fn Ui.list_controls(mut ui: Ui) {
+    if !ui.relist { return }
+    ui.relist = false
     ui.targets.begin_controls()
     let slot: u32 = 0
     while slot != ichor.tree.NONE {
         let id = ui.tree.id_at(slot)
-        if ui.is_clickable(id) { ui.targets.control(ichor.input.Control { node: id }) }
+        ui.enter_scopes(slot)
+        let n = ui.nodes[slot.to_u64()]
+        if ui.is_focusable(id) { ui.targets.control(ichor.input.Control { node: id, tab: n.focus_on_tab, press: n.focus_on_click }) } else if ui.is_disabled(slot) && !ui.is_dark(slot) && (ui.focused() == .Some(id) || ui.input.state.behind.contains(id)) {
+            ui.targets.control(ichor.input.Control { node: id, disabled: true })
+        }
         slot = ui.after(slot)
     }
+    ui.enter_scopes(ichor.tree.NONE)
     ui.targets.end_controls()
 }
 
 /// The control that has the focus.
 pub fn Ui.focused(ui: Ui) -> Option<ichor.core.NodeId> { ui.input.focused() }
 
-/// Whether the key does to a focused control what a click does. Holding it down does so once.
-fn presses_control(k: ichor.event.Key) -> bool {
-    k.down && !k.repeat && k.mods == ichor.event.Mods {} && (k.name is .Enter || (k.name is .Char && k.base == " "))
+/// How the pointer has to look now. During a drag that is up to the node that takes it.
+pub fn Ui.cursor(ui: Ui) -> ichor.event.Cursor {
+    let slot = ichor.tree.NONE
+    if ui.input.state.hover.len() > 0 { slot = ui.input.state.hover[ui.input.state.hover.len() - 1].slot }
+    if ui.grip is .Some(g) && ui.tree.contains(g.node) { slot = g.node.slot }
+    while slot != ichor.tree.NONE {
+        if ui.nodes[slot.to_u64()].style.cursor is .Some(c) { return c }
+        slot = ui.tree.parent_of(slot)
+    }
+    .Arrow
 }
+
+/// Whether the key does to a focused control what a click does.
+fn is_press(k: ichor.event.Key) -> bool { k.mods == ichor.event.Mods {} && (k.name is .Enter || (k.name is .Char && k.base == " ")) }
 
 /// Whether the key takes the focus to the next control, or with Shift to the one before.
 fn moves_focus(k: ichor.event.Key) -> bool {
@@ -32,7 +52,7 @@ fn moves_focus(k: ichor.event.Key) -> bool {
 fn Ui.reveal(mut ui: Ui, id: ichor.core.NodeId) {
     let box = ui.rect(id)
     let moved = false
-    let up = ui.tree.parent_of(id.slot)
+    let up = ui.around(id.slot)
     while up != ichor.tree.NONE {
         let frame = ui.boxes[up.to_u64()]
         let at = ui.scrolls[up.to_u64()]
@@ -47,12 +67,76 @@ fn Ui.reveal(mut ui: Ui, id: ichor.core.NodeId) {
             box.y -= to.y - at.y
             moved = true
         }
-        up = ui.tree.parent_of(up)
+        up = ui.around(up)
     }
-    if moved { ui.place() }
+    if !moved { return }
+    ui.dirty = true
+    ui.place()
 }
 
 /// How far `at..at + size` has to move back to lie inside `from..from + room`.
-priv fn distance_into(at: f32, size: f32, from: f32, room: f32) -> f32 {
+fn distance_into(at: f32, size: f32, from: f32, room: f32) -> f32 {
     if at < from || size > room { at - from } else if at + size > from + room { at + size - from - room } else { 0.0 }
+}
+
+/// Asks a field to take the focus. Keep one in the state for each such field, give it to the field as
+/// `target`, and call `focus` in a handler:
+///
+/// ```text
+/// ui.button("Rename") { me.to_name.focus() }?
+/// ui.field("Name", mut me.name, target: me.to_name)?
+/// ```
+///
+/// The field takes the focus once for each call and comes into view. A call is also over when the field is
+/// disabled or behind a modal, and then nothing happens. A field that is not there takes the focus when it
+/// appears. It goes before a field with `focus: true`, and of several that are asked at once the last one
+/// in the view gets the focus.
+///
+/// A list has no field for a row that it does not draw, so ask it for the row too, with `ListTarget`.
+///
+/// Two records' targets can look the same, so a field that goes on to another record needs that record's
+/// key around it, with `keyed`.
+@derive(Copy, Eq, Hash)
+pub struct FocusTarget {
+    priv calls: u64 = 0
+    /// Where in the program `focus` was called last. Two targets may have been called equally often.
+    priv site: u64 = 0
+}
+
+/// Asks for nothing yet.
+pub fn FocusTarget.new() -> FocusTarget { FocusTarget {} }
+
+pub fn FocusTarget.focus(mut t: FocusTarget, @caller site: std.Site) { t = FocusTarget { calls: t.calls + 1, site: site.raw } }
+
+/// The last call that the field at some place in the view has answered. `run` is when the view last had
+/// that field.
+@derive(Copy)
+struct Answered { place: u64, target: FocusTarget, run: u32 }
+
+/// How many answers the interface remembers. After that it forgets those of fields that are gone longest,
+/// and such a field takes the focus once more if it appears again.
+priv const ANSWERS: u64 = 1024
+
+/// Gives the container around this call the focus if its target has a call that was not answered here.
+/// It goes by where in the view that is and not by the node, so that a field which was away for a while
+/// does not answer the same call twice.
+fn Ui.answer_target(mut ui: Ui, t: FocusTarget) requires ui.pass is .Build {
+    let place: u64 = 0
+    let slot = ui.here().slot
+    while slot != ichor.tree.NONE {
+        place = ichor.tree.key_of(place, ui.tree.key[slot.to_u64()])
+        slot = ui.tree.parent_of(slot)
+    }
+    let answer = Answered { place, target: t, run: ui.run }
+    let oldest: u64 = 0
+    let at: Option<u64> = .None
+    for i in 0..ui.answered.len() {
+        if ui.answered[i].place == place { at = .Some(i) }
+        if ui.answered[i].run < ui.answered[oldest].run { oldest = i }
+    }
+    let known = at is .Some(i) && ui.answered[i].target == t
+    if at is .Some(i) { ui.answered[i] = answer } else if ui.answered.len() < ANSWERS { ui.answered.push(answer) } else { ui.answered[oldest] = answer }
+    if known { return }
+    ui.called = .Some(ui.here())
+    ui.input.focus_asked(ui.here())
 }

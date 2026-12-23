@@ -16,13 +16,13 @@
 | Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
 | Frame buffers | Three sets, reused when a shared event says the GPU is done |
 | Shaders | Structs generated from Blood, functions by hand |
-| Paths | Icons as tiles from `svg`. Other outlines as coverage along their edge. Not built yet |
+| Paths | Outlines as coverage along their edge, worked out on the CPU. Icons as tiles from `svg`, not built yet |
 
 ## One struct per kind keeps glyphs small
 
 Rune draws everything from one 128-byte instance (read, `rune-paint/src/instance.rs:328`), and later had to add a 24-byte glyph format beside it. The uber instance saves pipeline changes, but text is most of a screen: 20,000 glyphs at 128 bytes are 2.6 MB a frame.
 
-Our kinds are 64 bytes for a quad, 44 for a shadow, 60 for an image and 32 for a glyph (verified, `pkg/scene/scene_tests.blood`). Sorting by kind already brings the pipeline changes down to a handful, so the uber instance has little left to save.
+Our kinds are 64 bytes for a quad, 44 for a shadow, 60 for an image, 56 for an outline and 32 for a glyph (verified, `pkg/scene/scene_tests.blood`). Sorting by kind already brings the pipeline changes down to a handful, so the uber instance has little left to save.
 
 A draw call reads `Slot { index, opacity, pixels }`. The slot points into the array of its kind, so sorting moves 16 bytes and not the primitive. `pixels` is the box to fill, worked out once on the CPU, so **all kinds share one vertex function** and both renderers visit exactly the same pixels.
 
@@ -79,9 +79,9 @@ The tolerance is **1 of 255 in every channel of every pixel**, and every compare
 
 | Picture | Size | Largest difference | Pixels that differ |
 |---|---|---|---|
-| Gallery at 2x | 1440 x 1120 | 1 | 1.3% |
-| Gallery at 1x | 720 x 560 | 1 | 1.3% |
-| Gallery at 1.5x | 1080 x 840 | 1 | 1.4% |
+| Gallery at 2x | 1440 x 1320 | 1 | 1.1% |
+| Gallery at 1x | 720 x 660 | 1 | 1.1% |
+| Gallery at 1.5x | 1080 x 990 | 1 | 1.2% |
 | A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
 | `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
 | An empty scene | 128 x 64 | 0 | 0 |
@@ -99,7 +99,7 @@ Warm frames at 3200 x 2000, best of 60, with no allocation in planning or encodi
 
 The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer.
 
-Not verified: `MetalRenderer.present`, which draws into a window, has never run.
+`MetalRenderer.present`, which draws into a window, worked in `lab.window`, as the platform thread reports. Outlines have not been drawn in a window yet (unverified).
 
 ## Shadows: exact except at the corners
 
@@ -141,12 +141,12 @@ GPUI returns buffers to a shared pool from a completion handler (read, `metal_re
 
 Fading a group as one picture needs an offscreen texture only where its items overlap. The planner knows whether they do, and fades the items one by one otherwise. Passes for groups come first, so no pass is interrupted and resumed, which on a tile-based GPU would write the whole target to memory and read it back.
 
-## Paths: proposed, not built
+## Outlines: coverage along the edge
 
 - **Triangles** need multisampling for smooth edges and have to be cut again when the scale changes.
 - **Curves evaluated per pixel**, as GPUI does with tiles (read, `shaders.metal:778-900`) and Slug does, stay sharp at any scale. They cost the most per pixel and are the most code.
 - **Whole tiles of coverage** rasterized on the CPU need nothing new on the GPU. Their cost grows with the area.
-- **Coverage along the edge only** keeps bytes for the pixels that the outline crosses and fills the inside as plain boxes. Its cost should grow with the length of the outline (unverified).
+- **Coverage along the edge only** keeps bytes for the pixels near the outline and fills the inside as plain boxes. Its cost grows with the length of the outline.
 
 Blood's `svg` package draws whole tiles. It takes these times with one allocation each, parsing included (verified, `lab/render_paths`, best of 200):
 
@@ -158,14 +158,29 @@ Blood's `svg` package draws whole tiles. It takes these times with one allocatio
 
 A screen with 50 new icons would spend about 1 to 3 ms on them once, and nothing after that. So **icons go through `svg` into tiles**.
 
-A chart line of 1,000 points at 2400 by 800 pixels takes 1.5 ms: 0.3 to clear, 0.1 to widen and 1.2 to fill (verified, same program). It would also send 1.9 MB of coverage to the GPU. That is too much for a shape that changes in every frame, so **other outlines keep coverage along their edge only**. The stroker of `svg` allocates nothing once warm and can be used as it is.
+`Scene.fill` and `Scene.stroke` take the last way. `DrawList.build` cuts curves into lines at most 0.05 pixels off, widens strokes in the outline's own points, and adds up signed areas in tiles of 8 by 8 pixels. Tiles that an edge crosses get a byte for each pixel. The others need one slot for a whole run of them. Both renderers read the same bytes, so they cannot disagree about a shape.
+
+A chart at 2400 by 800 pixels, 0 allocations once warm (verified, `lab/render_paths`, best of 100 or 200):
+
+| Shape | CPU | Coverage for the GPU |
+|---|---|---|
+| Line of 1,000 points as a whole tile from `svg` | 1.5 ms | 1.9 MB |
+| Line of 1,000 points | 1.1 ms | 0.13 MB |
+| Line of 10,000 points | 8.6 ms | 1.0 MB |
+| Area below 1,000 points | 0.7 ms | 0.10 MB |
+
+So the gain is in bytes more than in time. Half of the instructions turn sums into bytes, at about 50 for each pixel, and that loop works on one pixel at a time. Doing eight rows at once should help most (unverified). A frame with many long curves is too slow until then.
+
+Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shape or a smooth stroke is off by more than 0.09, and no pixel that is wholly inside or outside is off by a quarter in any shape (verified, `lab/render_outlines`). **Where edges of one outline overlap inside a pixel, that pixel can be wrong**: 187 of 983,040 pixels were off by more than a quarter, the worst by 0.77. Sums of areas cannot tell an overlap from two neighbors. FreeType has the same flaw as far as we know (unverified).
+
+Dashes are not there.
 
 ## Shapes that a view paints
 
-A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`. Outlines will be recorded the same way.
+A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`.
 
 - A placed scene looks as if it had been drawn there, also when it is turned, squeezed or cut off (verified, `pkg/render/cpu_tests.blood`).
 - The view runs before layout, so a canvas paints for the size of the last one. When layout then gives it another size, the view runs once more at the end of the event, and never more than once. A canvas whose size never settles shows what it painted, cut off at its box (verified, `pkg/ichor/canvas_tests.blood`).
 - A warm canvas allocates nothing, also when it paints something else (verified, same tests).
-- Recording an outline of 10,000 steps and comparing it with the last recording takes 21 us and allocates nothing (verified with stand-in types, `lab/render_canvas`).
-- `fill` and `stroke` will lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).
+- Recording a line of 1,000 points takes 28 us, the sine for each point included (verified, `lab/render_paths`).
+- `fill` and `stroke` lend their block the scene's own array of steps. Each has to call the block itself, because Blood refuses to pass a block on to a shared helper (`block_expand`).

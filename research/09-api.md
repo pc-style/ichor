@@ -204,7 +204,7 @@ Write short text plainly. Keep long text in the state. Use `ui.write` in pieces 
 **A style is a struct, a design system is a set of constants, and a variant is a struct update.**
 
 ```blood
-const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: .Some(ACCENT), ..ichor.BUTTON }
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT_LIT, color: WHITE }, ..ichor.BUTTON }
 fn wide(s: ichor.Style) -> ichor.Style { ichor.Style { width: .Fill(1.0), ..s } }
 
 ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
@@ -215,19 +215,40 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
-- **States:** `hover`, `pressed` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view.
+- **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
-Today `hover` and `pressed` change only the fill. `lab/api_kit/style.blood` has a `Look` for each state, with fill, text and border color, and that will come. The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
+
+The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+
+## Page Up and Page Down ask the list for a row
+
+**`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
+
+```blood
+let page = ui.page(me.at)
+ui.on_key() { k => me.key(k, page) }?
+// in Files.key
+.PageUp => me.choose(page.up)
+.PageDown => me.choose(page.down)
+```
+
+- **It answers with rows, not with a count,** because rows differ in height. `down` is the last row that is wholly in view. If `at` is that row or is out of view, `down` is the row one viewport further. The list knows the heights of the rows it drew and takes the average for others, so among tall rows a page can pass one that was never in view. Both stop at the ends of the list.
+- **It asks the list inside the container around the call,** as `ui.on_key` belongs to that container. Arrow keys can only move through one list, so its keys already have a container of their own. With several lists it is the first. Asking by the `ListTarget` fails, because two lists can hold equal ones.
+- **It comes before the handler,** because a handler cannot use `ui` (`call_aliases`).
+- It tells what the last build drew, so it is for handlers and not for text on the screen. Before the first build both rows are `at`.
+
+## A handler moves the focus through the state
+
+**`me.to_password.focus()` in a handler, and `target: me.to_password` on the field.** A `FocusTarget` only counts calls, and the interface remembers which call was answered at which place in the view. It goes by place and not by node, or a field that comes back into a list would take the focus for an old call. Blood has no counter that all targets could share, and `@caller` is refused in the default of a struct field, so two records' targets can look the same. A field that goes on to another record therefore needs `ui.keyed` with that record's key.
 
 ## Not verified
 
-- The virtualized list, command palette, animated modal, drawing surface and multi-window app are not written in any of the forms. Threads 07 and 06 are building the list and the modal in `pkg/ichor`.
+- Command palette, text editor and multi-window app are not written in any of the forms. `lab/api_examples` has a cart, a searchable list with a menu, and a login form that waits for a server.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
-- A large application. The longest one in the comparison has 28 lines. `lab/api_examples/cart.blood` is the first on `pkg/ichor`: a cart with shared state, state of its own in each item, and a card that wraps content.
-- Requests on real threads in this form.
-- A custom drawing surface. Nothing here says how a view paints its own shapes.
+- A large application. The longest view in the examples has about 20 lines.
+- The field with a real input method, dead keys in a secret field, and VoiceOver.
 
 ## Next
 
-1. Write the example applications on `pkg/ichor`, and then `docs/GUIDE.md` with code taken from them. The drawing surface comes last, because thread 05 is building it.
-2. Let `hover` and `pressed` change text and border as well, once thread 04 agrees on how motion animates them.
+`docs/GUIDE.md`, with code taken from the examples.

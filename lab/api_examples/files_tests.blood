@@ -1,0 +1,185 @@
+namespace example.tests
+
+struct Search { ui: ichor.Ui, me: example.Files }
+
+/// A search as it opens.
+fn search() -> Search {
+    let me = example.files_sample(3000)
+    let ui = ichor.Ui.new(WINDOW)
+    ui.check_keys()
+    ui.build(mut me, example.files)
+    Search { ui: move ui, me: move me }
+}
+
+fn Search.send(mut s: Search, what: ichor.event.WindowEvent) { s.ui.handle(mut s.me, 0, what, example.files) }
+fn Search.press(mut s: Search, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    s.send(.Key(ichor.event.Key { down: true, name, mods }))
+}
+fn Search.enter(mut s: Search, text: str) { s.send(.Commit(text.clone())) }
+
+/// A press on a result, `clicks` in a row, `x` from its left edge.
+fn Search.mouse(mut s: Search, name: str, button: ichor.event.Button = .Left, clicks: u8 = 1, x: f32 = 20.0) {
+    let box = s.ui.rect(s.ui.find(.Item, name) ?? s.ui.tree.root())
+    let at = ichor.core.Point { x: box.x + x, y: box.y + 8.0 }
+    s.send(.Pointer(ichor.event.Pointer { kind: .Down { button, clicks }, at }))
+    s.send(.Pointer(ichor.event.Pointer { kind: .Up { button }, at }))
+}
+
+fn Search.wheel(mut s: Search, dy: f32) {
+    s.send(.Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 100.0, y: 200.0 }, dx: 0.0, dy, unit: .Points, phase: .Notch }))
+}
+
+/// The result that is marked as chosen, if all of it is in the window.
+fn Search.chosen(s: Search) -> str {
+    let at = s.ui.after(0)
+    while at != 0xFFFF_FFFFu32 {
+        let e = s.ui.entry(at)
+        let box = s.ui.rect(s.ui.tree.id_at(at))
+        if e.role is .Item && e.state.selected == .Some(true) && box.y >= 0.0 && box.y + box.h <= WINDOW.h { return e.name.clone() }
+        at = s.ui.after(at)
+    }
+    "nothing"
+}
+
+/// What has the focus.
+fn Search.holder(s: Search) -> str { match s.ui.focused() { .Some(id) => s.ui.label(id.slot).to_owned(), .None => "nothing" } }
+
+test "the arrow keys move through the results while the field keeps the focus" {
+    let s = search()
+    s.enter("LETTER")
+    assert s.me.found.len() == 500 && s.ui.find(.Text, "500 of 3000 files").is_some()
+    assert s.chosen() == "Letter to the bank 1.txt"
+    for _ in 0..22 { s.press(.Down) }
+    assert s.chosen() == "Letter to the bank 23.txt" && s.holder() == "Search files"
+    s.press(.Up)
+    s.press(.Enter)
+    assert s.me.opened == "Letter to the bank 22.txt"
+    // The field still takes text, and the best match for that is chosen and in view.
+    s.enter(" to the bank 49")
+    assert s.me.found.len() == 11 && s.chosen() == "Letter to the bank 49.txt"
+    s.press(.PageDown)
+    s.press(.PageDown)
+    assert s.chosen() == "Letter to the bank 499.txt"
+    s.enter("x")
+    assert s.me.found.is_empty() && s.chosen() == "nothing"
+    s.press(.Down)
+    s.press(.Enter)
+    assert s.me.opened == "Letter to the bank 22.txt"
+}
+
+/// The results that are wholly in view, from top to bottom.
+fn Search.shown(s: Search) -> Vec<str> {
+    // The list lies between the field and the line with the number of files, 10 points from both.
+    let field = s.ui.rect(s.ui.find(.TextField, "Search files") ?? s.ui.tree.root())
+    let start = field.y + field.h + 10.0
+    let end = s.ui.rect(s.ui.find(.Text, "${s.me.found.len()} of ${s.me.all.len()} files") ?? s.ui.tree.root()).y - 10.0
+    let out: Vec<str> = []
+    let at = s.ui.after(0)
+    while at != 0xFFFF_FFFFu32 {
+        let box = s.ui.rect(s.ui.tree.id_at(at))
+        if s.ui.entry(at).role is .Item && box.y >= start && box.y + box.h <= end { out.push(s.ui.entry(at).name.clone()) }
+        at = s.ui.after(at)
+    }
+    out
+}
+
+test "Page Up and Page Down go as far as the window shows, whatever its size" {
+    let last: u64 = 0
+    for h in [WINDOW.h, WINDOW.h * 2.0] {
+        let s = search()
+        s.enter("letter")
+        s.send(.Resized(ichor.event.Metrics { size: ichor.core.Size { h, ..WINDOW } }))
+        let shown = s.shown()
+        s.press(.PageDown)
+        assert s.me.at == shown.len() - 1 && s.me.at > last
+        last = s.me.at
+        // The row it came from is still there, at the top now, so no result is passed over.
+        s.press(.PageDown)
+        assert s.shown()[0] == shown[shown.len() - 1] && s.me.at == last * 2
+        for _ in 0..500 { s.press(.PageDown) }
+        assert s.me.at == 499 && s.holder() == "Search files"
+        s.press(.PageUp)
+        s.press(.PageUp)
+        assert s.me.at == 499 - last * 2
+        for _ in 0..500 { s.press(.PageUp) }
+        assert s.me.at == 0
+    }
+}
+
+test "the mouse chooses and opens results, and the field keeps the focus" {
+    let s = search()
+    s.mouse("Holiday 1.jpg")
+    assert s.chosen() == "Holiday 1.jpg" && s.holder() == "Search files" && s.me.opened == ""
+    s.mouse("Recipe 1.txt", .Left, 2)
+    assert s.me.opened == "Recipe 1.txt"
+    s.mouse("Holiday 1.jpg", .Right)
+    assert s.holder() == "Add a star"
+    // The menu is at the pointer, and from the keyboard it is at the end of the row.
+    let row = s.ui.rect(s.ui.find(.Item, "Holiday 1.jpg") ?? s.ui.tree.root())
+    let entry = s.ui.rect(s.ui.focused() ?? s.ui.tree.root())
+    assert entry.x > row.x + 20.0 && entry.x < row.x + 30.0 && entry.y < row.y + 25.0
+    s.press(.Enter)
+    assert s.me.all[2].starred && s.me.menu is .None && s.holder() == "Search files"
+    // "More" at the end of a row leaves the focus in the field, which gets it back from the menu.
+    let end = s.ui.rect(s.ui.find(.Item, "Recipe 1.txt") ?? s.ui.tree.root()).w - 20.0
+    s.mouse("Recipe 1.txt", .Left, 1, end)
+    assert s.holder() == "Add a star" && s.chosen() == "Recipe 1.txt"
+    s.press(.Escape)
+    s.enter("let")
+    assert s.holder() == "Search files" && s.me.query == "let"
+}
+
+test "a menu from the keyboard takes the focus and gives it back" {
+    let s = search()
+    s.enter("draft")
+    s.press(.Down)
+    // The list goes back to the chosen row, or there would be no row to put the menu in.
+    s.wheel(-3000.0)
+    assert s.chosen() == "nothing"
+    s.press(.Enter, ichor.event.Mods { shift: true })
+    assert s.holder() == "Add a star" && s.chosen() == "Draft 2.jpg"
+    let row = s.ui.rect(s.ui.find(.Item, "Draft 2.jpg") ?? s.ui.tree.root())
+    let entry = s.ui.rect(s.ui.focused() ?? s.ui.tree.root())
+    assert entry.right() > row.right() - 10.0 && entry.y > row.bottom()
+    s.press(.Escape)
+    assert s.me.menu is .None && s.holder() == "Search files"
+    s.press(.Enter, ichor.event.Mods { shift: true })
+    // The page keys stay in the menu too, and do not move through the results behind it.
+    s.press(.PageDown)
+    assert s.me.menu.is_some() && s.chosen() == "Draft 2.jpg"
+    s.press(.PageUp)
+    s.press(.Down)
+    s.press(.Enter)
+    assert s.me.all.len() == 2999 && s.chosen() == "Draft 3.jpg" && s.holder() == "Search files" && s.me.query == "draft"
+    // Tab does not go through a button for each row.
+    s.press(.Tab)
+    assert s.holder() == "Search files" && s.me.opened == ""
+}
+
+test "a menu whose row is scrolled away does not come back later" {
+    let s = search()
+    s.press(.Enter, ichor.event.Mods { shift: true })
+    s.wheel(-5000.0)
+    assert s.me.menu is .None && s.holder() == "Search files"
+    s.wheel(5000.0)
+    assert s.chosen() == "Invoice 1.pdf" && s.ui.find(.Button, "Add a star").is_none()
+    s.press(.Down)
+    assert s.chosen() == "Letter to the bank 1.txt" && s.me.menu is .None
+    s.press(.Up)
+    assert s.chosen() == "Invoice 1.pdf" && s.ui.find(.Button, "Add a star").is_none()
+}
+
+test "a search allocates nothing in a frame once warm, and leaves no work behind a handler" {
+    let s = search()
+    let scene = ichor.scene.Scene.new(WINDOW)
+    s.enter("letter")
+    for _ in 0..3 { s.ui.paint(mut scene) }
+    let before = std.perf.heap_allocs()
+    for _ in 0..3 { s.ui.paint(mut scene) }
+    assert std.perf.heap_allocs() == before
+    let me = example.files_sample(30)
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut me, example.files)
+    assert ui.probe(mut me, ui.find(.Button, "More") ?? ui.tree.root(), example.files) == .Changed
+    assert ui.twin is .None && s.ui.twin is .None
+}

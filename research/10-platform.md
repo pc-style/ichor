@@ -1,0 +1,116 @@
+# 10. Platform
+
+`ichor.platform` opens windows and delivers events. It has three parts: a service that programs use, an AppKit implementation, and a headless one for tests. This says what we chose, against what, and what a Mac showed.
+
+**Verified** means a test or a run named here shows it. Unless it says otherwise, runs were on one Mac satellite: macOS 27.3, arm64, one 60 Hz display at scale 2, with input posted as system events. **Read** means it comes from the source of another project. **Unverified** means neither.
+
+## Decisions
+
+| Question | Choice |
+|---|---|
+| Foreign code on macOS | None. No C or Objective-C file |
+| Main loop | Blood owns it and pulls events from AppKit |
+| Live resize | AppKit's own loop calls the program's handler |
+| Frames | One `Frame` for each request, from the display link |
+| Windows and surfaces | `linear`, closed together |
+| Testing | `Platform.Headless`, `Platform.Record`, `Platform.Replay` |
+
+## AppKit needs no Objective-C file
+
+Blood's `objc` package can build classes at run time, so the view, the window delegate and the accessibility elements are Blood functions with C names (verified, `pkg/platform/mac_layer.blood`). That includes `NSTextInputClient`, where AppKit passes and expects `NSRange` and `NSRect` by value.
+
+Our macOS files have 2,168 lines of Blood. Blood's own `pkg/ui` has 7,285 lines of Objective-C for the same job (read, `shell_mac.m` and `a11y_mac.m`), GPUI 13,109 lines of Rust and Rune 13,384 (read, `wc -l`). They all do more than we do, so the numbers show scale and not quality.
+
+Five facts about Blood 0.0.19 cost time (verified, each by a failing run):
+
+- An object handle is never nil. What may be nil has to be `Option<Obj>`, or the call traps.
+- `@objc_super` starts above the class it is given. It wants our class, not `NSView`.
+- The linker drops a `@c_fn` whose address nobody reads, so `mac_start` reads them all.
+- Only a `@c_fn` can provide `std.Unsafe` without asking every program for it.
+- The system compares some constants by address. A string with the text of `NSRunLoopCommonModes` gives a display link that never fires.
+
+A program needs `allow_ffi` for `ichor.platform`, and for `ichor.desktop` if it uses that.
+
+## Blood owns the loop, and AppKit may still call in
+
+`Platform.pump` calls `nextEventMatchingMask` and hands each event to the program. `pkg/ui` does the same (read, `shell_mac.m:2907`). GPUI and Rune give the thread to `[NSApp run]` and live in callbacks (read, `gpui_platform_macos/src/platform.rs:568`, `rune-window/src/macos/event_loop.rs:783`).
+
+Pulling keeps `main` an ordinary function: the program's state is a local value, and `close` runs at the end of a block. But AppKit runs loops of its own during a live resize and in menus, and `pump` does not return until they end. So the handler is also called from inside them:
+
+1. A callback from AppKit changes a `std.hot` box and puts events in a queue. It never calls AppKit while it holds the box, because AppKit may call back.
+2. In an ordinary turn, `pump` empties the queue.
+3. A resize step, a display refresh and a wake empty it at once, wherever AppKit is.
+
+The handler never runs inside itself. A `pump` deadline goes unnoticed while AppKit runs its loop, but `Waker.wake` gets through: 28 of 28 wakes arrived while a window's corner was being dragged, at most 110 ms apart (verified, `lab/platform_work`).
+
+## Live resize draws in step with the window
+
+During a live resize each frame has `live: true` and is presented with `presentsWithTransaction`, so the picture and the window's edge change together. `pkg/ui` does the same (read, `shell_mac.m:12`), and GPUI does it for the frames AppKit asks for (read, `window.rs:3865`).
+
+Before every live frame went through the transaction, 2 of 268 recorded frames were wrong: one with a white gap, one with content wider than the window. In the app afterwards, the content reached the right edge within 2 points in all 199 recorded frames, at 117 widths (verified, `lab/window`). That script did not check the bottom edge.
+
+## Frames and idle time
+
+`request_frame` asks for one frame. A display link runs only while somebody asks (verified):
+
+| Program | Result |
+|---|---|
+| Animation, 600 frames | 10.0 s |
+| Idle window, 20 s | 0.00 s of CPU |
+| Idle window with a blinking caret, 20 s | 0.09 s |
+| Search in 10,000 files, 96 keys in 11.6 s | 0.67 s |
+| List of 200,000 rows, 300 trackpad steps in 3.5 s | 0.47 s |
+
+## Text input
+
+`set_text_input` turns the input method on and says where the caret is. Compositions arrive as `Compose` and end with `Commit`. Japanese, Pinyin and dead keys work, and the Japanese candidate list opens at the text (verified, `lab/platform_field`). A Return that only closes the list of candidates does the same in TextEdit.
+
+Three rules came from failures:
+
+- A held key does not go to the input method outside a composition. macOS would offer accents instead of repeating it.
+- In a composition, a key stays with the input method if that says it handled it and no command came back.
+- With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified). Backspace takes back a dead key that waits and leaves the text alone (verified).
+
+`set_secret_input` hides the keys from other programs while a password field has the focus. macOS counts these claims per program, so the platform holds at most one, and only while the window that asked has the keyboard (verified, `lab/platform_field`, `lab/platform_windows` and `lab/window_login`):
+
+- An event tap in another program saw no key typed in the password field, and saw those typed in the field beside it.
+- The claim ends when the focus leaves the field, the field is disabled, another window or program comes forward, or the window is hidden, minimised or closed. It also ends when the program is killed.
+- The first click on a window behind only brings it forward. A password field that had the focus still has it then, so the keys are hidden until the next click.
+
+## Linear windows work, with one cost
+
+`Window` and `Surface` are `linear`, and `Platform.close` takes both. Forgetting to close one and using one after closing it are both refused (verified with scratch programs, `linear_not_consumed` and `use_after_move`). So nothing can draw to a window that is gone.
+
+The cost shows with two windows: if opening the second one can fail, the first has to be closed by hand on that path. `errdefer` followed by an explicit close is refused in 0.0.19 (verified).
+
+`Surface.native` gives the renderer a `CAMetalLayer`. The renderer sets its device, pixel format and `drawableSize`, and the platform sets the rest.
+
+## A session can be replayed
+
+`Platform.Record` writes down every answer and event of a session as JSON, and `Platform.Replay` gives them back. A headless session replays exactly (verified, `pkg/platform/session_tests.blood`). A session recorded on a Mac has not been replayed on Linux yet.
+
+## What Wayland and Win32 would need
+
+All of this section is unverified.
+
+| Part | Wayland | Win32 |
+|---|---|---|
+| `pump` | `poll` on the display and an `eventfd`, then dispatch | `MsgWaitForMultipleObjectsEx`, then dispatch |
+| Loops of the system | None | `DefWindowProc` runs one during a move or resize, so the handler is called from inside, as on macOS |
+| `Waker` | Write to the `eventfd` | Post a message to a hidden window, which that loop also delivers |
+| `Frame` | `wl_surface.frame`, which stops by itself for a hidden window | Waitable swap chain, and a timer during the system's loop |
+| Scale | `fractional-scale-v1`, known only after the window shows, so it arrives as `Resized` | `WM_DPICHANGED` |
+| Text input | `text-input-v3` | Text Services Framework, or IMM32 to begin with |
+| `NativeSurface` | Display and surface pointers for Vulkan | `HWND` |
+
+Two things do not fit the interface yet, both on Wayland:
+
+- `clipboard()` answers at once, but Wayland hands the text over through a pipe from another program. It would have to block, or become an event.
+- Some desktops leave the title bar to the program. The platform would need calls to start a move or a resize from the program's own title bar.
+
+Wayland also leaves repeating a held key to the program, which `pump` can do with a timer.
+
+## Open
+
+- A window follows the system's light or dark look. A program cannot choose one, so a dark window has a white title bar in light mode.
+- Not tried on a Mac: 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.

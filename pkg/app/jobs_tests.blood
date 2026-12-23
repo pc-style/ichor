@@ -66,9 +66,10 @@ priv fn tap(name: str) needs { ichor.platform.HeadlessControl } {
 }
 
 /// What the test and the workers tell each other.
-struct Signals { begun: std.sync.Atomic<u64>, gate: std.sync.Atomic<u64>, cut: std.sync.Atomic<u64>, sent: std.sync.Atomic<u64> }
+/// `drawn` is the time of the last picture.
+struct Signals { drawn: std.sync.Atomic<u64>, begun: std.sync.Atomic<u64>, gate: std.sync.Atomic<u64>, cut: std.sync.Atomic<u64>, sent: std.sync.Atomic<u64> }
 fn Signals.new() -> Signals {
-    Signals { begun: std.sync.Atomic.new(0), gate: std.sync.Atomic.new(0), cut: std.sync.Atomic.new(0), sent: std.sync.Atomic.new(0) }
+    Signals { drawn: std.sync.Atomic.new(0), begun: std.sync.Atomic.new(0), gate: std.sync.Atomic.new(0), cut: std.sync.Atomic.new(0), sent: std.sync.Atomic.new(0) }
 }
 
 /// Every job waits until the gate opens or nobody wants the answer.
@@ -95,8 +96,23 @@ priv fn until_set(a: std.sync.Atomic<u64>) -> bool {
     a.load(.Acquire) > 0
 }
 
+/// Far behind every picture of these tests.
+const LATE: u64 = 500_000_000
+
+/// Lets the workers answer, and leaves the user silent until `LATE`. Both reach the program in one
+/// `pump`, as they do while the user holds a window's edge.
+fn answer_before_a_late_event(sig: Signals) needs { ichor.platform.HeadlessControl } {
+    sig.gate.store(1, .Release)
+    assert until_set(sig.sent)
+    // The worker sends the answer and wakes the platform right after this signal.
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(20_000_000)
+    nap.close()
+    ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: LATE, what: .Focused(true) })
+}
+
 @derive(Copy, Eq)
-enum Script { Between, Delayed, GoneLate, GoneEarly, Close }
+enum Script { Between, Held, Delayed, GoneLate, GoneEarly, Close }
 
 /// What happens after picture `n`, counting from 1. Clicks that are sent together are handled together,
 /// before the program looks for answers.
@@ -106,6 +122,10 @@ fn act(script: Script, n: u64, sig: Signals) needs { ichor.platform.HeadlessCont
             if n == 1 { tap("Nap"); tap("Add") }
             if n == 2 { sig.gate.store(1, .Release) }
             if n == 3 { tap("Add") }
+        }
+        .Held => {
+            if n == 1 { tap("Nap") }
+            if n == 2 { answer_before_a_late_event(sig) }
         }
         .Delayed => {
             if n == 1 {
@@ -158,6 +178,7 @@ fn play(script: Script, sig: Signals, move fonts: Vec<ichor.app.FontFile>) -> (P
     }) { desk =>
         ichor.app.run_jobs(options, Pages.new(), pages, ichor.app.Setup { fonts: move fonts }, mut desk) { _, _, _, _, _ =>
             n += 1
+            sig.drawn.store(ichor.platform.Platform.now(), .Release)
             act(script, n, sig)
             true
         }?
@@ -171,6 +192,15 @@ test "an answer lands between two events, and the next handler sees it" {
         let (end, _) = play(.Between, sig, [])?
         assert end.clicks == 2 && end.rested == 1
         assert ichor.platform.HeadlessControl.open_count() == 0
+    }
+}
+
+test "an answer is drawn at once, although the pump that brought it goes on" {
+    let sig = Signals.new()
+    provide { std.tasks.PoolTasks, ichor.platform.Platform.Headless(10) } {
+        let (end, n) = play(.Held, sig, [])?
+        assert end.nap is .Ready(true) && n == 3
+        assert sig.drawn.load(.Acquire) < LATE
     }
 }
 

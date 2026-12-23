@@ -1,0 +1,159 @@
+/// Undo and redo for a line. Typing, deleting back and deleting forward are separate steps. A space begins
+/// a new step together with the word after it, and moving the caret ends one. What is inserted in one
+/// piece, such as a paste, is a step of its own.
+namespace ichor.edit
+
+/// What the last edit was. An edit of the same kind right beside it joins its step.
+@derive(Copy, Eq, Show, ichor.state.Local)
+priv enum Group { Closed, Type, Back, Forward, Compose }
+impl std.Default for Group { fn default() -> Group { .Closed } }
+
+/// The steps that can be undone and those that can be done again. Component state holds no lists, so each
+/// is one text: for every step what it removed, what it put there, and then its numbers in a fixed width.
+@derive(Default, Eq, Show, ichor.state.Local)
+priv struct History {
+    undo: str
+    redo: str
+    group: Group
+    /// The hash of the text after the last edit. The steps fit no other text.
+    seen: u64
+}
+
+/// One replacement in the text.
+priv struct Change {
+    at: u32
+    old: str
+    new: str
+    /// The selection before it.
+    anchor: u32
+    caret: u32
+}
+
+/// How many bytes of history a line keeps. The oldest steps go first, down to half of it, but the last step
+/// stays as long as it fits.
+priv const LIMIT: u64 = 65536
+
+/// Every number takes five characters of seven bits.
+priv const DIGITS: u64 = 5
+priv const NUMBERS: u64 = 5 * DIGITS
+
+/// Takes back the last step. Returns whether there was one.
+pub fn Line.undo(mut l: Line, mut text: str) -> bool {
+    if !l.composed.is_empty() || !l.history.fits(text) { return false }
+    let .Some(c) = pop(mut l.history.undo) else { return false }
+    l.swap_in(mut text, c.at, c.new, c.old)
+    l.anchor = settle(text, c.anchor)
+    l.caret = settle(text, c.caret)
+    push(mut l.history.redo, c)
+    true
+}
+
+/// Does the last step again that was taken back. Returns whether there was one.
+pub fn Line.redo(mut l: Line, mut text: str) -> bool {
+    if !l.composed.is_empty() || !l.history.fits(text) { return false }
+    let .Some(c) = pop(mut l.history.redo) else { return false }
+    l.swap_in(mut text, c.at, c.old, c.new)
+    push(mut l.history.undo, c)
+    true
+}
+
+/// Drops all steps and the hash of the text, for a text that nobody else may learn.
+pub fn Line.forget(mut l: Line) {
+    l.history.undo.clear()
+    l.history.redo.clear()
+    l.history.group = .Closed
+    l.history.seen = 0
+}
+
+/// Puts `new` where `old` is, and leaves the caret after it.
+priv fn Line.swap_in(mut l: Line, mut text: str, at: u32, old: str, new: str) {
+    l.write(mut text, at, at + old.len().to_u32(), new)
+    l.history.group = .Closed
+    l.history.seen = Hash.hash(text)
+}
+
+/// Whether the steps belong to this text. If the program changed it, they are gone.
+priv fn History.fits(mut h: History, text: str) -> bool {
+    if h.seen == Hash.hash(text) { return true }
+    h.undo.clear()
+    h.redo.clear()
+    h.group = .Closed
+    false
+}
+
+/// Notes that `from..to` of `text` is about to become `new`, while the selection is still the old one.
+fn Line.note(mut l: Line, text: str, from: u32, to: u32, new: str, group: Group) {
+    let _ = l.history.fits(text)
+    l.history.redo.clear()
+    let was = l.history.group
+    l.history.group = group
+    let old = text[from.to_u64()..to.to_u64()].clone()
+    if !(was is .Closed) && pop(mut l.history.undo) is .Some(last) {
+        let c = move last
+        let goes_on = joins(c, was, group, from, to, new)
+        if goes_on && group is .Back {
+            c.old = "$old${c.old}"
+            c.at = from
+        } else if goes_on {
+            c.old.push(old)
+            c.new.push(new)
+        }
+        push(mut l.history.undo, c)
+        if goes_on { return }
+    }
+    push(mut l.history.undo, Change { at: from, old, new: new.clone(), anchor: l.anchor, caret: l.caret })
+    if l.history.undo.len() > LIMIT { forget_oldest(mut l.history.undo) }
+}
+
+/// Whether an edit goes on with the step before it.
+priv fn joins(c: Change, was: Group, now: Group, from: u32, to: u32, new: str) -> bool {
+    let end = c.at + c.new.len().to_u32()
+    match now {
+        .Type => from == end && to == end && (was is .Compose || (was is .Type && !(new == " " && !c.new.ends_with(" "))))
+        .Back => was is .Back && c.new.is_empty() && to == c.at
+        .Forward => was is .Forward && c.new.is_empty() && from == c.at
+        // What the input method has finished goes with the selection that it replaced.
+        .Closed => was is .Compose && !new.is_empty() && from == end && to == end
+        .Compose => false
+    }
+}
+
+priv fn push(mut out: str, c: Change) {
+    out.push(c.old)
+    out.push(c.new)
+    for n in [c.at, c.old.len().to_u32(), c.new.len().to_u32(), c.anchor, c.caret] {
+        for k in 0..DIGITS { out.push_byte(((n >> (k * 7).to_u32()) & 0x7F).to_u8()) }
+    }
+}
+
+/// The number that is `nth` in the record that ends at `end`.
+priv fn number(from: str, end: u64, nth: u64) -> u32 {
+    let n: u64 = 0
+    for k in 0..DIGITS { n |= from.byte(end - NUMBERS + nth * DIGITS + k).to_u64() << (k * 7) }
+    n.to_u32()
+}
+
+/// Where the record that ends at `end` begins.
+priv fn start_of(from: str, end: u64) -> u64 { end - NUMBERS - number(from, end, 1).to_u64() - number(from, end, 2).to_u64() }
+
+priv fn pop(mut from: str) -> Option<Change> {
+    if from.is_empty() { return .None }
+    let end = from.len()
+    let start = start_of(from, end)
+    let mid = start + number(from, end, 1).to_u64()
+    let c = Change {
+        at: number(from, end, 0), old: from[start..mid].clone(), new: from[mid..end - NUMBERS].clone()
+        anchor: number(from, end, 3), caret: number(from, end, 4)
+    }
+    let rest = from[..start].clone()
+    from = rest
+    .Some(c)
+}
+
+priv fn forget_oldest(mut from: str) {
+    let start = start_of(from, from.len())
+    if from.len() - start > LIMIT { start = from.len() }
+    while start > 0 && from.len() - start_of(from, start) <= LIMIT / 2 { start = start_of(from, start) }
+    let rest = from[start..].clone()
+    from = rest
+}

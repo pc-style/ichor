@@ -20,15 +20,16 @@
 /// on every function here, a loop inside a closure could not own the state (`view_escapes`).
 namespace ichor
 
-/// What a node is, for accessibility and for finding it in a test.
-@derive(Copy, Eq, Hash, Show)
-pub enum Role { Group, Text, Button }
-
 @derive(Copy, Eq)
 pub struct Node {
-    pub role: Role = .Group
+    /// What it was made as. `Ui.role_of` also knows what the view said it is.
+    pub role: ichor.access.Role = .Group
     pub flow: ichor.layout.Flow = .Column
     pub disabled: bool = false
+    /// How a control gets the focus. See `ButtonOptions`.
+    pub focus_on_click: bool = true
+    pub focus_on_tab: bool = true
+    pub layer: Layer = .None
     pub style: Style = Style {}
 }
 
@@ -37,7 +38,7 @@ priv enum Pass { Idle, Build, Input }
 
 /// What an input pass delivers to its target.
 @derive(Copy, Eq)
-enum Delivery { Click, Action }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -68,6 +69,7 @@ pub struct Ui {
     /// By slot: the text color in the last picture.
     priv inks: Vec<Ink>
     priv letters: Typesetter
+    priv above: Above
     priv canvases: Canvases
     priv mover: Mover
     /// The controls have to be listed again: one came, went, moved or was disabled.
@@ -81,6 +83,27 @@ pub struct Ui {
     priv answers: Vec<Answer>
     /// The action that the pass delivers.
     priv action: Option<ActionCode>
+    /// The key, the text or the press that the pass delivers.
+    key: ichor.event.Key
+    typed: Typed
+    press: Press
+    /// By slot: what the node has handlers for, besides clicks and actions. `listeners` are the nodes
+    /// that have any in the build that is running, and `listened` those of the last one.
+    priv wants: Vec<Wants>
+    priv listeners: Vec<ichor.core.NodeId>
+    priv listened: Vec<ichor.core.NodeId>
+    priv carets: Vec<Caret>
+    priv grip: Option<Grip>
+    /// The node with an unfinished composition, and its text.
+    priv composing: Option<ichor.core.NodeId>
+    priv composed: str
+    priv session: u32
+    /// The last build asked where the focus is.
+    priv follows_focus: bool
+    /// Text for the clipboard. The program takes it after each event.
+    pub copied: Option<str>
+    /// Asks the program to read the clipboard and send `WindowEvent.Paste`.
+    pub wants_paste: bool
     /// A handler ran in this pass.
     priv handled: bool
     /// `run` at the end of the last event.
@@ -89,11 +112,27 @@ pub struct Ui {
     priv through: bool
     /// By slot: the last build in which a click on the node had a handler, or 0.
     priv clicks: Vec<u32>
+    /// By slot: the last build that said what the node is, or 0. Only then does `about` say anything.
+    priv told: Vec<u32>
+    priv about: Vec<About>
     /// Counts the runs of the view, from 1.
     priv run: u32
     /// The state that components keep. The program reads `orphans` after each event, and cancels
     /// those requests.
     pub locals: ichor.state.Locals
+    /// The caret and the selection, if a field has the focus.
+    priv marks: Option<Marks>
+    /// What fields with a `FocusTarget` have answered.
+    answered: Vec<Answered>
+    /// The field that answered in this event. It comes into view if it has the focus at the end.
+    called: Option<ichor.core.NodeId>
+    /// The time of the last event, and when the caret appears or disappears next.
+    priv now: u64
+    priv flip: u64
+    /// The caret is in the dark half of a blink.
+    priv dark: bool
+    /// The user asked for less motion.
+    priv still: bool
     /// Where `write` puts its text together.
     priv scratch: str
     /// Separates the children of one parent that come from different turns of a loop.
@@ -102,6 +141,11 @@ pub struct Ui {
     pub twin: Option<Twin>
     priv checks_keys: bool
     priv turns: Set<u64>
+    priv lists: Vec<List>
+    /// The lists that a run is inside of, by position in `lists`.
+    priv open_lists: Vec<u64>
+    /// The run follows another one of the same state, because a list has to draw other rows.
+    priv repeats: bool
 }
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
@@ -126,6 +170,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         scopes: [ichor.scene.ScopeId.window()]
         inks: [Ink {}]
         letters: new_typesetter(scale)
+        above: Above {}
         canvases: new_canvases()
         mover: new_mover()
         relist: false
@@ -135,69 +180,141 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         keymap: ichor.input.Keymap.new()
         answers: []
         action: .None
+        key: ichor.event.Key { down: false, name: .Unknown }
+        typed: .Insert("")
+        press: Press { kind: .Cancel, button: .Left, at: ichor.core.Point {}, clicks: 0, mods: ichor.event.Mods {} }
+        wants: [Wants {}]
+        listeners: []
+        listened: []
+        carets: []
+        grip: .None
+        composing: .None
+        composed: ""
+        session: 0
+        follows_focus: false
+        copied: .None
+        wants_paste: false
         handled: false
         fitted: 0
         through: false
         clicks: [0]
+        told: [0]
+        about: [About {}]
         run: 0
         locals: ichor.state.Locals.new()
+        marks: .None
+        answered: []
+        called: .None
+        now: 0
+        flip: 0
+        dark: false
+        still: false
         scratch: ""
         salt: 0
         twin: .None
         checks_keys: false
         turns: Set.new()
+        lists: []
+        open_lists: []
+        repeats: false
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
     ui.targets.link(ui.tree.root(), .None)
+    ui.bind_edits()
     ui
 }
 
 /// Runs `view`, matches what it describes with what is there, and works out where everything goes.
 pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.describe(mut state, view)
-    ui.settle()
+    ui.settle_view(mut state, view)
     ui.fit(mut state, view)
 }
 
 /// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
 /// it.
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+    ui.now = at
+    if holds_caret(what) { ui.light_caret() }
+    // The caret goes with the keyboard, and nothing else may have to be drawn for that.
+    if what is .Focused(_) && ui.marks is .Some(_) { ui.dirty = true }
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
         ui.dirty = true
         ui.unplaced = true
+        ui.fit_layers()
         ui.arrange()
         ui.skip_moves()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
+    if what is .Pointer(p) && p.kind is .Down { .. } {
+        ui.finish_composition(mut state, view)
+        if ui.press_outside(mut state, p.at, view) {
+            // Input still learns where the pointer is. The release that follows finds no button held.
+            ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, ..p }), view)
+            return
+        }
+    }
     ui.input.start(at, what)
-    let wheel: Option<ichor.event.Wheel> = match what { .Wheel(w) => .Some(w), _ => .None }
-    ui.follow(mut state, wheel, view)
+    ui.follow(mut state, match what {
+        .Pointer(p) => .Pointer(p)
+        .Wheel(w) => .Wheel(w)
+        .Compose(c) => .Text(.Compose(c.clone()))
+        .Commit(t) | .Paste(t) => .Text(.Insert(t.clone()))
+        _ => .Nothing
+    }, view)
 }
 
-/// Takes all steps of an event. `wheel` is the event itself if it is one of the wheel.
-fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, wheel: Option<ichor.event.Wheel>, view: fn(mut Ui, mut S) -> ()) {
-    while ui.input.next(ui.targets, ui.keymap) is .Some(step) {
+/// Takes all steps of an event.
+fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut Ui, mut S) -> ()) {
+    let runs = 0u32
+    // Set while Tab moves the focus and may have to go on: whether it goes back.
+    let tab: Option<bool> = .None
+    // What the program has scrolled out of sight before this event is not the user's doing.
+    let hidden = ui.focused() is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
+    while ui.next_step() is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
-            .Focus { to, .. } => {
-                ui.dirty = true
-                ui.watch.focused(to ?? ui.tree.root())
-                if to is .Some(id) && ui.input.state.keyboard { ui.reveal(id) }
+            .Focus { from, to, lost, back } => {
+                // To show the control that has the focus now would undo the scrolling that hid the menu.
+                let hid = from is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
+                if lost && !hid && ui.after_loss(mut state, to, back, view) { continue }
+                let came = tab
+                tab = .None
+                if to is .Some(id) && ui.after_tab(mut state, from, id, came, view) { continue }
+                ui.focus_moved(to)
+                // Before the view runs again, or a list would drop the rows around one that is out of view.
+                ui.show_focus(mut state, to, hid, view)
+                ui.finish_composition(mut state, view)
+                if ui.follows_focus && runs < FOCUS_RUNS {
+                    runs += 1
+                    ui.describe(mut state, view)
+                }
+                // That run may have moved it.
+                ui.show_focus(mut state, to, hid, view)
+                if hid && !hidden && from is .Some(id) { ui.dismiss_hidden(mut state, id, view) }
+                hidden = false
             }
-            .Event => while ui.input.visit() is .Some(v) {
-                if v.phase is .Capture { continue }
-                let took = if wheel is .Some(w) { ui.scroll_by(v.node, w) } else { ui.input.clicks(v.node) && ui.activate(mut state, v.node, view) }
-                if took { ui.input.stop() }
+            .Event => match news {
+                .Pointer(p) => ui.point(mut state, p, view)
+                .Wheel(w) => {
+                    while ui.input.visit() is .Some(v) {
+                        if v.phase is .Capture { continue }
+                        if ui.scroll_by(v.node, w) { ui.input.stop() }
+                        if ui.ends_pointer(v.node) { break }
+                    }
+                    ui.find_ends(mut state, view)
+                }
+                .Text(t) => ui.type_text(mut state, t, view)
+                .Nothing => {}
             }
             .Action { binding, .. } => while ui.input.visit() is .Some(v) {
                 if v.phase is .Bubble && ui.act(mut state, v.node, binding, view) { ui.input.stop() }
             }
-            .Key(k) => {
-                // Enter and Space press the focused node itself and not a container around it.
-                if presses_control(k) && ui.focused() is .Some(id) { let _ = ui.activate(mut state, id, view) }
-                if moves_focus(k) { ui.input.tab(k.mods.shift) }
+            .Key(k) => if !ui.type_key(mut state, k.clone(), view) {
+                if ui.walks(k) { tab = ui.walk_focus(mut state, k, view) }
+                ui.escape(mut state, k, view)
             }
         }
     }
@@ -208,7 +325,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, wheel: Option<ichor.even
 /// a control took the click: a node that is gone, disabled or not a control does not.
 pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     let took = ui.activate(mut state, target, view)
-    ui.settle()
+    ui.settle_view(mut state, view)
     ui.fit(mut state, view)
     took
 }
@@ -217,9 +334,53 @@ pub fn Ui.click<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.No
 fn Ui.settle(mut ui: Ui) {
     while ui.input.settle(ui.targets) is .Some(step) {
         ui.dirty = true
-        if step is .Focus { to, .. } { ui.watch.focused(to ?? ui.tree.root()) }
+        if step is .Focus { to, .. } { ui.focus_moved(to) }
     }
 }
+
+/// How often a view may run because the focus moved, for one event. A view that takes the focus away
+/// whenever it has it would never come to rest.
+priv const FOCUS_RUNS: u32 = 4
+
+/// Like `settle`, after a build, and runs the view again if it depends on the focus. That run adds to
+/// `changed`.
+priv fn Ui.settle_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    for _ in 0..FOCUS_RUNS {
+        let moved = false
+        while ui.input.settle(ui.targets) is .Some(step) {
+            ui.dirty = true
+            if step is .Focus { to, lost, back, .. } && !(lost && ui.after_loss(mut state, to, back, view)) {
+                ui.focus_moved(to)
+                moved = true
+            }
+        }
+        if !moved { return }
+        ui.finish_composition(mut state, view)
+        if ui.follows_focus { ui.run_build(mut state, view) }
+    }
+    ui.settle()
+}
+
+/// Scrolls to the control that got the focus, if the user moved it by key.
+priv fn Ui.show_focus<S: std.Storable>(mut ui: Ui, mut state: S, to: Option<ichor.core.NodeId>, hid: bool, view: fn(mut Ui, mut S) -> ()) {
+    if to is .Some(id) && ui.input.state.keyboard && !hid && ui.tree.contains(id) {
+        ui.fetch_row(mut state, id, view)
+        ui.reveal(id)
+    }
+}
+
+priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
+    ui.dirty = true
+    ui.session += 1
+    ui.focus_went(to)
+    ui.watch.focused(to ?? ui.tree.root())
+}
+
+/// Whether the node can have the focus.
+pub fn Ui.is_focusable(ui: Ui, id: ichor.core.NodeId) -> bool { (ui.is_clickable(id) || ui.listens(id, .Text)) && !ui.is_dark(id.slot) }
+
+/// Whether Tab stops at the node.
+fn Ui.is_tab_stop(ui: Ui, id: ichor.core.NodeId) -> bool { ui.is_focusable(id) && ui.nodes[id.slot.to_u64()].focus_on_tab }
 
 /// Whether a click on the node does something.
 pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
@@ -229,7 +390,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
-    ui.is_clickable(target) && ui.deliver(mut state, target, .Click, view)
+    ui.is_clickable(target) && !ui.is_blocked(target) && ui.deliver(mut state, target, .Click, view)
 }
 
 /// Runs the view so that a handler for `target` can change the state, and builds. Returns whether one
@@ -255,38 +416,77 @@ priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, 
     ui.run_build(mut state, view)
 }
 
-/// Ends an event or a build. If a canvas painted for another size than the one it has now, the view runs
-/// once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
+/// Ends an event or a build. A field that answered its target comes into view. If the event scrolled a
+/// list past the rows it drew, or took the focus out of a row that was drawn only for it, the list draws
+/// others.
+///
+/// If a canvas painted for another size than the one it has now, the view runs once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
 /// canvas shows what it painted, cut off at its box, until the next event.
 ///
-/// This run adds to `changed` what the build before it left there. The lists of `ui.tree` hold one run
+/// These runs add to `changed` what the build before them left there. The lists of `ui.tree` hold one run
 /// each, but the canvas is then always in `changed`, so looking at both never misses that something
 /// changed.
 priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    if ui.called is .Some(id) && ui.focused() == ui.called {
+        ui.fetch_row(mut state, id, view)
+        ui.reveal(id)
+    }
+    ui.called = .None
+    let rows = ui.fit_lists() || ui.keeps_left_row()
+    // Without a build in this event, `changed` still tells of an earlier one.
+    if (rows || ui.has_misfit()) && ui.run == ui.fitted { ui.changed.clear() }
+    if rows {
+        ui.run_build(mut state, view)
+        ui.settle_view(mut state, view)
+    }
     if ui.has_misfit() {
-        // Without a build in this event, `changed` still tells of an earlier one.
-        if ui.run == ui.fitted { ui.changed.clear() }
         ui.run_build(mut state, view)
         ui.settle()
     }
     ui.fitted = ui.run
 }
 
-priv fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+/// Runs the view, and again while a list has to draw other rows than it did.
+fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.run_view(mut state, view)
+    let runs: u64 = 1
+    ui.repeats = true
+    while runs < RUNS && ui.fit_lists() {
+        ui.run_view(mut state, view)
+        runs += 1
+    }
+    ui.repeats = false
+    ui.list_controls()
+}
+
+fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.pass = .Build
     ui.answers.clear()
     ui.targets.begin_tags()
+    ui.carets.clear()
+    ui.follows_focus = false
     if ui.checks_keys {
         ui.twin = .None
         ui.turns.clear()
     }
+    let marks = ui.marks
+    ui.marks = .None
     ui.begin_run()
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
+    ui.settle_listeners()
     ui.locals.close(ui.tree.root())
     ui.finish_run()
+    ui.drop_scrolled_rows()
     ui.watch.changed(ui.changed)
     ui.arrange()
+    // Only a caret that moved, so that the user can scroll it out of sight.
+    if ui.marks != marks {
+        ui.dirty = true
+        ui.light_caret()
+        ui.follow_caret(marks)
+    }
+    ui.place_caret()
 }
 
 priv fn Ui.begin_run(mut ui: Ui) {
@@ -299,6 +499,7 @@ priv fn Ui.begin_run(mut ui: Ui) {
 /// so each has to be told on its own.
 fn Ui.tell_followers(mut ui: Ui) {
     ui.layout.sync(ui.tree)
+    ui.prune_layers()
     ui.watch.follow(ui.tree)
     for id in ui.tree.removed {
         ui.targets.unlink(id)
@@ -310,6 +511,7 @@ fn Ui.tell_followers(mut ui: Ui) {
     for id in ui.tree.left { ui.targets.unlink(id) }
     for id in ui.tree.returned { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
+    ui.sweep_lists()
 }
 
 /// Ends a run of the view.
@@ -319,9 +521,10 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.tell_followers()
     let moved = ui.has_moved()
     if moved || !ui.changed.is_empty() { ui.dirty = true }
-    if moved { ui.unplaced = true }
-    if moved || ui.relist { ui.list_controls() }
-    ui.relist = false
+    if moved {
+        ui.unplaced = true
+        ui.relist = true
+    }
 }
 
 /// Whether the last run added, removed or moved a node.
@@ -369,8 +572,12 @@ pub linear struct Open { priv salt: u64 }
 /// }
 /// ```
 pub fn Ui.open(mut ui: Ui, flow: ichor.layout.Flow, style: Style = Style {}, @caller site: std.Site) -> Open {
+    ui.open_node(site, Node { flow, style })
+}
+
+fn Ui.open_node(mut ui: Ui, site: std.Site, node: Node) -> Open {
     let salt = ui.salt
-    let _ = ui.enter(site, Node { flow, style }, "")
+    let _ = ui.enter(site, node, "")
     ui.salt = 0
     Open { salt }
 }
@@ -378,6 +585,7 @@ pub fn Ui.open(mut ui: Ui, flow: ichor.layout.Flow, style: Style = Style {}, @ca
 pub fn Ui.close(mut ui: Ui, move box: Open) {
     if ui.pass is .Build {
         ui.settle_clicks(ui.tree.current())
+        ui.settle_role(ui.tree.current())
         ui.locals.close(ui.tree.current())
     }
     // A pass that a handler ended has not reached the rest of this node.
@@ -437,7 +645,10 @@ pub fn Ui.write(mut ui: Ui, style: Style = Style {}, body: (mut str) -> (), @cal
 /// Runs `act` when it is clicked, and ends the pass.
 @inline
 pub fn Ui.button(mut ui: Ui, label: str, options: ButtonOptions = ButtonOptions {}, act: () -> (), @caller site: std.Site) fails { Done } {
-    let id = ui.leaf(site, Node { role: .Button, flow: .Measured, disabled: options.disabled, style: options.style }, label)
+    let id = ui.leaf(site, Node {
+        role: .Button, flow: .Measured, disabled: options.disabled, style: options.style
+        focus_on_click: options.focus_on_click, focus_on_tab: options.focus_on_tab
+    }, label)
     if ui.pass is .Build { ui.set_clickable(id, !options.disabled) }
     if ui.hears(id, .Click) {
         act()
@@ -470,6 +681,7 @@ fn Ui.set_clickable(mut ui: Ui, id: ichor.core.NodeId, on: bool) {
         ui.relist = true
         ui.unplaced = true
         ui.watch.changed([id.slot])
+        if ui.nodes[i].style.disabled != (Tint {}) { ui.dirty = true }
     }
     ui.clicks[i] = if on { ui.run } else { 0 }
 }
@@ -489,6 +701,12 @@ pub struct ButtonOptions {
     pub style: Style = BUTTON
     /// Shown, but takes no clicks and no focus.
     pub disabled: bool = false
+    /// A click moves the focus here. Turn it off for a button that works on what has the focus, such as one
+    /// in the toolbar of an editor.
+    pub focus_on_click: bool = true
+    /// Tab stops here. Turn it off for a button that each row of a list has, and give the keyboard another
+    /// way to do the same. Assistive tools still reach it.
+    pub focus_on_tab: bool = true
 }
 
 pub const BUTTON: Style = Style {
@@ -497,6 +715,7 @@ pub const BUTTON: Style = Style {
     fill: ichor.scene.Color { rgba: 0xff3a3a3a }
     hover: Tint { fill: ichor.scene.Color { rgba: 0xff4a4a4a } }
     pressed: Tint { fill: ichor.scene.Color { rgba: 0xff2e2e2e } }
+    disabled: Tint { fill: ichor.scene.Color { rgba: 0x33808080 }, color: ichor.scene.Color { rgba: 0xff808080 } }
 }
 
 /// The container that a view is inside of, for `scroll_to` and other calls that take a node.
@@ -505,7 +724,9 @@ pub fn Ui.here(ui: Ui) -> ichor.core.NodeId { ui.tree.current() }
 pub fn Ui.node(ui: Ui, slot: u32) -> Node { ui.nodes[slot.to_u64()] }
 
 /// The node's text or accessible name, borrowed.
-pub fn Ui.label(ui: Ui, slot: u32) -> view str { ui.labels[slot.to_u64()][0..] }
+pub fn Ui.label(ui: Ui, slot: u32) -> view str {
+    if ui.told[slot.to_u64()] != 0 { ui.about[slot.to_u64()].name[0..] } else { ui.labels[slot.to_u64()][0..] }
+}
 
 /// Takes back the click of a container that did not call `on_click` in this build.
 priv fn Ui.settle_clicks(mut ui: Ui, node: ichor.core.NodeId) {
@@ -520,11 +741,12 @@ fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.Nod
 
 /// Finds or creates the node for a call. A build records what the node looks like. An input pass does
 /// so only for a node that it creates, which happens when the state changed since the last build.
-priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
     let found = ui.tree.open(ichor.tree.key_of(site.raw, ui.salt))
     if ui.pass is .Input && !found.fresh { return found.id }
     let i = found.id.slot.to_u64()
-    let text = node.style.text_in(ui.letters.styles[ui.tree.parent_of(found.id.slot).to_u64()])
+    // Text in a layer does not take after the heading or the row that it was opened in.
+    let text = node.style.text_in(ui.letters.styles[if node.layer.starts() { 0 } else { ui.tree.parent_of(found.id.slot).to_u64() }])
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
@@ -534,18 +756,25 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
         ui.scopes.push(ichor.scene.ScopeId.window())
         ui.inks.push(Ink {})
         ui.clicks.push(0)
+        ui.wants.push(Wants {})
+        ui.told.push(0)
+        ui.about.push(About {})
         ui.letters.styles.push(text)
-        ui.layout.set_style(found.id, node.style.layout(node.flow))
+        ui.layout.set_style(found.id, ui.fitted(node))
         return found.id
     }
-    if found.fresh { ui.clicks[i] = 0 }
+    if found.fresh {
+        ui.clicks[i] = 0
+        ui.told[i] = 0
+    }
     // A new node may have taken the slot of one that is gone, so nothing there says what it had.
     let restyled = found.fresh || ui.nodes[i] != node
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
+        if ui.nodes[i].layer != node.layer || ui.nodes[i].focus_on_click != node.focus_on_click || ui.nodes[i].focus_on_tab != node.focus_on_tab { ui.relist = true }
         if !ui.nodes[i].places_like(node) { ui.unplaced = true }
         ui.nodes[i] = node
-        ui.layout.set_style(found.id, node.style.layout(node.flow))
+        ui.layout.set_style(found.id, ui.fitted(node))
     }
     // An ancestor can change how text looks here.
     let was = ui.letters.styles[i]

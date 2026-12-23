@@ -1,0 +1,234 @@
+/// Follows an outline and sends the edges of its ink to the rasterizer, with curves cut into lines and
+/// strokes widened.
+namespace ichor.scene
+
+/// How far a line may stray from the curve it stands for, in pixels.
+priv const FLATNESS: f32 = 0.05
+
+/// A pen on its way along an outline. All of it is in the outline's own points, so a stroke is widened
+/// before the scope's transform squeezes it.
+priv struct Tracer {
+    /// Maps the outline's points to pixels from the corner of its box.
+    to_box: Transform
+    /// `FLATNESS` in the outline's points.
+    flatness: f32
+    /// Half the width of a stroke, or 0 for a fill.
+    half: f32 = 0.0
+    cap: LineCap = .Butt
+    join: LineJoin = .Miter
+    miter: f32 = 0.0
+    /// The angle between two points of a round corner.
+    turn: f32 = 0.0
+    start: ichor.core.Point = ichor.core.Point { x: 0.0, y: 0.0 }
+    at: ichor.core.Point = ichor.core.Point { x: 0.0, y: 0.0 }
+    /// Whether this part of the outline has a step after its `Move`.
+    touched: bool = false
+    /// Whether it has a line that is long enough to have a direction.
+    drawn: bool = false
+    /// The first and the last line's length, and the way to their left side, half a width long.
+    first_side: ichor.core.Point = ichor.core.Point { x: 0.0, y: 0.0 }
+    first_length: f32 = 0.0
+    side: ichor.core.Point = ichor.core.Point { x: 0.0, y: 0.0 }
+    length: f32 = 0.0
+}
+
+/// Rasterizes one outline inside `pixels` and adds its patches to the draw list.
+priv fn emit_outline(mut d: DrawList, s: Scene, index: u32, pixels: PixelBox, opacity: f32) {
+    let it = s.outlines[index]
+    let k = d.scale
+    let m = d.scopes[it.scope.raw].to_window
+    let to_box = Transform { a: m.a * k, b: m.b * k, c: m.c * k, d: m.d * k, tx: m.tx * k - pixels.x0.to_f32(), ty: m.ty * k - pixels.y0.to_f32() }
+    let t = Tracer { to_box, flatness: FLATNESS / to_box.stretch() }
+    let rule: FillRule = .NonZero
+    match it.ink {
+        .Fill { fill } => rule = fill.rule
+        .Stroke { stroke } => {
+            t.half = stroke.width * 0.5
+            t.cap = stroke.cap
+            t.join = stroke.join
+            t.miter = stroke.miter
+            t.turn = 2.0 * std.f32.acos(std.f32.max(1.0 - t.flatness / t.half, 0.0))
+        }
+    }
+    d.raster.reset((pixels.x1 - pixels.x0).to_u32(), (pixels.y1 - pixels.y0).to_u32())
+    t.follow(mut d.raster, s.steps[it.first_step.to_u64()..(it.first_step + it.step_count).to_u64()])
+    sweep(mut d, index, pixels, rule, opacity)
+}
+
+/// The most that a transform stretches a line.
+priv fn Transform.stretch(t: Transform) -> f32 {
+    let sum = t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d
+    let det = t.a * t.d - t.b * t.c
+    std.f32.sqrt((sum + std.f32.sqrt(std.f32.max(sum * sum - 4.0 * det * det, 0.0))) * 0.5)
+}
+
+priv fn Tracer.follow(mut t: Tracer, mut r: Raster, steps: [PathStep]) {
+    for step in steps {
+        match step {
+            .Move { to } => {
+                t.finish(mut r)
+                t.start = to
+                t.at = to
+            }
+            .Line { to } => t.line(mut r, to, false)
+            .Quadratic { by, to } => {
+                let c = cubic_of(t.at, by, to)
+                t.curve(mut r, c.0, c.1, to)
+            }
+            .Cubic { by, then, to } => t.curve(mut r, by, then, to)
+            .Close => t.close(mut r)
+        }
+    }
+    t.finish(mut r)
+}
+
+/// Cuts a curve into as many lines as Wang's formula says are enough.
+priv fn Tracer.curve(mut t: Tracer, mut r: Raster, p1: ichor.core.Point, p2: ichor.core.Point, p3: ichor.core.Point) {
+    let p0 = t.at
+    let ax = p0.x - 2.0 * p1.x + p2.x
+    let ay = p0.y - 2.0 * p1.y + p2.y
+    let bx = p1.x - 2.0 * p2.x + p3.x
+    let by = p1.y - 2.0 * p2.y + p3.y
+    let bend = std.f32.sqrt(std.f32.max(ax * ax + ay * ay, bx * bx + by * by))
+    let n = std.num.min(std.f32.ceil(std.f32.sqrt(0.75 * bend / t.flatness)).to_u32(), 2000)
+    for i in 1..n {
+        let k = i.to_f32() / n.to_f32()
+        t.line(mut r, ichor.core.Point { x: cubic_at(p0.x, p1.x, p2.x, p3.x, k), y: cubic_at(p0.y, p1.y, p2.y, p3.y, k) }, i > 1)
+    }
+    t.line(mut r, p3, n > 1)
+}
+
+/// Draws a line to `to`. `smooth` says that it goes on from a line of the same curve.
+priv fn Tracer.line(mut t: Tracer, mut r: Raster, to: ichor.core.Point, smooth: bool) {
+    t.touched = true
+    if t.half == 0.0 {
+        r.edge(t.to_box.apply(t.at), t.to_box.apply(to))
+        t.at = to
+        return
+    }
+    let dx = to.x - t.at.x
+    let dy = to.y - t.at.y
+    let length = std.f32.sqrt(dx * dx + dy * dy)
+    // A line too short to have a direction becomes a part of the next one.
+    if !(length > t.flatness * 0.01) { return }
+    let side = ichor.core.Point { x: -dy / length * t.half, y: dx / length * t.half }
+    if t.drawn { t.corner(mut r, side, length, smooth) } else {
+        t.first_side = side
+        t.first_length = length
+    }
+    t.edge(mut r, t.at, side, to, side)
+    t.edge(mut r, to, flipped(side), t.at, flipped(side))
+    t.side = side
+    t.length = length
+    t.at = to
+    t.drawn = true
+}
+
+/// Goes back to the start of this part of the outline.
+priv fn Tracer.close(mut t: Tracer, mut r: Raster) {
+    let start = t.start
+    t.line(mut r, start, false)
+    if t.drawn {
+        let side = t.first_side
+        t.corner(mut r, side, t.first_length, false)
+        // The last line was left out if it was very short, and the outline must not stay open.
+        t.edge(mut r, t.at, side, start, side)
+        t.edge(mut r, start, flipped(side), t.at, flipped(side))
+        t.drawn = false
+        t.touched = false
+    }
+    t.finish(mut r)
+    t.at = start
+}
+
+/// Ends this part of the outline where the pen is.
+priv fn Tracer.finish(mut t: Tracer, mut r: Raster) {
+    if t.half == 0.0 {
+        r.edge(t.to_box.apply(t.at), t.to_box.apply(t.start))
+    } else if t.drawn {
+        t.end(mut r, t.at, t.side)
+        t.end(mut r, t.start, flipped(t.first_side))
+    } else if t.touched && t.cap != .Butt {
+        // A line without a length is a dot.
+        let up = ichor.core.Point { x: 0.0, y: t.half }
+        t.end(mut r, t.at, up)
+        t.end(mut r, t.at, flipped(up))
+    }
+    t.drawn = false
+    t.touched = false
+    t.at = t.start
+}
+
+@inline
+priv fn flipped(p: ichor.core.Point) -> ichor.core.Point { ichor.core.Point { x: -p.x, y: -p.y } }
+
+/// Sends the edge from `a + u` to `b + v`.
+@inline
+priv fn Tracer.edge(t: Tracer, mut r: Raster, a: ichor.core.Point, u: ichor.core.Point, b: ichor.core.Point, v: ichor.core.Point) {
+    r.edge(t.to_box.apply(ichor.core.Point { x: a.x + u.x, y: a.y + u.y }), t.to_box.apply(ichor.core.Point { x: b.x + v.x, y: b.y + v.y }))
+}
+
+/// Joins the last line to one that starts here, has its left side at `side`, and is `length` long.
+priv fn Tracer.corner(mut t: Tracer, mut r: Raster, side: ichor.core.Point, length: f32, smooth: bool) {
+    let p = t.at
+    let a = t.side
+    let b = side
+    let none = ichor.core.Point { x: 0.0, y: 0.0 }
+    let whole = t.half * t.half
+    let dot = a.x * b.x + a.y * b.y
+    // How far the sides of the two lines are apart, squared.
+    let gap = 2.0 * (whole - dot)
+    let short = std.f32.min(t.length, length)
+    // In a slight turn the gap is too narrow to see. On its inner side the lines overlap, and going
+    // straight across takes the overlap out again, as long as both lines are longer than it.
+    if gap <= 8.0 * t.flatness * t.half && dot > 0.0 && gap <= short * short {
+        t.edge(mut r, p, a, p, b)
+        t.edge(mut r, p, flipped(b), p, flipped(a))
+        return
+    }
+    let left_inside = a.x * b.y - a.y * b.x > 0.0
+    // The inner side goes through the corner itself, which leaves each line a whole rectangle.
+    let (u, v) = if left_inside { (flipped(b), flipped(a)) } else { (a, b) }
+    t.edge(mut r, p, flipped(v), p, none)
+    t.edge(mut r, p, none, p, flipped(u))
+    if smooth || t.join == .Round { return t.arc(mut r, p, u, v, std.f32.acos(within(dot / whole, -1.0, 1.0))) }
+    let k = 1.0 + dot / whole
+    if t.join == .Miter && t.miter * t.miter * k >= 2.0 {
+        let tip = ichor.core.Point { x: (u.x + v.x) / k, y: (u.y + v.y) / k }
+        t.edge(mut r, p, u, p, tip)
+        t.edge(mut r, p, tip, p, v)
+    } else {
+        t.edge(mut r, p, u, p, v)
+    }
+}
+
+/// Goes around the end of a line at `p` from `p + u` to `p - u`.
+priv fn Tracer.end(t: Tracer, mut r: Raster, p: ichor.core.Point, u: ichor.core.Point) {
+    let v = flipped(u)
+    match t.cap {
+        .Butt => t.edge(mut r, p, u, p, v)
+        .Round => t.arc(mut r, p, u, v, 3.1415927)
+        .Square => {
+            let a = ichor.core.Point { x: u.x + u.y, y: u.y - u.x }
+            let b = ichor.core.Point { x: v.x + u.y, y: v.y - u.x }
+            t.edge(mut r, p, u, p, a)
+            t.edge(mut r, p, a, p, b)
+            t.edge(mut r, p, b, p, v)
+        }
+    }
+}
+
+/// Goes around `p` from `p + u` to `p + v`, by `angle` against the sense from x to y.
+priv fn Tracer.arc(t: Tracer, mut r: Raster, p: ichor.core.Point, u: ichor.core.Point, v: ichor.core.Point, angle: f32) {
+    let n = std.num.min(std.f32.ceil(angle / t.turn).to_u32(), 1000)
+    let last = u
+    if n > 1 {
+        let (sin, cos) = std.f32.sin_cos(angle / n.to_f32())
+        for _ in 1..n {
+            let next = ichor.core.Point { x: last.x * cos + last.y * sin, y: last.y * cos - last.x * sin }
+            t.edge(mut r, p, last, p, next)
+            last = next
+        }
+    }
+    t.edge(mut r, p, last, p, v)
+}

@@ -49,6 +49,31 @@ pub fn run_jobs<S: ichor.work.Program<J, R> + std.Storable, J: std.Portable + st
     }?
 }
 
+/// Like `run`, for a program with several windows and one state. See `ichor.app.run_windows`.
+pub fn run_windows<S: ichor.app.Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(
+    move state: S
+    move setup: ichor.app.Setup
+) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let screens = Screens.new()?
+    defer Screens.release(move screens)
+    ichor.app.run_windows<S, W>(move state, move setup) { surface, scene, textures, metrics, frame =>
+        screens.draw(surface, scene, textures, metrics, frame)
+    }?
+}
+
+/// Like `run_windows`, for a program that also has work done off the main thread. See `run_jobs`.
+pub fn run_windows_jobs<S: ichor.app.Windows<W> + ichor.work.Program<J, R> + std.Storable, W: std.Eq + std.Clone + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    move state: S
+    move setup: ichor.app.Setup
+    mut desk: ichor.work.Desk<J, R>
+) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let screens = Screens.new()?
+    defer Screens.release(move screens)
+    ichor.app.run_windows_jobs<S, W, J, R>(move state, move setup, mut desk) { surface, scene, textures, metrics, frame =>
+        screens.draw(surface, scene, textures, metrics, frame)
+    }?
+}
+
 /// What draws in one window.
 linear struct Screen {
     gpu: ichor.render.MetalRenderer
@@ -81,4 +106,67 @@ fn Screen.draw(
 fn Screen.release(move s: Screen) needs { ichor.render.MetalCalls } {
     let Screen { gpu, .. } = move s
     ichor.render.MetalRenderer.release(move gpu)
+}
+
+/// A screen for each window. They cannot share one, because two windows use the same names for
+/// different textures.
+linear struct Screens {
+    /// By slot of the window's id. One without a window waits for the next.
+    all: Vec<Owned>
+}
+struct Owned { window: Option<ichor.event.WindowId>, screen: Screen }
+
+/// Makes the first screen, so that a machine without Metal is refused before a window opens.
+fn Screens.new() -> Screens needs { ichor.render.MetalCalls } fails { ichor.platform.Refused } {
+    let first = Screen.new()?
+    let all: Vec<Owned> = []
+    all.push(Owned { window: .None, screen: move first })
+    Screens { all: move all }
+}
+
+fn Screens.draw(
+    mut s: Screens
+    surface: ichor.platform.Surface
+    scene: ichor.scene.Scene
+    textures: ichor.scene.TextureUpdates
+    metrics: ichor.event.Metrics
+    frame: ichor.event.Frame
+) -> bool needs { ichor.render.MetalCalls } {
+    let id = surface.id()
+    let i: u64 = 0
+    while i < s.all.len() && !(s.all[i].window is .Some(w) && w == id) { i += 1 }
+    if i == s.all.len() {
+        s.drop_closed(id.slot)
+        i = 0
+        while i < s.all.len() && s.all[i].window is .Some(_) { i += 1 }
+        if i == s.all.len() {
+            match move (try Screen.new()) {
+                .Ok(screen) => { s.all.push(Owned { window: .None, screen: move screen }) }
+                // The first one worked, so this passes. The window asks again with its next frame.
+                .Err(_) => { return false }
+            }
+        }
+        s.all[i].window = .Some(id)
+    }
+    s.all[i].screen.draw(surface, scene, textures, metrics, frame)
+}
+
+/// Frees the screen of the closed window that had this slot before.
+fn Screens.drop_closed(mut s: Screens, slot: u32) needs { ichor.render.MetalCalls } {
+    for i in 0..s.all.len() {
+        if !(s.all[i].window is .Some(w) && w.slot == slot) { continue }
+        match move s.all.try_remove(i) {
+            .Some(o) => { let Owned { screen, .. } = move o; Screen.release(move screen) }
+            .None => {}
+        }
+        return
+    }
+}
+
+fn Screens.release(move s: Screens) needs { ichor.render.MetalCalls } {
+    let Screens { all } = move s
+    for o in move all {
+        let Owned { screen, .. } = move o
+        Screen.release(move screen)
+    }
 }

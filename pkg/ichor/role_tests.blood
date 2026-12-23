@@ -1,0 +1,232 @@
+namespace ichor.tests
+
+struct Chore { id: u64, title: str, done: bool = false }
+
+struct Chores { all: Vec<Chore>, picked: u64 = 0, plain: bool = false }
+
+fn chores(mut ui: ichor.Ui, mut me: Chores) {
+    try {
+        ui.column(scroll_y: true) { ui =>
+            if !me.plain { ui.role(.List, "Chores for the first week of the year") }
+            for i in 0..me.all.len() {
+                ui.keyed(me.all[i].id) { ui =>
+                    ui.row() { ui =>
+                        if !me.plain { ui.role(.Item, me.all[i].title, selected: .Some(me.picked == i)) }
+                        ui.row() { ui =>
+                            if !me.plain { ui.role(.Checkbox, me.all[i].title, value: .Checked(me.all[i].done)) }
+                            if me.picked == i { ui.on_click() { me.all[i].done = !me.all[i].done }? }
+                            ui.text("x")
+                        }
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn sample_chores() -> Chores {
+    Chores { all: [Chore { id: 1, title: "Water the plants in the kitchen" }, Chore { id: 2, title: "Bins" }] }
+}
+
+/// What a tool reads, one node on each line, without the boxes.
+fn push_heard(m: ichor.access.Mirror, id: ichor.core.NodeId, depth: u64, mut out: str) {
+    let c: Vec<ichor.core.NodeId> = []
+    m.children(id, mut c)
+    for k in c {
+        for _ in 0..depth { out.push("  ") }
+        let e = m.entry(k).to_owned()
+        out.push(e.role.text())
+        out.push(" ${e.name}")
+        if e.state.value is .Checked(on) { out.push(if on { " on" } else { " off" }) }
+        if e.state.selected == .Some(true) { out.push(" selected") }
+        if e.disabled { out.push(" disabled") }
+        out.push("\n")
+        push_heard(m, k, depth + 1, mut out)
+    }
+}
+
+fn all_heard(m: ichor.access.Mirror) -> str {
+    let out = ""
+    push_heard(m, m.root(), 0, mut out)
+    out
+}
+
+/// A tool that listens, and has heard of everything there is.
+fn listener(mut ui: ichor.Ui, mut me: Chores) -> ichor.access.Mirror {
+    let m = ichor.access.Mirror.new()
+    ui.handle(mut me, 0, .Access(.Listen), chores)
+    let _ = hear(mut ui, mut m)
+    m
+}
+
+test "a tool and a test find what a view says its containers are" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = sample_chores()
+    ui.build(mut me, chores)
+    let m = listener(mut ui, mut me)
+    // Only the chore that is picked can be ticked off. A tool reads the name of a checkbox, and a test
+    // also finds the text in it.
+    assert all_heard(m) == """
+        list Chores for the first week of the year
+          item Water the plants in the kitchen selected
+            checkbox Water the plants in the kitchen off
+          item Bins
+            checkbox Bins off disabled
+
+        """
+    assert ui.outline() == """
+        list "Chores for the first week of the year"
+          item "Water the plants in the kitchen"
+            checkbox "Water the plants in the kitchen"
+              text "x"
+          item "Bins"
+            checkbox "Bins"
+              text "x"
+
+        """
+    let .Some(box) = ui.find(.Checkbox, "Water the plants in the kitchen") else { assert false; return }
+    let .Some(ask) = m.act(box, .Press) else { assert false; return }
+    ui.handle(mut me, 0, .Access(ask), chores)
+    assert me.all[0].done
+    let c = hear(mut ui, mut m)
+    assert c.entries.len() == 1 && m.notices == [ichor.access.Notice.Valued(box)]
+    assert m.entry(box).state.value == .Checked(true)
+    me.all[1].title = "Glass"
+    ui.build(mut me, chores)
+    assert hear(mut ui, mut m).entries.len() == 2 && m.notices.len() == 2
+    assert ui.find(.Item, "Glass").is_some() && ui.find(.Checkbox, "Bins").is_none()
+}
+
+test "a container is a plain group again when the view stops saying what it is" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = sample_chores()
+    ui.build(mut me, chores)
+    let m = listener(mut ui, mut me)
+    me.plain = true
+    ui.build(mut me, chores)
+    let c = hear(mut ui, mut m)
+    assert c.entries.len() == 5
+    assert ui.find(.Item, "Bins").is_none() && ui.find(.List, "Chores for the first week of the year").is_none()
+    // The scrolling column stays, and so does the row that takes a click.
+    assert all_heard(m) == "group \n  group \n    text x\n  text x\n"
+    me.plain = false
+    ui.build(mut me, chores)
+    assert hear(mut ui, mut m).entries.len() == 5
+    // Other rows take the slots of these, and do not say what they are.
+    me.all = []
+    ui.build(mut me, chores)
+    me.all = [Chore { id: 3, title: "New" }, Chore { id: 4, title: "Newer" }]
+    me.plain = true
+    ui.build(mut me, chores)
+    let _ = hear(mut ui, mut m)
+    assert all_heard(m) == "group \n  group \n    text x\n  text x\n"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild_chores(mut ui: ichor.Ui, mut me: Chores, mut out: ichor.access.Changes) {
+    ui.build(mut me, chores)
+    ui.report(mut out)
+}
+
+test "a warm build with long names allocates nothing, and has nothing to tell" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = sample_chores()
+    ui.build(mut me, chores)
+    let _ = listener(mut ui, mut me)
+    let out = ichor.access.Changes {}
+    ui.dirty = false
+    rebuild_chores(mut ui, mut me, mut out)
+    assert out.is_empty() && ui.changed.is_empty() && !ui.dirty
+}
+
+struct Draft { role: ichor.access.Role = .TextField, text: Option<str> }
+
+/// What a control of this package does. A view cannot say what a field holds.
+fn draft(mut ui: ichor.Ui, mut me: Draft) {
+    ui.column() { ui =>
+        if me.text is .Some(text) {
+            ui.say(me.role, "Notes")
+            ui.say_text(ui.here(), text, ichor.access.Selection { caret: text.len().to_u32() }, true)
+        } else if !(me.role is .Group) { ui.say(me.role, "Notes") }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild_draft(mut ui: ichor.Ui, mut me: Draft, mut out: ichor.access.Changes) {
+    ui.build(mut me, draft)
+    ui.report(mut out)
+}
+
+test "what a field holds is told when it differs, and not left to the next container" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Draft { text: .Some("a text too long to be kept in place") }
+    ui.build(mut me, draft)
+    ui.handle(mut me, 0, .Access(.Listen), draft)
+    let m = ichor.access.Mirror.new()
+    let _ = hear(mut ui, mut m)
+    let .Some(field) = ui.find(.TextField, "Notes") else { return assert false }
+    assert m.entry(field).text == "a text too long to be kept in place"
+    let out = ichor.access.Changes {}
+    rebuild_draft(mut ui, mut me, mut out)
+    assert out.is_empty()
+    me.text = .Some("")
+    ui.build(mut me, draft)
+    let _ = hear(mut ui, mut m)
+    assert m.notices == [ichor.access.Notice.Valued(field), .Caret(field)] && m.entry(field).text == ""
+    me.text = .Some("left")
+    ui.build(mut me, draft)
+    me = Draft { role: .Group, text: .None }
+    ui.build(mut me, draft)
+    assert ui.find(.TextField, "Notes").is_none()
+    me.role = .List
+    ui.build(mut me, draft)
+    let _ = hear(mut ui, mut m)
+    assert m.entry(field).role is .List && m.entry(field).text == "" && m.entry(field).selection == ichor.access.Selection {} && !m.entry(field).secret
+    me.role = .Alert
+    ui.build(mut me, draft)
+    assert hear(mut ui, mut m).entries.len() == 1 && ui.find(.Alert, "Notes") == .Some(field)
+}
+
+struct Bin { asking: bool = false, full: bool = true }
+
+fn bin(mut ui: ichor.Ui, mut me: Bin) {
+    try {
+        ui.column() { ui =>
+            ui.button("Empty the bin", disabled: !me.full) { me.asking = true }?
+            if me.asking {
+                ui.modal("Empty the bin for good?") { ui =>
+                    ui.on_dismiss() { me.asking = false }?
+                    ui.button("Empty") { me.full = false; me.asking = false }?
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild_bin(mut ui: ichor.Ui, mut me: Bin, mut out: ichor.access.Changes) {
+    ui.build(mut me, bin)
+    ui.report(mut out)
+}
+
+test "a modal is a dialog with a name, and only while it is open" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Bin {}
+    ui.build(mut me, bin)
+    ui.handle(mut me, 0, .Access(.Listen), bin)
+    let m = ichor.access.Mirror.new()
+    let _ = hear(mut ui, mut m)
+    assert all_heard(m) == "button Empty the bin\n"
+    assert ui.click(mut me, ui.find(.Button, "Empty the bin") ?? ui.tree.root(), bin)
+    let _ = hear(mut ui, mut m)
+    // Neither what it dims nor what lies behind.
+    assert all_heard(m) == "dialog Empty the bin for good?\n  button Empty\n"
+    assert ui.find(.Dialog, "Empty the bin for good?").is_some()
+    ui.build(mut me, bin)
+    let out = ichor.access.Changes {}
+    rebuild_bin(mut ui, mut me, mut out)
+    assert out.is_empty()
+    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Escape }), bin)
+    let _ = hear(mut ui, mut m)
+    assert !me.asking && all_heard(m) == "button Empty the bin\n"
+}

@@ -1,0 +1,113 @@
+/// Lists and motion. To the tree, a row that scrolls out of view looks like one that is gone, and one
+/// that scrolls into view like a new one. Here a list tells them apart, so that only rows that are
+/// added or removed play their entrance and exit.
+///
+/// It asks for the keys of the rows it drew before, where they should be now. That costs one to
+/// three keys for each row that is no longer drawn, and nothing while the interface has no motion.
+namespace ichor
+
+/// Whether the row at `index` was added, as far as a list can know that. A row next to those that were
+/// drawn may have been there all the time, unless they went to the end of the list.
+priv fn List.is_new(l: List, index: u64) -> bool {
+    let above = false
+    let below = false
+    for r in l.past.rows {
+        let .Some(i) = r.now else { continue }
+        if i == index { return false }
+        if i < index { above = true } else { below = true }
+    }
+    if above && below { return true }
+    // None of them is left. If no more are gone than those, others have closed up.
+    if above == below { return l.count + l.past.rows.len() > l.past.count }
+    if above { l.past.last == l.past.count } else { l.past.first == 0 }
+}
+
+/// Whether the last run drew the row, in its place.
+priv fn List.drew(l: List, key: u64) -> bool {
+    for r in l.next { if r.key == key { return !r.apart } }
+    false
+}
+
+/// Whether `id` is in a row that came into view in this run and was there before, or in one that is
+/// drawn out of view.
+priv fn Ui.came_by_scrolling(ui: Ui, id: ichor.core.NodeId) -> bool {
+    let at = id.slot
+    while at != 0 {
+        let up = ui.tree.parent_of(at)
+        if ui.list_at(ui.tree.id_at(up)) is .Some(k) {
+            for r in ui.lists[k].rows {
+                if r.id.slot == at && (r.apart || (!ui.lists[k].drew(r.key) && !ui.lists[k].is_new(r.index))) { return true }
+            }
+        }
+        at = up
+    }
+    false
+}
+
+/// Whether the list is on its way out, with or without what is around it. No run reaches it then.
+fn Ui.is_list_leaving(ui: Ui, k: u64) -> bool {
+    if !ui.tree.has_leaving() { return false }
+    let at = ui.lists[k].id.slot
+    while at != ichor.tree.NONE {
+        if ui.tree.is_leaving(at) { return true }
+        at = ui.tree.parent_of(at)
+    }
+    false
+}
+
+/// Lets go at once of the rows that this run left out and that are still in the list. The others play
+/// their exit.
+fn Ui.drop_scrolled_rows(mut ui: Ui) {
+    if !ui.tree.has_leaving() { return }
+    ui.mover.gone.clear()
+    for l in ui.lists {
+        // After a run, `next` has the rows of the one before.
+        if l.run != ui.run { continue }
+        for r in l.next {
+            if !ui.tree.contains(r.id) || !ui.tree.is_leaving(r.id.slot) { continue }
+            let there = r.apart || l.repeats
+            for p in l.past.rows { if p.key == r.key && p.now.is_some() { there = true } }
+            if there { ui.mover.gone.push(r.id) }
+        }
+    }
+    if ui.mover.gone.is_empty() { return }
+    ui.tree.release(ui.mover.gone)
+    ui.tell_followers()
+}
+
+/// Goes with a run and the layout after it. The rows of list `k` lie `by` further down in its content
+/// than they did, for no reason but that the list drew others above them. That is no journey.
+fn Ui.carry_motion(mut ui: Ui, k: u64, by: f32) {
+    let list = ui.lists[k].id.slot
+    for n in 0..ui.mover.items.len() {
+        let it = ui.mover.items[n]
+        let inside = ui.tree.parent_of(it.id.slot) == list
+        if ui.tree.is_leaving(it.id.slot) {
+            if inside { ui.mover.items[n].drift += by }
+        } else {
+            ui.mover.items[n].drift = 0.0
+        }
+        if it.box is .Some(b) {
+            if !inside { continue }
+            b.y += by
+            ui.mover.items[n].box = .Some(b)
+            for r in ui.lists[k].rows {
+                if r.id == it.id && (r.apart || !ui.lists[k].drew(r.key)) { ui.mover.items[n].box = .Some(ui.layout.rect(it.id)) }
+            }
+        } else if ui.came_by_scrolling(it.id) {
+            ui.mover.items[n].box = .Some(ui.layout.rect(it.id))
+        }
+    }
+}
+
+/// How far the rows that this run and the one before have in common moved in the content of list `k`,
+/// or `.None` when there is no such row.
+fn Ui.shift_of_rows(ui: Ui, k: u64) -> Option<f32> {
+    for was in ui.lists[k].next {
+        if was.apart { continue }
+        for r in ui.lists[k].rows {
+            if r.key == was.key && !r.apart { return .Some(ui.layout.rect(r.id).y - was.y - ui.lists[k].scroll) }
+        }
+    }
+    .None
+}

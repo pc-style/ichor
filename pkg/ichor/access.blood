@@ -4,44 +4,88 @@ namespace ichor
 /// Fills `out` with what a tool has not heard yet: nothing at all until one listens. Call it after an
 /// event was handled.
 pub fn Ui.report(mut ui: Ui, mut out: ichor.access.Changes) {
+    let count = 1 + ui.above.layers.len()
+    for k in 0..count {
+        let layer = ui.told_layer(k)
+        ui.watch.layer(k, count, layer)
+    }
     ui.watch.report(ui.tree, mut out, { slot => ui.entry(slot) }, { slot => ui.placed(slot) })
     ui.watch.clear()
 }
 
-priv fn Ui.entry(ui: Ui, slot: u32) -> ichor.access.Entry {
-    let node = ui.nodes[slot.to_u64()]
-    let clips = node.style.scroll_x || node.style.scroll_y
-    let acts = node.role is .Button || ui.clicks[slot.to_u64()] != 0
-    ichor.access.Entry {
-        role: match node.role {
-            .Group => if clips { .Scroll } else { .Group }
-            .Text => .Text
-            .Button => .Button
-        }
-        name: ui.labels[slot.to_u64()].clone()
-        disabled: node.disabled
-        can: ichor.access.Can { press: acts, focus: acts }
-        clips
+/// What a tool or a test hears about the node in `slot`.
+pub fn Ui.entry(ui: Ui, slot: u32) -> ichor.access.Entry {
+    let i = slot.to_u64()
+    let node = ui.nodes[i]
+    let role = ui.role_of(slot)
+    let clicks = ui.clicks[i] != 0
+    let id = ui.tree.id_at(slot)
+    let presses = role is .Button | .Checkbox | .Switch
+    let entry = ichor.access.Entry {
+        role
+        name: ui.label(slot).to_owned()
+        disabled: ui.is_disabled(slot)
+        // Also while its layer does not show. That changes without a run of the view, and the layer says it.
+        can: ichor.access.Can { press: presses || clicks, focus: presses || clicks || ui.listens(id, .Text), edit: ui.can_overwrite(id) }
+        clips: node.style.scroll_x || node.style.scroll_y
     }
+    if ui.told[i] != 0 {
+        entry.state = ui.about[i].state
+        entry.text = ui.about[i].text.clone()
+        entry.selection = ui.about[i].selection
+        entry.secret = ui.about[i].secret
+    }
+    entry
+}
+
+/// Whether the node in `slot` is a control that does nothing now.
+fn Ui.is_disabled(ui: Ui, slot: u32) -> bool {
+    ui.is_off(slot) || (ui.role_of(slot) is .TextField && !ui.listens(ui.tree.id_at(slot), .Text))
+}
+
+/// Whether the view says that the control in `slot` is disabled. What is leaving takes no text either, but
+/// it still looks as it did.
+fn Ui.is_off(ui: Ui, slot: u32) -> bool {
+    let i = slot.to_u64()
+    ui.nodes[i].disabled || (ui.clicks[i] == 0 && ui.role_of(slot) is .Button | .Checkbox | .Switch)
 }
 
 priv fn Ui.placed(ui: Ui, slot: u32) -> ichor.access.Place {
-    ichor.access.Place { box: ui.layout.rect(ui.tree.id_at(slot)), scroll: ui.scrolls[slot.to_u64()] }
+    ichor.access.Place { box: ui.box_in_parent(slot), scroll: ui.scrolls[slot.to_u64()] }
+}
+
+/// What a tool hears about layer `k`, where 0 is the root and the others are those of `Above`.
+priv fn Ui.told_layer(ui: Ui, k: u64) -> ichor.access.Layer {
+    if k == 0 { return ichor.access.Layer { id: ui.tree.root() } }
+    let layer = ui.above.layers[k - 1]
+    ichor.access.Layer {
+        id: layer.id
+        // One on its way out may still be painted, but there is nothing left to do in it.
+        hidden: layer.leaving || ui.is_hidden(layer.id.slot)
+        modal: ui.nodes[layer.id.slot.to_u64()].layer is .Modal
+    }
+}
+
+/// Whether a tool can do something to the node now. It may ask by what it heard before the last event.
+priv fn Ui.is_reachable(ui: Ui, id: ichor.core.NodeId) -> bool {
+    if !ui.tree.contains(id) { return false }
+    let top = ui.layer_of(id.slot)
+    (top == 0 || !ui.is_hidden(top)) && !ui.is_blocked(id)
 }
 
 /// Does what a tool asks for.
 fn Ui.answer<S: std.Storable>(mut ui: Ui, mut state: S, ask: ichor.access.Ask, view: fn(mut Ui, mut S) -> ()) {
     match ask {
         .Listen => ui.watch.listen(ui.tree, ui.focused() ?? ui.tree.root())
-        .Act { node, action } => match action {
+        .Act { node, action } if ui.is_reachable(node) => match action {
             .Press => { let _ = ui.activate(mut state, node, view) }
             .Focus => { let _ = ui.input.focus(ui.targets, .Some(node)) }
-            .Reveal => if ui.tree.contains(node) {
+            .Reveal => {
                 ui.reveal(node)
                 ui.dirty = true
             }
-            // No control takes text yet.
-            .Write(_) => {}
+            .Write(text) => ui.overwrite(mut state, node, text, view)
         }
+        .Act { .. } => {}
     }
 }

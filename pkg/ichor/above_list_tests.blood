@@ -1,0 +1,212 @@
+/// Layers over a list. Tab stays in them, whatever the list behind them holds.
+namespace ichor.tests
+
+struct Stack {
+    /// Rows from here on have a button.
+    buttons: u64 = 0
+    /// The row with an open menu.
+    menu: Option<u64> = .None
+    /// Only an entry closes the menu.
+    stays: bool = false
+    asking: bool = false
+}
+
+fn stacked(mut ui: ichor.Ui, mut me: Stack) {
+    try {
+        ui.list(mut me, 400, { me, i => i }) { ui, me, i =>
+            ui.row(height: .Fixed(30.0)) { ui =>
+                ui.column(width: .Fixed(20.0), height: .Fixed(30.0)) { _ => }
+                if i >= me.buttons { ui.button("Row $i", style: PLAIN) { me.menu = .Some(i) }? }
+                if me.menu == .Some(i) {
+                    ui.popover(focus: true, style: BARE) { ui =>
+                        if !me.stays { ui.on_dismiss() { me.menu = .None }? }
+                        ui.button("Copy", style: PLAIN) { me.menu = .None }?
+                        ui.button("Paste", style: PLAIN) { me.menu = .None }?
+                    }
+                }
+            }
+        }
+        if me.asking {
+            ui.modal("Really?") { ui =>
+                ui.on_dismiss() { me.asking = false }?
+                ui.button("Yes", style: PLAIN) { me.asking = false }?
+                ui.button("No", style: PLAIN) { me.asking = false }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// What has the focus after each of five times Tab.
+priv fn trail(mut ui: ichor.Ui, mut me: Stack, back: bool) -> str {
+    let out = ""
+    for _ in 0..5 {
+        let k = TAB.clone()
+        k.mods.shift = back
+        ui.handle(mut me, 0, .Key(k), stacked)
+        match ui.focused() { .Some(id) => out.push("${ui.label(id.slot)} "), .None => out.push("nothing ") }
+    }
+    out
+}
+
+test "Tab stays in a modal over a list whose controls are out of view" {
+    let me = Stack { buttons: 200, asking: true }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, stacked)
+    let was = ui.outline()
+    // The modal took the focus when it opened, so it is on "Yes" already.
+    assert trail(mut ui, mut me, false) == "No Yes No Yes No "
+    assert trail(mut ui, mut me, true) == "Yes No Yes No Yes "
+    // The list did not go looking for its buttons.
+    assert ui.outline() == was
+}
+
+struct LongMenu { query: str = "", picked: Option<u64> = .None }
+
+/// A menu with a field and a long list.
+fn long_menu(mut ui: ichor.Ui, mut me: LongMenu) {
+    try {
+        ui.popover(focus: true, style: ichor.Style { width: .Fixed(120.0), height: .Fixed(150.0) }) { ui =>
+            ui.field("Search", mut me.query)?
+            ui.list(mut me, 400, { _, i => i }) { ui, me, i => ui.button("Item $i", style: PLAIN) { me.picked = .Some(i) }? }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the arrow keys go from the field of a menu through all of a list, and End to its last row" {
+    let me = LongMenu { query: "abc" }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, long_menu)
+    // The field has the focus and keeps Home for itself.
+    for name in [ichor.event.KeyName.End, .Home] { ui.handle(mut me, 0, .Key(named_key(name)), long_menu) }
+    ui.handle(mut me, 0, .Commit("x"), long_menu)
+    assert me.query == "xabc"
+    for i in 0..30 {
+        ui.handle(mut me, 0, .Key(named_key(.Down)), long_menu)
+        assert ui.label((ui.focused() ?? ui.tree.root()).slot) == "Item $i"
+    }
+    // The list goes back to its top, and the row with the focus is the last one that it draws.
+    let on = ui.rect(ui.focused() ?? ui.tree.root())
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at: spot(on.x + 5.0, on.y + 5.0), dx: 0.0, dy: 5000.0, unit: .Points, phase: .Notch }), long_menu)
+    assert ui.find(.Button, "Item 0").is_some() && ui.find(.Button, "Item 28").is_none()
+    for (name, label) in [(ichor.event.KeyName.End, "Item 399"), (.Down, "Search"), (.Up, "Item 399"), (.Up, "Item 398"), (.Home, "Search")] {
+        ui.handle(mut me, 0, .Key(named_key(name)), long_menu)
+        assert ui.label((ui.focused() ?? ui.tree.root()).slot) == label
+    }
+}
+
+test "Tab stays in a menu that a row of a list opened" {
+    let me = Stack { menu: .Some(3) }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, stacked)
+    let was = ui.outline()
+    assert trail(mut ui, mut me, false) == "Paste Copy Paste Copy Paste "
+    assert trail(mut ui, mut me, true) == "Copy Paste Copy Paste Copy "
+    assert ui.outline() == was
+}
+
+/// Each row has a tooltip, and row 3 opens a menu or a modal.
+struct Raise { modal: bool = false, open: bool = false, show: ichor.ListTarget = ichor.ListTarget.new() }
+
+fn raising(mut ui: ichor.Ui, mut me: Raise) {
+    try {
+        ui.list(mut me, 400, { me, i => i }, show: me.show) { ui, me, i =>
+            ui.row(height: .Fixed(30.0)) { ui =>
+                ui.text("Row $i")
+                ui.tooltip("About row $i")
+                if i == 3 && me.open { if me.modal { ui.modal("Really?") { ui => closing(mut ui, mut me)? } } else { ui.popover(style: BARE) { ui => closing(mut ui, mut me)? } } }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn closing(mut ui: ichor.Ui, mut me: Raise) fails { ichor.Done } {
+    ui.on_dismiss() { me.open = false }?
+    ui.text("Inside", height: .Fixed(20.0))
+}
+
+/// Which rows a list draws, whether they are in view or not.
+priv fn drawn(ui: ichor.Ui) -> Vec<u64> { [r.index for r in ui.lists[0].rows] }
+
+test "a row out of view stays while a menu or a modal in it is open, and Escape or a press outside closes that" {
+    for modal in [false, true] {
+        for by_key in [true, false] {
+            let me = Raise { modal, open: true }
+            let ui = ichor.Ui.new(SPACE)
+            ui.build(mut me, raising)
+            let inside = ui.find(.Text, "Inside") ?? ui.tree.root()
+            me.show.row(300)
+            ui.build(mut me, raising)
+            // What the menu keeps is still there when the row comes back.
+            assert ui.label(inside.slot) == "Inside" && ui.tree.contains(inside)
+            assert drawn(ui)[0] == 3 && drawn(ui)[1] > 280
+            if by_key { ui.handle(mut me, 0, .Key(ESCAPE), raising) } else {
+                let at = ichor.core.Point { x: 2.0, y: 2.0 }
+                ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }), raising)
+            }
+            assert !me.open
+            // Nothing holds the row any more. The tooltips never held theirs.
+            assert drawn(ui)[0] > 280
+        }
+    }
+}
+
+/// Turns the wheel over the list.
+priv fn spin(mut ui: ichor.Ui, mut me: Stack, dy: f32) {
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at: ichor.core.Point { x: 300.0, y: 290.0 }, dx: 0.0, dy, unit: .Points, phase: .Notch }), stacked)
+}
+
+/// What has the focus, and where its top is.
+priv fn placed(ui: ichor.Ui) -> str { match ui.focused() { .Some(id) => "${ui.label(id.slot)} at ${ui.rect(id).y}", .None => "nothing" } }
+
+test "a menu or a modal gives the focus back to a row that is out of view, and the list goes there" {
+    for modal in [false, true] {
+        let me = Stack {}
+        let ui = ichor.Ui.new(SPACE)
+        ui.build(mut me, stacked)
+        for _ in 0..3 { ui.handle(mut me, 0, .Key(TAB.clone()), stacked) }
+        assert placed(ui) == "Row 2 at 60.0"
+        spin(mut ui, mut me, -3000.0)
+        // The program opens it. The menu belongs to a row in view.
+        if modal { me.asking = true } else { me.menu = .Some(104) }
+        ui.build(mut me, stacked)
+        assert placed(ui).starts_with(if modal { "Yes at" } else { "Copy at" })
+        // The list has a reason to draw row 2, so it does not run the view again to drop it.
+        let runs = ui.run
+        ui.build(mut me, stacked)
+        assert ui.run == runs + 1
+        ui.handle(mut me, 0, .Key(ESCAPE), stacked)
+        // As in a column, it goes just far enough.
+        assert !me.asking && me.menu is .None && placed(ui) == "Row 2 at 0.0"
+    }
+}
+
+test "a menu that takes the focus again as its row comes back into view does not scroll the list" {
+    let me = Stack { stays: true }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, stacked)
+    for _ in 0..4 { ui.handle(mut me, 0, .Key(TAB.clone()), stacked) }
+    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Enter }), stacked)
+    assert placed(ui).starts_with("Copy at")
+    spin(mut ui, mut me, -600.0)
+    assert placed(ui).starts_with("Row 3 at")
+    // Ten points of the row show again.
+    spin(mut ui, mut me, 490.0)
+    assert placed(ui).starts_with("Copy at") && ui.rect(ui.find(.Button, "Row 3") ?? ui.tree.root()).y == -20.0
+}
+
+test "a menu keeps the focus when the wheel turns past the end of the list, as long as it is still in view there" {
+    // The list is 120 points from an end, and one event scrolls by 900.
+    for (start, row, dy, top) in [(-11580.0f32, 392u64, -900.0f32, 60.0f32), (-120.0f32, 7u64, 900.0f32, 210.0f32)] {
+        let me = Stack {}
+        let ui = ichor.Ui.new(SPACE)
+        ui.build(mut me, stacked)
+        spin(mut ui, mut me, start)
+        me.menu = .Some(row)
+        ui.build(mut me, stacked)
+        ui.handle(mut me, 0, .Key(TAB.clone()), stacked)
+        assert placed(ui).starts_with("Paste at")
+        spin(mut ui, mut me, dy)
+        assert placed(ui).starts_with("Paste at")
+        assert ui.rect(ui.find(.Button, "Row $row") ?? ui.tree.root()).y == top
+    }
+}
