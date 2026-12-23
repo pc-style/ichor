@@ -1,0 +1,461 @@
+/// Scrolling by parts of a pixel, seen from outside: in the pixels that a picture fills.
+namespace ichor.scroll_tests
+
+priv const VIEW: ichor.Size = ichor.Size { w: 120.0, h: 160.0 }
+priv const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 3.0]
+priv const MS: u64 = 1_000_000
+/// Less than a pixel at every one of these scales, and a whole number of the units that layout counts in.
+priv const LITTLE: f32 = 0.3125
+priv const BAR: ichor.Color = ichor.Color { rgba: 0xff123456 }
+
+/// Rows of heights that are no whole number of pixels, each with an icon and letters in the middle: in a
+/// list, or in a column inside another one, which both scroll.
+struct Sheet {
+    icon: ichor.scene.Scene
+    rows: Vec<u64>
+    nested: bool = false
+    fades: bool = false
+    follow: bool = false
+    show: ichor.ListTarget = ichor.ListTarget.new()
+    menu: Option<u64> = .None
+    picked: Option<u64> = .None
+    runs: u64 = 0
+}
+
+priv fn tall(key: u64) -> f32 { 17.0 + (key * 7919 % 997).to_f32() / 64.0 }
+priv fn fill(key: u64) -> ichor.Color { ichor.Color { rgba: 0xff000000 | (key + 1).to_u32() } }
+
+priv fn entry(mut ui: ichor.Ui, mut me: Sheet, key: u64) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), height: .Fixed(tall(key)), align_y: .Center, fill: fill(key)) { ui =>
+        if me.fades && me.nested { ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 })) }
+        ui.role(.Button, "row $key")
+        ui.on_click() { me.picked = .Some(key) }?
+        ui.icon(me.icon, "")
+        ui.text("H$key", text_size: 11.0)
+        if me.menu == .Some(key) { ui.popover() { ui => ui.text("menu") } }
+    }
+}
+
+fn sheet(mut ui: ichor.Ui, mut me: Sheet) {
+    me.runs += 1
+    let whole = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), bar: BAR }
+    try {
+        if !me.nested { return ui.list(mut me, me.rows.len(), { me, i => me.rows[i] }, show: me.show, follow: me.follow, style: whole) { ui, me, i =>
+            if me.fades { ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 })) }
+            entry(mut ui, mut me, me.rows[i])?
+        } }
+        ui.column(ichor.Style { scroll_y: true, ..whole }) { ui =>
+            ui.column(width: .Fill(1.0), height: .Fixed(130.0), scroll_y: true, bar: BAR) { ui =>
+                for key in me.rows.clone() { ui.keyed(key) { ui => entry(mut ui, mut me, key)? } }
+                if me.menu.is_some() { ui.popover() { ui => ui.text("menu") } }
+            }
+            ui.column(width: .Fill(1.0), height: .Fixed(77.7)) { _ => }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Show { ui: ichor.Ui, me: Sheet, scene: ichor.scene.Scene, list: ichor.scene.DrawList, scale: f32, at: u64 = 1_000_000_000 }
+
+priv fn show(scale: f32, count: u64 = 400, nested: bool = false, fades: bool = false) -> Show needs { std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError, ichor.scene.SvgError } {
+    // It fills its square, so its first pixel is its corner.
+    let icon = ichor.scene.Scene.svg("<svg viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\"/></svg>")?
+    let me = Sheet { icon, rows: [i for i in 0..count], nested, fades }
+    let s = Show { ui: ichor.Ui.new(VIEW, scale), me, scene: ichor.scene.Scene.new(VIEW), list: ichor.scene.DrawList.new(), scale }
+    s.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+    s.ui.build(mut s.me, sheet)
+    s
+}
+
+priv fn send(mut s: Show, what: ichor.event.WindowEvent) {
+    s.at += 8 * MS
+    s.ui.handle(mut s.me, s.at, what, sheet)
+}
+
+/// Moves the content up by `by` points, with the fingers at `y`.
+priv fn swipe(mut s: Show, by: f32, y: f32 = 10.0) {
+    send(mut s, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 50.0, y }, dx: 0.0, dy: -by, unit: .Points, phase: .Notch }))
+}
+
+priv fn paint(mut s: Show) { s.ui.paint(mut s.scene, .Some(s.at)) }
+
+/// What scrolls: the list, or both columns, the outer one first.
+priv fn scrolling(s: Show) -> Vec<ichor.core.NodeId> {
+    let outer = s.ui.tree.first_child(0)
+    if s.me.nested { [s.ui.tree.id_at(outer), s.ui.tree.id_at(s.ui.tree.first_child(outer))] } else { [s.ui.tree.id_at(outer)] }
+}
+
+/// Where a row that shows whole is drawn: its box, and the first line of pixels of its icon and letters.
+@derive(Copy, Eq)
+struct Shown { key: u64, top: f32, icon: i32, letter: i32 }
+
+/// The rows in a new picture, which has to be full of them, unless they come to an end.
+priv fn rows(mut s: Show) -> Vec<Shown> needs { std.test.Asserts } {
+    paint(mut s)
+    s.list.build(s.scene, s.scale)
+    let out: Vec<Shown> = []
+    let bottom: Option<f32> = .None
+    for q in s.scene.quads {
+        let .Solid(c) = q.fill else { continue }
+        let key = (c.rgba & 0xffffff).to_u64()
+        if key == 0 || key > 400 || q.h != tall(key - 1) { continue }
+        let part = s.me.nested || s.me.rows[0] == key - 1
+        assert part || (q.y - (bottom ?? 0.0) <= 0.01)
+        bottom = .Some(q.y + q.h)
+        if s.scene.clip_bounds[s.scene.scopes[q.scope.raw].clip.raw].intersect(ichor.scene.Bounds { x0: 0.0, y0: q.y, x1: 1.0, y1: q.y + q.h }) != (ichor.scene.Bounds { x0: 0.0, y0: q.y, x1: 1.0, y1: q.y + q.h }) { continue }
+        let it = Shown { key: key - 1, top: q.y * s.scale, icon: -1, letter: -1 }
+        for b in s.list.batches {
+            for p in s.list.slots[b.first.to_u64()..(b.first + b.count).to_u64()] {
+                let middle = (p.pixels.y0 + p.pixels.y1).to_f32() * 0.5
+                if middle <= it.top || middle >= it.top + q.h * s.scale { continue }
+                if b.kind is .Outlines { it.icon = p.pixels.y0.to_i32() }
+                if b.kind is .Glyphs(_) { it.letter = p.pixels.y0.to_i32() }
+            }
+        }
+        assert it.icon >= 0 && it.letter >= 0
+        out.push(it)
+    }
+    assert s.me.nested || (bottom ?? 0.0) >= s.ui.size.h - 0.52 / s.scale
+    out
+}
+
+/// The rows in a new picture, each with its top in pixels.
+priv fn tops(mut s: Show) -> Vec<(u64, f32)> {
+    paint(mut s)
+    let out: Vec<(u64, f32)> = []
+    for q in s.scene.quads { if q.fill is .Solid(c) { for key in 0..400u64 { if c == fill(key) { out.push((key, q.y * s.scale)) } } } }
+    out
+}
+
+/// By how many pixels the rows in both pictures have moved up. That has to be the same for all of them.
+priv fn step(was: Vec<Shown>, now: Vec<Shown>) -> i32 needs { std.test.Asserts } {
+    let by: Option<i32> = .None
+    for a in was {
+        for b in now {
+            if a.key != b.key { continue }
+            if by is .None { by = .Some(a.icon - b.icon) }
+            assert by == .Some(a.icon - b.icon) && by == .Some(a.letter - b.letter)
+            assert (a.top - b.top - (by ?? 0).to_f32()).abs() < 0.01
+        }
+    }
+    assert by.is_some()
+    by ?? 0
+}
+
+test "slow scrolling moves the picture by whole pixels, all of it at once, and loses nothing" {
+    provide { std.sys.Host } {
+        for scale in SCALES {
+            let s = show(scale)?
+            let was = rows(mut s)
+            let far: i32 = 0
+            let exact: f32 = 0.0
+            // Down past many rows, which come and go on the way, and back.
+            for n in 0..1600u64 {
+                let by = (if n % 5 == 0 { 9.6875 } else { LITTLE }) * (if n < 800 { 1.0 } else { -1.0 })
+                swipe(mut s, by)
+                exact += by * scale
+                let now = rows(mut s)
+                far += step(was, now)
+                was = move now
+                assert (far.to_f32() - exact).abs() < 0.52
+            }
+            assert far == 0 && was == rows(mut show(scale)?)
+        }
+    }
+}
+
+test "a column that scrolls inside another one goes along with it by whole pixels" {
+    provide { std.sys.Host } {
+        for scale in SCALES {
+            let s = show(scale, 20, true)?
+            let was = rows(mut s)
+            let far: i32 = 0
+            for n in 0..400u64 {
+                // Beside the inner one there is only the outer one to take the wheel.
+                swipe(mut s, if n < 300 { LITTLE } else { -LITTLE }, if n % 3 == 0 { 150.0 } else { 40.0 })
+                let now = rows(mut s)
+                far += step(was, now)
+                was = move now
+                let both = scrolling(s)
+                let exact = (s.ui.scroll(both[0]).y + s.ui.scroll(both[1]).y) * scale
+                assert (far.to_f32() - exact).abs() < 1.04
+            }
+            assert far != 0
+        }
+    }
+}
+
+test "scrolling by less than a pixel needs no new picture, once the bar is there" {
+    provide { std.sys.Host } {
+        for nested in [false, true] {
+            let s = show(1.0, 8, nested)?
+            // The first event tells where the pointer is.
+            swipe(mut s, 0.0)
+            paint(mut s)
+            assert !s.ui.dirty
+            swipe(mut s, LITTLE)
+            // The user sees that something moves.
+            assert s.ui.dirty
+            s.at += 200 * MS
+            paint(mut s)
+            assert !s.ui.dirty
+            let pictures: u64 = 0
+            let runs = s.me.runs
+            for _ in 0..64 {
+                swipe(mut s, LITTLE)
+                if s.ui.dirty { pictures += 1 }
+                paint(mut s)
+                assert !s.ui.dirty
+            }
+            // 65 steps are 20.3 points.
+            assert pictures == 20 && (s.me.runs == runs || !nested)
+            // The bar still stays for a second after the last step, also after one that showed nothing.
+            let until = s.ui.next_wake() ?? 0
+            swipe(mut s, -0.015625)
+            assert !s.ui.dirty && s.ui.next_wake() == .Some(until + 8 * MS)
+        }
+    }
+}
+
+/// The thumb of the bar that shows.
+priv fn thumb(s: Show) -> ichor.Rect needs { std.test.Asserts } {
+    for q in s.scene.quads { if q.fill == .Solid(BAR) { return ichor.Rect { x: q.x, y: q.y, w: q.w, h: q.h } } }
+    assert false
+    ichor.Rect {}
+}
+
+/// Scrolls a little and draws that, the first time once the bar has come.
+priv fn further(mut s: Show, first: bool) {
+    swipe(mut s, LITTLE)
+    if first { s.at += 200 * MS }
+    paint(mut s)
+}
+
+test "the thumb of a bar goes by the exact offset" {
+    provide { std.sys.Host } {
+        for nested in [false, true] {
+            // At 64 pixels to a point an offset is never rounded.
+            let s = show(1.0, 20, nested)?
+            let exact = show(64.0, 20, nested)?
+            let apart: u64 = 0
+            for n in 0..200u64 {
+                further(mut s, n == 0)
+                further(mut exact, n == 0)
+                assert thumb(s) == thumb(exact)
+                let i = scrolling(s)[if nested { 1 } else { 0 }]
+                if s.ui.drawn_scrolls[i.slot] != s.ui.scroll(i) { apart += 1 }
+            }
+            assert apart > 100
+        }
+    }
+}
+
+test "a click and a tool find a row where it is drawn" {
+    provide { std.sys.Host } {
+        for nested in [false, true] {
+            let s = show(1.5, 40, nested)?
+            let m = ichor.access.Mirror.new()
+            send(mut s, .Access(.Listen))
+            for n in 0..60u64 {
+                swipe(mut s, LITTLE, if n % 3 == 0 { 150.0 } else { 40.0 })
+                s.me.menu = .Some(n / 12)
+                s.ui.build(mut s.me, sheet)
+                paint(mut s)
+                let news = ichor.access.Changes {}
+                s.ui.report(mut news)
+                m.apply(news)
+                let slot = s.ui.after(0)
+                while slot != ichor.tree.NONE {
+                    let id = s.ui.tree.id_at(slot)
+                    let (a, b) = (m.frame(id), s.ui.rect(id))
+                    assert (a.x - b.x).abs() < 0.001 && (a.y - b.y).abs() < 0.001 && a.w == b.w && a.h == b.h
+                    slot = s.ui.after(slot)
+                }
+                s.me.menu = .None
+                s.ui.build(mut s.me, sheet)
+                for y in [0.5f32, 1.5, 20.5, 21.5, 33.5, 60.5, 100.5] {
+                    let at = ichor.Point { x: 60.0, y: y / 1.5 }
+                    let want: Option<u64> = .None
+                    for q in s.scene.quads {
+                        if q.fill is .Solid(c) && at.y >= q.y && at.y < q.y + q.h { for key in s.me.rows { if c == fill(key) { want = .Some(key) } } }
+                    }
+                    s.me.picked = .None
+                    send(mut s, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }))
+                    send(mut s, .Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }))
+                    assert want.is_some() && s.me.picked == want
+                }
+            }
+        }
+    }
+}
+
+test "a row on its way out goes along with the others by whole pixels" {
+    provide { std.sys.Host } {
+        for (scale, nested) in [(1.0f32, false), (1.0f32, true), (1.5f32, false), (2.0f32, true)] {
+            let s = show(scale, 40, nested, true)?
+            for _ in 0..41 { swipe(mut s, LITTLE) }
+            let was = tops(mut s)
+            let _ = s.me.rows.try_remove(3)
+            s.ui.build(mut s.me, sheet)
+            let seen: u64 = 0
+            for n in 0..16u64 {
+                let now = tops(mut s)
+                let by: Option<f32> = .None
+                for a in was {
+                    for b in now {
+                        // Those behind it move up at first.
+                        if a.0 != b.0 || n == 0 && a.0 > 3 { continue }
+                        if by is .None { by = .Some(a.1 - b.1) }
+                        assert ((a.1 - b.1) - (by ?? 0.0)).abs() < 0.01 && ((a.1 - b.1) - std.f32.round(a.1 - b.1)).abs() < 0.01
+                        if a.0 == 3 { seen += 1 }
+                    }
+                }
+                was = move now
+                swipe(mut s, LITTLE)
+            }
+            assert seen > 4
+        }
+    }
+}
+
+test "Tab brings a row into view by whole pixels, and leaves the picture alone when it is there" {
+    provide { std.sys.Host } {
+        for (scale, nested) in [(1.0f32, false), (1.25f32, true), (2.0f32, false)] {
+            let s = show(scale, 30, nested)?
+            for _ in 0..7 { swipe(mut s, LITTLE) }
+            let was = rows(mut s)
+            for n in 0..45u64 {
+                let from = [s.ui.scroll(id) for id in scrolling(s)]
+                send(mut s, .Key(ichor.event.Key { down: true, name: .Tab, mods: ichor.event.Mods { shift: n >= 25 } }))
+                let id = s.ui.focused() ?? s.ui.tree.root()
+                let r = s.ui.rect(id)
+                let view = s.ui.rect(scrolling(s)[if nested { 1 } else { 0 }])
+                // At the end of the content the last pixel can be cut, too.
+                assert r.y >= view.y - 0.52 / scale && r.y + r.h <= view.y + view.h + 0.52 / scale
+                let now = rows(mut s)
+                let by = step(was, now)
+                was = move now
+                let to = [s.ui.scroll(id) for id in scrolling(s)]
+                // The outer one shows all of the inner one as it is.
+                assert !nested || to[0].y == 0.0
+                // Once more changes nothing at all, and neither did the first time without a move.
+                s.ui.dirty = false
+                s.ui.reveal(id)
+                assert [s.ui.scroll(id) for id in scrolling(s)] == to && !s.ui.dirty
+                if by == 0 && r.y >= view.y && r.y + r.h <= view.y + view.h { assert from == to }
+            }
+        }
+    }
+}
+
+test "a list that follows moves by whole pixels when rows are added and when the window changes" {
+    provide { std.sys.Host } {
+        let s = show(1.0, 0)?
+        s.me.follow = true
+        s.me.rows = [i for i in 0..10u64]
+        s.ui.build(mut s.me, sheet)
+        let was = rows(mut s)
+        for key in 10..60u64 {
+            s.me.rows.push(key)
+            s.ui.build(mut s.me, sheet)
+            for n in 0..6u64 {
+                send(mut s, .Resized(ichor.event.Metrics { size: ichor.Size { w: VIEW.w, h: VIEW.h - (n % 3).to_f32() }, scale: 1.0 }))
+                let now = rows(mut s)
+                let _ = step(was, now)
+                was = move now
+            }
+        }
+    }
+}
+
+test "a list is back where it began after it went far away" {
+    provide { std.sys.Host } {
+        let start = rows(mut show(1.0)?)
+        let s = show(1.0)?
+        swipe(mut s, 30.0)
+        // The rows on the way are never drawn, so nothing tells by how many pixels it went.
+        s.me.show.row(300)
+        s.ui.build(mut s.me, sheet)
+        for _ in 0..200 { swipe(mut s, -61.0) }
+        assert s.ui.scroll(scrolling(s)[0]).y == 0.0 && rows(mut s) == start
+    }
+}
+
+test "what is kept tells lists apart that are drawn on other parts of a pixel, and only those" {
+    provide { std.sys.Host } {
+        for (above, same) in [(997u64, true), (450u64, false)] {
+            // So few that the lists draw them all.
+            let a = show(1.0, 8)?
+            swipe(mut a, 5.0)
+            // Here a row goes that was above those in view from the beginning.
+            let b = show(1.0, 0)?
+            b.me.rows = a.me.rows.clone()
+            b.me.rows.insert(0, above)?
+            b.ui.build(mut b.me, sheet)
+            swipe(mut b, tall(above) + 5.0)
+            let _ = b.me.rows.try_remove(0)
+            b.ui.build(mut b.me, sheet)
+            swipe(mut a, 50.0)
+            swipe(mut b, 50.0)
+            assert (rows(mut a) == rows(mut b)) == same
+            let (x, y) = (a.ui.kept(), b.ui.kept())
+            assert x.scrolls == y.scrolls && (x.lists == y.lists) == same
+            y.lists[0].part = x.lists[0].part
+            assert x.lists == y.lists
+        }
+    }
+}
+
+fn strip(mut ui: ichor.Ui, mut runs: u64) {
+    runs += 1
+    ui.row(width: .Fill(1.0), height: .Fill(1.0), scroll_x: true) { ui => ui.text("wide", width: .Fixed(300.0)) }
+}
+
+test "scrolling sideways goes by whole pixels too" {
+    for scale in SCALES {
+        let ui = ichor.Ui.new(VIEW, scale)
+        let runs: u64 = 0
+        ui.build(mut runs, strip)
+        let id = ui.find(.Text, "wide") ?? ui.tree.root()
+        for n in 1..=100u64 {
+            ui.handle(mut runs, 0, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 50.0, y: 10.0 }, dx: -LITTLE, dy: 0.0, unit: .Points, phase: .Notch }), strip)
+            let x = 0.0 - ui.rect(id).x * scale
+            assert (x - std.f32.round(x)).abs() < 0.001 && (x - n.to_f32() * LITTLE * scale).abs() < 0.52
+        }
+    }
+}
+
+@derive(Copy)
+struct Turn { scrolls: bool = true, key: u64 = 0 }
+
+fn turn(mut ui: ichor.Ui, mut me: Turn) {
+    ui.keyed(me.key) { ui =>
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: me.scrolls) { ui =>
+                if !me.scrolls { ui.scroll_to(ui.here(), 0.0, 0.0) }
+                ui.text("tall", height: .Fixed(500.0))
+            }
+        }
+    }
+}
+
+test "nothing is left of a scroll once a box does not scroll any more, or another one has its slot" {
+    let ui = ichor.Ui.new(VIEW)
+    let me = Turn {}
+    ui.build(mut me, turn)
+    let slot = ui.tree.first_child(ui.tree.first_child(0))
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 50.0, y: 10.0 }, dx: 0.0, dy: -30.0, unit: .Points, phase: .Notch }), turn)
+    assert ui.rect(ui.find(.Text, "tall") ?? ui.tree.root()).y == -30.0
+    let still = ui.clone()
+    let same = Turn { scrolls: false }
+    still.build(mut same, turn)
+    assert still.rect(still.find(.Text, "tall") ?? still.tree.root()).y == 0.0
+    // Its slot is free after the run in which it goes.
+    let used = false
+    for key in 1..4u64 {
+        me = Turn { scrolls: false, key }
+        ui.build(mut me, turn)
+        used = used || ui.tree.first_child(ui.tree.first_child(0)) == slot
+        assert ui.rect(ui.find(.Text, "tall") ?? ui.tree.root()).y == 0.0
+    }
+    assert used
+}
