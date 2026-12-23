@@ -1,0 +1,287 @@
+/// The rename dialog of the notes app as a model: every order of clicks and answers is walked, a rule
+/// is proved over all of them, a save is shown to end, and the notes app is held against the model
+/// through its screen.
+namespace lab.testing_toy.rename
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+pub enum Phase {
+    @verify.Statechart(initial: true)
+    Closed,
+    Editing,
+    Saving,
+    Failed,
+}
+
+/// Request ids are left out: all that matters is whether a request belongs to this opening of the
+/// dialog or to an earlier one.
+@derive(Copy, Eq, Hash, verify.Statechart)
+pub struct Dialog {
+    pub phase: Phase = .Closed
+    pub empty: bool = true
+    /// The request of this opening is on its way.
+    pub mine: bool = false
+    /// Requests of earlier openings that are still on their way.
+    pub late: u32 = 0
+    /// An answer to an earlier opening changed this one.
+    pub wrong: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Act { Open, Type, Save, Cancel, Done, Fail, LateDone, LateFail, Wait }
+
+/// Which answers the dialog listens to.
+@derive(Copy, Eq)
+pub enum Design {
+    /// Those to its own request.
+    Own
+    /// Any, while it is open.
+    Any
+    /// Any, while it waits for one. It looks like a fix for `Any`.
+    WhileSaving
+    /// Its own, but it forgets to handle an error.
+    OwnWithoutErrors
+}
+
+@derive(Copy)
+pub struct Rename {
+    pub design: Design = .Own
+    /// How many unanswered requests a person can leave behind.
+    pub most: u32 = 2
+}
+
+fn Rename.answer(m: Rename, s: Dialog, own: bool, ok: bool) -> Option<Dialog> {
+    if own && !s.mine || !own && s.late == 0 { return .None }
+    let next = if own { Dialog { mine: false, ..s } } else { Dialog { late: s.late - 1, ..s } }
+    let listens = match m.design {
+        .Own => own
+        .Any => s.phase != .Closed
+        .WhileSaving => s.phase == .Saving
+        .OwnWithoutErrors => own && ok
+    }
+    if !listens { return .Some(next) }
+    if !own { next.wrong = true }
+    if !ok { return .Some(Dialog { phase: .Failed, ..next }) }
+    .Some(next.close())
+}
+
+fn Dialog.close(s: Dialog) -> Dialog {
+    Dialog { late: s.late + (if s.mine { 1 } else { 0 }), wrong: s.wrong }
+}
+
+impl verify.Model<Dialog, Act> for Rename {
+    fn init(_m: Self, mut out: Vec<Dialog>) { out.push(Dialog {}) }
+    /// Offers Save whenever the dialog is open: a step that answers `None` is one the app must refuse.
+    fn actions(m: Self, s: Dialog, mut out: Vec<Act>) {
+        out.push(.Wait)
+        if s.phase == .Closed {
+            out.push(.Open)
+        } else {
+            if s.phase == .Editing && s.empty { out.push(.Type) }
+            if s.late < m.most { out.push(.Save) }
+            out.push(.Cancel)
+        }
+        if s.mine {
+            out.push(.Done)
+            out.push(.Fail)
+        }
+        if s.late > 0 {
+            out.push(.LateDone)
+            out.push(.LateFail)
+        }
+    }
+    fn step(m: Self, s: Dialog, a: Act) -> Option<Dialog> {
+        match a {
+            .Wait => .Some(s)
+            .Open => .Some(Dialog { phase: .Editing, ..s })
+            .Type => .Some(Dialog { empty: false, ..s })
+            .Save => if s.empty || s.phase == .Saving { .None } else { .Some(Dialog { phase: .Saving, mine: true, ..s }) }
+            .Cancel => .Some(s.close())
+            .Done => m.answer(s, true, true)
+            .Fail => m.answer(s, true, false)
+            .LateDone => m.answer(s, false, true)
+            .LateFail => m.answer(s, false, false)
+        }
+    }
+    fn check(_m: Self, s: Dialog, mut broken: Vec<verify.FailureId>) {
+        if s.wrong { broken.push(verify.FailureId.invariant("answer", .Custom("meant for an earlier dialog"))) }
+    }
+}
+
+impl verify.Named<Act> for Rename {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Open => "open"
+            .Type => "type"
+            .Save => "save"
+            .Cancel => "cancel"
+            .Done => "done"
+            .Fail => "fail"
+            .LateDone => "late done"
+            .LateFail => "late fail"
+            .Wait => "wait"
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Fact { Saving, Idle }
+
+/// The network's promise: a request that stays on its way is answered.
+@derive(Copy, Eq, Hash)
+pub enum Promise { Answers }
+
+impl verify.Temporal<Dialog, Act, Fact, Promise> for Rename {
+    fn law(_m: Self, a: Act) -> Option<Promise> {
+        match a {
+            .Done | .Fail => .Some(.Answers)
+            _ => .None
+        }
+    }
+    fn holds(_m: Self, p: Fact, s: Dialog) -> bool { (s.phase == .Saving) == (p == .Saving) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Promise>>) {
+        props.push(verify.Property.LeadsTo { trigger: .Saving, response: .Idle })
+        fair.push(verify.Fairness.Weak { law: .Answers })
+    }
+}
+
+fn names(m: Rename, steps: Vec<Act>) -> str {
+    let out: str = ""
+    for a in steps {
+        if out != "" { out.push(", ") }
+        out.push(verify.Named.action_name(m, a))
+    }
+    out
+}
+
+/// The steps to the first broken state, or nothing when all states are fine.
+fn walk(m: Rename) -> str {
+    let found = verify.spec<Rename, Dialog, Act>(m).try_explore(.{ name: "rename" })
+    match found.verdict {
+        .Proved { .. } => ""
+        .Violated { witness: verify.Witness.Trace { steps, .. }, .. } => names(m, steps)
+        _ => "no verdict"
+    }
+}
+
+test "only a dialog that checks whose answer it is survives every order" {
+    assert walk(Rename {}) == ""
+    assert walk(Rename { design: .Any }) == "open, type, save, cancel, open, late done"
+    assert walk(Rename { design: .WhileSaving }) == "open, type, save, cancel, open, type, save, late done"
+}
+
+test "a save ends when the network answers, unless errors are forgotten" {
+    for design in [Design.Own, Design.OwnWithoutErrors] {
+        let m = Rename { design }
+        let spec = verify.spec<Rename, Dialog, Act>(m)
+        let found = spec.try_explore(.{ name: "rename" })
+        assert found.verdict is .Proved { .. }
+        let live: verify.Proof<Act> = spec.try_liveness(found.space.clone(), .{ name: "rename" })
+        if design == .Own {
+            assert live is .Proved { .. }
+        } else {
+            let .Violated { witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = live else { return assert false }
+            assert names(m, stem) == "open, type, save, fail"
+            assert names(m, cycle) == "wait"
+        }
+    }
+}
+
+test "the model draws its own statechart" {
+    let m = Rename {}
+    let found = verify.spec<Rename, Dialog, Act>(m).try_explore(.{ name: "rename" })
+    let chart = verify.Spec.render_statechart(m, "rename", found)
+    let _ = dbg(chart.clone())
+    assert chart.contains("Saving --> Failed : fail\n")
+}
+
+/// The notes app, driven through its screen by the model's actions.
+struct NotesSut {
+    start: ichor.testing.Screen<lab.testing_toy.Toy<lab.testing_toy.Notes>, lab.testing_toy.World<lab.testing_toy.Notes>>
+    s: ichor.testing.Screen<lab.testing_toy.Toy<lab.testing_toy.Notes>, lab.testing_toy.World<lab.testing_toy.Notes>>
+    /// The request of the dialog that is open, and how many are left from earlier ones.
+    mine: Option<u64> = .None
+    late: u32 = 0
+}
+
+fn NotesSut.answer(mut sut: NotesSut, own: bool, move reply: ichor.testing.Reply) -> Option<str> {
+    let calls = sut.s.now().pending.clone()
+    // Requests the app gave up on come after those it waits for.
+    let nth = calls.len().to_u32() + 1
+    for i in 0..calls.len() {
+        if (sut.mine == .Some(calls[i].id)) == own {
+            nth = i.to_u32() + 1
+            break
+        }
+    }
+    if own { sut.mine = .None } else { sut.late -= 1 }
+    sut.s.try_step(.Finish { what: "rename to a", nth, reply })
+}
+
+impl verify.Sut<Dialog, Act> for NotesSut {
+    fn reset(mut sut: Self) {
+        sut.s = sut.start.clone()
+        sut.mine = .None
+        sut.late = 0
+    }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let why = match a {
+            .Wait => sut.s.try_step(.Wait(0))
+            .Open => sut.s.try_step(.Click(ichor.testing.Target { role: .Button, name: "Rename", nth: 1 }))
+            .Type => sut.s.try_step(.Type("a"))
+            .Save => sut.s.try_step(.Click(ichor.testing.Target { role: .Button, name: "Save" }))
+            .Cancel => sut.s.try_step(.Press("Escape"))
+            .Done => sut.answer(true, .Done(""))
+            .Fail => sut.answer(true, .Failed("no"))
+            .LateDone => sut.answer(false, .Done(""))
+            .LateFail => sut.answer(false, .Failed("no"))
+        }
+        if why is .Some(_) { fail verify.Refused {} }
+        if a == .Save {
+            let calls = sut.s.now().pending.clone()
+            sut.mine = .Some(calls[calls.len() - 1].id)
+        }
+        if a == .Cancel && sut.mine is .Some(_) {
+            sut.mine = .None
+            sut.late += 1
+        }
+    }
+    fn observe(sut: Self) -> Dialog {
+        let seen = sut.s.now()
+        let out = Dialog { late: sut.late, mine: sut.mine is .Some(_) }
+        let .Some(field) = seen.find(ichor.testing.Target { role: .TextField, name: "Name" }) else { return out }
+        out.empty = seen.nodes[field].value == ""
+        out.phase = if seen.nodes[field].disabled {
+            .Saving
+        } else if seen.find(ichor.testing.Target { role: .Alert, name: "no" }) is .Some(_) {
+            .Failed
+        } else {
+            .Editing
+        }
+        out
+    }
+}
+
+fn conform(flaw: lab.testing_toy.Flaw, most: u32) -> verify.Proof<Act> needs { std.test.Asserts } {
+    let start = ichor.testing.open(lab.testing_toy.notes_app(), lab.testing_toy.notes_with(flaw))
+    let spec = verify.spec<Rename, Dialog, Act>(Rename { most })
+    let found = spec.try_explore(.{ name: "rename" })
+    let sut = NotesSut { s: start.clone(), start }
+    let from = std.perf.now_ns()
+    let out = spec.try_conform(found.space, mut sut, .{ name: "notes" })
+    let us = (std.perf.now_ns() - from) / 1000
+    let _ = dbg("conform most $most: ${found.space.states_len()} states, ${found.space.generated_edges()} steps, $us us")
+    out
+}
+
+test "the notes app does what the model says, through its screen" {
+    assert conform(.None, 2) is .Proved { .. }
+}
+
+test "the model finds the late answer and the Escape flaw in the notes app" {
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } = conform(.AnswerOutlivesDialog, 2) else { return assert false }
+    let _ = dbg("${id.text()}: ${names(Rename {}, steps)}")
+    assert names(Rename {}, steps) == "open, type, save, cancel, open, late done"
+    let .Violated { id: other, witness: verify.Witness.Edge { steps: path, .. }, .. } = conform(.EscapeClearsError, 2) else { return assert false }
+    let _ = dbg("${other.text()}: ${names(Rename {}, path)}")
+    assert names(Rename {}, path) == "open, type, save, fail, cancel"
+}
