@@ -12,6 +12,9 @@ pub struct Slot {
 /// What a draw call draws, and so which pipeline and texture it needs.
 @derive(Copy, Eq, Show)
 pub enum BatchKind {
+    /// Quads of which each is one opaque color at every pixel of its slot. A renderer writes that color
+    /// without looking at what is there. `Quads` can hold such a quad too.
+    Plain
     Shadows
     Quads
     /// Slots index `DrawList.patches`.
@@ -84,6 +87,8 @@ pub struct DrawList {
     priv nodes: Vec<Node> = []
     priv spans: Vec<Span> = []
     priv faded: Vec<f32> = []
+    /// Whether each clip of the scene and those around it are upright and have square corners.
+    priv square: Vec<bool> = []
 }
 
 /// Items that end up in the same draw call, in painter's order. The bins of a level are linked in the
@@ -99,6 +104,8 @@ priv struct Bin {
 
 @derive(Copy)
 priv struct Node {
+    /// Where it is drawn relative to others, as in `Grid`.
+    key: u64
     item: u32
     opacity: f32
     pixels: PixelBox
@@ -120,7 +127,8 @@ pub fn DrawList.new() -> DrawList { DrawList {} }
 /// places so that more of them fit in one call. Items that do share a pixel keep painter's order.
 pub fn DrawList.build(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, true) }
 
-/// Plans the same picture without moving anything. It is what `build` is checked against.
+/// Plans the same picture without moving anything, and draws every quad like any other. It is what
+/// `build` is checked against.
 pub fn DrawList.build_in_order(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, false) }
 
 priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.open.len() == 0 {
@@ -136,6 +144,12 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
         let flattened = Transform { a: 0.0, d: 0.0 }
         d.scopes.push(ScopeRow { to_window: scope.transform, to_local: scope.transform.inverse() ?? flattened, clip: scope.clip })
     }
+    d.square.clear()
+    for c in s.clips {
+        let upright = c.to_local.b == 0.0 && c.to_local.c == 0.0 && c.radii.is_square()
+        // The window is around itself.
+        d.square.push(upright && (d.square.is_empty() || d.square[c.parent.raw]))
+    }
     d.spans.clear()
     if s.groups.len() > 0 { find_spans(mut d, s) }
     let g = s.groups.len()
@@ -143,7 +157,7 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
         g -= 1
         let span = d.spans[g]
         if span.to == span.from { continue }
-        let covered = place(mut d, s, span.from, span.to, reorder)
+        let covered = place(mut d, s, span.from, span.to, reorder, true)
         if reorder && !covered {
             d.spans[g].flat = true
         } else {
@@ -151,7 +165,7 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
             emit(mut d, s, .Group(g.to_u32()), pixels)
         }
     }
-    let _ = place(mut d, s, 0, s.items.len().to_u32(), reorder)
+    let _ = place(mut d, s, 0, s.items.len().to_u32(), reorder, false)
     emit(mut d, s, .Window, PixelBox { x1: d.width, y1: d.height })
     d.end_outlines(s)
 }
@@ -165,17 +179,22 @@ priv fn find_spans(mut d: DrawList, s: Scene) {
     }
 }
 
-/// Sorts items `from..to` into bins. Returns whether any of them covers another.
-priv fn place(mut d: DrawList, s: Scene, from: u32, to: u32, reorder: bool) -> bool {
+/// Sorts items `from..to` into bins. Returns whether any of them covers another, which is exact only for
+/// those of a group.
+priv fn place(mut d: DrawList, s: Scene, from: u32, to: u32, reorder: bool, grouped: bool) -> bool {
     d.bins.clear()
     d.nodes.clear()
     d.levels.clear()
+    // Levels count from 1.
     d.levels.push(NONE)
     d.faded.clear()
-    if reorder { grid_reset(mut d.grid, d.width, d.height) }
+    if reorder { grid_reset(mut d.grid, d.width, d.height, to - from) }
     let opacity: f32 = 1.0
     let covered = false
+    // The keys of the last item and of the one that is drawn last, and the bin of the last item.
     let last: u64 = 0
+    let highest: u64 = 0
+    let bin: u32 = 0
     let i = from
     while i < to {
         let it = s.items[i]
@@ -203,20 +222,27 @@ priv fn place(mut d: DrawList, s: Scene, from: u32, to: u32, reorder: bool) -> b
         let pixels = bounds.pixels(d.scale)
         if it.kind is .Glyphs(_) || it.kind is .Open { pixels = room_to_snap(pixels, d.width, d.height) }
         if pixels.is_empty() { continue }
-        let (sort, kind) = sort_of(it)
-        let below = if reorder { grid_top(d.grid, pixels) } else { last }
+        let sort = sort_of(it)
+        let plain = reorder && it.kind is .Quad && fade == 1.0 && d.is_plain(s, it, pixels)
+        let below = if !reorder { last } else if highest == 0 || !grouped && highest < 2 * LEVEL && (highest & SORT_MASK) <= (if plain { PLAIN } else { sort }) {
+            // Whatever it covers, it comes last on the first level.
+            highest
+        } else {
+            grid_catch_up(mut d.grid, d.nodes)
+            grid_top(d.grid, pixels)
+        }
+        // Not where a plain quad would need a level of its own that the other quads do not.
+        if plain && !((below & SORT_MASK) > PLAIN && (below & SORT_MASK) <= sort) { sort = PLAIN }
         // Level 1 for the first item, then the level below if this kind is drawn after it there.
         let key = if below == 0 { LEVEL | sort }
             else if (below & SORT_MASK) <= sort && (reorder || (below & SORT_MASK) == sort) { (below - (below & SORT_MASK)) | sort }
             else { (below - (below & SORT_MASK) + LEVEL) | sort }
-        if reorder {
-            if below != 0 { covered = true }
-            grid_add(mut d.grid, pixels, key)
-        }
+        if below != 0 { covered = true }
+        if key != last { bin = bin_at(mut d, key, it) }
         last = key
-        let bin = bin_at(mut d, key >> 40, sort, kind)
+        highest = std.num.max(highest, key)
         let node = d.nodes.len().to_u32()
-        d.nodes.push(Node { item: i_of(it, i), opacity: fade, pixels, next: NONE })
+        d.nodes.push(Node { key, item: i_of(it, i), opacity: fade, pixels, next: NONE })
         let tail = d.bins[bin].tail
         if tail == NONE { d.bins[bin].head = node } else { d.nodes[tail].next = node }
         d.bins[bin].tail = node
@@ -239,21 +265,59 @@ priv fn room_to_snap(b: PixelBox, width: u16, height: u16) -> PixelBox {
     }
 }
 
-/// The part of a key that orders kinds within a level, and the draw call the item needs.
-priv fn sort_of(it: Item) -> (u64, BatchKind) {
+/// The part of a key that orders kinds within a level.
+@inline(always)
+priv fn sort_of(it: Item) -> u64 {
     match it.kind {
-        .Shadow => (0, .Shadows)
-        .Quad => (1 << 32, .Quads)
-        .Outline => (2 << 32, .Outlines)
-        .Image(t) => ((3 << 32) | t.raw.to_u64(), .Images(t))
-        .Glyphs(t) => ((4 << 32) | t.raw.to_u64(), .Glyphs(t))
-        .Open | .Close => ((5 << 32) | it.first.to_u64(), .Group(it.first))
+        .Shadow => 1 << 32
+        .Quad => 2 << 32
+        .Outline => 3 << 32
+        .Image(t) => (4 << 32) | t.raw.to_u64()
+        .Glyphs(t) => (5 << 32) | t.raw.to_u64()
+        .Open | .Close => (6 << 32) | it.first.to_u64()
     }
 }
 
-/// The bin for `sort` on `level`, made in its place if there is none.
-priv fn bin_at(mut d: DrawList, level: u64, sort: u64, kind: BatchKind) -> u32 {
-    while d.levels.len() <= level { d.levels.push(NONE) }
+/// The draw call that an item with this key needs.
+priv fn call_of(it: Item, key: u64) -> BatchKind {
+    match it.kind {
+        .Shadow => .Shadows
+        .Quad => if (key & SORT_MASK) == PLAIN { .Plain } else { .Quads }
+        .Outline => .Outlines
+        .Image(t) => .Images(t)
+        .Glyphs(t) => .Glyphs(t)
+        .Open | .Close => .Group(it.first)
+    }
+}
+
+/// Where plain quads go in a level: under everything, because most of them are backgrounds.
+priv const PLAIN: u64 = 0
+
+/// Whether the quad `it` is one opaque color at each of `pixels`, which are those it touches.
+@inline
+priv fn DrawList.is_plain(d: DrawList, s: Scene, it: Item, pixels: PixelBox) -> bool {
+    let q = s.quads[it.first]
+    let .Solid(c) = q.fill else { return false }
+    if c.rgba < 0xff00_0000 || !q.radii.is_square() || q.border != (Edges {}) { return false }
+    let scope = s.scopes[q.scope.raw]
+    if scope.transform.b != 0.0 || scope.transform.c != 0.0 || !d.square[scope.clip.raw] { return false }
+    // The visible part ends where the quad or a clip does. If that is between pixels all around, no
+    // edge of them runs through a pixel that shows.
+    let b = it.bounds
+    between_pixels(b.x0 * d.scale, pixels.x0) && between_pixels(b.y0 * d.scale, pixels.y0)
+        && between_pixels(b.x1 * d.scale, pixels.x1) && between_pixels(b.y1 * d.scale, pixels.y1)
+}
+
+/// Whether an edge at `x` pixels is the one before pixel `at`, up to noise that no 8-bit channel shows.
+@inline(always)
+priv fn between_pixels(x: f32, at: u16) -> bool { std.f32.abs(x - at.to_f32()) < 0.001 }
+
+/// The bin for `key`, made in its place for `it` if there is none.
+priv fn bin_at(mut d: DrawList, key: u64, it: Item) -> u32 {
+    let level = key / LEVEL
+    let sort = key & SORT_MASK
+    // A new level is always the one after the highest.
+    if d.levels.len() == level { d.levels.push(NONE) }
     let before = NONE
     let at = d.levels[level]
     while at != NONE && d.bins[at].sort < sort {
@@ -262,7 +326,7 @@ priv fn bin_at(mut d: DrawList, level: u64, sort: u64, kind: BatchKind) -> u32 {
     }
     if at != NONE && d.bins[at].sort == sort { return at }
     let id = d.bins.len().to_u32()
-    d.bins.push(Bin { sort, kind, head: NONE, tail: NONE, next: at })
+    d.bins.push(Bin { sort, kind: call_of(it, key), head: NONE, tail: NONE, next: at })
     if before == NONE { d.levels[level] = id } else { d.bins[before].next = id }
     id
 }
@@ -316,23 +380,40 @@ pub fn Glyph.is_native(g: Glyph, t: Transform, scale: f32) -> bool {
 pub fn snap(x: f32) -> f32 { std.f32.floor(x + 0.515625) }
 
 priv fn emit_glyphs(mut d: DrawList, s: Scene, it: Item, opacity: f32) {
-    let scope = d.scopes[s.glyphs[it.first].scope.raw]
-    let t = scope.to_window
-    let window = s.clip_bounds[scope.clip.raw]
-    let clip = window.pixels(d.scale)
+    let head = s.glyphs[it.first]
+    let row = d.scopes[head.scope.raw]
+    let t = row.to_window
     let scale = d.scale
-    for index in it.first..it.first + it.count {
-        let g = s.glyphs[index]
+    let clip = s.clip_bounds[row.clip.raw].pixels(scale)
+    let (left, top, right, bottom) = (clip.x0.to_f32(), clip.y0.to_f32(), clip.x1.to_f32(), clip.y1.to_f32())
+    // Worked out once, because the glyphs of a run nearly always have texels of one size.
+    let texel = head.texel
+    let native = head.is_native(t, scale)
+    let index = it.first
+    for g in s.glyphs[it.first.to_u64()..(it.first + it.count).to_u64()] {
+        if g.texel != texel {
+            texel = g.texel
+            native = g.is_native(t, scale)
+        }
         let w = g.tile.w.to_f32()
         let h = g.tile.h.to_f32()
-        let pixels = if g.is_native(t, scale) {
-            let x = snap((t.a * g.x + t.tx) * scale)
-            let y = snap((t.d * g.y + t.ty) * scale)
-            PixelBox { x0: x.to_u16(), y0: y.to_u16(), x1: (x + w).to_u16(), y1: (y + h).to_u16() }
+        if native {
+            let x0 = snap((t.a * g.x + t.tx) * scale)
+            let y0 = snap((t.d * g.y + t.ty) * scale)
+            let x1 = x0 + w
+            let y1 = y0 + h
+            // `min` and `max` are calls in a large program.
+            if x0 < left { x0 = left }
+            if y0 < top { y0 = top }
+            if x1 > right { x1 = right }
+            if y1 > bottom { y1 = bottom }
+            if x0 < x1 && y0 < y1 {
+                d.slots.push(Slot { index, opacity, pixels: PixelBox { x0: x0.to_u16(), y0: y0.to_u16(), x1: x1.to_u16(), y1: y1.to_u16() } })
+            }
         } else {
-            t.bounds(g.x, g.y, w * g.texel, h * g.texel).pixels(scale)
+            let seen = t.bounds(g.x, g.y, w * g.texel, h * g.texel).pixels(scale).intersect(clip)
+            if !seen.is_empty() { d.slots.push(Slot { index, opacity, pixels: seen }) }
         }
-        let seen = pixels.intersect(clip)
-        if !seen.is_empty() { d.slots.push(Slot { index, opacity, pixels: seen }) }
+        index += 1
     }
 }

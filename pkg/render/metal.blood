@@ -74,6 +74,7 @@ pub linear struct MetalRenderer {
     priv queue: MetalRef
     /// The GPU sets it to a frame's number, counted from 1, when it has drawn the frame.
     priv done: MetalRef
+    priv plains: MetalRef
     priv shadows: MetalRef
     priv quads: MetalRef
     priv outlines: MetalRef
@@ -114,17 +115,19 @@ pub fn MetalRenderer.new() -> MetalRenderer needs { MetalCalls } fails { MetalEr
     let error: Option<MetalRef> = .None
     let .Some(library) = MetalCalls.new_library(device, source, options, mut error) else { fail metal_error(error) }
     defer MetalCalls.release(library)
-    let shadows = metal_pipeline(device, library, "slot_vertex", "shadow_fragment")?
+    let plains = metal_pipeline(device, library, "plain_vertex", "plain_fragment", false)?
+    errdefer MetalCalls.release(plains)
+    let shadows = metal_pipeline(device, library, "slot_vertex", "shadow_fragment", true)?
     errdefer MetalCalls.release(shadows)
-    let quads = metal_pipeline(device, library, "quad_vertex", "quad_fragment")?
+    let quads = metal_pipeline(device, library, "quad_vertex", "quad_fragment", true)?
     errdefer MetalCalls.release(quads)
-    let outlines = metal_pipeline(device, library, "slot_vertex", "outline_fragment")?
+    let outlines = metal_pipeline(device, library, "slot_vertex", "outline_fragment", true)?
     errdefer MetalCalls.release(outlines)
-    let images = metal_pipeline(device, library, "slot_vertex", "image_fragment")?
+    let images = metal_pipeline(device, library, "slot_vertex", "image_fragment", true)?
     errdefer MetalCalls.release(images)
-    let glyphs = metal_pipeline(device, library, "glyph_vertex", "glyph_fragment")?
+    let glyphs = metal_pipeline(device, library, "glyph_vertex", "glyph_fragment", true)?
     errdefer MetalCalls.release(glyphs)
-    let group = metal_pipeline(device, library, "slot_vertex", "group_fragment")?
+    let group = metal_pipeline(device, library, "slot_vertex", "group_fragment", true)?
     errdefer MetalCalls.release(group)
     let queue = metal_queue(device)?
     errdefer MetalCalls.release(queue)
@@ -134,14 +137,14 @@ pub fn MetalRenderer.new() -> MetalRenderer needs { MetalCalls } fails { MetalEr
     let flights: Vec<MetalFlight> = []
     for _ in 0..FRAMES { flights.push(MetalFlight {}) }
     MetalRenderer {
-        device, queue, done, shadows, quads, outlines, images, glyphs, group, frame: 0, flights, buffers
+        device, queue, done, plains, shadows, quads, outlines, images, glyphs, group, frame: 0, flights, buffers
         textures: Map.new<ichor.scene.TextureId, MetalRef>(), before: [], lost: ichor.scene.TextureUpdates.new(), broken: false, late: false, waited: 0, layers: []
     }
 }
 
 /// Frees everything. Metal itself keeps what frames in flight still use.
 pub fn MetalRenderer.release(move r: MetalRenderer) needs { MetalCalls } {
-    let MetalRenderer { device, queue, done, shadows, quads, outlines, images, glyphs, group, flights, buffers, textures, layers, .. } = r
+    let MetalRenderer { device, queue, done, plains, shadows, quads, outlines, images, glyphs, group, flights, buffers, textures, layers, .. } = r
     for f in flights { if f.commands is .Some(c) { MetalCalls.release(c) } }
     for b in buffers { if b.size > 0 { MetalCalls.release(b.buffer) } }
     textures.for_each() { _, t => MetalCalls.release(t) }
@@ -152,6 +155,7 @@ pub fn MetalRenderer.release(move r: MetalRenderer) needs { MetalCalls } {
     MetalCalls.release(outlines)
     MetalCalls.release(quads)
     MetalCalls.release(shadows)
+    MetalCalls.release(plains)
     MetalCalls.release(done)
     MetalCalls.release(queue)
     MetalCalls.release(device)
@@ -172,8 +176,9 @@ priv fn metal_queue(device: MetalRef) -> MetalRef needs { MetalCalls } fails { M
     queue
 }
 
-/// The pipeline that fills slots with what `fragment` returns, over what is there.
-priv fn metal_pipeline(device: MetalRef, library: MetalRef, vertex: str, fragment: str) -> MetalRef needs { MetalCalls } fails { MetalError } {
+/// The pipeline that fills slots with what `fragment` returns, over what is there if it `blends` and
+/// instead of it otherwise. The GPU does not draw at all what is replaced later in the same pass.
+priv fn metal_pipeline(device: MetalRef, library: MetalRef, vertex: str, fragment: str, blends: bool) -> MetalRef needs { MetalCalls } fails { MetalError } {
     let vertex_name = metal_string(vertex)
     defer MetalCalls.release(vertex_name)
     let fragment_name = metal_string(fragment)
@@ -189,7 +194,7 @@ priv fn metal_pipeline(device: MetalRef, library: MetalRef, vertex: str, fragmen
     let color = MetalCalls.at(MetalCalls.colors(descriptor), 0)
     MetalCalls.set_pixel_format(color, BGRA8)
     // The ink is premultiplied and Metal's source factor is one unless told otherwise.
-    MetalCalls.set_blending(color, true)
+    MetalCalls.set_blending(color, blends)
     MetalCalls.set_keep_rgb(color, ONE_MINUS_SOURCE_ALPHA)
     MetalCalls.set_keep_alpha(color, ONE_MINUS_SOURCE_ALPHA)
     let error: Option<MetalRef> = .None
@@ -569,6 +574,10 @@ priv fn MetalRenderer.run(r: MetalRenderer, commands: MetalRef, d: ichor.scene.D
     for i in pass.first_batch..pass.first_batch + pass.batch_count {
         let batch = d.batches[i]
         match batch.kind {
+            .Plain => {
+                MetalCalls.use_pipeline(e, r.plains)
+                MetalCalls.set_vertex_buffer(e, r.array(QUADS), 0, 2)
+            }
             .Shadows => {
                 MetalCalls.use_pipeline(e, r.shadows)
                 MetalCalls.set_fragment_buffer(e, r.array(SHADOWS), 0, 1)
