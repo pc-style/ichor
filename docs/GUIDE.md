@@ -15,6 +15,7 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
+- Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
@@ -660,7 +661,7 @@ fn load(job: Load) -> Loaded needs { std.sys.Fs } {
 }
 ```
 
-`longest` is the longer side in pixels. Pass about what you show: a picture that is drawn at less than half its size looks rough, and a larger one only takes memory. Whatever is in the file, `decode` gives a picture or an error.
+`longest` is the longer side in pixels. Pass about what you show, because a larger picture only takes memory. **The default of 4,096 is meant for one photo and not for a grid.** With it, 30 photos of 12 megapixels take 1,950 MB of your state. Decoded at 400 pixels, they take 19 MB. Whatever is in the file, `decode` gives a picture or an error.
 
 The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
 
@@ -683,10 +684,10 @@ The whole photo shows, as large as it fits. `fit: .Cover` fills the frame instea
 Know three things about photos:
 
 - **Colors outside sRGB look dull.** Ichor ignores color profiles. Many phones save photos with more colors, in Display P3.
-- **A photo on the screen takes its memory twice**, once in your state and once on the GPU, with 4 bytes for each pixel. At 1,600 by 1,200 that is 15 MB. A photo that leaves the screen may stay on the GPU for a while. All of those together take at most 64 MB.
+- **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
 
-A clone of a picture copies its pixels, which takes about 2.6 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
 
