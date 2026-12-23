@@ -3,6 +3,10 @@
 /// A view run borrows a picture from the application's state, and `paint` cannot see that state. So the run copies
 /// some rows of each picture that the renderer does not have yet, and `paint` hands them over. A large picture
 /// takes several frames, with a run of the view before each, and shows once all of it is there.
+///
+/// What a texture holds is one level of a picture: the picture itself, or a copy at half its size, a quarter and
+/// so on. Which level is right depends on the size that the picture is drawn at, so a run after layout may have
+/// to choose another one than the run before it. See `Ui.fit`.
 namespace ichor
 
 /// What a picture does in a box of another shape.
@@ -35,11 +39,20 @@ priv const SPARE_BYTES: u64 = 64 << 20
 
 /// What the node in one slot shows.
 @derive(Copy, Eq)
-priv struct Hung { texture: u32, fit: Fit }
+priv struct Hung {
+    /// `ichor.tree.NONE` while the size is not known that the picture is drawn at.
+    texture: u32 = ichor.tree.NONE
+    /// Another level of the same picture, which shows until the renderer has all of `texture`.
+    before: u32 = ichor.tree.NONE
+    fit: Fit = .Inside
+    /// The node was there in an earlier run, so layout has given it a box.
+    placed: bool = false
+}
 
 @derive(Copy)
 priv struct PictureTexture {
     stamp: [u64; 2]
+    level: u32
     w: u32
     h: u32
     boxes: u32
@@ -57,13 +70,15 @@ priv struct Strip { texture: u32, first: u32, rows: u32 }
 struct Pictures {
     /// By slot. Shorter than the tree when the last nodes show no picture.
     priv hung: Vec<Hung> = []
+    /// The slots of the pictures in the last run of the view.
+    priv shown: Vec<u32> = []
     /// The place of an entry is its number for the renderer.
     priv textures: Vec<PictureTexture> = []
     priv strips: Vec<Strip> = []
     /// The rows of all strips, one after the other.
     priv rows: Vec<u8> = []
     /// The last run of the view had more to copy than fits into one frame.
-    more: bool = false
+    priv more: bool = false
     /// A texture has lost its last box since `paint`.
     priv loose: bool = false
     priv losses: u64 = 0
@@ -88,16 +103,69 @@ struct Pictures {
 /// decorates, or where text beside it says the same.
 ///
 /// A picture of more than 4 MB, which is one megapixel, appears after a few frames, and only as a whole. Until
-/// then its box is empty and has its final size. Drawn at less than half its size it looks rough, so decode it
-/// about as large as you show it.
+/// then its box is empty and has its final size.
+///
+/// When it is drawn small, the renderer gets a smaller copy, so that it looks smooth. The view runs once more in
+/// an event that changes which copy is right. It also does so in the event in which a picture comes, unless its
+/// width or height is fixed: otherwise only layout knows the size.
 pub fn Ui.image(mut ui: Ui, picture: Picture, name: str, options: ImageOptions = ImageOptions {}, @caller site: std.Site) {
     let style = Style {
         width: options.width, height: options.height, max_width: options.max_width, max_height: options.max_height, radius: options.radius
     }
     let content = ichor.Size { w: picture.width().to_f32(), h: picture.height().to_f32() }
     let id = ui.leaf(site, Node { role: if name.is_empty() { .Group } else { .Image }, style, content }, name)
-    if ui.pass is .Build && ui.pictures.hang(id.slot, picture, options.fit) { ui.changed.push(id.slot) }
+    if ui.pass is .Build {
+        let pixels = longest_side(content, options.fit, if ui.pictures.is_placed(id.slot) { ui.boxes[id.slot.to_u64()] } else { told_box(content, options) }, ui.letters.scale)
+        if ui.pictures.hang(id.slot, picture, options.fit, pixels) { ui.changed.push(id.slot) }
+    }
     if !ui.pictures.strips.is_empty() { ui.dirty = true }
+}
+
+/// The box of a picture before its first layout, or an empty one if only layout can know it.
+priv fn told_box(content: ichor.Size, options: ImageOptions) -> ichor.Rect {
+    let (w, h) = match (options.width, options.height) {
+        (.Fixed(w), .Fixed(h)) => (w, h)
+        // The other side follows.
+        (.Fixed(w), .Hug) => (w, std.f32.min(w, options.max_width) / content.w * content.h)
+        (.Hug, .Fixed(h)) => (std.f32.min(h, options.max_height) / content.h * content.w, h)
+        _ => return ichor.Rect {}
+    }
+    ichor.Rect { w: std.f32.min(w, options.max_width), h: std.f32.min(h, options.max_height) }
+}
+
+/// How many points a pixel of the picture takes in `box`.
+priv fn Fit.zoom(fit: Fit, content: ichor.Size, box: ichor.Rect) -> f32 {
+    let (x, y) = (box.w / content.w, box.h / content.h)
+    if fit is .Cover { std.f32.max(x, y) } else { std.f32.min(x, y) }
+}
+
+/// How many pixels of the display the longer side of the picture takes in `box`, with what `Cover` cuts off.
+/// 0 if there is no room.
+priv fn longest_side(content: ichor.Size, fit: Fit, box: ichor.Rect, scale: f32) -> f32 {
+    if box.is_empty() { 0.0 } else { fit.zoom(content, box) * std.f32.max(content.w, content.h) * scale }
+}
+
+/// The level to draw when the longer side has `long` pixels and takes `pixels` on the display: the smallest that
+/// has one for each. `now` is the level drawn so far, or `ichor.tree.NONE`. It stays when it is twice as large as
+/// that, so a box that grows and shrinks around the border between two levels does not copy again and again.
+priv fn level_for(long: u32, pixels: f32, now: u32) -> u32 {
+    let n: u32 = 0
+    while ichor.halved(long, n) > 1 && ichor.halved(long, n + 1).to_f32() + 0.5 >= pixels { n += 1 }
+    if now != ichor.tree.NONE && now <= n && now + 1 >= n { now } else { n }
+}
+
+/// Whether layout gave a picture in the last run a size that needs another level than it has.
+fn Ui.has_wrong_level(ui: Ui) -> bool {
+    for slot in ui.pictures.shown {
+        let it = ui.pictures.hung[slot]
+        let content = ui.nodes[slot].content
+        let pixels = longest_side(content, it.fit, ui.boxes[slot], ui.letters.scale)
+        if pixels == 0.0 { continue }
+        if it.texture == ichor.tree.NONE { return true }
+        let now = ui.pictures.textures[it.texture].level
+        if level_for(std.f32.max(content.w, content.h).to_u32(), pixels, now) != now { return true }
+    }
+    false
 }
 
 /// Whether a picture is only in part with the renderer, and the view has to run before the next frame to copy
@@ -107,6 +175,7 @@ pub fn Ui.wants_pixels(ui: Ui) -> bool { ui.pictures.more && ui.pictures.strips.
 /// Gives the renderer what the view copied, and takes back textures that nothing shows.
 fn Ui.hand_over_pictures(mut ui: Ui) {
     let from: u64 = 0
+    let is_done = false
     for k in 0..ui.pictures.strips.len() {
         let s = ui.pictures.strips[k]
         let t = ui.pictures.textures[s.texture]
@@ -119,11 +188,13 @@ fn Ui.hand_over_pictures(mut ui: Ui) {
             if s.first == 0 { ui.textures.create(id, t.w, t.h) }
             ui.textures.write(id, ichor.scene.Tile { u: 0, v: s.first.to_u16(), w: t.w.to_u16(), h: s.rows.to_u16() }, ui.pictures.rows[from..to])
             ui.pictures.textures[s.texture].given = s.first + s.rows
+            if ui.pictures.is_whole(s.texture) { is_done = true }
         }
         from = to
     }
     ui.pictures.strips.clear()
     ui.pictures.rows.clear()
+    if is_done { ui.pictures.leave_old_levels() }
     if ui.pictures.loose { ui.drop_textures() }
 }
 
@@ -149,71 +220,107 @@ priv fn Ui.drop_textures(mut ui: Ui) {
 /// Draws the picture of the node in `slot`, once the renderer has all of it.
 fn Ui.paint_picture(ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32, box: ichor.Rect) {
     let hung = ui.pictures.hung[slot]
-    let t = ui.pictures.textures[hung.texture]
-    if t.given < t.h { return }
-    let w = t.w.to_f32()
-    let h = t.h.to_f32()
+    let texture = if ui.pictures.is_whole(hung.texture) { hung.texture } else { hung.before }
+    if texture == ichor.tree.NONE { return }
+    let content = ui.nodes[slot].content
+    let k = hung.fit.zoom(content, box)
+    let w = content.w * k
+    let h = content.h * k
+    // Half of what is cut off, as a part of the whole.
+    let (u, v): (f32, f32) = (0.0, 0.0)
     let r = box
-    let crop = ichor.scene.Crop {}
     match hung.fit {
-        .Inside => {
-            let k = std.f32.min(box.w / w, box.h / h)
-            r = ichor.Rect { x: box.x + (box.w - w * k) * 0.5, y: box.y + (box.h - h * k) * 0.5, w: w * k, h: h * k }
-        }
+        .Inside => { r = ichor.Rect { x: box.x + (box.w - w) * 0.5, y: box.y + (box.h - h) * 0.5, w, h } }
         .Cover => {
-            let k = std.f32.max(box.w / w, box.h / h)
-            // Half of what is cut off, as a part of the whole.
-            let u = (1.0 - box.w / (w * k)) * 0.5
-            let v = (1.0 - box.h / (h * k)) * 0.5
-            crop = ichor.scene.Crop { u0: u, v0: v, u1: 1.0 - u, v1: 1.0 - v }
+            u = (1.0 - box.w / w) * 0.5
+            v = (1.0 - box.h / h) * 0.5
         }
     }
+    // The last row and column of a level may lie half beyond the edge of the picture.
+    let t = ui.pictures.textures[texture]
+    let x = content.w / (t.w << t.level).to_f32()
+    let y = content.h / (t.h << t.level).to_f32()
+    let crop = ichor.scene.Crop { u0: u * x, v0: v * y, u1: (1.0 - u) * x, v1: (1.0 - v) * y }
     // Between two pixels a picture that is shown pixel by pixel would be blurred.
     let at = scene.snapped(scope, ichor.Point { x: r.x, y: r.y }, ui.letters.scale)
     scene.image(at, ichor.scene.Image {
-        radii: ichor.scene.Corners.all(ui.nodes[slot].style.radius), crop, ..ichor.scene.Image.at(r, ichor.scene.TextureId.image(hung.texture))
+        radii: ichor.scene.Corners.all(ui.nodes[slot].style.radius), crop, ..ichor.scene.Image.at(r, ichor.scene.TextureId.image(texture))
     })
 }
 
-/// Has the node in `slot` show `picture`, and copies some of its rows if the renderer needs them. Returns whether
-/// the node showed something else before.
-priv fn Pictures.hang(mut p: Pictures, slot: u32, picture: Picture, fit: Fit) -> bool {
-    while p.hung.len() <= slot.to_u64() { p.hung.push(Hung { texture: ichor.tree.NONE, fit }) }
+fn Pictures.begin(mut p: Pictures) {
+    p.more = false
+    p.shown.clear()
+}
+
+/// Has the node in `slot` show `picture`, whose longer side takes `pixels` on the display or 0 if that is not
+/// known, and copies some rows if the renderer needs them. Returns whether the node showed something else before.
+priv fn Pictures.hang(mut p: Pictures, slot: u32, picture: Picture, fit: Fit, pixels: f32) -> bool {
+    p.shown.push(slot)
+    while p.hung.len() <= slot.to_u64() { p.hung.push(Hung {}) }
     let had = p.hung[slot]
-    let bare = had.texture == ichor.tree.NONE
-    let now = Hung { texture: had.texture, fit }
-    if bare || p.textures[had.texture].stamp != picture.stamp() {
-        now.texture = p.take_texture(picture)
-        if !bare { p.leave_texture(had.texture) }
+    let now = Hung { fit, placed: true, ..had }
+    let is_same = had.texture != ichor.tree.NONE && p.textures[had.texture].stamp == picture.stamp()
+    let old = if is_same { p.textures[had.texture].level } else { ichor.tree.NONE }
+    let level = if pixels > 0.0 { level_for(std.num.max(picture.width(), picture.height()), pixels, old) } else { old }
+    if !is_same || level != old {
+        now.texture = if level == ichor.tree.NONE { level } else { p.take_texture(picture, level) }
+        if is_same && p.is_whole(had.texture) { now.before = had.texture } else { p.leave_texture(had.texture) }
+        if !is_same {
+            p.leave_texture(had.before)
+            now.before = ichor.tree.NONE
+        }
+    }
+    if p.is_whole(now.texture) {
+        p.leave_texture(now.before)
+        now.before = ichor.tree.NONE
     }
     p.hung[slot] = now
-    p.copy_rows(now.texture, picture)
-    !bare && now != had
+    if now.texture != ichor.tree.NONE { p.copy_rows(now.texture, picture) }
+    had.placed && now != had
+}
+
+priv fn Pictures.is_placed(p: Pictures, slot: u32) -> bool { slot.to_u64() < p.hung.len() && p.hung[slot].placed }
+
+/// Whether the renderer has all of a texture.
+priv fn Pictures.is_whole(p: Pictures, k: u32) -> bool { k != ichor.tree.NONE && p.textures[k].given == p.textures[k].h }
+
+/// Lets go of each level that only showed until another one was whole.
+priv fn Pictures.leave_old_levels(mut p: Pictures) {
+    for slot in 0..p.hung.len() {
+        let it = p.hung[slot]
+        if it.before == ichor.tree.NONE || !p.is_whole(it.texture) { continue }
+        p.leave_texture(it.before)
+        p.hung[slot].before = ichor.tree.NONE
+    }
 }
 
 /// Forgets what a removed node showed.
 fn Pictures.remove(mut p: Pictures, id: ichor.core.NodeId) {
-    if id.slot.to_u64() >= p.hung.len() || p.hung[id.slot].texture == ichor.tree.NONE { return }
+    if !p.is_placed(id.slot) { return }
     p.leave_texture(p.hung[id.slot].texture)
-    p.hung[id.slot].texture = ichor.tree.NONE
+    p.leave_texture(p.hung[id.slot].before)
+    p.hung[id.slot] = Hung {}
 }
 
-/// The place of the texture for `picture`, with one more box that shows it.
-priv fn Pictures.take_texture(mut p: Pictures, picture: Picture) -> u32 {
+/// The place of the texture for a level of `picture`, with one more box that shows it.
+priv fn Pictures.take_texture(mut p: Pictures, picture: Picture, level: u32) -> u32 {
     let at = p.textures.len().to_u32()
     for k in 0..p.textures.len() {
         let t = p.textures[k]
-        if t.boxes == 0 && t.copied == 0 { at = k.to_u32() } else if t.stamp == picture.stamp() {
+        if t.boxes == 0 && t.copied == 0 { at = k.to_u32() } else if t.stamp == picture.stamp() && t.level == level {
             p.textures[k].boxes += 1
             return k.to_u32()
         }
     }
-    let new = PictureTexture { stamp: picture.stamp(), w: picture.width(), h: picture.height(), boxes: 1 }
+    let new = PictureTexture { stamp: picture.stamp(), level, w: ichor.halved(picture.width(), level), h: ichor.halved(picture.height(), level), boxes: 1 }
     if at.to_u64() == p.textures.len() { p.textures.push(new) } else { p.textures[at] = new }
     at
 }
 
+/// One box less shows a texture. Does nothing for `ichor.tree.NONE`.
 priv fn Pictures.leave_texture(mut p: Pictures, k: u32) {
+    if k == ichor.tree.NONE { return }
     p.textures[k].boxes -= 1
     if p.textures[k].boxes > 0 { return }
     p.losses += 1
@@ -231,7 +338,7 @@ priv fn Pictures.copy_rows(mut p: Pictures, k: u32, picture: Picture) {
     if n > 0 {
         let from = t.copied.to_u64() * row
         p.strips.push(Strip { texture: k, first: t.copied, rows: n.to_u32() })
-        p.rows.push_bytes(picture.texels()[from..from + n * row])
+        p.rows.push_bytes(picture.level(t.level)[from..from + n * row])
         p.textures[k].copied += n.to_u32()
     }
     if p.textures[k].copied < t.h { p.more = true }

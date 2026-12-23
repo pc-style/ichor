@@ -213,7 +213,7 @@ Input and place are fixed in `pkg/ichor`. Against fe3ed2f, input of `scroll-code
 - **Input asks the rare questions first:** which node has the focus, and whether a layer or a modal is open at all. It had cost 373 before the merge of the controls (58cadc3), which changed nothing in it: the compiler only stopped inlining three helpers.
 - **Its cost no longer is nodes times lists.** `list_controls` asked every list about every node. Now the lists around the current node are a stack. On f30887d, a program with 2,000 rows in 200 lists took 231 million instructions instead of 808, and with all rows in one list 183 instead of 201.
 - **The old and new walks agree.** Both ran side by side in all tests of the workspace and stopped at the first difference.
-- **`@inline(always)` keeps such costs in place, `@inline` does not.** With `@inline` on the helpers of both walks, a change to the style comparison moved input by 29% and place by 14%. With `@inline(always)` it moved them by at most 1.3%. Use it for a small function that a walk over all nodes calls. A phase can still move by 5% when nothing in it changed. Compare the two callgrind files by function then: as many calls as before, with more instructions in each, in a function whose code is the same, is the compiler and not work.
+- **`@inline(always)` keeps such costs in place, `@inline` does not.** With `@inline` on the helpers of both walks, a change to the style comparison moved input by 29% and place by 14%. With `@inline(always)` it moved them by at most 1.3%. Use it for a small function that a walk over all nodes calls. A phase can still move by 5% when nothing in it changed. Compare the two callgrind files by function then: as many calls as before, with more instructions in each, in a function whose code is the same, is the compiler and not work. Callgrind also counts the calls of the warm-up, here five times too many, but not its instructions.
 
 **The view compares nodes with a function that the compiler writes** (`pkg/ichor/differs.blood`). A trait names a `@deriver`, which makes the comparison from the list of fields, so none can be missing. That was the risk of a handwritten one: `Node` and `Style` got four new fields while this was being measured, and Blood 0.0.19 accepts a pattern that leaves fields out. The view of `settings-same` went from 3,355 to 3,106 and that of `scroll-code` from 1,410 to 1,307. The order matters: numbers and colors joined first, enums and flags after. With all of them in one chain it saved 1%.
 
@@ -227,17 +227,17 @@ A frame has 8.3 ms, and a picture that should appear at the next refresh needs t
 
 The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.21 to 0.34 ms in the cases with more than two million, so 12 million fit into 4.1 ms. Offscreen the same steps took 7 to 13 times less. If a real Mac does not slow down in a window, there is far more room.
 
-| Phase | Budget, thousands | Highest at cd3bd9f | Where |
+| Phase | Budget, thousands | Highest at 38e2755 | Where |
 |---|---:|---:|---|
-| Input | 500 | 179 | `scroll-code` |
-| View | 3,500 | 3,213 | `settings-same`, 5,283 nodes |
-| Layout | 1,000 | **1,036**, and **17,299** | `settings-narrow`, and `resize` |
-| Place | 1,200 | 999 | `settings-scroll` |
-| Paint | 2,500 | 1,760 | `scroll-code`, 100 lines of 20 spans |
-| Encode | 3,000 | 2,560 | `scroll-code` |
+| Input | 500 | 183 | `scroll-code` |
+| View | 3,500 | 3,236 | `settings-flip`, 5,283 nodes |
+| Layout | 1,000 | 992, and **1,204** | `settings-narrow`, and `resize` |
+| Place | 1,200 | 1,010 | `settings-scroll` |
+| Paint | 2,500 | 1,696 | `scroll-code`, 100 lines of 20 spans |
+| Encode | 3,000 | 2,456 | `scroll-code` |
 
 - The shares follow what the 5,283-node screen and the code editor need now. Paint had 4,000 and encode 1,800 before a label kept its glyphs from one picture to the next.
-- `scroll-code` takes 6.6 million in all. `resize` lays out 200 cards of wrapped text anew in every frame and does not fit.
+- `scroll-code` takes 6.2 million in all. `resize` has 200 wrapped paragraphs and is 20% over for layout, 0.89 million of it for breaking lines. It took 17.2 million before 38e2755, and 92% of that was shaping, of 37 paragraphs a frame that had all been shaped before. Layout asks for a paragraph only when its lines break elsewhere, and `TextCache` dropped a text two frames after its last use. Now texts stay until all of them weigh too much, at about 5 MB. A page with more wrapped text than that, about 110,000 letters, is as dear as before: 800 such cards take 66 million. GPUI keeps the shapes, because it asks for every text in every frame (read in `text_system/line_layout.rs`, not measured).
 - The GPU takes 1.4 to 1.7 ms in a window, at a clock that is probably low.
 - Nothing enforces these budgets. `bench/` compares with its baseline only.
 
