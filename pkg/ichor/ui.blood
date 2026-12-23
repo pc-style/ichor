@@ -184,6 +184,14 @@ pub struct Ui {
     priv open_lists: Vec<u64>
     /// The run follows another one of the same state, because a list has to draw other rows.
     priv repeats: bool
+    /// By slot: the call that made the node. A node keeps it for as long as it lives, because its key says the
+    /// same.
+    priv sites: Vec<std.Site>
+    /// Times events and pictures while it is set. `Meter.end` after a picture gives what the frame cost.
+    pub meter: Option<ichor.perf.Meter>
+    /// `check_keys` also keeps the keys of all loops as text. See `keep_keys`.
+    priv keeps_keys: bool
+    priv keyed: Vec<Turn>
 }
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
@@ -272,6 +280,10 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         waiting: []
         open_lists: []
         repeats: false
+        sites: [site_none()]
+        meter: .None
+        keeps_keys: false
+        keyed: []
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
     ui.targets.link(ui.tree.root(), .None)
@@ -281,14 +293,18 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
 
 /// Runs `view`, matches what it describes with what is there, and works out where everything goes.
 pub fn Ui.build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let was = ui.enter_phase(.Some(.Input))
     ui.describe(mut state, view)
     ui.settle_view(mut state, view)
     ui.fit(mut state, view)
+    ui.leave_phase(was)
 }
 
 /// Takes in one event of the window, which happened at `at`, and brings the interface up to date with
 /// it.
 pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor.event.WindowEvent, view: fn(mut Ui, mut S) -> ()) {
+    let was = ui.enter_phase(.Some(.Input))
+    defer ui.leave_phase(was)
     ui.now = at
     if holds_caret(what) { ui.light_caret() }
     ui.age_bars()
@@ -578,6 +594,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     if ui.checks_keys {
         ui.twin = .None
         ui.turns.clear()
+        ui.keyed.clear()
     }
     let marks = ui.marks
     ui.marks = .None
@@ -585,6 +602,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.spans.clear()
     ui.note_waiting()
     ui.begin_run()
+    let was = ui.enter_phase(.Some(.View))
     view(mut ui, mut state)
     ui.settle_clicks(ui.tree.root())
     ui.settle_listeners()
@@ -592,6 +610,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.finish_run()
     ui.drop_scrolled_rows()
     ui.watch.changed(ui.changed)
+    ui.leave_phase(was)
     ui.arrange()
     // Only a caret that moved, so that the user can scroll it out of sight.
     if ui.marks != marks {
@@ -867,6 +886,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
+        ui.sites.push(site)
         ui.boxes.push(ichor.Rect {})
         ui.scrolls.push(ichor.Point {})
         ui.clips.push(ichor.Rect {})
@@ -882,6 +902,7 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
         return found.id
     }
     if found.fresh {
+        ui.sites[i] = site
         ui.clicks[i] = 0
         ui.told[i] = 0
     }
@@ -914,6 +935,32 @@ fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.No
     found.id
 }
 
+/// The call in a view that made the node. For the root there is none.
+pub fn Ui.site(ui: Ui, slot: u32) -> std.Site { ui.sites[slot.to_u64()] }
+
+/// Ends the frame that `meter` times, and returns what it cost. None without a meter.
+pub fn Ui.end_frame(mut ui: Ui) -> Option<ichor.perf.Frame> {
+    let .Some(m) = ui.meter else { return .None }
+    let f = m.end(std.perf.now_ns())
+    ui.meter = .Some(m)
+    .Some(f)
+}
+
+/// Says which part of a frame begins, and returns the one that it interrupts.
+@inline(always)
+fn Ui.enter_phase(mut ui: Ui, p: Option<ichor.perf.Phase>) -> Option<ichor.perf.Phase> { if ui.meter.is_some() { ui.switch_phase(p) } else { .None } }
+
+@inline(always)
+fn Ui.leave_phase(mut ui: Ui, back: Option<ichor.perf.Phase>) { let _ = ui.enter_phase(back) }
+
+@cold
+priv fn Ui.switch_phase(mut ui: Ui, p: Option<ichor.perf.Phase>) -> Option<ichor.perf.Phase> {
+    let .Some(m) = ui.meter else { return .None }
+    let was = m.enter(std.perf.now_ns(), p)
+    ui.meter = .Some(m)
+    was
+}
+
 /// `blood build --strip-blame` gives every call the same site, and then nodes trade places without an
 /// error. Stop before that can happen.
 priv fn require_sites() {
@@ -921,5 +968,6 @@ priv fn require_sites() {
     let b = site_here()
     sites_differ(a != b)
 }
+priv fn site_none() -> std.Site { std.Site { raw: 0 } }
 priv fn site_here(@caller site: std.Site) -> u64 { site.raw }
 priv fn sites_differ(ok: bool) requires ok {}
