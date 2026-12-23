@@ -23,7 +23,7 @@ Ichor is an early version, so check this list first.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
-- VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. It has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 

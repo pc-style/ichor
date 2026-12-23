@@ -25,6 +25,9 @@ pub extern service CocoaAccess {
     @objc_class("NSAccessibilityElement") priv fn ns_element() -> objc.ObjcClass;
     /// `cls` is the class that makes the call, not its parent.
     @objc_super("isAccessibilitySelectorAllowed:") priv fn super_allows(o: Obj, cls: objc.ObjcClass, sel: objc.ObjcSel) -> bool;
+    @objc_super("accessibilityAttributeNames") priv fn super_names(o: Obj, cls: objc.ObjcClass) -> Option<Obj>;
+    @objc_super("accessibilityAttributeValue:") priv fn super_attribute(o: Obj, cls: objc.ObjcClass, name: Obj) -> Option<Obj>;
+    @objc("arrayByAddingObject:") priv fn with_one_more(list: Obj, o: Obj) -> Obj;
     @objc_super("accessibilityArrayAttributeCount:") priv fn super_count(o: Obj, cls: objc.ObjcClass, name: Obj) -> u64;
     @objc_super("accessibilityArrayAttributeValues:index:maxCount:") priv fn super_part(o: Obj, cls: objc.ObjcClass, name: Obj, from: u64, most: u64) -> Option<Obj>;
     @objc("autorelease") priv fn autorelease(o: Obj) -> Obj;
@@ -43,6 +46,9 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityStaticTextRole") fn text() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityImageRole") fn image() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityButtonRole") fn button() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityMenuRole") fn menu() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityMenuItemRole") fn menu_item() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityMenuButtonRole") fn menu_button() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityLinkRole") fn link() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityCheckBoxRole") fn check_box() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRadioButtonRole") fn radio() -> std.ffi.Ptr<Obj>;
@@ -68,6 +74,7 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityTableRowSubrole") fn row_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySortButtonSubrole") fn sort_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityPressAction") fn press() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityCancelAction") fn cancel() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityIncrementAction") fn up() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityDecrementAction") fn down() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityLayoutChangedNotification") fn arranged() -> std.ffi.Ptr<Obj>;
@@ -145,8 +152,8 @@ priv struct MacAccess {
     /// By slot: the element of a node, of which we own one count, and the node it was made for.
     objects: Vec<Option<Obj>>
     nodes: Vec<ichor.core.NodeId>
-    /// By row: the cells of `access_only_cell`, of which we own one count each.
-    cells: Vec<(ichor.core.NodeId, Obj)> = []
+    /// By node: the elements of `access_stand_in`, of which we own one count each.
+    stand_ins: Vec<(ichor.core.NodeId, Obj)> = []
     asked: bool = false
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
@@ -180,7 +187,7 @@ priv fn mac_access_close(slot: u64, view: Obj) needs { Cocoa } {
     let _ = Cocoa.set_word(view, c"access", 0)
     let a = std.hot.box_into_inner<MacAccess>(h)
     for o in a.objects { if o is .Some(o) { access_drop(slot, o) } }
-    for (_, o) in a.cells { access_drop(slot, o) }
+    for (_, o) in a.stand_ins { access_drop(slot, o) }
 }
 
 /// Takes in what changed and tells the tools about it.
@@ -189,12 +196,18 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
     if h == 0 { return }
     let pool = Cocoa.pool_push()
     defer Cocoa.pool_pop(pool)
+    let closing: Vec<ichor.core.NodeId> = access_with(h) { mut a =>
+        let out: Vec<ichor.core.NodeId> = []
+        a.mirror.closing(changes, mut out)
+        out
+    }
+    for id in closing { access_post(access_object(h, id), "AXMenuClosed") }
     let gone: Vec<Obj> = access_with(h) { mut a => access_take_gone(mut a, changes) }
     let notices: Vec<ichor.access.Notice> = access_with(h) { mut a =>
         a.mirror.apply(changes)
         let i: u64 = 0
-        while i < a.cells.len() {
-            if a.mirror.contains(a.cells[i].0) { i += 1 } else if a.cells.try_remove(i) is .Some(old) { gone.push(old.1) }
+        while i < a.stand_ins.len() {
+            if a.mirror.contains(a.stand_ins[i].0) { i += 1 } else if a.stand_ins.try_remove(i) is .Some(old) { gone.push(old.1) }
         }
         a.mirror.notices.clone()
     }
@@ -208,7 +221,17 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
                 access_with(h) { mut a => a.arranged = true }
                 mac_with(slot) { mut s => s.tells = 0 }
             }
-            .Focused(_) => CocoaAccess.announce(access_object(h, access_with(h) { mut a => a.mirror.focused() }), SAY_FOCUSED)
+            .Opened(id) => access_post(access_object(h, id), "AXMenuOpened")
+            .Focused(id) => {
+                CocoaAccess.announce(access_object(h, id), SAY_FOCUSED)
+                let menu = access_parent(h, id)
+                if access_with(h, { mut a => a.mirror.is_menu(menu) }) {
+                    // After a submenu closed, VoiceOver is in no menu until it hears of the one around that again.
+                    if !closing.is_empty() { access_post(access_object(h, menu), "AXMenuOpened") }
+                    // This is what takes VoiceOver to an entry.
+                    CocoaAccess.announce(access_object(h, menu), SAY_SELECTED)
+                }
+            }
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
             .Valued(id) => access_tell(h, id, SAY_VALUE)
             .Caret(id) => access_tell(h, id, SAY_CARET)
@@ -232,6 +255,9 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
         }
     }
 }
+
+/// Tells the tools something about an object that AppKit has no constant for.
+priv fn access_post(o: Obj, what: str) needs { Cocoa, CocoaAccess } { CocoaAccess.post(o, access_text(what)) }
 
 /// The focus moves when a dialog opens. VoiceOver drops what it is told until it has looked up what has the focus now,
 /// so the question comes this much later, in nanoseconds.
@@ -343,7 +369,7 @@ priv fn access_entry(o: Obj) -> Option<ichor.access.Entry> needs { Cocoa } {
 
 /// The objects in a node, as an autoreleased `NSArray`.
 priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } {
-    if access_lacks_cells(h, id) { CocoaAccess.array_of(Cocoa.ns_array(), [access_only_cell(h, id)], 1) } else { access_array(h, access_inside(h, id)) }
+    if access_lacks_cells(h, id) || access_hides_menu(h, id) { CocoaAccess.array_of(Cocoa.ns_array(), [access_stand_in(h, id)], 1) } else { access_array(h, access_inside(h, id)) }
 }
 
 /// Whether this is a row without cells.
@@ -353,18 +379,27 @@ priv fn access_lacks_cells(h: u64, id: ichor.core.NodeId) -> bool {
     true
 }
 
-priv fn access_find_cell(a: MacAccess, row: ichor.core.NodeId) -> Option<Obj> {
-    for (r, o) in a.cells { if r == row { return .Some(o) } }
+/// Whether this is an entry whose submenu is closed.
+priv fn access_hides_menu(h: u64, id: ichor.core.NodeId) -> bool {
+    access_with(h, { mut a => a.mirror.contains(id) && a.mirror.entry(id).opens_menu && a.mirror.is_entry(id) }) && access_inside(h, id).is_empty()
+}
+
+priv fn access_find_stand_in(a: MacAccess, id: ichor.core.NodeId) -> Option<Obj> {
+    for (n, o) in a.stand_ins { if n == id { return .Some(o) } }
     .None
 }
 
-/// Stands for a cell in a row without cells. VoiceOver goes from cell to cell, and finds nothing in a table or a tree
+/// Stands for something in the node that we have no node for.
+///
+/// In a row without cells it is a cell. VoiceOver goes from cell to cell, and finds nothing in a table or a tree
 /// that has none. The cell says the words of the row and holds the rest. With the texts in it, VoiceOver would go into the
 /// first of them and stay there.
-priv fn access_only_cell(h: u64, row: ichor.core.NodeId) -> Obj needs { Cocoa } {
-    if access_with(h, { mut a => access_find_cell(a, row) }) is .Some(o) { return o }
-    let o = access_new(h, access_with(h) { mut a => a.cell }, row)
-    access_with(h) { mut a => a.cells.push((row, o)) }
+///
+/// In an entry whose submenu is closed it is that menu. VoiceOver says "submenu" only if there is one.
+priv fn access_stand_in(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa } {
+    if access_with(h, { mut a => access_find_stand_in(a, id) }) is .Some(o) { return o }
+    let o = access_new(h, access_with(h) { mut a => a.cell }, id)
+    access_with(h) { mut a => a.stand_ins.push((id, o)) }
     o
 }
 
@@ -457,7 +492,7 @@ pub fn mac_access_view_hit(this: Obj, cmd: objc.ObjcSel, move at: objc.CgPoint) 
             if a.mirror.contains(root) { a.mirror.hit(ichor.Point { x: p.x.to_f32(), y: p.y.to_f32() }) } else { root }
         }
         let row = access_with(h) { mut a => if a.mirror.contains(found) && a.mirror.entry(found).role is .Text { a.mirror.parent(found) } else { found } }
-        .Some(if access_lacks_cells(h, row) { access_only_cell(h, row) } else { access_object(h, found) })
+        .Some(if access_lacks_cells(h, row) { access_stand_in(h, row) } else { access_object(h, found) })
     }
 }
 
@@ -469,13 +504,15 @@ pub fn mac_access_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 }
 
 priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Unsafe } {
-    let .Some(e) = access_entry(this) else { return .None }
+    let (.Some((h, id)), .Some(e)) = (access_node(this), access_entry(this)) else { return .None }
+    if access_with(h, { mut a => a.mirror.is_menu(id) }) { return .Some(AccessNames.menu().read()) }
+    if access_with(h, { mut a => a.mirror.is_entry(id) }) { return .Some(AccessNames.menu_item().read()) }
     let name = match e.role {
         .Window | .Group => if e.clips { AccessNames.scroll_area() } else { AccessNames.group() }
         .Item | .Dialog | .Alert => AccessNames.group()
         .Text => AccessNames.text()
         .Image => AccessNames.image()
-        .Button => AccessNames.button()
+        .Button => if e.opens_menu { AccessNames.menu_button() } else { AccessNames.button() }
         .Link => AccessNames.link()
         .Checkbox | .Switch => AccessNames.check_box()
         // AppKit has no role for a tab. It is a radio button with a subrole.
@@ -721,7 +758,7 @@ pub fn mac_access_set_focused(this: Obj, cmd: objc.ObjcSel, on: bool) {
 pub fn mac_access_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
         let .Some((h, id)) = access_node(this) else { return .None }
-        if access_lacks_cells(h, access_parent(h, id)) { return .Some(access_only_cell(h, access_parent(h, id))) }
+        if access_lacks_cells(h, access_parent(h, id)) { return .Some(access_stand_in(h, access_parent(h, id))) }
         let up = access_object(h, access_parent(h, id))
         // A tool finds the window around the view, and not the view. With the view as the parent, VoiceOver takes what
         // is in the window for the content of something that it cannot leave.
@@ -869,17 +906,22 @@ pub fn mac_access_cell(this: Obj, cmd: objc.ObjcSel, column: i64, row: i64) -> O
         let .Some((h, rows)) = access_of_table(this, .Row) else { return .None }
         for r in rows {
             if access_grid(h, r) != ichor.access.Grid.Row(row.to_u64()) { continue }
-            if column == 0 && access_lacks_cells(h, r) { return .Some(access_only_cell(h, r)) }
+            if column == 0 && access_lacks_cells(h, r) { return .Some(access_stand_in(h, r)) }
             for c in access_inside(h, r) { if access_grid(h, c) == ichor.access.Grid.Column(column.to_u64()) { return .Some(access_object(h, c)) } }
         }
         .None
     }
 }
 
-// What AppKit asks a cell of `access_only_cell`. Its node is the row.
+// What AppKit asks an element of `access_stand_in`. Its node is what it lies in.
 
 @c_fn("ichor_mac_access_cell_role")
-pub fn mac_access_cell_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> { provide { std.Unsafe } { provide { AccessNames } { .Some(AccessNames.cell().read()) } } }
+pub fn mac_access_cell_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { std.Unsafe } { provide { Cocoa, AccessNames } {
+        let .Some(e) = access_entry(this) else { return .None }
+        .Some(if e.role is .Row { AccessNames.cell().read() } else { AccessNames.menu().read() })
+    } }
+}
 
 @c_fn("ichor_mac_access_cell_parent")
 pub fn mac_access_cell_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
@@ -990,6 +1032,7 @@ pub fn mac_access_actions(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
                 list.push(AccessNames.up().read())
                 list.push(AccessNames.down().read())
             }
+            if e.can.dismiss { list.push(AccessNames.cancel().read()) }
             list.push(access_text(REVEAL))
         }
         .Some(CocoaAccess.array_of(Cocoa.ns_array(), list, list.len()))
@@ -1003,7 +1046,38 @@ pub fn mac_access_perform(this: Obj, cmd: objc.ObjcSel, name: Option<Obj>) {
         if action == "AXPress" { let _ = access_act(this, .Press) }
         if action == "AXIncrement" { let _ = access_act(this, .Step { up: true }) }
         if action == "AXDecrement" { let _ = access_act(this, .Step { up: false }) }
+        if action == "AXCancel" { let _ = access_act(this, .Dismiss) }
         if action == REVEAL { let _ = access_act(this, .Reveal) }
+    }
+}
+
+/// The entry of a menu that the user is at. VoiceOver goes on from there, and not from what has the focus.
+@c_fn("ichor_mac_access_chosen")
+pub fn mac_access_chosen(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        .Some(access_array(h, if access_with(h, { mut a => a.mirror.chosen(id) }) is .Some(c) { [c] } else { [] }))
+    }
+}
+
+/// The mark before an entry whose value is chosen. AppKit has no method for this either, only the name.
+priv const MARK: str = "AXMenuItemMarkChar"
+
+@c_fn("ichor_mac_access_names")
+pub fn mac_access_names(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        let .Some(names) = CocoaAccess.super_names(this, access_with(h) { mut a => a.element }) else { return .None }
+        .Some(if access_with(h, { mut a => a.mirror.is_entry(id) }) { CocoaAccess.with_one_more(names, access_text(MARK)) } else { names })
+    }
+}
+
+@c_fn("ichor_mac_access_attribute")
+pub fn mac_access_attribute(this: Obj, cmd: objc.ObjcSel, name: Obj) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        if read_text(.Some(name)) != MARK { return CocoaAccess.super_attribute(this, access_with(h) { mut a => a.element }, name) }
+        if access_with(h, { mut a => a.mirror.is_entry(id) && a.mirror.entry(id).state.selected == .Some(true) }) { .Some(access_text("✓")) } else { .None }
     }
 }
 
@@ -1025,6 +1099,7 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "setAccessibilitySelected:" { return e.can.select }
         if name == "accessibilityIndex" { return e.role is .Row | .ColumnHeader }
         if name == "accessibilityRowIndexRange" || name == "accessibilityColumnIndexRange" { return e.role is .Cell }
+        if name == "accessibilitySelectedChildren" || name == "accessibilityVisibleChildren" { return access_node(this) is .Some((h, id)) && access_with(h, { mut a => a.mirror.is_menu(id) }) }
         if name == "accessibilitySortDirection" { return e.role is .ColumnHeader && e.can.press }
         if name == "accessibilityOrientation" || name == "accessibilityPreviousContents" || name == "accessibilityNextContents" { return e.role is .Splitter }
         if access_is_table_only(name) { return e.role is .Table | .Tree }
@@ -1091,6 +1166,9 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_set_selected") fn set_selected() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
     @c_symbol("ichor_mac_access_rows") fn rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_settable") fn settable() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>;
+    @c_symbol("ichor_mac_access_chosen") fn chosen() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_names") fn names() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_attribute") fn attribute() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_count_of") fn count_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>;
     @c_symbol("ichor_mac_access_part_of") fn part_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, u64, u64) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_headers") fn headers() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
@@ -1187,6 +1265,10 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityColumnIndexRange", AccessMethods.column_range(), "$RANGE@:")
     mac_method(mut b, c"accessibilityArrayAttributeCount:", AccessMethods.count_of(), "Q@:@")
     mac_method(mut b, c"accessibilityArrayAttributeValues:index:maxCount:", AccessMethods.part_of(), "@@:@QQ")
+    mac_method(mut b, c"accessibilitySelectedChildren", AccessMethods.chosen(), "@@:")
+    mac_method(mut b, c"accessibilityVisibleChildren", AccessMethods.children(), "@@:")
+    mac_method(mut b, c"accessibilityAttributeNames", AccessMethods.names(), "@@:")
+    mac_method(mut b, c"accessibilityAttributeValue:", AccessMethods.attribute(), "@@:@")
     mac_method(mut b, c"accessibilitySortDirection", AccessMethods.sorted(), "q@:")
     mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
     mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
