@@ -15,8 +15,6 @@ priv struct Canvas {
     priv masks: Vec<u8>
     /// The gradient being drawn.
     priv stops: Vec<Stop>
-    /// Paints drawn so far, to stop a damaged font.
-    priv count: u32
     /// The color of the text, which some layers ask for, and whether one did.
     priv ink: [u8; 3]
     priv inked: bool
@@ -44,16 +42,19 @@ priv struct Clip {
     priv whole: bool = true
 }
 
-/// Paints may nest this deep, and one glyph may draw this many.
+/// Paints may nest this deep. Those below are left out.
 priv const MAX_PAINT_DEPTH: u32 = 32
-priv const MAX_PAINTS: u32 = 20000
+/// What reading one paint costs in the steps of `Rasterizer.left`.
+priv const PAINT_STEPS: u64 = 32
+/// The bytes that the layers of nested `PaintComposite`s may take together: eight at the largest size.
+priv const MAX_LAYER_BYTES: u64 = 33_554_432
 /// The palette entry that means the color of the text.
 priv const TEXT_COLOR: u32 = 0xFFFF
 priv const SRC_OVER: u32 = 3
 
 priv fn new_canvas() -> Canvas {
     Canvas {
-        w: 0, h: 0, left: 0, top: 0, texels: [], masks: [], stops: [], count: 0, ink: [0; 3], inked: false, measuring: false,
+        w: 0, h: 0, left: 0, top: 0, texels: [], masks: [], stops: [], ink: [0; 3], inked: false, measuring: false,
         reach: PixelBox { left: 0, top: 0, w: 0, h: 0 },
     }
 }
@@ -126,7 +127,6 @@ priv fn promised_box(f: Face, glyph: u32, m: Affine) -> Option<PixelBox> {
 /// Paints a color glyph with `k` pixels to the font unit.
 priv fn draw_color(mut r: Rasterizer, f: Face, glyph: u32, k: f32, mut out: Bitmap) {
     let m = Affine { a: k, d: 0.0 - k }
-    r.canvas.count = 0
     r.canvas.masks.clear()
     let box = promised_box(f, glyph, m) ?? measure(mut r, f, glyph, m)
     if box.w == 0 || box.h == 0 { return }
@@ -135,9 +135,9 @@ priv fn draw_color(mut r: Rasterizer, f: Face, glyph: u32, k: f32, mut out: Bitm
     r.canvas.left = box.left
     r.canvas.top = box.top
     r.canvas.texels.clear()
-    push_layer(mut r.canvas)
-    r.canvas.count = 0
+    push_layer(mut r)
     paint_glyph(f, mut r, glyph, m, Clip { x0: 0, y0: 0, x1: r.canvas.w, y1: r.canvas.h }, 0)
+    if r.left < 0 { return }
     out.kind = .Color
     out.w = box.w
     out.h = box.h
@@ -152,12 +152,26 @@ priv fn measure(mut r: Rasterizer, f: Face, glyph: u32, m: Affine) -> PixelBox {
     paint_glyph(f, mut r, glyph, m, Clip { x0: 0, y0: 0, x1: 0, y1: 0 }, 0)
     r.canvas.measuring = false
     let side = MAX_GLYPH_SIDE
-    if r.canvas.reach.w > side || r.canvas.reach.h > side { PixelBox { left: 0, top: 0, w: 0, h: 0 } } else { r.canvas.reach }
+    if r.left < 0 || r.canvas.reach.w > side || r.canvas.reach.h > side { PixelBox { left: 0, top: 0, w: 0, h: 0 } } else { r.canvas.reach }
 }
 
-priv fn push_layer(mut c: Canvas) {
-    c.texels.reserve(c.w * c.h * 4)
-    for _ in 0..c.w * c.h * 4 { c.texels.push(0) }
+/// Takes `cost` from what the glyph may still take, and returns whether that was enough.
+@inline
+priv fn spend(mut r: Rasterizer, cost: u64) -> bool {
+    r.left -= cost.to_i64()
+    r.left >= 0
+}
+
+priv fn area(c: Clip) -> u64 { (c.x1 - c.x0) * (c.y1 - c.y0) }
+
+/// Starts an empty layer. Returns false when the glyph may not have another.
+priv fn push_layer(mut r: Rasterizer) -> bool {
+    let size = r.canvas.w * r.canvas.h * 4
+    if r.canvas.texels.len() + size > MAX_LAYER_BYTES { r.left = -1 }
+    if !spend(mut r, size / 4) { return false }
+    r.canvas.texels.reserve(size)
+    for _ in 0..size { r.canvas.texels.push(0) }
+    true
 }
 
 /// Draws all of a color glyph.
@@ -172,9 +186,10 @@ priv fn paint_glyph(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Cli
     let d: [u8] = f.data
     let first = f.colr.at + u32_at(d, f.colr.at + 8).to_u64() + u16_at(d, row + 2).to_u64() * 4
     for i in 0..u16_at(d, row + 4).to_u64() {
+        if !spend(mut r, PAINT_STEPS) { return }
         let mark = r.canvas.masks.len()
         if cut_out(f, mut r, u16_at(d, first + i * 4), m, clip) is .Some(inner) {
-            fill(mut r.canvas, inner, solid(palette_color(f, mut r.canvas, u16_at(d, first + i * 4 + 2), 1.0)))
+            fill(mut r, inner, solid(palette_color(f, mut r.canvas, u16_at(d, first + i * 4 + 2), 1.0)))
         }
         r.canvas.masks.truncate(mark)
     }
@@ -192,12 +207,13 @@ priv fn cut_out(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Clip) -
     // The outline can stick out of the canvas, and its rows still have to be summed from their start.
     let dx = (box.left - r.canvas.left).to_i64()
     let dy = (box.top - r.canvas.top).to_i64()
-    r.canvas.masks.reserve((inner.x1 - inner.x0) * (inner.y1 - inner.y0))
+    if !spend(mut r, area(inner)) { return .None }
+    r.canvas.masks.reserve(area(inner))
     for y in inner.y0..inner.y1 {
         let cell = (y.to_i64() - dy).to_u64() * r.stride
         let sum: i32 = 0
         for x in 0..(inner.x1.to_i64() - dx).to_u64() {
-            sum += r.cells[cell + x]
+            sum = sum.wrapping_add(r.cells[cell + x])
             let on = x.to_i64() + dx
             if on < inner.x0.to_i64() { continue }
             r.canvas.masks.push(over_255(coverage_of(sum) * cover_at(r.canvas, clip, on.to_u64(), y)).to_u8())
@@ -207,10 +223,11 @@ priv fn cut_out(f: Face, mut r: Rasterizer, glyph: u32, m: Affine, clip: Clip) -
 }
 
 /// Narrows a clip to a box.
-priv fn cut_box(mut c: Canvas, clip: Clip, box: PixelBox) -> Option<Clip> {
-    let .Some(inner) = overlap(c, clip, box) else { return .None }
+priv fn cut_box(mut r: Rasterizer, clip: Clip, box: PixelBox) -> Option<Clip> {
+    let .Some(inner) = overlap(r.canvas, clip, box) else { return .None }
     if clip.whole { return .Some(Clip { whole: true, ..inner }) }
-    for y in inner.y0..inner.y1 { for x in inner.x0..inner.x1 { c.masks.push(cover_at(c, clip, x, y).to_u8()) } }
+    if !spend(mut r, area(inner)) { return .None }
+    for y in inner.y0..inner.y1 { for x in inner.x0..inner.x1 { r.canvas.masks.push(cover_at(r.canvas, clip, x, y).to_u8()) } }
     .Some(inner)
 }
 
@@ -237,8 +254,7 @@ priv fn over_255(product: u32) -> u32 { (product + 128 + ((product + 128) >> 8))
 
 /// Draws a paint table and what it leads to. `m` goes from font units to pixels.
 priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth: u32) {
-    r.canvas.count += 1
-    if depth > MAX_PAINT_DEPTH || r.canvas.count > MAX_PAINTS { return }
+    if !spend(mut r, PAINT_STEPS) || depth > MAX_PAINT_DEPTH { return }
     let d: [u8] = f.data
     let raw = u8_at(d, at)
     // Every kind that a variable font can vary comes twice. The varying one adds numbers at its end.
@@ -256,12 +272,12 @@ priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth:
         }
         2 => {
             let color = palette_color(f, mut r.canvas, u16_at(d, at + 1), f2dot14(d, at + 3))
-            fill(mut r.canvas, clip, solid(color))
+            fill(mut r, clip, solid(color))
         }
         4 | 6 | 8 => {
             if r.canvas.measuring { return }
-            read_stops(f, mut r.canvas, child, varies)
-            if gradient(d, at, format, m, r.canvas, u8_at(d, child)) is .Some(shade) { fill(mut r.canvas, clip, shade) }
+            read_stops(f, mut r, child, varies)
+            if gradient(d, at, format, m, r.canvas, u8_at(d, child)) is .Some(shade) { fill(mut r, clip, shade) }
         }
         10 => {
             let mark = r.canvas.masks.len()
@@ -272,7 +288,7 @@ priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth:
             let glyph = u16_at(d, at + 1)
             let mark = r.canvas.masks.len()
             let inner: Option<Clip> = .Some(clip)
-            if !r.canvas.measuring && promised_box(f, glyph, m) is .Some(box) { inner = cut_box(mut r.canvas, clip, box) }
+            if !r.canvas.measuring && promised_box(f, glyph, m) is .Some(box) { inner = cut_box(mut r, clip, box) }
             if inner is .Some(part) { paint_glyph(f, mut r, glyph, m, part, depth + 1) }
             r.canvas.masks.truncate(mark)
         }
@@ -285,10 +301,12 @@ priv fn paint(f: Face, mut r: Rasterizer, at: u64, m: Affine, clip: Clip, depth:
             }
             // Both sides are drawn apart from what is there and from the mask, which counts once, at the end.
             let open = Clip { at: 0, whole: true, ..clip }
-            push_layer(mut r.canvas)
+            if !push_layer(mut r) { return }
             paint(f, mut r, backdrop, m, open, depth + 1)
-            push_layer(mut r.canvas)
+            if !push_layer(mut r) { return }
             paint(f, mut r, child, m, open, depth + 1)
+            // Two merges, and the modes that work on lightness take the longest.
+            if !spend(mut r, area(clip) * 32) { return }
             merge_layer(mut r.canvas, u8_at(d, at + 4), open)
             merge_layer(mut r.canvas, SRC_OVER, clip)
         }
@@ -346,22 +364,24 @@ priv fn palette_color(f: Face, mut c: Canvas, index: u32, alpha: f32) -> [f32; 4
 }
 
 /// Reads a color line's stops in order of their place on it.
-priv fn read_stops(f: Face, mut c: Canvas, line: u64, varies: bool) {
+priv fn read_stops(f: Face, mut r: Rasterizer, line: u64, varies: bool) {
     let d: [u8] = f.data
-    c.stops.clear()
+    r.canvas.stops.clear()
     let size: u64 = if varies { 10 } else { 6 }
     for i in 0..u16_at(d, line + 1).to_u64() {
         let at = line + 3 + i * size
         if at + size > d.len() { return }
-        let color = palette_color(f, mut c, u16_at(d, at + 2), f2dot14(d, at + 4))
-        c.stops.push(Stop { at: f2dot14(d, at), color })
-        let k = c.stops.len() - 1
-        while k > 0 && c.stops[k - 1].at > c.stops[k].at {
-            let before = c.stops[k - 1]
-            c.stops[k - 1] = c.stops[k]
-            c.stops[k] = before
+        let color = palette_color(f, mut r.canvas, u16_at(d, at + 2), f2dot14(d, at + 4))
+        r.canvas.stops.push(Stop { at: f2dot14(d, at), color })
+        let last = r.canvas.stops.len() - 1
+        let k = last
+        while k > 0 && r.canvas.stops[k - 1].at > r.canvas.stops[k].at {
+            let before = r.canvas.stops[k - 1]
+            r.canvas.stops[k - 1] = r.canvas.stops[k]
+            r.canvas.stops[k] = before
             k -= 1
         }
+        if !spend(mut r, 1 + last - k) { return }
     }
 }
 
@@ -502,8 +522,14 @@ priv fn color_on_line(stops: [Stop], extend: u32, place: f32) -> [f32; 4] {
 }
 
 /// Paints the clip with a color or a gradient, over what is there.
-priv fn fill(mut c: Canvas, clip: Clip, shade: Shade) {
-    if c.measuring { return }
+priv fn fill(mut r: Rasterizer, clip: Clip, shade: Shade) {
+    if r.canvas.measuring { return }
+    // A gradient finds each pixel's place on its line first, and then the stops around it.
+    if !spend(mut r, area(clip) * if shade.kind == .Solid { 3 } else { 20 + r.canvas.stops.len() }) { return }
+    paint_pixels(mut r.canvas, clip, shade)
+}
+
+priv fn paint_pixels(mut c: Canvas, clip: Clip, shade: Shade) {
     let layer = c.texels.len() - c.w * c.h * 4
     for y in clip.y0..clip.y1 {
         for x in clip.x0..clip.x1 {
