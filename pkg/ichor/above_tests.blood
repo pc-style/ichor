@@ -450,6 +450,86 @@ test "a warm frame with two menus and a modal allocates nothing" {
     assert d.ui.find(.Button, "Rename").is_some() && d.ui.find(.Button, "Keep").is_some()
 }
 
+struct Keys { menu: bool = true, asking: bool = false, inner: bool = false, log: str = "" }
+
+/// The window and a row in it do actions, and so does the menu opened in that row, with `inner`.
+fn layered_keys(mut ui: ichor.Ui, mut me: Keys) {
+    try {
+        ui.on_action(Act.Save) { me.log.push("saved ") }?
+        ui.on_action(Act.Close) { me.log.push("window ") }?
+        ui.row() { ui =>
+            ui.on_action(Act.Go(1)) { me.log.push("row ") }?
+            ui.button("File", style: PLAIN) { me.log.push("file ") }?
+            if me.menu {
+                ui.popover(focus: true) { ui =>
+                    ui.on_dismiss() { me.menu = false }?
+                    if me.inner { ui.on_action(Act.Close) { me.log.push("menu ") }? }
+                    ui.button("New", style: PLAIN) { me.log.push("new ") }?
+                }
+            }
+        }
+        if me.asking {
+            ui.modal() { ui =>
+                ui.on_action(Act.Go(2)) { me.log.push("modal ") }?
+                ui.text("Wait")
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct KeyDesk { ui: ichor.Ui, me: Keys }
+
+priv fn key_desk(move me: Keys) -> KeyDesk {
+    let k = KeyDesk { ui: ichor.Ui.new(SPACE), me: move me }
+    k.ui.build(mut k.me, layered_keys)
+    k
+}
+
+priv fn hit_key(mut k: KeyDesk, key: ichor.event.Key) { k.ui.handle(mut k.me, 0, .Key(key.clone()), layered_keys) }
+
+test "an action for Escape goes before the dismissal in the layer on top, and after it behind that" {
+    for key in [ichor.input.KeyCap.Name(.Escape), .Code(0x29)] {
+        let escape = ichor.event.Key { code: 0x29, ..ESCAPE }
+        let k = key_desk(Keys { inner: true })
+        k.ui.bind([ichor.input.Stroke { key }], Act.Close)
+        hit_key(mut k, escape)
+        assert k.me.log == "menu " && k.me.menu
+        k.me.inner = false
+        k.ui.build(mut k.me, layered_keys)
+        hit_key(mut k, escape)
+        assert k.me.log == "menu " && !k.me.menu
+        hit_key(mut k, escape)
+        assert k.me.log == "menu window "
+    }
+}
+
+test "keys go on from a menu to what opened it, but not past a modal" {
+    let k = key_desk(Keys {})
+    k.ui.bind([on_ctrl('s')], Act.Save)
+    k.ui.bind([on_ctrl('1')], Act.Go(1))
+    k.ui.bind([on_ctrl('2')], Act.Go(2))
+    for c in ["s", "1", "2"] { hit_key(mut k, ctrl(c)) }
+    assert k.me.log == "saved row "
+    // Nothing in the modal can have the focus.
+    k.me.asking = true
+    k.ui.build(mut k.me, layered_keys)
+    for c in ["s", "1", "2"] { hit_key(mut k, ctrl(c)) }
+    assert k.me.log == "saved row modal "
+    k.me.asking = false
+    k.ui.build(mut k.me, layered_keys)
+    hit_key(mut k, ctrl("1"))
+    assert k.me.log == "saved row modal row "
+}
+
+test "a key that waits for a chord reaches the menu that a press then closes" {
+    let k = key_desk(Keys {})
+    k.ui.bind([ichor.input.Stroke { key: .Char(' ') }, on_ctrl('s')], Act.Save)
+    hit_key(mut k, letter(" "))
+    assert k.me.log == ""
+    k.ui.handle(mut k.me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at: point(300.0, 250.0) }), layered_keys)
+    assert k.me.log == "new " && !k.me.menu
+}
+
 test "layers stay where the view opened them in reading order" {
     let d = desk()
     d.me.menu = true
