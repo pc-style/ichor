@@ -1,0 +1,73 @@
+/// Cameras save a photo as the sensor saw it, and note in the EXIF data how the camera was held.
+namespace ichor.image
+
+/// The EXIF orientation of a JPEG file, 1 to 8. A file that does not say, or says something that cannot be, is
+/// upright, which is 1. Each step goes forward in the file, so it ends whatever the file says.
+priv fn orientation(file: [u8]) -> u32 {
+    let at: u64 = 2
+    while file.len() >= at + 4 && file[at] == 0xff {
+        let kind = file[at + 1]
+        // A marker may have any number of 0xff before it, and these have no length after them.
+        if kind == 0xff { at += 1; continue }
+        if kind == 0x01 || kind >= 0xd0 && kind <= 0xd7 { at += 2; continue }
+        let size = std.bytes.load_u16_be(file, at + 2).to_u64()
+        if size < 2 || file.len() - at - 2 < size { return 1 }
+        let body = file[at + 4..at + 2 + size]
+        if kind == 0xe1 && body.len() > 6 && body[0..6].eq(b"Exif\0\0") { return tiff_orientation(body[6..]) }
+        at += 2 + size
+    }
+    1
+}
+
+/// The same from the TIFF data that EXIF consists of.
+priv fn tiff_orientation(t: [u8]) -> u32 {
+    if t.len() < 8 { return 1 }
+    let little = t[0..4].eq(b"II*\0")
+    if !little && !t[0..4].eq(b"MM\0*") { return 1 }
+    let at = (if little { std.bytes.load_u32_le(t, 4) } else { std.bytes.load_u32_be(t, 4) }).to_u64()
+    if at + 2 > t.len() { return 1 }
+    let count = short(t, at, little)
+    at += 2
+    for _ in 0..count {
+        if at + 12 > t.len() { return 1 }
+        // The tag of the orientation, as one number of 16 bits.
+        if short(t, at, little) == 0x112 && short(t, at + 2, little) == 3 {
+            let found = short(t, at + 8, little)
+            return if found >= 1 && found <= 8 { found } else { 1 }
+        }
+        at += 12
+    }
+    1
+}
+
+priv fn short(t: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u16_le(t, at).to_u32() } else { std.bytes.load_u16_be(t, at).to_u32() }
+}
+
+/// Turns and mirrors a picture, so that it is upright. The numbers are those of the EXIF standard, which says
+/// where the first row and the first column of the file belong: 6 means at the right and at the top.
+priv fn turn(move p: image.Image, how: u32) -> image.Image {
+    if how == 1 { return p }
+    let w = p.w.to_i64()
+    let h = p.h.to_i64()
+    // Where in the file the first pixel is, and how far it goes from there to the next one to the right and down.
+    let (first, right, down): (i64, i64, i64) = match how {
+        2 => (w - 1, -1, w)
+        3 => (w * h - 1, -1, -w)
+        4 => (w * (h - 1), 1, -w)
+        5 => (0, w, 1)
+        6 => (w * (h - 1), -w, 1)
+        7 => (w * h - 1, -w, -1)
+        _ => (w - 1, w, -1)
+    }
+    let (wide, high) = if how >= 5 { (p.h, p.w) } else { (p.w, p.h) }
+    let out: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    for y in 0..high.to_i64() {
+        let from = first + down * y
+        for x in 0..wide.to_i64() {
+            let at = (from + right * x).to_u64() * 4
+            out.push_bytes(p.pixels[at..at + 4])
+        }
+    }
+    image.Image { w: wide, h: high, pixels: move out }
+}

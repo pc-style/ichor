@@ -2,7 +2,7 @@
 /// them with `Ui.bind`, and says in the view who does them.
 ///
 /// ```text
-/// @derive(Copy, Hash, ichor.Action)
+/// @derive(Copy, ichor.Action)
 /// enum Act { Save, Close }
 ///
 /// ui.bind([ichor.input.Stroke { key: .Char('s'), mods: CTRL }], Act.Save, .Some(EDITOR))
@@ -14,50 +14,36 @@
 /// ```
 namespace ichor
 
-/// Tells the actions of one enum from those of another. Write `@derive(Hash, ichor.Action)`.
-@deriver(derive_action)
-pub trait Action { fn type_code() -> u64 }
-
-priv fn derive_action(s: std.meta.Schema) -> std.meta.DerivePlan {
-    let b = std.meta.builder(s)
-    let code = std.meta.u64_lit(mut b, Hash.hash(std.meta.def_info(s, s.target).path))
-    std.meta.emit(b, [std.meta.ImplFn { name: "type_code", overflow: .Default, body: code }])
-}
-
 /// An action without its type, so that `Ui` can hold actions of any application.
 @derive(Copy, Eq, Hash)
-pub struct ActionCode { priv id: u64 }
+pub struct ActionCode { id: u64 }
 
-@overflow(wrap)
-fn code_of<A: Action + Hash>(action: A) -> ActionCode {
-    ActionCode { id: (Action.type_code<A>() ^ Hash.hash(action)) * 0x9E37_79B9_7F4A_7C15 }
-}
-
-/// What a key asks of text and lists. `Ui.new` binds the usual keys of the system to them. `on_copy`
-/// answers `Copy` and `Cut`, `on_text` answers `Paste`, and `on_action` answers the others.
-@derive(Copy, Hash, ichor.Action)
-pub enum Edit { Copy, Cut, Paste, SelectAll, Undo, Redo }
+fn code_of<A: Action>(action: A) -> ActionCode { ActionCode { id: Action.code(action) } }
 
 fn Ui.bind_edits(mut ui: Ui) {
     let mac = ui.mac_keys
     let main = ichor.event.Mods { ctrl: !mac, meta: mac }
+    // Menus show the last one, so the letters come after the older keys.
+    if !mac {
+        ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: main }], Edit.Copy)
+        ui.bind([ichor.input.Stroke { key: .Name(.Delete), mods: ichor.event.Mods { shift: true } }], Edit.Cut)
+        ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: ichor.event.Mods { shift: true } }], Edit.Paste)
+    }
     let letters: [(u32, Edit); 5] = [('c', .Copy), ('x', .Cut), ('v', .Paste), ('a', .SelectAll), ('z', .Undo)]
     for (key, action) in letters {
         ui.bind([ichor.input.Stroke { key: .Char(key), mods: main }], action)
     }
     ui.bind([ichor.input.Stroke { key: .Char('z'), mods: ichor.event.Mods { shift: true, ..main } }], Edit.Redo)
-    if mac { return }
-    ui.bind([ichor.input.Stroke { key: .Char('y'), mods: main }], Edit.Redo)
-    ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: main }], Edit.Copy)
-    ui.bind([ichor.input.Stroke { key: .Name(.Delete), mods: ichor.event.Mods { shift: true } }], Edit.Cut)
-    ui.bind([ichor.input.Stroke { key: .Name(.Insert), mods: ichor.event.Mods { shift: true } }], Edit.Paste)
+    if !mac { ui.bind([ichor.input.Stroke { key: .Char('y'), mods: main }], Edit.Redo) }
 }
 
 /// A node with a handler for an action.
-@derive(Copy, Eq)
+@derive(Copy)
 priv struct Answer {
     node: ichor.core.NodeId
     action: ActionCode
+    /// False when it only keeps the action from the containers around it.
+    runs: bool = true
 }
 
 /// Ties a chord to an action. The binding belongs to the innermost container around the focus that has
@@ -65,7 +51,7 @@ priv struct Answer {
 /// lies deepest wins, and then the one added last.
 ///
 /// Call it between events. A view runs again and again, so it must not bind.
-pub fn Ui.bind<A: Action + Hash>(
+pub fn Ui.bind<A: Action>(
     mut ui: Ui
     chord: [ichor.input.Stroke]
     action: A
@@ -73,6 +59,7 @@ pub fn Ui.bind<A: Action + Hash>(
     move when: ichor.input.When = .Always
 ) requires ui.pass is .Idle && !chord.is_empty() {
     ui.keymap.add(ichor.input.Binding { chord: chord.to_vec(), action: .Some(code_of(action)), at, when })
+    ui.menus.stale = true
 }
 
 /// Marks the container around this call for the bindings that name this tag.
@@ -82,7 +69,7 @@ pub fn Ui.tag(mut ui: Ui, tag: ichor.input.Tag) { ui.targets.tag(ui.tree.current
 /// ends the pass. A container further in is asked first. Outside every container it hears of the
 /// action wherever the focus is.
 @inline
-pub fn Ui.on_action<A: Action + Hash>(mut ui: Ui, action: A, act: () -> ()) fails { Done } {
+pub fn Ui.on_action<A: Action>(mut ui: Ui, action: A, act: () -> ()) fails { Done } {
     if ui.asks_for(code_of(action)) {
         act()
         ui.done()?
@@ -109,14 +96,32 @@ fn Ui.asks_for(mut ui: Ui, action: ActionCode) -> bool {
     ui.hears(id, .Action) && ui.action == .Some(action)
 }
 
+/// Keeps an action from the containers around this one, and does nothing for it. Its entry in the menu bar is
+/// disabled, as if nobody had a handler.
+fn Ui.hold_action<A: Action>(mut ui: Ui, action: A) {
+    if ui.pass is .Build { ui.answers.push(Answer { node: ui.tree.current(), action: code_of(action), runs: false }) }
+}
+
+/// Whether the node had an answer for the action in the last build, and then whether that is a handler.
+fn Ui.answer_of(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> Option<bool> {
+    for a in ui.answers { if a.node == node && a.action == action { return .Some(a.runs) } }
+    .None
+}
+
 /// Whether the node had a handler for the action in the last build.
-fn Ui.answers_to(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> bool { ui.answers.contains(Answer { node, action }) }
+fn Ui.answers_to(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> bool { ui.answer_of(node, action) == .Some(true) }
 
 /// Does the action of a binding if the node has a handler for it and no layer is in the way. The view
 /// only runs if so.
 fn Ui.act<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, binding: u32, view: fn(mut Ui, mut S) -> ()) -> bool {
     let .Some(action) = ui.keymap.binding(binding).action else { return false }
-    if !ui.answers_to(node, action) || ui.is_blocked(node, is_escape(ui.keymap.binding(binding))) || ui.is_for_menu(ui.keymap.binding(binding)) && ui.is_outside_menu(node) { return false }
+    let .Some(runs) = ui.answer_of(node, action) else { return false }
+    if ui.is_blocked(node, is_escape(ui.keymap.binding(binding))) || ui.is_for_menu(ui.keymap.binding(binding)) && ui.is_outside_menu(node) { return false }
+    !runs || ui.run_action(mut state, node, action, view)
+}
+
+/// Runs the handler that the node has for the action.
+fn Ui.run_action<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, action: ActionCode, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.action = .Some(action)
     if !ui.deliver(mut state, node, .Action, view) { return false }
     // The user stays where he scrolled to. In a long text, to select all of it would take him to its end.
@@ -157,6 +162,7 @@ pub fn Ui.rebase(mut ui: Ui, now: u64) {
 
 /// Lets the time of `next_wake` pass when no event does.
 pub fn Ui.wake<S: std.Storable>(mut ui: Ui, mut state: S, now: u64, view: fn(mut Ui, mut S) -> ()) {
+    let was = ui.enter_phase(.Some(.Input))
     ui.now = now
     ui.input.wake(now)
     ui.blink()
@@ -164,4 +170,5 @@ pub fn Ui.wake<S: std.Storable>(mut ui: Ui, mut state: S, now: u64, view: fn(mut
     ui.pull_on(mut state, view)
     ui.age_bars()
     ui.follow(mut state, .Nothing, view)
+    ui.leave_phase(was)
 }

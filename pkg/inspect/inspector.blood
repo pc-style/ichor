@@ -1,0 +1,355 @@
+/// The inspector of one window: which node it shows, who gets the pointer, and the picture of the program with
+/// the sheet over it.
+///
+/// It has an interface of its own and only borrows that of the program, so the program keeps its focus, the
+/// state of its components, its keys and what screen readers hear. It needs no window either:
+///
+/// ```text
+/// let ui = ichor.Ui.new(size)
+/// ichor.inspect.prepare(mut ui)
+/// // Build, handle and paint `ui` as always, and before each event:
+/// if tool.hear(ui, at, what) is .Passed { ui.handle(mut state, at, what, view) }
+/// // After painting, `tool.picture` and `tool.textures` are what to draw if this is true.
+/// tool.compose(ui, at, ui.end_frame(), scene, metrics)
+/// ```
+namespace ichor.inspect
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Closed
+    /// The node under the pointer is shown, and the program does not hear of the pointer. What is hovered or open
+    /// there stays as it was. The sheet keeps out of the way of the pointer.
+    Picks
+    /// A node was chosen. The program works as usual beside the sheet.
+    Rests
+}
+
+pub struct Inspector {
+    pub mode: Mode
+    pub sheet: Sheet
+    pub picture: ichor.scene.Scene
+    /// The program's texture updates, and those of the sheet under names that no program uses.
+    pub textures: ichor.scene.TextureUpdates
+    /// The interface of the sheet. It is made when the inspector first opens, because it copies the fonts.
+    pub ui: ichor.Ui
+    priv ready: bool
+    priv side: Side
+    priv window: ichor.event.Metrics
+    /// From the root to the node that is shown. When that goes, the one around it is shown.
+    priv way: Vec<ichor.core.NodeId>
+    /// When the last event came.
+    priv now: u64
+    /// Where the pointer is, if it is in the window.
+    priv at: Option<ichor.Point>
+    /// The buttons that are down, one bit for each: those that the program heard of and those kept from it.
+    priv theirs: u32
+    priv ours: u32
+    /// The press that chose a node is not over.
+    priv chose: bool
+    /// The pointer is in the window as far as the program knows, and on the sheet as far as the sheet knows.
+    priv inside: bool
+    priv over: bool
+    /// The key that was kept from the program until it is up again.
+    priv held: Option<ichor.event.Key>
+    /// The program heard an event since its last picture.
+    priv heard: bool
+    /// What is shown is out of date.
+    priv stale: bool
+    priv own: ichor.scene.Scene
+    priv plan: ichor.scene.DrawList
+}
+
+/// Lets a program's interface note what the inspector shows: the keys of loops, and what each frame costs.
+/// Call it before the first build.
+pub fn prepare(mut ui: ichor.Ui) {
+    ui.keep_keys()
+    ui.meter = .Some(ichor.perf.Meter.new())
+}
+
+pub fn Inspector.new() -> Inspector {
+    let none = ichor.Size {}
+    Inspector {
+        mode: .Closed, sheet: Sheet { panel: Panel { facts: Facts { node: ichor.core.NodeId { slot: 0, gen: 0 } } }, size: none }
+        picture: ichor.scene.Scene.new(none), textures: ichor.scene.TextureUpdates.new(), ui: ichor.Ui.new(none), ready: false
+        side: .End, window: ichor.event.Metrics { size: none }, way: [], now: 0, at: .None, theirs: 0, ours: 0, chose: false, inside: false, over: false
+        held: .None, heard: false, stale: false, own: ichor.scene.Scene.new(none), plan: ichor.scene.DrawList.new()
+    }
+}
+
+/// Whether a new picture is needed although the program needs none.
+pub fn Inspector.is_dirty(i: Inspector) -> bool { i.stale || !(i.mode is .Closed) && i.ui.dirty }
+
+/// How the pointer looks after an event that was kept.
+pub fn Inspector.cursor(i: Inspector) -> ichor.event.Cursor { if i.mode is .Picks { .Crosshair } else if i.over { i.ui.cursor() } else { .Arrow } }
+
+/// Where the sheet is now, whether it is open or not.
+pub fn Inspector.seat(i: Inspector) -> ichor.Rect { i.side.seat(i.window.size) }
+
+/// Takes in an event that the window got, before the program does.
+pub fn Inspector.hear(mut i: Inspector, app: ichor.Ui, at: u64, what: ichor.event.WindowEvent) -> ichor.app.Heard {
+    i.now = at
+    let heard = match what {
+        .Pointer(p) => i.hear_pointer(app, p)
+        .Wheel(w) => i.hear_wheel(app, w)
+        .Key(k) => i.hear_key(app, k)
+        _ => .Passed
+    }
+    if !(heard is .Kept) { i.heard = true }
+    heard
+}
+
+/// Cmd-Alt-I on a Mac and Ctrl-Shift-I elsewhere.
+priv fn is_shortcut(k: ichor.event.Key, mac: bool) -> bool {
+    let mods = if mac { ichor.event.Mods { meta: true, alt: true } } else { ichor.event.Mods { ctrl: true, shift: true } }
+    k.down && k.name is .Char && k.base == "i" && k.mods == mods
+}
+
+priv fn Inspector.hear_key(mut i: Inspector, app: ichor.Ui, k: ichor.event.Key) -> ichor.app.Heard {
+    if is_shortcut(k, app.mac_keys) {
+        if !k.repeat { if i.mode is .Picks { i.close() } else { i.start_picking(app) } }
+        i.held = .Some(k.clone())
+        return .Kept
+    }
+    if i.mode is .Picks && k.is_press(.Escape) {
+        i.close()
+        i.held = .Some(k.clone())
+        return .Kept
+    }
+    if i.held is .Some(h) && k.name == h.name && k.base == h.base {
+        if k.down && k.repeat { return .Kept }
+        // macOS does not say when a key goes up while Cmd is down, so this may be the next press already.
+        i.held = .None
+        if !k.down { return .Kept }
+    }
+    .Passed
+}
+
+priv fn Inspector.close(mut i: Inspector) {
+    i.let_go()
+    i.mode = .Closed
+    i.stale = true
+}
+
+/// Makes the sheet forget the pointer and the buttons.
+priv fn Inspector.let_go(mut i: Inspector) {
+    if !i.over { return }
+    i.over = false
+    for kind in [ichor.event.PointerKind.Cancel, ichor.event.PointerKind.Leave] { i.ui.handle(mut i.sheet, i.now, .Pointer(ichor.event.Pointer { kind, at: ichor.Point {} }), sheet) }
+}
+
+priv fn Inspector.start_picking(mut i: Inspector, app: ichor.Ui) {
+    if !i.ready {
+        i.ui = app.sibling(ichor.Size {})
+        i.ready = true
+        i.fit()
+    }
+    i.let_go()
+    i.mode = .Picks
+    if i.at is .Some(p) { i.point_at(app, p) } else { i.choose(app, app.focused() ?? app.tree.root()) }
+}
+
+/// Shows what is under the pointer, after the sheet has moved out of its way.
+priv fn Inspector.point_at(mut i: Inspector, app: ichor.Ui, p: ichor.Point) {
+    if i.seat().contains(p) { i.change_side() }
+    i.choose(app, pick(app, p))
+}
+
+priv fn Inspector.change_side(mut i: Inspector) {
+    i.side = i.side.other()
+    i.stale = true
+}
+
+priv fn Inspector.choose(mut i: Inspector, app: ichor.Ui, node: ichor.core.NodeId) {
+    if !app.tree.contains(node) || !i.way.is_empty() && i.way[i.way.len() - 1] == node && !i.stale { return }
+    i.way.clear()
+    let at = node.slot
+    while at != ichor.tree.NONE {
+        i.way.insert(0, app.tree.id_at(at)) ?? ()
+        at = app.tree.parent_of(at)
+    }
+    i.stale = true
+}
+
+priv fn bit_of(b: ichor.event.Button) -> u32 { match b { .Left => 1, .Right => 2, .Middle => 4, .Other(n) => 8 << (n.to_u32() & 15) } }
+
+/// The buttons that are down after an event, if `bits` were before.
+priv fn pressed(bits: u32, p: ichor.event.Pointer) -> u32 {
+    match p.kind { .Down { button, .. } => bits | bit_of(button), .Up { button } => bits & ~bit_of(button), .Cancel => 0, _ => bits }
+}
+
+priv fn Inspector.hear_pointer(mut i: Inspector, app: ichor.Ui, p: ichor.event.Pointer) -> ichor.app.Heard {
+    let gone = p.kind is .Leave
+    i.at = if gone { .None } else { .Some(p.at) }
+    // A press ends where it began, also when the inspector opens or closes in between.
+    if i.theirs != 0 || i.mode is .Closed && i.ours == 0 { return i.pass(p) }
+    if !(i.mode is .Rests) || i.chose {
+        i.ours = pressed(i.ours, p)
+        if i.mode is .Picks && !gone && !(p.kind is .Cancel) { i.point_at(app, p.at) }
+        if i.mode is .Picks && p.kind is .Down { .. } {
+            i.mode = .Rests
+            i.chose = true
+            i.stale = true
+        }
+        if i.ours == 0 { i.chose = false }
+        return .Kept
+    }
+    if i.ours == 0 && (gone || !i.seat().contains(p.at)) {
+        if i.over {
+            i.over = false
+            i.tell(app, .Pointer(ichor.event.Pointer { kind: .Leave, ..p }))
+        }
+        return if gone && !i.inside { .Kept } else { i.pass(p) }
+    }
+    let was = i.inside
+    i.inside = false
+    i.over = true
+    i.ours = pressed(i.ours, p)
+    let s = i.seat()
+    i.tell(app, .Pointer(ichor.event.Pointer { at: ichor.Point { x: p.at.x - s.x, y: p.at.y - s.y }, ..p }))
+    if was { .Left } else { .Kept }
+}
+
+priv fn Inspector.pass(mut i: Inspector, p: ichor.event.Pointer) -> ichor.app.Heard {
+    i.theirs = pressed(i.theirs, p)
+    i.inside = !(p.kind is .Leave)
+    .Passed
+}
+
+priv fn Inspector.hear_wheel(mut i: Inspector, app: ichor.Ui, w: ichor.event.Wheel) -> ichor.app.Heard {
+    if i.mode is .Closed || i.theirs != 0 { return .Passed }
+    if i.mode is .Picks { return .Kept }
+    let s = i.seat()
+    if !s.contains(w.at) { return .Passed }
+    i.tell(app, .Wheel(ichor.event.Wheel { at: ichor.Point { x: w.at.x - s.x, y: w.at.y - s.y }, ..w }))
+    .Kept
+}
+
+/// Gives the sheet an event, and does what a click there asked for.
+priv fn Inspector.tell(mut i: Inspector, app: ichor.Ui, what: ichor.event.WindowEvent) {
+    i.ui.handle(mut i.sheet, i.now, what, sheet)
+    match std.mem.replace<Wish>(mut i.sheet.panel.wish, .None) {
+        .None => {}
+        .Pick => { i.let_go(); i.mode = .Picks; i.stale = true }
+        .Close => i.close()
+        .Show(node) => {
+            i.choose(app, node)
+            i.uncover(app)
+        }
+    }
+}
+
+/// Moves the sheet if nothing of the node could be seen where it is, and some of it on the other side.
+priv fn Inspector.uncover(mut i: Inspector, app: ichor.Ui) {
+    if i.way.is_empty() || !app.tree.contains(i.way[i.way.len() - 1]) { return }
+    let node = i.way[i.way.len() - 1]
+    let r = app.rect(node).intersect(app.clip(node))
+    if is_inside(r, i.seat()) && !is_inside(r, i.side.other().seat(i.window.size)) { i.change_side() }
+}
+
+priv fn is_inside(r: ichor.Rect, of: ichor.Rect) -> bool { !r.is_empty() && r.intersect(of) == r }
+
+/// Gives the sheet the size and the scale that go with the window.
+priv fn Inspector.fit(mut i: Inspector) {
+    let s = i.seat()
+    i.sheet.size = ichor.Size { w: s.w, h: s.h }
+    if i.ready { i.ui.handle(mut i.sheet, i.now, .Resized(ichor.event.Metrics { size: i.sheet.size, ..i.window }), sheet) }
+    i.stale = true
+}
+
+/// Brings `picture` and `textures` up to date for the moment `at`. `scene` is the program's picture, and `cost` is
+/// what its last frame took if it was painted anew. Returns false while the inspector is closed: the program's own
+/// picture is then the one to draw. Call `drawn` afterwards.
+pub fn Inspector.compose(mut i: Inspector, app: ichor.Ui, at: u64, cost: Option<ichor.perf.Frame>, scene: ichor.scene.Scene, metrics: ichor.event.Metrics) -> bool needs { Sites } {
+    if metrics != i.window {
+        i.window = metrics
+        if i.mode is .Rests { i.uncover(app) }
+        i.fit()
+    }
+    if cost is .Some(f) {
+        // A caret that blinks makes frames too, and they would replace the one that somebody wants to see.
+        if i.heard || f.ns[ichor.perf.Phase.View.index()] > 0 {
+            i.sheet.panel.cost = f
+            i.sheet.panel.nodes = app.tree.len()
+        }
+        i.heard = false
+        i.stale = true
+    }
+    if i.mode is .Closed {
+        i.stale = false
+        return false
+    }
+    if i.stale { i.refresh(app, scene) }
+    i.ui.paint(mut i.own, .Some(at))
+    for g in mut i.own.glyphs { g.texture = renamed(g.texture, OWN) }
+    for it in mut i.own.items { if it.kind is .Glyphs { texture } { it.kind = .Glyphs { texture: renamed(texture, OWN) } } }
+    i.picture.begin(metrics.size)
+    i.picture.place(.window(), scene)
+    mark(mut i.picture, i.sheet.panel.facts)
+    let s = i.seat()
+    i.picture.place(i.picture.translated(.window(), s.x, s.y), i.own)
+    i.picture.quad(.window(), ichor.scene.Quad { fill: .Solid(EDGE), ..ichor.scene.Quad.at(i.side.edge(i.window.size)) })
+    i.textures.clear()
+    append(mut i.textures, app.textures, 0)
+    append(mut i.textures, i.ui.textures, OWN)
+    true
+}
+
+/// Says whether the picture came about. If not, the next one brings the same textures again.
+pub fn Inspector.drawn(mut i: Inspector, ok: bool) {
+    // The sheet was not in the picture.
+    if i.mode is .Closed { return }
+    if ok { i.ui.textures.clear() } else { i.stale = true }
+}
+
+/// Looks at the program again.
+priv fn Inspector.refresh(mut i: Inspector, app: ichor.Ui, scene: ichor.scene.Scene) needs { Sites } {
+    i.stale = false
+    while i.way.len() > 1 && !app.tree.contains(i.way[i.way.len() - 1]) { i.way.truncate(i.way.len() - 1) }
+    i.sheet.panel.facts = facts(app, if i.way.is_empty() { app.tree.root() } else { i.way[i.way.len() - 1] })
+    i.sheet.panel.picks = i.mode is .Picks
+    let encode = ichor.perf.Phase.Encode.index()
+    if i.sheet.panel.cost.ns[encode] == 0 {
+        // The renderer plans the picture together with the sheet, so this does it once more without.
+        let from = std.perf.now_ns()
+        i.plan.build(scene, i.window.scale)
+        i.sheet.panel.cost.ns[encode] = std.perf.now_ns() - from
+    }
+    i.ui.build(mut i.sheet, sheet)
+}
+
+/// Draws the box of the node and its padding over the program. The content keeps its own colors.
+priv fn mark(mut s: ichor.scene.Scene, f: Facts) {
+    let (b, p) = (f.box, f.pad)
+    let scope = s.clipped(.window(), f.clip, ichor.scene.Corners {})
+    let high = b.h - p.top - p.bottom
+    for r in [
+        ichor.Rect { h: p.top, ..b }
+        ichor.Rect { y: b.y + b.h - p.bottom, h: p.bottom, ..b }
+        ichor.Rect { x: b.x, y: b.y + p.top, w: p.left, h: high }
+        ichor.Rect { x: b.x + b.w - p.right, y: b.y + p.top, w: p.right, h: high }
+    ] { if !r.is_empty() { s.quad(scope, ichor.scene.Quad { fill: .Solid(PADDING), ..ichor.scene.Quad.at(r) }) } }
+    s.quad(scope, ichor.scene.Quad { border: ichor.scene.Edges.all(1.0), border_color: GOLD, ..ichor.scene.Quad.at(b) })
+}
+/// `GOLD`, half of it.
+priv const PADDING: ichor.Color = ichor.Color { rgba: 0x804bb0e3 }
+
+/// Two interfaces give their pages of glyphs the same names. An atlas numbers them with 16 bits, so these are
+/// free for the sheet.
+priv const OWN: u32 = 1 << 16
+
+priv fn renamed(id: ichor.scene.TextureId, bit: u32) -> ichor.scene.TextureId { ichor.scene.TextureId { raw: id.raw | bit } }
+
+/// Adds updates to others, with `bit` in the name of each texture.
+priv fn append(mut out: ichor.scene.TextureUpdates, from: ichor.scene.TextureUpdates, bit: u32) {
+    // Metal copies only from an offset that is a multiple of the texel size.
+    while out.bytes.len() % 4 != 0 { out.bytes.push(0) }
+    let base = out.bytes.len()
+    out.bytes.append_copy(from.bytes)
+    for c in from.changes {
+        out.changes.push(match c {
+            .Create { id, width, height } => .Create { id: renamed(id, bit), width, height }
+            .Write { id, tile, first_byte } => .Write { id: renamed(id, bit), tile, first_byte: first_byte + base }
+            .Remove { id } => .Remove { id: renamed(id, bit) }
+        })
+    }
+}
