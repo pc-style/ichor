@@ -91,9 +91,12 @@ struct Tables {
     priv lanes: Vec<Lane> = []
     priv run: u32 = 0
     /// The pick that a tool or the right button asks for, for the `on_pick` that gets it.
-    priv wish: Option<Pick> = .None
+    wish: Option<Pick> = .None
     /// A list that a key scrolls once the handler has returned.
     priv leap: Option<Leap> = .None
+    /// The tree in which Right or Left was pressed, and the row that its list was asked to show before that. The next
+    /// build forgets it.
+    priv turned: Option<(ichor.core.NodeId, ListTarget)> = .None
     /// While an edge is held: how wide the user had made each column before, or 0.
     before: Vec<f32> = []
 }
@@ -340,10 +343,15 @@ pub struct TableOptions {
 /// `name` says what the table is for. Only a screen reader says it.
 @inline
 pub fn Ui.table(mut ui: Ui, name: str, options: TableOptions = TableOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
-    let box = ui.open_node(site, Node { flow: .Column, focus_on_click: options.focus_on_click, style: Style { scroll_x: true, ..options.style } })
+    let box = ui.open_table(site, .Table, name, options)
     defer ui.close_table(move box)
-    ui.say(.Table, name)
     body(mut ui)?
+}
+
+fn Ui.open_table(mut ui: Ui, site: std.Site, role: ichor.access.Role, name: str, options: TableOptions) -> Open {
+    let box = ui.open_node(site, Node { flow: .Column, focus_on_click: options.focus_on_click, style: Style { scroll_x: true, ..options.style } })
+    ui.say(role, name)
+    box
 }
 
 fn Ui.close_table(mut ui: Ui, move box: Open) {
@@ -358,8 +366,8 @@ pub struct PickOptions {
     pub one: bool = false
 }
 
-/// Runs `act` for each press, key and action that chooses rows, and ends the pass. Call it in a `ui.table`, in
-/// front of the list. The table can have the focus then.
+/// Runs `act` for each press, key and action that chooses rows, and ends the pass. Call it in a `ui.table` or a
+/// `ui.tree`, in front of the list. The table can have the focus then.
 ///
 /// A press on a control in a row goes to that control. On macOS the keys Home, End, Page Up and Page Down only
 /// scroll, and elsewhere they choose a row. `Edit.SelectAll` chooses all rows, from its key and from the menu bar.
@@ -395,10 +403,17 @@ fn Ui.end_pick(mut ui: Ui, pick: Option<Pick>) fails { Done } {
     if pick is .Some(p) {
         // The next letter begins a new word.
         ui.word.text.clear()
-        if !(p is .Open) { ui.watch.picked(ui.here()) }
+        if p is .Fold { row, .. } { if row is .None { ui.note_turn() } } else if !(p is .Open) { ui.watch.picked(ui.here()) }
     }
     if ui.delivers is .Key { ui.answer_key(pick.is_some() || ui.tables.leap.is_some())? }
     ui.done()?
+}
+
+/// Right and Left choose another row or open and close a branch, and only the application knows which. When it chose
+/// one, the list is asked for another row than before.
+priv fn Ui.note_turn(mut ui: Ui) {
+    let id = ui.here()
+    if ui.watch.on && ui.list_inside(id) is .Some(k) { ui.tables.turned = .Some((id, ui.lists[k].shown)) }
 }
 
 /// Whether `m` has the key that stands for a command, and no other.
@@ -406,8 +421,10 @@ priv fn Ui.is_command(ui: Ui, m: ichor.event.Mods) -> bool { m == ichor.event.Mo
 
 priv fn Ui.pick_of_press(ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
     if !(ui.press.kind is .Down) { return .None }
-    let row = ui.row_under(id, ui.boxes[id.slot.to_u64()].y + ui.press.at.y)?
+    let box = ui.boxes[id.slot.to_u64()]
+    let row = ui.row_under(id, box.y + ui.press.at.y)?
     let .Some(i) = row else { return .Some(.Nothing) }
+    if ui.fold_at(ui.list_inside(id)?, i, box.x + ui.press.at.x) is .Some(p) { return .Some(p) }
     let m = ui.press.mods
     .Some(if m.shift { .Extend(i) } else if ui.is_command(m) { .Toggle(i) } else if ui.press.clicks == 2 { .Open } else { .Only(i) })
 }
@@ -446,6 +463,7 @@ priv fn Ui.pick_of_key(mut ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
     if ui.is_command(m) { return if name is .Down && ui.mac_keys && !ui.key.repeat { .Some(.Open) } else { .None } }
     if m != (ichor.event.Mods { shift: m.shift }) { return .None }
     if name is .Enter { return if ui.key.repeat || m.shift { .None } else { .Some(.Open) } }
+    if name is .Left | .Right { return if m.shift || !(ui.role_of(id.slot) is .Tree) { .None } else { .Some(.Fold { row: .None, open: name is .Right }) } }
     let k = ui.list_inside(id)?
     if ui.mac_keys && name is .Home | .End | .PageUp | .PageDown {
         ui.tables.leap = .Some(Leap { list: ui.lists[k].id, key: name })
@@ -511,18 +529,31 @@ priv fn Ui.say_order(mut ui: Ui, id: ichor.core.NodeId, order: Option<ichor.acce
 priv fn Ui.recount_table(mut ui: Ui, table: ichor.core.NodeId) {
     ui.watch.changed([table.slot])
     let .Some(k) = ui.list_inside(table) else { return }
+    if ui.tables.turned is .Some(t) && t.0 == table {
+        ui.tables.turned = .None
+        // The row may be new to a tool, and the one that was chosen gone.
+        if ui.lists[k].shown != t.1 { ui.watch.picked(table) }
+    }
     for n in 0..ui.lists[k].rows.len() {
         let r = ui.lists[k].rows[n]
         // `next` holds the rows of the run before.
         if ui.lists[k].next.any({ was => was.id == r.id && was.index == r.index }) { continue }
-        let slot = r.id.slot
-        while slot != ichor.tree.NONE && !(ui.role_of(slot) is .Row) { slot = ui.tree.first_child(slot) }
-        if slot != ichor.tree.NONE { ui.watch.changed([slot]) }
+        if ui.row_inside(r.id.slot) is .Some(slot) { ui.watch.changed([slot]) }
     }
 }
 
+/// The `Row` that a row of a list consists of.
+fn Ui.row_inside(ui: Ui, slot: u32) -> Option<u32> {
+    let at = slot
+    while !(ui.role_of(at) is .Row) {
+        at = ui.tree.first_child(at)
+        if at == ichor.tree.NONE { return .None }
+    }
+    .Some(at)
+}
+
 /// The table around the node in `slot`, if it has an `on_pick`.
-priv fn Ui.table_around(ui: Ui, slot: u32) -> Option<ichor.core.NodeId> {
+fn Ui.table_around(ui: Ui, slot: u32) -> Option<ichor.core.NodeId> {
     let up = ui.tree.parent_of(slot)
     while up != ichor.tree.NONE {
         if ui.listens(ui.tree.id_at(up), .Pick) { return .Some(ui.tree.id_at(up)) }
@@ -532,7 +563,7 @@ priv fn Ui.table_around(ui: Ui, slot: u32) -> Option<ichor.core.NodeId> {
 }
 
 /// The index of the row that the node in `slot` is in.
-priv fn Ui.row_around(ui: Ui, slot: u32) -> Option<u64> {
+fn Ui.row_around(ui: Ui, slot: u32) -> Option<u64> {
     let up = slot
     while up != ichor.tree.NONE {
         for l in ui.lists { for r in l.rows { if r.id == ui.tree.id_at(up) { return .Some(r.index) } } }
@@ -547,9 +578,10 @@ fn Ui.can_pick(ui: Ui, slot: u32) -> bool { ui.table_around(slot) is .Some(_) &&
 /// How large the table in `slot` is, or where the node is in one.
 fn Ui.grid_of(ui: Ui, slot: u32, role: ichor.access.Role) -> ichor.access.Grid {
     match role {
-        .Table => {
+        .Table | .Tree => {
             let .Some(k) = ui.list_inside(ui.tree.id_at(slot)) else { return .None }
-            .Size { rows: ui.lists[k].count, columns: ui.columns_in(slot) }
+            let columns = ui.columns_in(slot)
+            .Size { rows: ui.lists[k].count, columns: if columns == 0 && role is .Tree { 1 } else { columns } }
         }
         .Row => if ui.row_around(slot) is .Some(i) { .Row(i) } else { .None }
         .Cell | .ColumnHeader => {

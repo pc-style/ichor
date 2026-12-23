@@ -1,0 +1,291 @@
+/// A tree, such as the folders and files of a project. The rows that show are those of a `ui.list`, so there can be
+/// any number of them, and everything that `ui.table` has works here as well.
+///
+/// ```text
+/// fn Project.pick(mut me: Project, p: ichor.Pick) { me.tree.pick(p) { of, out => inside(me.all, of, mut out) } }
+///
+/// ui.tree("Files") { ui =>
+///     ui.on_pick() { p => me.pick(p) }?
+///     ui.on_letters() { word => me.tree.find(word) { key => me.all[key].name } }?
+///     ui.list(mut me, me.tree.len(), { me, i => me.tree.row(i).key }, show: me.tree.chosen.show) { ui, me, i =>
+///         let row = me.tree.row(i)
+///         let on = me.tree.chosen.has(row.key)
+///         ui.row(if on { CHOSEN } else { LINE }) { ui =>
+///             ui.role(.Row, me.all[row.key].name, selected: .Some(on))
+///             ui.branch(row)
+///             ui.text(me.all[row.key].name)
+///         }
+///     }
+/// }
+/// ```
+///
+/// The application owns the data, and beside it an `Outline`. It says what is in a branch when one opens, and calls
+/// `Outline.fill` when the data is not as before.
+namespace ichor
+
+/// What is in a branch, as the application names it.
+@derive(Copy, Eq, Show)
+pub struct Child {
+    /// What the row is known by, as in `ui.list`. No other row of the tree has this key, so a branch cannot be
+    /// inside itself.
+    pub key: u64
+    /// It can be opened, also while there is nothing in it.
+    pub branch: bool = false
+}
+
+/// A row that shows.
+@derive(Copy, Eq, Hash, Show)
+pub struct OutlineRow {
+    pub key: u64
+    /// Which one it is of those in the same branch, from 0 on, and how many these are.
+    pub at: u32
+    pub of: u32
+    /// How many branches it is in.
+    pub level: u32
+    /// Whether this branch is open, or `None` for a row that has nothing to open.
+    pub open: Option<bool>
+}
+
+/// Which rows of a `ui.tree` show, and which of them are chosen.
+///
+/// A branch that closes lets go of the chosen rows in it. If the keys went on from one of these, they go on from the
+/// branch, and it is chosen in place of that row. What was open in it is open again when it opens the next time.
+@derive(Eq, Hash)
+pub struct Outline {
+    pub chosen: Chosen
+    priv rows: Vec<OutlineRow>
+    /// The keys of the branches that are open, in ascending order, also of those that do not show.
+    priv open: Vec<u64>
+}
+
+/// No row shows before the first `fill`.
+pub fn Outline.new() -> Outline { Outline { chosen: Chosen.new(), rows: [], open: [] } }
+
+/// How many rows show.
+pub fn Outline.len(t: Outline) -> u64 { t.rows.len() }
+
+pub fn Outline.row(t: Outline, i: u64) -> OutlineRow { t.rows[i] }
+
+/// Lists the rows again after the data changed. `children` adds what is in a branch, or at the top for `None`. It is
+/// asked once for each open branch that shows.
+///
+/// ```text
+/// me.tree.fill() { of, out => inside(me.all, of, mut out) }
+/// ```
+///
+/// It can use other parts of the state, but not `me` as a whole, because `me.tree` is lent out meanwhile.
+@inline
+pub fn Outline.fill(mut t: Outline, children: (Option<u64>, mut Vec<Child>) -> ()) {
+    t.rows.clear()
+    let more = Unfold { ask: .Some(.None) }
+    while more.next(t.open) is .Some(of) { children(of, mut more.kids) }
+    t.take(mut more)
+}
+
+/// Takes in what `ui.on_pick` says. `children` is the same as for `fill`, and is asked only when a branch opens.
+///
+/// Right opens the current branch, or goes to the first row in it. Left closes it, or goes to the branch around the
+/// current row.
+@inline
+pub fn Outline.pick(mut t: Outline, p: Pick, children: (Option<u64>, mut Vec<Child>) -> ()) {
+    let more = t.begin(p)
+    while more.next(t.open) is .Some(of) { children(of, mut more.kids) }
+    t.take(mut more)
+}
+
+/// `Chosen.find` among the rows that show. `name` is about the row with a key.
+@inline
+pub fn Outline.find(mut t: Outline, word: str, name: (u64) -> view str) -> bool {
+    // Blood refuses to call `name` in a block for `Chosen.find`.
+    let hunt = hunt_for(word, t.rows.len())
+    while t.chosen.wants(mut hunt) is .Some(ask) {
+        match ask {
+            .Key(i) => t.chosen.hear_key(mut hunt, i, t.rows[i].key)
+            .Name(i) => hunt.hear_name(i, name(t.rows[i].key), word)
+        }
+    }
+    hunt.whole
+}
+
+/// Does what needs no more rows, and says which branch opens.
+priv fn Outline.begin(mut t: Outline, p: Pick) -> Unfold {
+    let none = Unfold { ask: .None }
+    let .Fold { row, open } = p else {
+        t.chosen.pick(p, t.rows.len()) { i => t.rows[i].key }
+        return none
+    }
+    let i = row ?? t.chosen.place(t.rows.len()) { i => t.rows[i].key } ?? return none
+    if i >= t.rows.len() { return none }
+    let r = t.rows[i]
+    if r.open == .Some(!open) {
+        t.rows[i].open = .Some(open)
+        if !open {
+            t.close(i)
+            return none
+        }
+        let _ = try t.open.insert(place_in(t.open, r.key), r.key)
+        return Unfold { ask: .Some(.Some(r.key)), level: r.level + 1, to: i + 1 }
+    }
+    if row is .None {
+        let to: Option<u64> = if !open { t.around(i) } else if i + 1 < t.rows.len() && t.rows[i + 1].level > r.level { .Some(i + 1) } else { .None }
+        if to is .Some(k) { t.chosen.land(k, t.rows[k].key) }
+    }
+    none
+}
+
+/// Takes out the rows in branch `i`.
+priv fn Outline.close(mut t: Outline, i: u64) {
+    let r = t.rows[i]
+    let _ = try t.open.remove(place_in(t.open, r.key))
+    let past = i + 1
+    while past < t.rows.len() && t.rows[past].level > r.level { past += 1 }
+    t.chosen.shut(i, r.key, t.rows[i + 1..past])
+    t.rows.copy_within(i + 1, past, t.rows.len() - past)
+    t.rows.truncate(t.rows.len() - (past - i - 1))
+}
+
+/// The branch that row `i` is in.
+priv fn Outline.around(t: Outline, i: u64) -> Option<u64> {
+    let level = t.rows[i].level
+    if level == 0 { return .None }
+    let at = i
+    while t.rows[at].level >= level { at -= 1 }
+    .Some(at)
+}
+
+/// Puts the rows that `w` found where they belong.
+priv fn Outline.take(mut t: Outline, mut w: Unfold) {
+    let more = w.found.len()
+    if more == 0 { return }
+    let tail = t.rows.len() - w.to
+    t.rows.append_copy(w.found)
+    if tail == 0 { return }
+    t.rows.copy_within(w.to + more, w.to, tail)
+    let to = t.rows.slice_mut(w.to, w.to + more)
+    for i in 0..more { to[i] = w.found[i] }
+}
+
+/// Goes through open branches in the order in which they show.
+priv struct Unfold {
+    /// Whose children to ask for first.
+    ask: Option<Option<u64>>
+    kids: Vec<Child> = []
+    level: u32 = 0
+    /// Where the rows go that it finds.
+    to: u64 = 0
+    found: Vec<OutlineRow> = []
+    /// Rows that are not in `found` yet, the next one last.
+    todo: Vec<OutlineRow> = []
+    asked: bool = false
+}
+
+/// Takes in the children that were asked for, and goes on to the next open branch.
+priv fn Unfold.next(mut w: Unfold, open: [u64]) -> Option<Option<u64>> {
+    if !w.asked {
+        w.asked = true
+        return w.ask
+    }
+    let n = w.kids.len()
+    for i in 0..n {
+        let k = w.kids[n - 1 - i]
+        w.todo.push(OutlineRow { key: k.key, at: (n - 1 - i).to_u32(), of: n.to_u32(), level: w.level, open: if k.branch { .Some(holds_key(open, k.key)) } else { .None } })
+    }
+    w.kids.clear()
+    while w.todo.try_pop() is .Some(one) {
+        w.found.push(one)
+        if one.open == .Some(true) {
+            w.level = one.level + 1
+            return .Some(.Some(one.key))
+        }
+    }
+    .None
+}
+
+// ---- In a view
+
+/// The container around the rows, as `ui.table` is. With `ui.heads` and cells a tree has columns, and `ui.branch` goes
+/// in the first cell. `name` says what the tree is for. Only a screen reader says it.
+@inline
+pub fn Ui.tree(mut ui: Ui, name: str, options: TableOptions = TableOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_table(site, .Tree, name, options)
+    defer ui.close_table(move box)
+    body(mut ui)?
+}
+
+/// How far a row stands to the right of the branch that it is in.
+priv const STEP: f32 = 16.0
+
+/// The room for the triangle.
+priv const TWIST: f32 = 20.0
+
+/// What a tool hears about a row of a tree, and where its triangle is.
+@derive(Copy)
+struct Fork {
+    row: OutlineRow
+    /// What `ui.branch` drew. The triangle is at its right end.
+    node: ichor.core.NodeId
+    /// The last build in which the view said it.
+    run: u32
+}
+
+/// Moves what follows in the row to its level, and draws the triangle of a branch. Call it in a row of a `ui.tree`,
+/// after `ui.role(.Row, ..)`.
+///
+/// A press on the triangle, or next to it in the height of the row, comes to `ui.on_pick` as `Pick.Fold`. It chooses
+/// nothing. A screen reader hears the level of the row, its place in the branch and whether it is open.
+pub fn Ui.branch(mut ui: Ui, row: OutlineRow, @caller site: std.Site) {
+    let left = row.level.to_f32() * STEP
+    let id = ui.leaf(site, Node { style: Style { width: .Fixed(left + TWIST), height: .Fixed(TWIST) } }, "")
+    if !(ui.pass is .Build) { return }
+    ui.say_branch(row, id)
+    let .Some(open) = row.open else { return }
+    let s = ui.open_canvas(id)
+    // Its size is known, so a new one is right at once, as with an icon.
+    s.begin(ichor.Size { w: left + TWIST, h: TWIST })
+    s.in_text_color = true
+    let x = left + TWIST * 0.5
+    draw_line(mut s, ichor.Color {}, 1.5, if open { [(x - 3.5, 8.25), (x, 11.75), (x + 3.5, 8.25)] } else { [(x - 1.75, 6.5), (x + 1.75, 10.0), (x - 1.75, 13.5)] })
+    ui.close_canvas(id, move s)
+}
+
+/// Notes the branch with the row around this call.
+priv fn Ui.say_branch(mut ui: Ui, row: OutlineRow, node: ichor.core.NodeId) {
+    let slot = ui.tree.current().slot
+    while !(ui.role_of(slot) is .Row) {
+        slot = ui.tree.parent_of(slot)
+        if slot == ichor.tree.NONE { return }
+    }
+    let i = slot.to_u64()
+    let was = ui.about[i].fork
+    ui.about[i].fork = .Some(Fork { row, node, run: ui.run })
+    if !(was is .Some(f) && f.row == row) { ui.watch.changed([slot]) }
+}
+
+/// What the triangle in row `i` of a list asks for, if it is at `x` in the window.
+fn Ui.fold_at(ui: Ui, k: u64, i: u64, x: f32) -> Option<Pick> {
+    for r in ui.lists[k].rows {
+        if r.index != i { continue }
+        let row = ui.row_inside(r.id.slot)?
+        let fork = ui.about[row.to_u64()].fork?
+        let open = fork.row.open?
+        let box = ui.boxes[fork.node.slot.to_u64()]
+        let right = box.x + box.w
+        return if x >= right - TWIST && x < right { .Some(.Fold { row: .Some(i), open: !open }) } else { .None }
+    }
+    .None
+}
+
+/// What a tool hears about the row in `slot`.
+fn Ui.branch_of(ui: Ui, slot: u32) -> Option<OutlineRow> {
+    let i = slot.to_u64()
+    if ui.told[i] == 0 { return .None }
+    ui.about[i].fork.map({ move f => f.row })
+}
+
+/// Opens or closes a branch for a tool.
+fn Ui.fold_for<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, open: bool, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(table) = ui.table_around(node.slot) else { return }
+    if ui.branch_of(node.slot).and_then({ move r => r.open }) != .Some(!open) { return }
+    ui.tables.wish = .Some(.Fold { row: ui.row_around(node.slot), open })
+    let _ = ui.deliver(mut state, table, .Pick, view)
+}
