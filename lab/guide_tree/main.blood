@@ -18,6 +18,10 @@ struct Files {
     all: Vec<File>
     tree: ichor.Outline
     asks: ichor.work.Asks<Read>
+    /// What the field says.
+    go_to: str = ""
+    /// The path to go to, until its folders have been read.
+    wanted: Option<str> = .None
 }
 
 /// What a worker has to do: list the folder with this path.
@@ -45,11 +49,25 @@ fn read(mut all: Vec<File>, mut asks: ichor.work.Asks<Read>, k: u64) {
 }
 
 fn Files.pick(mut me: Files, p: ichor.Pick) {
+    me.wanted = .None
     me.tree.pick(p) { folder, out =>
         read(mut me.all, mut me.asks, folder ?? 0)
         inside(me.all, folder, mut out)
     }
 }
+
+/// Goes on to the path that is wanted, as far as its folders have been read.
+fn Files.seek(mut me: Files) {
+    let path = me.wanted.clone() ?? return
+    let there = me.tree.show({ key => way(me.all[key].path, path) }) { folder, out =>
+        read(mut me.all, mut me.asks, folder ?? 0)
+        inside(me.all, folder, mut out)
+    }
+    if there || !me.all.any({ f => f.reading.waiting() }) { me.wanted = .None }
+}
+
+/// What a row with the path `at` is to the one with the path `to`.
+fn way(at: str, to: str) -> ichor.Where { if at == to { .Here } else if to.starts_with("$at/") { .Inside } else { .Elsewhere } }
 
 impl ichor.work.Program<Read, Result<Vec<Found>, str>> for Files {
     fn take_asks(mut me: Files) -> ichor.work.Asks<Read> { me.asks.take() }
@@ -59,7 +77,7 @@ impl ichor.work.Program<Read, Result<Vec<Found>, str>> for Files {
             if !me.all[k].reading.land(ticket, problem.clone()) { continue }
             if answer is .Ok(found) { for f in found { me.add(k, f) } }
             me.tree.fill() { folder, out => inside(me.all, folder, mut out) }
-            return
+            return me.seek()
         }
     }
 }
@@ -70,11 +88,21 @@ fn Files.add(mut me: Files, folder: u64, f: Found) {
 }
 
 const LINE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(24.0), gap: 8.0, align_y: .Center }
-const CHOSEN: ichor.Style = ichor.Style { fill: ichor.Color.hex(0x2d54c2), ..LINE }
-const QUIET: ichor.Color = ichor.Color.hex(0xa8b0bb)
+const CHOSEN: ichor.Style = ichor.Style { fill: ichor.ACCENT, color: ichor.ON_ACCENT, ..LINE }
 
 fn files(mut ui: ichor.Ui, mut me: Files) {
     try {
+        ui.row(width: .Fill(1.0), pad: ichor.Edges.all(8.0)) { ui =>
+            ui.on_key() { k =>
+                let enter = k.is_press(.Enter)
+                if enter {
+                    me.wanted = .Some("${me.all[0].path}/${me.go_to}")
+                    me.seek()
+                }
+                enter
+            }?
+            ui.field("Go to a file", mut me.go_to)?
+        }
         ui.tree("Files") { ui =>
             ui.on_pick(one: true) { p => me.pick(p) }?
             ui.on_letters() { word => me.tree.find(word) { key => me.all[key].name } }?
@@ -92,8 +120,8 @@ fn file(mut ui: ichor.Ui, me: Files, row: ichor.OutlineRow) {
         ui.branch(row)
         ui.text(me.all[row.key].name)
         match me.all[row.key].reading {
-            .Waiting(_) => ui.text("Reading", color: QUIET)
-            .Ready(.Some(why)) => ui.text(why, color: QUIET)
+            .Waiting(_) => ui.text("Reading", color: ichor.PLACEHOLDER)
+            .Ready(.Some(why)) => ui.text(why, color: ichor.PLACEHOLDER)
             _ => {}
         }
     }
@@ -107,7 +135,7 @@ fn list(job: Read) -> Result<Vec<Found>, str> needs { std.sys.Fs } {
 
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
-    let options = ichor.platform.WindowOptions { title: "Files", appearance: .Some(.Dark), size: ichor.Size { w: 360.0, h: 480.0 } }
+    let options = ichor.platform.WindowOptions { title: "Files", size: ichor.Size { w: 360.0, h: 480.0 } }
     provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
         let _ = ichor.work.staff<Read, Result<Vec<Found>, str>, Files>({ orders, done =>
             ichor.work.serve(2, orders, done) { move job, _ => list(job) }
@@ -169,4 +197,28 @@ test "no order of clicks, keys and answers breaks a rule" {
     let app = ichor.testing.job_app(files, job_name, answer)
     app.app.targets = { me, calls => calls.list(mut me.tree.chosen.show) }
     ichor.testing.prove(app, app.start(Files.new("home")), ichor.testing.basics(), keys: ["Tab", "Down", "Right", "Left"], answers: answers)
+}
+
+test "a path that is typed leads to its file, through folders that nobody has read" {
+    let s = ichor.testing.show_jobs(files, Files.new("home"), job_name, answer)
+    s.finish("read home", .Done("books/ notes.txt"))
+    s.click(.TextField, "Go to a file")
+    s.type_text("books/old/dune.txt")
+    s.press("Enter")
+    s.finish("read home/books", .Done("old/ emma.txt"))
+    s.finish("read home/books/old", .Done("dune.txt"))
+    assert s.find(.Row, "dune.txt").selected == .Some(true)
+    // The next key is still for the field.
+    assert s.find(.TextField, "Go to a file").focused
+}
+
+test "who has picked something else stays there" {
+    let s = ichor.testing.show_jobs(files, Files.new("home"), job_name, answer)
+    s.finish("read home", .Done("books/ notes.txt"))
+    s.click(.TextField, "Go to a file")
+    s.type_text("books/dune.txt")
+    s.press("Enter")
+    s.click(.Row, "notes.txt")
+    s.finish("read home/books", .Done("dune.txt"))
+    assert s.find(.Row, "notes.txt").selected == .Some(true) && s.find(.Row, "dune.txt").selected == .Some(false)
 }

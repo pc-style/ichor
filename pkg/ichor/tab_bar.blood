@@ -1,0 +1,266 @@
+/// Tabs that hold more than a name, such as the open files of an editor. Where each has only a name and the choice is a
+/// value, `ui.tabs` is shorter.
+///
+/// ```text
+/// ui.tab_bar("Open files") { ui =>
+///     for i in 0..me.files.len() {
+///         ui.keyed(me.files[i].id) { ui =>
+///             let name = me.files[i].name.clone()
+///             ui.tab(if me.files[i].saved { name } else { "$name, not saved" }, me.files[i].id == me.front) { ui =>
+///                 ui.on_choose() { how => me.show(i, how) }?
+///                 ui.text(name)
+///                 if !me.files[i].saved { ui.text("●", text_size: 9.0) }
+///                 ui.close_button("Close $name") { me.close(i) }?
+///             }
+///         }
+///     }
+/// }
+/// ```
+///
+/// Tab stops once, at the chosen tab. The Left and Right arrows, Home and End choose another, and the focus goes along.
+/// Delete and Backspace press the close button of the tab with the focus. When that tab closes, the focus goes on to the
+/// one that the application chooses next.
+///
+/// Tabs that find no room scroll, also with a wheel that only turns up and down. One that is chosen comes into view.
+namespace ichor
+
+pub struct TabBarOptions { pub style: Style = TAB_BAR }
+
+/// It shows no scroll bar, which would lie over the lower part of the tabs and take presses there.
+pub const TAB_BAR: Style = Style { scroll_x: true, bar: ichor.Color {}, ..TABS }
+
+/// The container around the tabs. `name` says what they are for. Only a screen reader says it.
+@inline
+pub fn Ui.tab_bar(mut ui: Ui, name: str, options: TabBarOptions = TabBarOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_tab_bar(site, name, options.style)
+    defer ui.close_tab_bar(move box)
+    body(mut ui)?
+}
+
+pub struct BarTabOptions {
+    pub style: Style = TAB
+    /// While it is the chosen one.
+    pub chosen: Style = CHOSEN_TAB
+    /// A click moves the focus here. Turn it off when `on_choose` moves it to what the tab shows.
+    pub focus_on_click: bool = true
+}
+
+/// One tab, with whatever the block draws in it. `on` says whether it is the chosen one.
+///
+/// A screen reader says `label` in place of the text in the tab. So write there what the user sees in another way, such
+/// as "main.blood, not saved" for a dot.
+@inline
+pub fn Ui.tab(mut ui: Ui, label: str, on: bool, options: BarTabOptions = BarTabOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_tab(site, label, on, options)
+    defer ui.close(move box)
+    body(mut ui)?
+}
+
+/// How the user chose a tab.
+@derive(Copy, Eq, Show)
+pub enum TabChoice {
+    /// With a click, Enter or Space, or by a tool. The handler may move the focus to what the tab shows.
+    Press
+    /// With an arrow key, Home or End. Leave the focus in the bar, for the next arrow key.
+    Arrow
+}
+
+/// Runs `act` when the tab around this call is chosen, and ends the pass.
+@inline
+pub fn Ui.on_choose(mut ui: Ui, act: (TabChoice) -> ()) fails { Done } {
+    if ui.hears_choice() {
+        act(ui.tab_bars.how)
+        ui.done()?
+    }
+}
+
+// Blood refuses `requires` on `on_choose` itself when `Ui.tab` around it borrows its label from the state.
+fn Ui.hears_choice(mut ui: Ui) -> bool requires ui.nodes[ui.here().slot.to_u64()].tab is .Tab {
+    if ui.pass is .Build { ui.set_clickable(ui.here(), true) }
+    ui.hears(ui.here(), .Click)
+}
+
+pub struct CloseButtonOptions { pub style: Style = CLOSE_BUTTON }
+
+pub const CLOSE_BUTTON: Style = Style {
+    pad: ichor.Edges { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0 }
+    radius: 4.0
+    hover: Tint { fill: ichor.Color { rgba: 0x40808080 } }
+    pressed: Tint { fill: ichor.Color { rgba: 0x60808080 } }
+}
+
+/// The cross in a tab. A click on it does not choose the tab, and it takes no focus. Only a screen reader says `label`.
+@inline
+pub fn Ui.close_button(mut ui: Ui, label: str, options: CloseButtonOptions = CloseButtonOptions {}, act: () -> (), @caller site: std.Site) fails { Done } {
+    let id = ui.draw_cross(site, label, options.style)
+    if ui.hears(id, .Click) {
+        act()
+        ui.done()?
+    }
+}
+
+/// What a node is to a tab bar.
+@derive(Copy, Eq)
+pub enum TabPart { None, Bar, Tab, Close }
+
+/// What the interface notes about tab bars. Nothing in here matters after an event.
+struct TabBars {
+    /// Of the bar that the view is in.
+    priv first: Option<ichor.core.NodeId> = .None
+    priv chosen: Option<ichor.core.NodeId> = .None
+    /// Chosen tabs that were not when their bar was last built.
+    priv fresh: Vec<ichor.core.NodeId> = []
+    how: TabChoice = .Press
+}
+
+fn Ui.open_tab_bar(mut ui: Ui, site: std.Site, name: str, style: Style) -> Open {
+    let box = ui.open_node(site_of(site, .TabBar), Node { flow: .Row, tab: .Bar, style })
+    ui.say(.TabList, name)
+    ui.tab_bars.first = .None
+    ui.tab_bars.chosen = .None
+    box
+}
+
+fn Ui.close_tab_bar(mut ui: Ui, move box: Open) {
+    if ui.pass is .Build {
+        let (at, was) = ui.locals.take<u64>(ui.here(), 0)
+        let now: u64 = 0
+        if ui.tab_bars.chosen is .Some(id) {
+            now = ui.tree.key[id.slot.to_u64()]
+            if now != was { ui.tab_bars.fresh.push(id) }
+        } else if ui.tab_bars.first is .Some(id) {
+            // Tab has to stop somewhere.
+            ui.wants[id.slot.to_u64()].next &= ~NO_TAB_FOCUS
+        }
+        ui.locals.put<u64>(at, mut now)
+    }
+    ui.close(move box)
+}
+
+fn Ui.open_tab(mut ui: Ui, site: std.Site, label: str, on: bool, options: BarTabOptions) -> Open {
+    let box = ui.open_node(site_of(site, .Tab), Node { flow: .Row, tab: .Tab, focus_on_click: options.focus_on_click, style: if on { options.chosen } else { options.style } })
+    if !(ui.pass is .Build) { return box }
+    let id = ui.here()
+    ui.say(.Tab, label, ichor.access.State { selected: .Some(on) })
+    if ui.tab_bars.first is .None { ui.tab_bars.first = .Some(id) }
+    if !on {
+        ui.note_wants(id, NO_TAB_FOCUS)
+        return box
+    }
+    ui.tab_bars.chosen = .Some(id)
+    // The focus goes along from another tab, also from one that has just closed, and from behind a question.
+    let bar = ui.tab_bar_of(id)
+    if goes_along(ui.tab_among(ui.input.state.focus, bar), id) || goes_along(ui.tab_among(ui.input.state.behind, bar), id) {
+        ui.input.focus_asked(id)
+        // It looks chosen, so the user can tell without the ring.
+        ui.known = .Some(id)
+    }
+    box
+}
+
+priv fn goes_along(from: Option<ichor.core.NodeId>, to: ichor.core.NodeId) -> bool { from.is_some() && from != .Some(to) }
+
+fn Ui.draw_cross(mut ui: Ui, site: std.Site, label: str, style: Style) -> ichor.core.NodeId {
+    let box = ui.open_node(site_of(site, .Close), Node { flow: .Row, tab: .Close, focus_on_click: false, focus_on_tab: false, style })
+    defer ui.close(move box)
+    let id = ui.here()
+    ui.say(.Button, label)
+    if ui.pass is .Build { ui.set_clickable(id, true) }
+    ui.cross()
+    id
+}
+
+/// Two lines in a square, in the color of the text around it.
+priv fn Ui.cross(mut ui: Ui, @caller site: std.Site) {
+    let id = ui.leaf(site, Node { style: Style { width: .Fixed(10.0), height: .Fixed(10.0) } }, "")
+    if !(ui.pass is .Build) { return }
+    let s = ui.open_canvas(id)
+    s.begin(ichor.Size { w: 10.0, h: 10.0 })
+    s.in_text_color = true
+    draw_line(mut s, ichor.Color {}, 1.5, [(2.0, 2.0), (8.0, 8.0)])
+    draw_line(mut s, ichor.Color {}, 1.5, [(8.0, 2.0), (2.0, 8.0)])
+    ui.close_canvas(id, move s)
+}
+
+/// The bar that a tab is in, or the tab itself when there is none.
+priv fn Ui.tab_bar_of(ui: Ui, tab: ichor.core.NodeId) -> ichor.core.NodeId {
+    let at = ui.tree.parent_of(tab.slot)
+    while at != ichor.tree.NONE {
+        if ui.nodes[at.to_u64()].tab is .Bar { return ui.tree.id_at(at) }
+        at = ui.tree.parent_of(at)
+    }
+    tab
+}
+
+/// The tab of `bar` that is on the path.
+priv fn Ui.tab_among(ui: Ui, path: Vec<ichor.core.NodeId>, bar: ichor.core.NodeId) -> Option<ichor.core.NodeId> {
+    let inside = false
+    for id in path {
+        if inside && ui.tree.contains(id) && ui.nodes[id.slot.to_u64()].tab is .Tab { return .Some(id) }
+        if id == bar { inside = true }
+    }
+    .None
+}
+
+/// The tab that a key goes to from `tab`. The arrows go around at the ends.
+priv fn Ui.tab_by_key(ui: Ui, bar: ichor.core.NodeId, tab: ichor.core.NodeId, key: ichor.event.KeyName) -> Option<ichor.core.NodeId> {
+    let first: Option<ichor.core.NodeId> = .None
+    let (last, before, after) = (first, first, first)
+    let at = ui.after(bar.slot)
+    while at != ichor.tree.NONE && ui.holds(bar.slot, at) {
+        let id = ui.tree.id_at(at)
+        if ui.nodes[at.to_u64()].tab is .Tab && ui.is_clickable(id) {
+            if first is .None { first = .Some(id) }
+            if last == .Some(tab) { after = .Some(id) }
+            if id == tab { before = last }
+            last = .Some(id)
+        }
+        at = ui.after(at)
+    }
+    match key {
+        .Home => first
+        .End => last
+        .Left => if before.is_some() { before } else { last }
+        _ => if after.is_some() { after } else { first }
+    }
+}
+
+priv fn Ui.cross_in(ui: Ui, tab: ichor.core.NodeId) -> Option<ichor.core.NodeId> {
+    let at = ui.after(tab.slot)
+    while at != ichor.tree.NONE && ui.holds(tab.slot, at) {
+        if ui.nodes[at.to_u64()].tab is .Close { return .Some(ui.tree.id_at(at)) }
+        at = ui.after(at)
+    }
+    .None
+}
+
+/// Does what a key means to the bar while one of its tabs has the focus itself. Returns whether it means anything.
+fn Ui.key_in_bar<S: std.Storable>(mut ui: Ui, mut state: S, bar: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+    let k = ui.key
+    if !k.down || k.mods != (ichor.event.Mods {}) { return false }
+    let tab = ui.focused() ?? return false
+    if !(ui.nodes[tab.slot.to_u64()].tab is .Tab) || ui.tab_bar_of(tab) != bar { return false }
+    if k.name is .Delete | .Backspace {
+        let cross = ui.cross_in(tab) ?? return false
+        // Holding the key closes one. After a click nobody sees that the tab has the focus, and the key only shows it.
+        if !k.repeat && ui.ringed { let _ = ui.activate(mut state, cross, view) }
+        return true
+    }
+    if !(k.name is .Left | .Right | .Home | .End) { return false }
+    let to = ui.tab_by_key(bar, tab, k.name) ?? return true
+    if to != tab {
+        ui.tab_bars.how = .Arrow
+        let _ = ui.activate(mut state, to, view)
+        ui.tab_bars.how = .Press
+    }
+    true
+}
+
+/// Scrolls bars to the tabs that were chosen in this event. What is around a bar stays where it is.
+fn Ui.show_chosen_tabs(mut ui: Ui) {
+    for k in 0..ui.tab_bars.fresh.len() {
+        let id = ui.tab_bars.fresh[k]
+        if ui.tree.contains(id) { ui.reveal_part(id, ui.rect(id), ui.tab_bar_of(id).slot) }
+    }
+    ui.tab_bars.fresh.clear()
+}

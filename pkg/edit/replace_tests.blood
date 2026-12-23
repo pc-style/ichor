@@ -1,0 +1,138 @@
+namespace ichor.edit_tests
+
+/// What another program made of a file, and where the lines are that it left alone.
+priv struct Rewrite {
+    old: str = ""
+    new: str = ""
+    /// Of each line of the old text: where it begins there, how long it is, and where it begins in the new one.
+    lines: Vec<(u64, u64, Option<u64>)> = []
+    /// Every line has still the number that it had.
+    aligned: bool = true
+}
+
+priv const COMMON: [str; 3] = ["", "}", "  é"]
+priv const BREAKS: [str; 2] = ["\n", "\r\n"]
+
+/// With `common`, some lines are in the file several times, and then nobody can say which of them was left alone.
+priv fn rewrite(mut t: std.Tape, common: bool) -> Rewrite {
+    let r = Rewrite {}
+    let count = t.pick(12)
+    let fresh: u64 = 100
+    let still = t.pick(3) == 0
+    for n in 0..count {
+        // The last line may have no break.
+        let ends = if n + 1 == count && t.pick(2) == 0 { "" } else { BREAKS[t.pick(2)] }
+        let words = if common && t.pick(3) == 0 { COMMON[t.pick(3)].clone() } else { "w$n é日 x" }
+        let at = r.old.len()
+        r.old.push("$words$ends")
+        let left: Option<u64> = .None
+        for _ in 0..if still { 0u64 } else { t.pick(5).saturating_sub(2) } {
+            fresh += 1
+            r.new.push(if common && t.pick(2) == 0 { "${COMMON[t.pick(3)]}\n" } else { "n$fresh\n" })
+            r.aligned = false
+        }
+        match t.pick(12) {
+            0 if !still => r.aligned = false
+            1 => r.new.push("  $words$ends")
+            2 => r.new.push("$words;$ends")
+            3 => r.new.push("${words.replace("é", if t.pick(2) == 0 { "è" } else { "ĩ" })}$ends")
+            4 => {
+                fresh += 1
+                r.new.push("n$fresh$ends")
+            }
+            5 if ends != "" => r.new.push("$words${if ends == "\n" { "\r\n" } else { "\n" }}")
+            _ => {
+                left = .Some(r.new.len())
+                r.new.push("$words$ends")
+            }
+        }
+        r.lines.push((at, words.len(), left))
+    }
+    r
+}
+
+test "a text that is replaced reads as the new one, and what is the same in both stays where it is" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 1000) { mut t =>
+        let common = t.pick(3) == 0
+        let r = rewrite(mut t, common)
+        t.show("old", r.old)
+        t.show("new", r.new)
+        stays(mut t, r, common)
+    }
+}
+
+priv fn stays(mut t: std.Tape, r: Rewrite, common: bool) -> bool {
+    let d = ichor.edit.Document.new(r.old)
+    d.place(t.pick(r.old.len() + 1).to_u32())
+    d.place(t.pick(r.old.len() + 1).to_u32(), extend: true)
+    let notes: Vec<ichor.edit.Note> = [ichor.edit.Note { from: at.to_u32(), to: (at + n).to_u32() } for (at, n, _) in r.lines if n > 0]
+    if !d.put_notes(move notes, d.stamp()) { return false }
+    let (was, stamp) = (d.selection(), d.stamp())
+    let places = [d.text().place(at) for at in [was.anchor, was.caret]]
+    d.replace(r.new)
+    if d.read() != r.new { return false }
+    let is = d.selection()
+    t.show("selection", (was, is))
+    if r.old == r.new { return d.stamp() == stamp && is == was && !d.undo() }
+    if !common {
+        for (at, n, left) in r.lines {
+            let .Some(to) = left else { continue }
+            for (a, b) in [(was.anchor, is.anchor), (was.caret, is.caret)] {
+                if a.to_u64() >= at && a.to_u64() <= at + n && b.to_u64() != to + a.to_u64() - at { return false }
+            }
+            if !d.notes().any({ m => m.from.to_u64() == to && m.to.to_u64() == to + n }) { return false }
+        }
+        if r.aligned && [d.text().place(at).line for at in [is.anchor, is.caret]] != [p.line for p in places] { return false }
+    }
+    // It is one step for the user.
+    if !d.undo() || d.read() != r.old || d.selection() != was || d.stamp() != stamp || d.undo() { return false }
+    d.redo() && d.read() == r.new && d.selection() == is
+}
+
+/// Where the caret is after `old`, which has a `|` at it, was replaced by `new`.
+priv fn replaced(old: str, new: str) -> str {
+    let at = old.find("|") ?? 0
+    let d = ichor.edit.Document.new(old.replace("|", ""))
+    d.place(at.to_u32())
+    d.replace(new)
+    assert d.read() == new
+    let caret = d.selection().caret.to_u64()
+    "${new[0..caret]}|${new[caret..]}"
+}
+
+test "a caret in a line that differs stays as close to where it was as it can" {
+    // Other line breaks, another indentation, and a word further on.
+    assert replaced("one\ntwo|\nthree\n", "one\r\ntwo\r\nthree\r\n") == "one\r\ntwo|\r\nthree\r\n"
+    assert replaced("if a {\n  go|()\n}\n", "if a {\n    go()\n}\n") == "if a {\n    go|()\n}\n"
+    assert replaced("let a = 1|0\n", "let count = 10\n") == "let count = 1|0\n"
+    // The line is another one, and as long or shorter.
+    assert replaced("a\nabc|def\nb\n", "a\nuvwxyz\nb\n") == "a\nuvw|xyz\nb\n"
+    assert replaced("a\nabcde|f\nb\n", "a\nxy\nb\n") == "a\nxy|\nb\n"
+    // More lines came before it or after it, or some went.
+    assert replaced("a\nlet x = |1\nb\n", "a\n// new\n// more\nlet x = 12\nb\n") == "a\n// new\n// more\nlet x = |12\nb\n"
+    assert replaced("a\nlet x = |1\nb\n", "a\nlet x = 12\n// new\nb\n") == "a\nlet x = |12\n// new\nb\n"
+    assert replaced("a\nold\nlet x = |1\nb\n", "a\nlet x = 12\nb\n") == "a\nlet x = |12\nb\n"
+    // Its line went, or everything did.
+    assert replaced("a\ngo|ne\nb\n", "a\nb\n") == "a\n|b\n"
+    assert replaced("a\ngo|ne\nb\n", "") == "|"
+    // Letters that share their first or their last byte, and signs of several characters.
+    assert replaced("é|a\n", "èa\n") == "è|a\n" && replaced("é|a\n", "ĩa\n") == "ĩ|a\n"
+    assert replaced("x👩🏽‍💻|y\n", "x👩🏽y\n") == "x👩🏽|y\n"
+}
+
+test "lines that are there more than once stay as well when those around them do" {
+    // A line that is there once more further on, with more lines than before on both sides of it.
+    assert replaced("a\nx\n}|\ny\nb\n}\nc\n", "new\na\n1\n2\n}\n3\n4\nb\n}\nc\nnew\n") == "new\na\n1\n2\n}|\n3\n4\nb\n}\nc\nnew\n"
+    // Equal lines next to one that stays, before and after what differs.
+    assert replaced("a\n}\n}|\nmany words 1\nb\n", "new\na\n}\n}\nmore\nmany words 2\nb\nnew\n") == "new\na\n}\n}|\nmore\nmany words 2\nb\nnew\n"
+    assert replaced("a\nmany words 1\n}|\n}\nb\n", "new\na\nmany words 2\nmore\n}\n}\nb\nnew\n") == "new\na\nmany words 2\nmore\n}|\n}\nb\nnew\n"
+    let brace = "fn a() {\n    one()\n}\n\nfn b() {\n    two()\n}\n\nfn c() {\n    three()\n}\n"
+    // The first function goes, and one comes in at the end of the second.
+    assert replaced(brace.replace("three()\n}", "three()\n|}"), "fn b() {\n    two()\n    more()\n}\n\nfn c() {\n    three()\n}\n") == "fn b() {\n    two()\n    more()\n}\n\nfn c() {\n    three()\n|}\n"
+    assert replaced(brace.replace("two()\n}\n", "two()\n}\n|"), "fn b() {\n    two()\n    more()\n}\n\nfn c() {\n    three()\n}\n") == "fn b() {\n    two()\n    more()\n}\n|\nfn c() {\n    three()\n}\n"
+}
+
+test "a line that went to another place takes no other one with it" {
+    assert replaced("e\na\nb|\nc\nd\n", "a\nb\nc\nd\ne\n") == "a\nb|\nc\nd\ne\n"
+    assert replaced("a\nb\nc|\nd\ne\n", "e\na\nb\nc\nd\n") == "e\na\nb\nc|\nd\n"
+}

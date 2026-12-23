@@ -1,0 +1,118 @@
+/// Moving lines in and out, and starting a new line as far in as the one before.
+namespace ichor.edit_tests
+
+/// The text around a selection, which `[` and `]` mark in `text`, or `|` when nothing is selected. A `]` before the `[`
+/// means that the caret is at its start.
+priv fn marked(text: str) -> ichor.edit.Document {
+    let plain = text.replace("|", "").replace("[", "").replace("]", "")
+    let d = ichor.edit.Document.new(plain)
+    if text.contains("|") { d.place((text.find("|") ?? 0).to_u32()) } else {
+        let (a, b) = (text.find("[") ?? 0, text.find("]") ?? 0)
+        d.place((if a < b { a } else { a - 1 }).to_u32())
+        d.place((if a < b { b - 1 } else { b }).to_u32(), extend: true)
+    }
+    d
+}
+
+priv fn mark(d: ichor.edit.Document) -> str {
+    let (text, s) = (d.read(), d.selection())
+    let (from, to) = (std.num.min(s.anchor, s.caret).to_u64(), std.num.max(s.anchor, s.caret).to_u64())
+    if from == to { return "${text[0..from]}|${text[from..]}" }
+    let (a, b) = if s.anchor < s.caret { ("[", "]") } else { ("]", "[") }
+    "${text[0..from]}$a${text[from..to]}$b${text[to..]}"
+}
+
+priv fn moved(text: str, step: str, back: bool = false) -> str {
+    let d = marked(text)
+    d.indent(step, back)
+    let out = mark(d)
+    // At most one step, which has the selection too.
+    assert (d.undo() || out == text) && mark(d) == text && !d.undo()
+    assert out == text || d.redo() && mark(d) == out
+    out
+}
+
+test "Tab writes a step at the caret, up to the next column" {
+    assert moved("a|b", "    ") == "a   |b" && moved("|", "    ") == "    |" && moved("abcd|", "    ") == "abcd    |"
+    assert moved("é日|", "    ") == "é日  |" && moved("\ta|", "    ") == "\ta   |" && moved("  \t|", "    ") == "  \t    |"
+    assert moved("a|b", "\t") == "a\t|b" && moved("one\nx|", "  ") == "one\nx |"
+    // A part of one line makes room for it, like for a letter.
+    assert moved("a[bc]d", "  ") == "a |d" && moved("[ab]c", "  ") == "  |c" && moved("a[bc]", "\t") == "a\t|"
+}
+
+test "several lines move in and out, and what is selected stays so" {
+    assert moved("a[b\ncd]\ne", "  ") == "  a[b\n  cd]\ne" && moved("a]b\ncd[\ne", "\t") == "\ta]b\n\tcd[\ne"
+    // From the start of a line on, all of the line stays selected. At the start of the last one nothing of that is.
+    assert moved("x\n[ab\ncd\n]e", "  ") == "x\n[  ab\n  cd\n]e" && moved("]ab\ncd[", "  ") == "]  ab\n  cd[" && moved("[ab]\nc", "  ") == "[  ab]\nc"
+    // Lines without text stay empty, and other line breaks stay.
+    assert moved("[a\r\n\r\nb]", "\t") == "[\ta\r\n\r\n\tb]" && moved("[\n\n]", "  ") == "[\n\n]"
+    assert moved("    [a\n  b\n c\nd]", "    ", true) == "[a\nb\nc\nd]" && moved("      a|", "    ", true) == "  a|" && moved("  |  a", "    ", true) == "|a"
+    assert moved("\t\ta|", "    ", true) == "\ta|" && moved("     a|", "\t", true) == " a|" && moved("a|", "  ", true) == "a|"
+}
+
+priv fn entered(text: str) -> str {
+    let d = marked(text)
+    d.insert_break(true)
+    let out = mark(d)
+    assert d.undo() && mark(d) == text
+    out
+}
+
+test "a new line begins as far in as the one before" {
+    assert entered("  a|b") == "  a\n  |b" && entered("\t a|") == "\t a\n\t |" && entered("a|") == "a\n|"
+    assert entered("x\r\n  a[b\r\nc]d") == "x\r\n  a\r\n  |d"
+    // No line is left with spaces only.
+    assert entered("  a\n  |") == "  a\n\n  |" && entered("  |  a") == "\n  |  a" && entered("|  a") == "\n|  a" && entered("  [\nb]") == "\n  |"
+}
+
+priv const LINES: [str; 8] = ["", "x", "  é", "\ty", "    z z", "      w", "  ", " \tv"]
+priv const STEPS: [str; 3] = ["  ", "    ", "\t"]
+
+test "lines move in and out as they do in a list of lines" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 500) { mut t => moves_alike(mut t) }
+}
+
+priv fn moves_alike(mut t: std.Tape) -> bool {
+    let ends = ["\n", "\r\n"][t.pick(2)]
+    let lines = [LINES[t.pick(LINES.len())].clone() for _ in 0..1 + t.pick(6)]
+    let d = ichor.edit.Document.new(joined(lines, ends))
+    d.place(t.pick(d.text().len().to_u64() + 1).to_u32())
+    d.place(t.pick(d.text().len().to_u64() + 1).to_u32(), extend: true)
+    let was = mark(d)
+    let (step, back) = (STEPS[t.pick(3)].clone(), t.pick(2) == 0)
+    t.show("text", was)
+    t.show("step", step)
+    t.show("back", back)
+    let s = d.selection()
+    let (anchor, caret) = (d.text().place(s.anchor), d.text().place(s.caret))
+    let (low, high) = if s.anchor < s.caret { (anchor, caret) } else { (caret, anchor) }
+    let one = low.line == high.line
+    // `moved` has the examples of a step within a line.
+    if !back && one && (low == high || low.column > 0 || high.column.to_u64() < lines[low.line.to_u64()].len()) { return true }
+    let end = if !one && high.column == 0 { high.line } else { high.line + 1 }
+    for k in low.line..end {
+        let by: i64 = 0
+        let line = lines[k.to_u64()].clone()
+        if !back { if line != "" { by = step.len().to_i64() } } else if line.starts_with("\t") { by = -1 } else {
+            while (0 - by).to_u64() < (if step == "\t" { 4 } else { step.len() }) && line[(0 - by).to_u64()..].starts_with(" ") { by -= 1 }
+        }
+        lines[k.to_u64()] = if by > 0 { "$step$line" } else { line[(0 - by).to_u64()..].clone() }
+        for p in [0u64, 1] {
+            let at = if p == 0 { anchor } else { caret }
+            if at.line != k || (at == low && low != high && at.column == 0) { continue }
+            at.column = std.num.max(at.column.to_i64() + by, 0).to_u32()
+            if p == 0 { anchor = at } else { caret = at }
+        }
+    }
+    d.indent(step, back)
+    let now = d.selection()
+    t.show("now", mark(d))
+    if d.read() != joined(lines, ends) || d.text().place(now.anchor) != anchor || d.text().place(now.caret) != caret { return false }
+    (d.undo() || joined(lines, ends) == d.read()) && mark(d) == was
+}
+
+priv fn joined(lines: Vec<str>, ends: str) -> str {
+    let out = ""
+    for k in 0..lines.len() { out.push(if k == 0 { lines[k].clone() } else { "$ends${lines[k]}" }) }
+    out
+}

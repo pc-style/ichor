@@ -1,0 +1,189 @@
+/// Putting a file that somebody else has changed in place of a text, without moving what is still the same.
+namespace ichor.edit
+
+/// How many times `compare` goes over the same line at most.
+priv const DEPTH: u64 = 16
+
+/// Makes the text read as `new`, for a file that another program has written since it was opened. Line breaks stay as they
+/// are in `new`.
+///
+/// Only what differs changes. So the caret, what is selected, the notes and the lines on the screen stay with their text.
+/// Where that is another one now, the caret stays in the same line of the part that differs, and as far in as it was. The
+/// user can undo it at once. If nothing differs, nothing happens.
+///
+/// The text does not count as saved then. If it is what the file has, say so:
+/// ```text
+/// me.note.replace(text)
+/// me.note.mark_saved(me.note.stamp())
+/// ```
+pub fn Document.replace(mut d: Document, new: str) requires new.len() <= std.u32.MAX.to_u64() {
+    let edits = edits_between(d.read(), new)
+    if edits.is_empty() { return }
+    let s = d.carets[0]
+    d.edit(edits)
+    // `edit` puts a caret whose text is gone after the new one, which can be a long line.
+    d.carry(place_after(edits, s.anchor), place_after(edits, s.caret))
+}
+
+/// Where the byte at `at` is after `edits`. In a part that changes it stays as far from the start of that as it was.
+priv fn place_after(edits: [ichor.buffer.Edit], at: u32) -> u32 {
+    let (cut, added) = (0u32, 0u32)
+    for e in edits {
+        if e.at > at { break }
+        let add = e.add.len().to_u32()
+        if at - e.at < e.cut { return e.at - cut + added + std.num.min(at - e.at, add) }
+        cut += e.cut
+        added += add
+    }
+    at - cut + added
+}
+
+/// A part of a text by lines. A line has its line break, and the last one may have none.
+priv struct Lines {
+    text: str
+    /// Where each line begins, and where the last one ends.
+    at: Vec<u64>
+    hash: Vec<u64>
+}
+
+priv fn lines_of(move text: str) -> Lines {
+    let l = Lines { text: move text, at: [0], hash: [] }
+    let bytes: [u8] = l.text
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(std.bytes.find_byte(bytes, at, bytes.len, '\n') + 1, bytes.len)
+        l.hash.push(std.hash.wyhash(bytes[at..end], 0))
+        l.at.push(end)
+        at = end
+    }
+    l
+}
+
+/// The lines from number `i` to the one before number `k`.
+priv fn Lines.part(l: Lines, i: u64, k: u64) -> str from { l } { l.text[l.at[i]..l.at[k]] }
+
+priv fn same_line(old: Lines, i: u64, new: Lines, k: u64) -> bool { old.hash[i] == new.hash[k] && old.part(i, i + 1) == new.part(k, k + 1) }
+
+/// What turns `old` into `new`, with an edit of its own for each line that differs.
+priv fn edits_between(old: str, new: str) -> Vec<ichor.buffer.Edit> {
+    let (head, tail) = ends_in_common(old, new)
+    // Whole lines, so that what is between is compared by lines.
+    while !starts_line(old, head) { head -= 1 }
+    while tail > 0 && !(starts_line(old, old.len() - tail) && starts_line(new, new.len() - tail)) { tail -= 1 }
+    let (a, b) = (lines_of(old[head..old.len() - tail].clone()), lines_of(new[head..new.len() - tail].clone()))
+    let out: Vec<ichor.buffer.Edit> = []
+    compare(a, Part { from: 0, to: a.hash.len() }, b, Part { from: 0, to: b.hash.len() }, DEPTH, mut out)
+    for e in mut out { e.at += head.to_u32() }
+    out
+}
+
+priv fn starts_line(text: str, at: u64) -> bool { at == 0 || text.byte(at - 1) == '\n' }
+
+/// Lines by number, without the one at `to`.
+@derive(Copy)
+priv struct Part { from: u64, to: u64 }
+
+priv fn Part.len(p: Part) -> u64 { p.to - p.from }
+
+/// Adds the edits that turn one part into another. Lines that are in both once hold it in place, and it looks at what is
+/// between two of them again, because more lines are there only once.
+priv fn compare(old: Lines, was: Part, new: Lines, is: Part, depth: u64, mut out: Vec<ichor.buffer.Edit>) {
+    let (a, b) = (was, is)
+    while a.len() > 0 && b.len() > 0 && same_line(old, a.from, new, b.from) {
+        a.from += 1
+        b.from += 1
+    }
+    while a.len() > 0 && b.len() > 0 && same_line(old, a.to - 1, new, b.to - 1) {
+        a.to -= 1
+        b.to -= 1
+    }
+    let held: Vec<(u64, u64)> = if depth == 0 || a.len() == 0 || b.len() == 0 { [] } else { in_both(old, a, new, b) }
+    if held.is_empty() { return pair_lines(old, a, new, b, mut out) }
+    for (i, k) in held {
+        compare(old, Part { to: i, ..a }, new, Part { to: k, ..b }, depth - 1, mut out)
+        a.from = i + 1
+        b.from = k + 1
+    }
+    compare(old, a, new, b, depth - 1, mut out)
+}
+
+/// How often a line is in each of two parts, and where in the second.
+@derive(Copy)
+priv struct Seen { old: u32, new: u32, at: u64 }
+
+/// The lines that are once in each part, as many as have the same order in both.
+priv fn in_both(old: Lines, a: Part, new: Lines, b: Part) -> Vec<(u64, u64)> {
+    let seen: Map<u64, Seen> = Map.with_capacity(a.len())
+    for i in a.from..a.to { let _ = seen.update_or_insert(old.hash[i], { => Seen { old: 1, new: 0, at: 0 } }) { s => s.old += 1 } }
+    for k in b.from..b.to {
+        let _ = seen.update_or_insert(new.hash[k], { => Seen { old: 0, new: 1, at: k } }) { s =>
+            s.new += 1
+            s.at = k
+        }
+    }
+    let once: Vec<(u64, u64)> = []
+    for i in a.from..a.to {
+        if seen.get_view(old.hash[i]) is .Some(s) && s.old == 1 && s.new == 1 && same_line(old, i, new, s.at) { once.push((i, s.at)) }
+    }
+    // Number `n` of `ends` is the pair that ends a rising row of `n + 1` pairs, the lowest such pair so far.
+    let ends: Vec<u64> = []
+    let before: Vec<u64> = []
+    for x in 0..once.len() {
+        let n = ends[0..].partition_point(|y: u64| -> bool { once[y].1 < once[x].1 })
+        before.push(if n > 0 { ends[n - 1] } else { 0 })
+        if n == ends.len() { ends.push(x) } else { ends[n] = x }
+    }
+    let out: Vec<(u64, u64)> = []
+    let x = if ends.is_empty() { 0 } else { ends[ends.len() - 1] }
+    for _ in 0..ends.len() {
+        out.push(once[x])
+        x = before[x]
+    }
+    out.reverse()
+    out
+}
+
+/// Pairs the lines of two parts that differ, and adds an edit for each pair. If one part has more lines, the others are at
+/// its end or at its start, whichever leaves pairs with more in common.
+priv fn pair_lines(old: Lines, a: Part, new: Lines, b: Part, mut out: Vec<ichor.buffer.Edit>) {
+    let pairs = std.num.min(a.len(), b.len())
+    let low = a.len() != b.len() && in_common(old, a.to - pairs, new, b.to - pairs, pairs) > in_common(old, a.from, new, b.from, pairs)
+    let (i, k) = if low { (a.to - pairs, b.to - pairs) } else { (a.from, b.from) }
+    add_edit(old, Part { to: i, ..a }, new, Part { to: k, ..b }, mut out)
+    for p in 0..pairs { add_edit(old, Part { from: i + p, to: i + p + 1 }, new, Part { from: k + p, to: k + p + 1 }, mut out) }
+    add_edit(old, Part { from: i + pairs, ..a }, new, Part { from: k + pairs, ..b }, mut out)
+}
+
+/// How many bytes the lines from number `i` on share with those from number `k` on.
+priv fn in_common(old: Lines, i: u64, new: Lines, k: u64, pairs: u64) -> u64 {
+    let sum: u64 = 0
+    for p in 0..pairs {
+        let (head, tail) = ends_in_common(old.part(i + p, i + p + 1), new.part(k + p, k + p + 1))
+        sum += head + tail
+    }
+    sum
+}
+
+/// Adds the edit that turns one part into another, without what both begin and end with.
+priv fn add_edit(old: Lines, a: Part, new: Lines, b: Part, mut out: Vec<ichor.buffer.Edit>) {
+    let was = old.part(a.from, a.to)
+    let is = new.part(b.from, b.to)
+    let (head, tail) = ends_in_common(was, is)
+    let cut = was.len() - head - tail
+    let add = is[head..is.len() - tail]
+    if cut > 0 || !add.is_empty() { out.push(ichor.buffer.Edit { at: (old.at[a.from] + head).to_u32(), cut: cut.to_u32(), add: add.clone() }) }
+}
+
+/// How many bytes both begin with, and how many of the others they end with. It splits no character.
+priv fn ends_in_common(a: str, b: str) -> (u64, u64) {
+    let head = std.bytes.common_prefix_len(a, b)
+    while head > 0 && head < a.len() && goes_on(a.byte(head)) { head -= 1 }
+    let most = std.num.min(a.len(), b.len()) - head
+    let tail: u64 = 0
+    while tail < most && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
+    while tail > 0 && goes_on(a.byte(a.len() - tail)) { tail -= 1 }
+    (head, tail)
+}
+
+/// Whether the byte belongs to a character and is not its first.
+priv fn goes_on(byte: u8) -> bool { byte & 0xc0 == 0x80 }

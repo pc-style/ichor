@@ -215,7 +215,7 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 
 - **Typed:** labels fill the trailing struct, and a wrong name does not compile. There are no strings.
 - **Short names:** `Color`, `Edges`, `Point`, `Size` and `Rect` are in `ichor`, next to `Style`. `ichor.scene`, `ichor.layout` and `ichor.core` declare them there, because those packages need them too and Blood has no aliases.
-- **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
+- **Tokens:** constants. A color in them can be a name, such as `ichor.TEXT` or `ichor.Color.own(0)`, and `ui.theme` says what it is in a light and in a dark window.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
 **`align_x` and `align_y` place the text of a text or a button too**, each line of it. One pair of names does for both, because nothing has children and text of its own. `BUTTON` and `TAB` center theirs, and an `ENTRY` of a menu starts at the left. Layout decides how far down the text starts (`Layout.content_span`), so the letters, the caret, the selection, clicks and the baseline of a row all go by one rule.
@@ -224,7 +224,7 @@ In a box that is too short, centered text sticks out as far above as below. Text
 
 A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. What `on_pointer` holds, such as a slider or a divider, keeps both until the button is up, wherever the pointer goes, and nothing beside it lights up meanwhile. A button goes out when the pointer leaves it, because letting go there does not press it. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
-The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
+Named colors are looked up when the window is painted, and not by the renderer, which the lab also tried. A theme change therefore runs the view once. That costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
 ## A menu closes when an entry is picked
 
@@ -241,7 +241,7 @@ This took 17 lines with `ui.local`, `ui.popover` and `ui.on_dismiss`, and every 
 - **It goes on to the popovers further out that have entries of their own.** That tells a menu in a menu from a menu in a panel of settings, without an option.
 - **The handler runs before the menu closes,** because without the menu the view would not come to the handler. If it removes the row of the menu, `on_dismiss` does not run.
 - **Enter and Space only press what the user can see marked.** A menu that a click opened has the focus itself, because the ring shows only for a user at the keyboard. Before, its first entry had the focus unseen: Enter ran it, and Down went to the second one. The trial on a Mac found that. When the pointer is on an entry, that one is lit, so Enter picks it and the arrow keys go on from it, as on macOS. A menu opened by key starts at its first entry. The same holds for submenus and for a select without a chosen value.
-- **It is one rule for all layers that take the focus,** so also for a modal and a popover with a form. When one opens and the ring would not show, the layer has the focus itself until Tab, or until an arrow key in a popover. So a "Save changes?" that a click opens does not save on Enter. After a key it opens with the ring on its first control. A field or an editor at the top gets the focus at once, because its caret shows where typing goes. macOS marks a default button for Enter, which Ichor does not have yet.
+- **It is one rule for all layers that take the focus,** so also for a modal and a popover with a form. When one opens and the ring would not show, the layer has the focus itself until Tab, or until an arrow key in a popover. So a "Save changes?" that a click opens does not save on Enter. After a key it opens with the ring on its first control. A field or an editor at the top gets the focus at once, because its caret shows where typing goes. A [default button](#a-default-button-takes-enter-from-anywhere-in-its-layer) shows by its color that it takes Enter, so it works at once.
 - **`ui.menu` takes no `?`,** because a click on its button changes only what `menu` keeps, and the rest of the view may run on.
 
 ## A control with a value does not say that it changed
@@ -267,6 +267,29 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 ## Choices are pairs of a value and its name
 
 **`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq`, `Hash` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
+
+## Tabs that hold more than a name
+
+`ui.tabs` takes a text for each tab. For the open files of an editor, `ui.tab_bar` holds one `ui.tab` for each, with whatever its block draws (`pkg/ichor/tab_bar.blood`):
+
+```blood
+ui.tab(if saved { name } else { "$name, not saved" }, me.tabs[i].id == me.front) { ui =>
+    ui.on_choose() { how => if how is .Arrow { me.bring(i) } else { me.write_in(i) } }?
+    ui.text(name)
+    if !saved { ui.text("●", text_size: 9.0) }
+    ui.close_button("Close $name") { me.close(i) }?
+}
+```
+
+**The bar does not take the chosen value as `mut`,** as `ui.tabs` does. `me.front` would then be lent to the bar while its blocks need all of `me`, to close a file or to ask about it. So each tab says whether it is the chosen one, and `on_choose` changes that.
+
+- **`on_choose` hears whether it was an arrow key.** A click on a tab puts the caret in its text. If an arrow did the same, the next arrow would move the caret and not go on to the next tab. An ordinary `on_click` could not tell the two apart.
+- **Tab stops at the bar once, and never at a close button.** W3C has it so too. The keyboard closes a tab with Delete or Backspace, which press its button. Holding the key closes only one, and after a click the first press only shows which tab has the focus.
+- **When a tab closes, the focus goes to the one that is chosen next,** also when a question came in between. So several can be closed in a row. If the focus was in the text of the tab, it goes on to the text that takes its place. This needs no code, and `lab/studio` no longer moves the focus itself when a tab closes.
+- **A screen reader hears the first argument of `ui.tab`,** such as "main.blood, not saved". There is no state of its own for unsaved work. The words belong to the application, which may be in another language.
+- **Tabs that find no room scroll.** They do not get narrower. A tab that is chosen comes into view, by scrolling the bar and nothing around it. A mouse wheel that only turns up and down scrolls sideways there. The bar shows no scroll bar, because that would lie over the tabs and take presses.
+
+`lab/studio` had 27 lines for its bar and has 18 now, with the arrow keys, Delete and the scrolling that it lacked. Not there: moving a tab by dragging it, and tabs that shrink.
 
 ## A submenu is an entry that opens a menu
 
@@ -311,6 +334,39 @@ ui.on_key() { k => me.key(k, page) }?
 ## A handler moves the focus through the state
 
 **`me.to_password.focus()` in a handler, and `target: me.to_password` on the field.** A `FocusTarget` only counts calls, and the interface remembers which call was answered at which place in the view. It goes by place and not by node, or a field that comes back into a list would take the focus for an old call. Blood has no counter that all targets could share, and `@caller` is refused in the default of a struct field, so two records' targets can look the same. A field that goes on to another record therefore needs `ui.keyed` with that record's key.
+
+## Enter and Space press only what shows that it has the focus
+
+The outline goes with a click, but the focus stays where it was. So a click on an empty place, on the close button or in the menu bar left a button that Enter pressed unseen. A click on "Remove eggs" was the worst: the row went, the focus went on to a button of the next row, and Enter pressed that one.
+
+- **With an outline the control takes the key.** An entry that the pointer lights in an open menu counts as well.
+- **Without one, Enter is for the containers around the control.** Then comes the default button of the layer, and then a button that was just clicked. Any other only gets its outline back, and the next Enter presses it.
+- **Space goes to a button that was just clicked,** and otherwise only brings the outline back.
+- **A tool that moves the focus shows the outline,** because whoever uses one is not at the mouse.
+- **The box of a menu or a modal never has an outline,** also while it has the focus itself. Nothing in it would be pressed.
+
+`Ui.kept` has whether the last click was on the control with the focus, because the same screen goes on in another way with it.
+
+**A divider does not inherit the focus of a control that is gone.** The next arrow key would move it, and the user never went there. The focus goes on to the control after it, or back to the one before. Tab still stops at the divider.
+
+## A default button takes Enter from anywhere in its layer
+
+```blood
+ui.modal("Save changes?") { ui =>
+    ui.default_button("Save") { me.save() }?
+    ui.button("Don't Save") { me.leaving = .Yes }?
+}
+```
+
+It is a call of its own and not an option of `ui.button`, because it differs in what the keyboard does and in its color. The color is what tells the user that Enter works, so the two belong together.
+
+- **Whatever else uses Enter goes first:** a control with an outline, an editor, a table, and an `ui.on_key` around the focus. A button that was only clicked comes after it, because "Save" still looks like the answer to Enter then.
+- **Each layer has its own.** Enter in a modal without one presses nothing, also not in the window behind it. The layer is fixed before any handler runs, so the Enter that opens a question never answers it. A held key presses nothing, and neither does the Enter that ends a word in an input method.
+- **A disabled one keeps Enter.** Otherwise Enter would press whatever was clicked last, only because a form is not filled in yet.
+- **A modal that a key opened begins at its default button,** unless a field comes first. It used to begin at the first control. With "Don't Save" in front, as macOS orders them, the outline would stand there and Enter would throw the work away.
+- **Two in one layer is a mistake that the types do not show.** Enter presses the first. `ichor.testing.basics()` reports it with both names.
+
+`ACCENT_HOVER` and `ACCENT_PRESSED` are darker than `ACCENT` in both looks, because white text on a lighter blue falls below 4.5 to 1. White on them has 5.45 and 6.32.
 
 ## Ichor as a Git dependency
 
@@ -420,6 +476,17 @@ A row that shows takes 24 bytes. Opening and closing move those after it, which 
 What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. For the same reason `Outline.find` cannot call `Chosen.find` (`call_aliases`), and has the same loop. The block can use other fields, such as `me.all`, but no method of all of `me`.
 
 **A branch does not open inside itself.** Each key may show once, as in a list, but data can be wrong, and a link can lead back up. `fill` and `pick` leave a row closed when an open branch around it has the same key. They compare only with the branches around, so that costs by the depth. Both rows count as chosen then, and `check_keys` finds them in a test.
+
+**`Outline.show` goes to a row in branches that are closed.** The tree has no rows for those, so it cannot find the way alone. It asks the application about the rows that it has, from the top down, and opens the one that says `.Inside`:
+
+```blood
+let there = f.tree.show({ k => way(f.all[k].path, path) }) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
+```
+
+- **The other form names the key and says what is around each one:** `show(k, { k => f.all[k].around })`. It is shorter where every item knows its parent. But a file in a folder that nobody has read has no key yet, so `lab/studio` would still have to walk through the folders itself. With `way` its part went from 40 lines to 18.
+- **It returns whether it came to the row.** If not, the application calls it again when a folder was read. It should give up when the user picks something else.
+- **It chooses the row and scrolls to it, and leaves the focus alone.** The palette of the studio opens a file and puts the caret in its text, while the tree shows where the file is.
+- **`Outline.current()` is the current row only while it shows.** `chosen.current()` can name a row that is gone from the data, because `Chosen` has no rows. Asking costs a look at every row then, so it is not for every frame.
 
 Not there: dragging rows, and opening a branch together with all that is in it.
 

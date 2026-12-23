@@ -37,6 +37,8 @@ pub struct Beside {
     pub at: Option<ichor.Point> = .None
     /// A layer that is as wide as its content is at least as wide as the container.
     pub cover: bool = false
+    /// Goes over the container, `distance` below its upper edge, and not next to it.
+    pub over: bool = false
 }
 
 pub struct PopoverOptions {
@@ -84,6 +86,7 @@ pub const POPOVER: Style = Style {
     gap: 2.0
     radius: 8.0
     fill: LAYER
+    color: TEXT
     border: 1.0
     border_color: LAYER_EDGE
 }
@@ -93,6 +96,7 @@ pub const MODAL: Style = Style {
     gap: 12.0
     radius: 12.0
     fill: LAYER
+    color: TEXT
     border: 1.0
     border_color: LAYER_EDGE
 }
@@ -101,6 +105,7 @@ pub const TOOLTIP: Style = Style {
     pad: ichor.Edges { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0 }
     radius: 5.0
     fill: TIP
+    color: TEXT
     text_size: 12.0
 }
 
@@ -149,15 +154,16 @@ priv struct Above {
 @derive(Copy)
 priv struct Holder {
     slot: u32
-    /// Tab stops at something in it.
+    /// Tab stops at something in it, and the first of these takes text.
     has_stop: bool = false
+    types: bool = false
 }
 
 /// Children from top to bottom in a box of their own, next to the container around this call. With
 /// a style of `width: .Fill(1.0)` it is as wide as that container.
 @inline
 pub fn Ui.popover(mut ui: Ui, options: PopoverOptions = PopoverOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
-    let box = ui.open_layer(site, Node {
+    let box = ui.open_layer(site_of(site, .Popover), Node {
         layer: .Popover { beside: Beside { side: options.side, align: options.align, distance: options.distance, at: options.at }, focus: options.focus }
         style: options.style
     })
@@ -181,7 +187,7 @@ pub fn Ui.popover(mut ui: Ui, options: PopoverOptions = PopoverOptions {}, body:
 /// ```
 @inline
 pub fn Ui.modal(mut ui: Ui, name: str, options: ModalOptions = ModalOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
-    let dim = ui.open_layer(site, Node { layer: .Modal, style: Style { fill: BACKDROP } })
+    let dim = ui.open_layer(site_of(site, .Modal), Node { layer: .Modal, style: Style { fill: BACKDROP } })
     defer ui.close(move dim)
     let box = ui.open_layer(site, Node { layer: .Panel, style: options.style })
     defer ui.close(move box)
@@ -194,7 +200,7 @@ pub fn Ui.modal(mut ui: Ui, name: str, options: ModalOptions = ModalOptions {}, 
 pub fn Ui.tooltip(mut ui: Ui, text: str, options: TooltipOptions = TooltipOptions {}, @caller site: std.Site) {
     let beside = Beside { side: options.side, align: options.align, distance: options.distance }
     let old = ui.tree.added.len()
-    let id = ui.leaf(site, Node { role: .Text, flow: .Measured, layer: .Tooltip(beside), style: options.style }, text)
+    let id = ui.leaf(site_of(site, .Tooltip), Node { role: .Text, flow: .Measured, layer: .Tooltip(beside), style: options.style }, text)
     if ui.tree.added.len() > old { ui.above.layers.push(Raised { id, opened: ui.run }) }
 }
 
@@ -317,6 +323,16 @@ fn Ui.next_layer(ui: Ui, mut walk: Walk) -> u32 {
     walk.top
 }
 
+/// Whether the layer that starts at `slot` is painted. If so, the one painted before it is complete. A call of its
+/// own, for the same reason as `over_layers`.
+@inline(never)
+fn Ui.starts_layer(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32) -> bool {
+    if ui.is_hidden(slot) { return false }
+    if slot != 0 { ui.paint_drop(mut scene) }
+    ui.drops.painted = slot
+    true
+}
+
 /// Goes with every report of the tree. It drops the layers that are gone and notes which are leaving.
 /// One that came back goes on top, together with those in it, as if it had just opened.
 fn Ui.prune_layers(mut ui: Ui) {
@@ -401,6 +417,7 @@ fn Ui.float(mut ui: Ui, slot: u32, size: ichor.Rect) -> (ichor.Rect, ichor.Rect)
         .Popover { beside: b, .. } | .Tooltip(b) => {
             let anchor = ui.boxes[up]
             if b.at is .Some(p) { anchor = ichor.Rect { x: anchor.x + p.x, y: anchor.y + p.y } }
+            if b.over { anchor.h = 0.0 }
             let beside = if ui.goes_left(slot) { Beside { side: .Left, ..b } } else { b }
             let shows = touch(anchor, ui.clips[up])
             (beside.place(size, anchor, window), if shows { window } else { ichor.Rect {} })
@@ -576,12 +593,21 @@ fn Ui.enter_scopes(mut ui: Ui, slot: u32) {
 /// would have it without a ring, and Enter would press what nobody chose. The layer is no tab stop, and once the
 /// user is at the keyboard it does not get the focus back. A field at the top gets it at once, because its caret
 /// shows that.
+///
+/// One that a key opened begins at its first control, or at its default button if the first is no field. Enter would
+/// otherwise press whatever stands first, such as "Don't Save".
 fn Ui.note_stop(mut ui: Ui, slot: u32) {
     let n = ui.above.holders.len()
-    if n == 0 || ui.above.holders[n - 1].has_stop { return }
-    ui.above.holders[n - 1].has_stop = true
-    if ui.input.state.keyboard || ui.listens(ui.tree.id_at(slot), .Text) { return }
+    if n == 0 { return }
     let layer = ui.tree.id_at(ui.above.holders[n - 1].slot)
+    let types = ui.listens(ui.tree.id_at(slot), .Text)
+    if ui.above.holders[n - 1].has_stop {
+        if ui.nodes[slot.to_u64()].default && ui.input.state.keyboard && !ui.above.holders[n - 1].types && !ui.input.holds_focus(layer) { ui.input.focus_new(ui.tree.id_at(slot)) }
+        return
+    }
+    ui.above.holders[n - 1].has_stop = true
+    ui.above.holders[n - 1].types = types
+    if ui.input.state.keyboard || types { return }
     ui.targets.control(ichor.input.Control { node: layer, tab: false, press: false })
     if !ui.input.holds_focus(layer) { ui.input.focus_new(layer) }
 }
@@ -739,6 +765,9 @@ fn Ui.dismiss_hidden<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.N
 fn Ui.dismiss<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.listens(id, .Dismiss) && ui.deliver(mut state, id, .Dismiss, view)
 }
+
+/// Whether a modal is open.
+pub fn Ui.has_modal(ui: Ui) -> bool { ui.is_blocked(ui.tree.root()) }
 
 /// Whether a layer keeps the user from a node behind it. A modal does so in every way, and a layer that
 /// can be dismissed does so for Escape.

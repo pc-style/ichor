@@ -8,8 +8,9 @@ pub enum Job {
     /// What is in a folder.
     Look(str)
     Read(str)
-    /// `stamp` comes back with the answer. With `seen`, nothing is written if the file says something else by now.
-    Write { path: str, text: str, stamp: u64, seen: Option<u64> }
+    /// `stamp` comes back with the answer. With `seen`, nothing is written if the file says something else by now, and
+    /// without `unlock` nothing is written into a file that the user may only read.
+    Write { path: str, text: str, stamp: u64, seen: Option<u64>, unlock: bool }
 }
 
 pub enum Reply {
@@ -22,7 +23,7 @@ pub enum Reply {
 
 /// Why a file was not saved.
 @derive(Eq, Hash)
-enum Trouble { Changed, Failed(str) }
+enum Trouble { Locked, Changed, Failed(str) }
 
 /// A file as it was read. `seen` names what it said.
 pub struct File { text: ichor.edit.Document, seen: u64 }
@@ -42,7 +43,7 @@ fn work(move job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Fs
         .List(path) => .Listed(list(path, stop))
         .Look(path) => .Looked(look(path))
         .Read(path) => .Read(read(path))
-        .Write { path, text, stamp, seen } => .Wrote(match write(path, text, seen) { .Ok(now) => .Ok((stamp, now)), .Err(why) => .Err(why) })
+        .Write { path, text, stamp, seen, unlock } => .Wrote(match write(path, text, seen, unlock) { .Ok(now) => .Ok((stamp, now)), .Err(why) => .Err(why) })
     }
 }
 
@@ -83,11 +84,30 @@ fn read(path: str) -> Result<File, str> needs { std.sys.Fs } {
 /// Never 0, which stands for a file that was not read yet.
 fn name_text(text: str) -> u64 { Hash.hash(text) | 1 }
 
-/// Returns what `File.seen` is now. If it fails, the file still has its old content.
-fn write(path: str, text: str, seen: Option<u64>) -> Result<u64, Trouble> needs { std.sys.Fs } {
+/// Whether the file is there and the user may not write into it. Then `replace` would still put another in its place.
+priv fn is_locked(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .WriteOnly)?
+        std.sys.Fs.close(move file)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+}
+
+/// Returns what `File.seen` is now. A file can be locked and changed. The lock comes first, because the user allows that
+/// once for the tab, and the other for one save.
+fn write(path: str, text: str, seen: Option<u64>, unlock: bool) -> Result<u64, Trouble> needs { std.sys.Fs } {
+    if !unlock && is_locked(path) { return .Err(.Locked) }
     // A file that is gone, or that is no text any more, is another matter: what is there cannot be read again.
     let now: Option<str> = try std.sys.Fs.read_text(path)
     if seen is .Some(old) && now is .Some(there) && name_text(there) != old { return .Err(.Changed) }
-    std.sys.Fs.write_atomic(path, text) catch { std.sys.IoError { .. } => return .Err(.Failed("Could not save ${name_of(path)}.")) }
+    replace(path, text) catch { std.sys.IoError { .. } => return .Err(.Failed("Could not save ${name_of(path)}.")) }
     .Ok(name_text(text))
+}
+
+/// Puts a text into a file. Whatever goes wrong, the file has all of the old text or all of the new one. It keeps its
+/// mode, and behind a link it is the file that changes. A new file gets the usual mode, while `Fs.write` would make one
+/// that only its owner can read.
+fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (file, bytes) = (std.sys.Fs.resolve(path)?, std.bytes.of_str(text))
+    if std.sys.Fs.exists(file)? { std.sys.Fs.write(file, bytes)? } else { std.sys.Fs.write_durable(file, bytes, .Stable)? }
 }

@@ -16,13 +16,12 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
-- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
-- The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
+- The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
@@ -173,6 +172,8 @@ fn books(mut ui: ichor.Ui, mut me: Books) {
 
 `ui.on_key` belongs to the container around it, here the column. A key goes first to the control that has the focus, then outwards from container to container, until a handler returns true. The field has no use for Enter, so the column gets it.
 
+Enter and Space press the button that has the focus, if the user can tell which one that is: it has an outline, which shows from the first key until the next click. After a click elsewhere, Enter goes on to the containers and to a [default button](#13-ask-before-unsaved-work-is-lost). If none of these uses it, the button only gets its outline back. A button that was just clicked answers Space.
+
 With `focus_on_click: false` the keyboard stays in the field when somebody clicks "Add", and they can type the next title.
 
 A test types like this:
@@ -224,7 +225,7 @@ The editor fills the height that it is given, so the column around it needs one.
 
 For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
 
-Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. They are made for a dark background, and `ichor.CODE_LIGHT` has all of them for a light one. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
+Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. The others go by the window. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
 
 To mark what a compiler has found, call `me.text.put_notes(found, stamp)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.stamp()` when you ask for it. That number names what the text says. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since or the user has opened another file, and you check again. A note moves with its text and goes when its first or its last character does.
 
@@ -239,7 +240,7 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
                 if goes { let _ = me.text.go_to_note(k.mods.shift) }
                 goes
             }?
-            ui.editor("Source", mut me.text, focus: true, numbers: true, style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
+            ui.editor("Source", mut me.text, focus: true, numbers: true, indent: "    ", style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
         }
     } catch { ichor.Done {} => {} }
 }
@@ -247,13 +248,21 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
 
 Escape closes the box, and only the next Escape goes outwards. The box also goes with the next edit or step of the caret. A screen reader reads the message out after `go_to_note`, and not when the pointer rests on a letter. For a list of all messages there is `me.text.notes()`, and for a line at the bottom of the window `me.text.note_at(byte)`, which returns the worst note there.
 
-An editor that fills its window needs no outline to show that it has the focus. `ring: ichor.Color {}` takes that away, as here. For a light editor there are `note_colors: ichor.NOTES_LIGHT` and `note_box`, the style of the box: start from `..ichor.NOTE_BOX`.
+An editor that fills its window needs no outline to show that it has the focus. `ring: ichor.Color {}` takes that away, as here. The style of the box is `note_box`: start from `..ichor.NOTE_BOX`.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
+**For code, set `indent` to what Tab writes**, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter begins the new line as far in as the one before. Without a selection, Tab writes spaces up to the next column. **To leave the editor with the keyboard, press Escape and then Tab** or Shift+Tab. Anything else that the user does there gives Tab back to the text. Nobody can guess that, so say it where your users look for help. `me.text.indent("    ")` does the same as Tab, for a menu.
+
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
+
+When another program has changed the file, read it again and call `me.text.replace(new)`. Only what differs changes, so the caret, the notes and what the user is reading stay in place, and one undo brings back what they had. Then call `me.text.mark_saved(me.text.stamp())`, because the text is what the file says.
+
+For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
@@ -401,7 +410,7 @@ These are the controls that edit a value. All of them work with the keyboard alo
 | Something to turn on and off that takes effect at once | `ui.switch(name, mut on)?` |
 | A few values that are all in view. `across: true` puts them side by side | `ui.radios(name, mut value, choices)?` |
 | More values, in a menu | `ui.select(name, mut value, choices)?` |
-| The part of a window to show. The view draws what belongs to it | `ui.tabs(name, mut value, choices)?` |
+| The part of a window to show. The view draws what belongs to it. For tabs that close, see below | `ui.tabs(name, mut value, choices)?` |
 | A number. `step: 1.0` keeps it whole | `ui.slider(name, mut at, from: 9.0, to: 24.0)?` |
 
 A checkbox and a switch show their name. The others give theirs only to screen readers and tests, so put a `ui.text` beside them where the choices do not speak for themselves. `ui.progress(name, done, to: all)` shows how far something is. It has no handler, so it takes no `?`.
@@ -413,6 +422,32 @@ s.click(.Select, "Order")
 s.click(.Radio, "By title")
 assert s.find(.Select, "Order").value == "By title"
 ```
+
+### Tabs that close
+
+The tabs of `ui.tabs` only have names. When each needs a close button, a mark or an icon, put a `ui.tab` for each into a `ui.tab_bar`, and draw in it what you like:
+
+```blood lab/guide/tabbing.blood
+ui.tab_bar("Notes") { ui =>
+    for i in 0..me.all.len() {
+        ui.keyed(me.all[i].id) { ui =>
+            let (name, saved) = (me.all[i].name.clone(), me.all[i].text == me.all[i].saved)
+            ui.tab(if saved { name } else { "$name, not saved" }, me.all[i].id == me.front) { ui =>
+                ui.on_choose() { _ => me.front = me.all[i].id }?
+                ui.text(name)
+                if !saved { ui.text("●", text_size: 9.0) }
+                ui.close_button("Close $name") { me.close(i) }?
+            }
+        }
+    }
+}
+```
+
+The first argument of `ui.tab` is what a screen reader says in place of the text in the tab, so say there what the dot means. The second one says whether the tab is the chosen one.
+
+The Left and Right arrows choose a tab, and Delete closes it. When the front tab closes, set `me.front` to another one, and the focus goes there too. Tabs that find no room scroll.
+
+**A click can move the focus on to what the tab shows, but an arrow key must not,** or the next one would no longer be for the tabs. So `on_choose` hears which it was. In the code editor of `lab/studio` it is `{ how => if how is .Arrow { me.bring(i) } else { me.write_in(i) } }`, and `write_in` also puts the caret in the file.
 
 ## 9. Show a table
 
@@ -569,7 +604,7 @@ const ROW: ichor.Style = ichor.Style {
     fill: PANEL
     hover: ichor.Tint { fill: LIT }
 }
-const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT_LIT }, ..ichor.BUTTON }
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, color: ichor.ON_ACCENT, hover: ichor.Tint { fill: ACCENT_LIT }, ..ichor.BUTTON }
 ```
 
 `..ichor.BUTTON` takes everything else from the look that buttons have anyway. `hover`, `pressed` and `disabled` hold the colors for those states.
@@ -582,21 +617,55 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
-A window has no background color of its own, so give the outermost container a `fill`.
+### A component around other content
 
-An app can be light or dark as the system is, and let the user choose. `look` is an `Option<ichor.event.Appearance>` in the state, and `.None` means "like the system":
+A card, or anything else that is drawn around what a caller passes in, takes a block. Its container is opened and closed by hand:
 
-```blood lab/guide/looks.blood
-ui.title_bar(me.look)
-let look = me.look ?? ui.appearance()
-let colors = if look is .Dark { NIGHT } else { DAY }
+```blood lab/api_examples/look.blood
+/// A panel around content that may hold buttons.
+@inline
+pub fn card(mut ui: ichor.Ui, body: (mut ichor.Ui) -> () fails E) fails E {
+    let box = ui.open(.Column, CARD)
+    defer ui.close(move box)
+    body(mut ui)?
+}
 ```
 
-**`ui.appearance()` says how the system looks**, and the view runs again when the user changes that. `ui.title_bar` is for the part of the window that the system draws. Give it the choice itself, so that `.None` leaves the title bar to the system. An app without such a choice does not need the call, unless its own colors are always light or always dark. Then `appearance: .Some(.Dark)` in its `WindowOptions` is enough.
+With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because Blood calls no block that can fail inside another one. A handler such as that of a button makes the block one that can fail.
 
-`colors` has a `fill` and a `color`, and text takes over the `color` of the container around it. Buttons, fields and menus have colors of their own, which are made for a dark window. Pass them a `style` in a light one.
+### Light and dark
 
-A test switches the system:
+**A window is light or dark as the system is**, and so is all that Ichor draws by itself: the window, text, buttons, fields and menus. You need no code for that.
+
+It works because these colors are names. `ichor.TEXT` is nearly black in a light window and nearly white in a dark one. Your styles can use the same names, such as `ichor.CONTROL` for the fill of a button, or `ichor.ACCENT` for what is chosen and `ichor.ON_ACCENT` for the text on it. [`colors.blood`](../pkg/ichor/colors.blood) has them all.
+
+For a color of your own, make a name with `ichor.Color.own` and say what it is in each look:
+
+```blood lab/guide/looks.blood
+const CARD: ichor.Color = ichor.Color.own(0)
+const DAY: ichor.Colors = ichor.LIGHT.with(CARD, ichor.Color.hex(0xe4ecfa))
+const NIGHT: ichor.Colors = ichor.DARK.with(CARD, ichor.Color.hex(0x22304a))
+```
+
+`.with` can also change a name of Ichor, such as `ichor.ACCENT`. Then change `ACCENT_HOVER` and `ACCENT_PRESSED` too, or a default button turns blue under the pointer. The first line of the view says which colors count:
+
+```blood lab/guide/looks.blood
+ui.theme(me.look, light: DAY, dark: NIGHT)
+```
+
+`me.look` is an `Option<ichor.event.Appearance>` in the state, for an app that lets the user choose. `.None` means "like the system". An app without such a choice writes `ui.theme(.None, light: DAY, dark: NIGHT)`. The title bar and the dialogs of the window go along.
+
+**An app whose own colors are always dark has to say so**, with `appearance: .Some(.Dark)` in its `WindowOptions`. The books do that, because `PAPER` and `PANEL` are fixed colors. Otherwise a light system brings dark text, and nobody can read it.
+
+A name has no red, green or blue to work with. Ask for its value first: `ui.color(ichor.TEXT).with_alpha(0.5)`.
+
+What is no color can ask the system, such as a picture that has a second version for the night:
+
+```blood lab/guide/looks.blood
+let look = me.look ?? ui.appearance()
+```
+
+The view runs again when the user changes the system. A test switches it too:
 
 ```blood lab/guide/looks.blood
 s.system_look(.Dark)
@@ -775,7 +844,7 @@ s.finish("load /photos", .Failed("This file cannot be read."))
 
 ### Photos in a list
 
-A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` says `awaits(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
 
@@ -794,7 +863,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
         ui.on_dismiss() { me.leaving = .No }?
         ui.text("Your changes are lost if you don't save them.")
         ui.row(gap: 8.0) { ui =>
-            ui.button("Save") { me.save() }?
+            ui.default_button("Save") { me.save() }?
             ui.button("Don't Save") { me.leaving = .Yes }?
             ui.button("Cancel") { me.leaving = .No }?
         }
@@ -802,13 +871,17 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 }
 ```
 
-**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again. If the question opens after a click, Enter saves nothing until Tab goes to "Save", as in every modal.
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+
+**Enter saves, because "Save" is an `ui.default_button`.** It has the color `ichor.ACCENT`, and Enter presses it from anywhere in the question. After Tab has gone to "Don't Save", that one has an outline and gets Enter itself. The Enter that opened a question never answers it. Make the button a default that most people want, and never one like "Delete", which cannot be undone.
+
+A window can have a default button too, such as "Sign in" below two fields. An editor, a table, and an `ui.on_key` around the focus get Enter before it. Without a default button, Enter in a modal presses nothing until Tab goes to a button.
 
 **An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
 **"Don't Save" gives up what the third argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
 
-The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
+The close button, Cmd-W, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
 
 A test closes the window like this:
 
@@ -816,6 +889,12 @@ A test closes the window like this:
 s.close()
 s.click(.Button, "Cancel")
 assert !s.closed()
+```
+
+```blood lab/guide/unsaved.blood
+s.close()
+s.press("Enter")
+assert s.closed() && s.state().app.saved == "Milk"
 ```
 
 ## 14. Fill the menu bar and ask for a file
@@ -845,6 +924,10 @@ ui.on_action(Act.SaveAs) { me.naming = true }?
 **An entry is disabled while nothing takes its action.** So "Save" is gray until there is something to save. Put these handlers next to the outermost container, as here. One inside a container hears its action only while the focus is in there too.
 
 `bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
+
+**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing.
+
+An app that needs one of these keys binds it, for example Cmd-W to close a tab. The key is then the app's, also while there is no tab to close, and the user closes the window by its button or from the Window menu. Give the action an entry in the menu bar as well. Otherwise "Close" still shows Cmd-W next to it.
 
 A key is tied to the action, and the menu shows it next to the entry. `main` passes this function as `start` in its `Setup`:
 
@@ -879,6 +962,21 @@ match answer {
     .Err(why) => { me.problem = why.clone() }
 }
 ```
+
+**Not every way to write a file leaves it as the user had it.** `std.sys.Fs.write_atomic` would take the right to run from a script, and put a file in the place of a link. So the worker does this:
+
+```blood lab/guide_files/main.blood
+/// Puts a text into a file. Whatever goes wrong, the file has all of the old text or all of the new one.
+fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Behind a link, this is the file that it leads to.
+    let file = std.sys.Fs.resolve(path)?
+    let bytes = std.bytes.of_str(text)
+    // `write` keeps the mode of a file, but makes a new one that only its owner can read.
+    if std.sys.Fs.exists(file)? { std.sys.Fs.write(file, bytes)? } else { std.sys.Fs.write_durable(file, bytes, .Stable)? }
+}
+```
+
+**This also changes a read-only file**, because `write` puts a new file in the place of the old one. An editor should ask first. [`disk.blood`](../lab/studio/disk.blood) opens the file for writing to find out, and its app then offers "Save Anyway".
 
 **`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
 
@@ -927,6 +1025,97 @@ s.see(.Text, "The disk is full.")
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
 
+### Save several files
+
+[`lab/studio`](../lab/studio) is an editor with tabs. It has three workers, so that a long search holds up no save. Two saves of one file could then end in the wrong order, and the older text would stay. So each tab has only one save on its way, and keeps the next text until that one is done:
+
+```blood lab/studio/studio.blood
+/// Saves a tab if it has to be. Without `over` it stops when somebody else has changed the file.
+fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
+    if me.tabs[i].is_safe() { return }
+    let text = me.tabs[i].text.read()
+    me.tabs[i].sent = me.tabs[i].text.stamp()
+    if me.tabs[i].saving.waiting() { me.tabs[i].then = .Some(move text) } else { me.tabs[i].write(mut me.asks, move text, over) }
+}
+```
+
+`write` asks for the job. `sent` is the stamp of the text that was saved last, and says whether closing the tab would lose anything:
+
+```blood lab/studio/studio.blood
+/// Whether all of the text is in the file, or on its way there.
+fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.text.is_saved() } }
+```
+
+When the answer lands, the next text goes on its way. After an error it does not, because it would most likely fail too:
+
+```blood lab/studio/studio.blood
+/// Takes in what became of a save, and starts the next one if there is one.
+fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u64, u64), Trouble>) {
+    let next = std.mem.take(mut t.then)
+    match move done {
+        .Ok((stamp, seen)) => {
+            t.seen = seen
+            t.text.mark_saved(stamp)
+            t.saving = .Idle
+            if move next is .Some(text) { t.write(mut asks, move text, false) }
+        }
+        .Err(why) => t.saving = .Ready(move why)
+    }
+}
+```
+
+**A tab can close while its save is on its way, but its `Fetch` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
+
+### Find things by name
+
+An app with many files, books or commands can let the user type a few letters of the name instead of looking for it. `ui.finder` is that palette: a field, and below it what fits.
+
+![A field with the letter e in it, and below it three books, the first one chosen](../lab/guide/finding.png)
+
+The app keeps an `ichor.Finder` in its state, opens it with `me.find.start()`, and says what fits:
+
+```blood lab/guide/finding.blood
+me.find.search() { query, hits =>
+    for i in 0..me.titles.len() { if fits(me.titles[i], query) { hits.push(i) } }
+}
+```
+
+**`hits` are numbers, with the best one first.** Here they are places in `me.titles`. The block runs once for each query, and not each time the view does. When the titles change, call `me.find.forget()`, and it runs again. For letters that need not stand together, `lab/studio` ranks the names with Blood's package `fuzzy`.
+
+The first block of `ui.finder` names one of them, for screen readers and tests, and no two should have the same name. The second one draws its row:
+
+```blood lab/guide/finding.blood
+ui.finder("Go to book", mut me.find, { i => me.titles[i] }) { ui, i, _ => ui.text(me.titles[i]) } catch { done => {
+    if me.find.take() is .Some(i) { me.front = i }
+    fail done
+} }
+```
+
+`take` says what the user picked, with Enter or a click. The palette is closed by then. Up, Down, Page Up and Page Down move through the rows while the user types on. Escape and a click outside close it. It lies over the upper part of the container around the call, so call it in the outermost one.
+
+The chosen row has `ichor.ACCENT` behind it, and its text is `ichor.ON_ACCENT`. The last argument of the second block says whether the row is chosen. Look at it before you give a text a color of its own: gray is hard to read on `ichor.ACCENT`.
+
+A test opens it with a key and types:
+
+```blood lab/guide/finding.blood
+s.press("Main+p")
+s.type_text("e")
+assert s.find(.Item, "Dune").selected == .Some(true)
+s.press("Down")
+s.press("Enter")
+s.see(.Text, "Reading Emma")
+```
+
+For `prove` and `explore` the palette needs the same line as a table: `app.targets = { me, calls => calls.list(mut me.find.show) }`.
+
+**A search that takes long belongs into a job.** Then leave out `search`. `me.find.wants()` gives the query, once, whenever somebody has to look: ask for it after `start` and in the `catch` above. When the answer lands, hand it to `me.find.put(hits)`. Until then the old rows stay, and none of them looks chosen. The user keeps the row that they went to, by its name, also when the answer has other numbers. An Enter that came too early picks the best row of the answer, and `put` returns it.
+
+`ui.shortcut` writes the key of an action as people do, "⌘P" on a Mac and "Ctrl+P" elsewhere. Show it beside a button or in the row of a command:
+
+```blood lab/guide/finding.blood
+ui.text(ui.shortcut(Act.Find), color: ichor.PLACEHOLDER)
+```
+
 ## 15. Split the window into panes
 
 [`lab/guide_panes`](../lab/guide_panes) shows the titles on the left, and what the chosen book is about on the right. `blood run guide.panes.main` opens it on a Mac. A pane is an ordinary container in a row or a column, and `ui.divider` between two of them is the line that the user drags:
@@ -953,7 +1142,7 @@ const SMALLEST: ichor.Size = ichor.Size { w: 120.0 + 1.0 + 200.0, h: 200.0 }
 ```
 
 ```blood lab/guide_panes/main.blood
-let options = ichor.platform.WindowOptions { title: "Books", appearance: .Some(.Dark), size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
+let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
 ```
 
 A test drags the divider by its name:
@@ -984,7 +1173,7 @@ fn help(mut ui: ichor.Ui, mut me: Library) fails { ichor.Done } {
 The spaces are part of the text, so write them into the pieces. Of a style, a span uses the font, `text_size`, `weight`, `color`, `fill` and `radius`. The rest belongs to the paragraph:
 
 ```blood lab/guide/reading.blood
-const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.Color.hex(0x3a3a3a), radius: 4.0 }
+const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.CONTROL, radius: 4.0 }
 ```
 
 `weight: 700` needs a bold font. Without one, the text looks the same as before.
@@ -1091,8 +1280,8 @@ fn file(mut ui: ichor.Ui, me: Files, row: ichor.OutlineRow) {
         ui.branch(row)
         ui.text(me.all[row.key].name)
         match me.all[row.key].reading {
-            .Waiting(_) => ui.text("Reading", color: QUIET)
-            .Ready(.Some(why)) => ui.text(why, color: QUIET)
+            .Waiting(_) => ui.text("Reading", color: ichor.PLACEHOLDER)
+            .Ready(.Some(why)) => ui.text(why, color: ichor.PLACEHOLDER)
             _ => {}
         }
     }
@@ -1103,6 +1292,7 @@ Opening and closing are picks too. They come from the triangle and from the arro
 
 ```blood lab/guide_tree/main.blood
 fn Files.pick(mut me: Files, p: ichor.Pick) {
+    me.wanted = .None
     me.tree.pick(p) { folder, out =>
         read(mut me.all, mut me.asks, folder ?? 0)
         inside(me.all, folder, mut out)
@@ -1127,7 +1317,7 @@ fn land(mut me: Files, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket
         if !me.all[k].reading.land(ticket, problem.clone()) { continue }
         if answer is .Ok(found) { for f in found { me.add(k, f) } }
         me.tree.fill() { folder, out => inside(me.all, folder, mut out) }
-        return
+        return me.seek()
     }
 }
 ```
@@ -1147,7 +1337,38 @@ If a folder could not be read, its row says why. Opening it once more reads it a
 
 A folder that closes lets go of the chosen files in it, so nobody deletes a file that does not show. If the current file was one of them, the folder is chosen in its place. What is chosen elsewhere stays.
 
+### Go to a file
+
+The program has a field for a path. Enter in it calls `seek`, which chooses that file, scrolls to it and opens the folders around it:
+
+```blood lab/guide_tree/main.blood
+/// Goes on to the path that is wanted, as far as its folders have been read.
+fn Files.seek(mut me: Files) {
+    let path = me.wanted.clone() ?? return
+    let there = me.tree.show({ key => way(me.all[key].path, path) }) { folder, out =>
+        read(mut me.all, mut me.asks, folder ?? 0)
+        inside(me.all, folder, mut out)
+    }
+    if there || !me.all.any({ f => f.reading.waiting() }) { me.wanted = .None }
+}
+
+/// What a row with the path `at` is to the one with the path `to`.
+fn way(at: str, to: str) -> ichor.Where { if at == to { .Here } else if to.starts_with("$at/") { .Inside } else { .Elsewhere } }
+```
+
+The tree knows only the rows in open folders. So `show` asks about those from the top down, and goes into the one that says `.Inside`. The second block is the one that `pick` has.
+
+**`show` returns whether it came to the file.** If it did not, a worker may still be reading a folder on the way, and nothing is chosen yet. So keep the path, and call `show` again when a folder has landed, as `land` does above. Once no folder is on its way any more, there is no such file.
+
+**Give the path up when the user picks something else,** as `pick` does. Otherwise a folder that lands late would take them away from there. The focus stays where it is, here in the field.
+
+To know which row the keys go on from, ask `me.tree.current()`. It is `None` when that row is gone from the data.
+
+### Keys, long names and columns
+
 Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place, as this program does. If a folder still has itself in it, with the same key, its row shows in there with a triangle, and pressing that does nothing. So a mistake in the data, or a link that leads back up, does not open folders without end. Both rows are chosen together, because the tree takes them for one.
+
+A row that is wider than the tree makes it scroll sideways. For a long name that ends in "…" instead, write `ui.text(name, max_lines: 1, width: .Fill(1.0), min_width: 1.0)`.
 
 With `ui.heads` a tree has columns, as in [section 9](#9-show-a-table). `ui.branch` and the name then go into a `ui.cell_box` for the first one. For `prove` the tree needs the same line as a table. An app with jobs has one more `app` in it:
 
@@ -1275,7 +1496,7 @@ The message goes away only if you sign the app with a certificate of the Apple D
 
 ## Mistakes that the compiler does not catch
 
-These compile. For the first five, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
+These compile. For the first six, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
 
 ### Work after a handler
 
@@ -1343,6 +1564,32 @@ if !me.titles.is_empty() { ui.keyed("new") { ui => folder(mut ui, "New")? } }
 ui.keyed("old") { ui => folder(mut ui, "Old")? }
 ```
 
+### A color without a value
+
+```blood lab/guide/mistakes.blood
+ui.theme(.None, light: ichor.LIGHT.with(PANEL, ichor.Color.hex(0xffffff)))
+```
+
+`PANEL` is `ichor.Color.own(0)`, and only the light look says what that is. In a dark window it is bright magenta. A test says so in either look:
+
+```text lab/guide/mistakes.blood
+every color has a value: ichor.Color.own(0) has no value in a dark window
+```
+
+### Text that nobody can read
+
+```blood lab/guide/mistakes.blood
+ui.button("Add", style: ichor.Style { fill: BLUE, ..ichor.BUTTON }) { me.titles.push("Untitled") }?
+```
+
+`BLUE` is a fixed color, but the text comes from `ichor.BUTTON`. In a light window it is nearly black, and too dark for this blue. **Whoever sets a `fill` should set the `color` too.** The blue of Ichor has a color that goes with it:
+
+```blood lab/guide/mistakes.blood
+ui.button("Sort", style: ichor.Style { fill: ichor.ACCENT, color: ichor.ON_ACCENT, ..ichor.BUTTON }) { me.titles.sort() }?
+```
+
+The same happens to a page with a dark `fill` in an app that names no look, as [section 10](#10-give-it-a-look) explains. No test notices either, so look at your app once in each look.
+
 ### A job that nobody cancels
 
 A `Fetch` that goes away with its book does not stop its job. Cancel it first:
@@ -1367,6 +1614,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | `unhandled_failure: ichor.Ui.button raises ichor.Done` | `?` is missing after the button. |
 | `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`, or the outermost view its `try` and `catch`. |
 | `type_mismatch: the operand of ? is a call that can fail` | There is a `?` after a container. Take it out. |
+| `block_expand: a block that raises an uncaught failure cannot be called inside a closure` | A component passes its block on to `ui.column` or another container. [Open the container by hand](#a-component-around-other-content). |
 | `call_aliases: this call's arguments alias one another` | A handler uses `ui`. It can only change the state. |
 | `aliased_loop_source: cannot mutate me while iterating over it` | A handler changes the `Vec` that the loop around it goes through. Loop over `0..me.all.len()`. |
 | `cannot_mutate_immutable_borrow` | The component takes its state without `mut`. |

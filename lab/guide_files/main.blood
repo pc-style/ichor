@@ -77,7 +77,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
         ui.on_dismiss() { me.leaving = .No }?
         ui.text("Your changes are lost if you don't save them.")
         ui.row(gap: 8.0) { ui =>
-            ui.button("Save") { me.save() }?
+            ui.default_button("Save") { me.save() }?
             ui.button("Don't Save") { me.leaving = .Yes }?
             ui.button("Cancel") { me.leaving = .No }?
         }
@@ -91,15 +91,24 @@ fn keys(mut ui: ichor.Ui) {
     ui.bind([ichor.input.Stroke { key: .Char('s'), mods: ichor.event.Mods { shift: true, ..main } }], Act.SaveAs)
 }
 
-/// Runs on a worker. If it fails, the file still has its old content.
+/// Runs on a worker.
 fn write(move job: Write) -> Result<Write, str> needs { std.sys.Fs } {
-    std.sys.Fs.write_atomic(job.path, job.text) catch { std.sys.IoError { .. } => return .Err("Could not write ${job.path}") }
+    replace(job.path, job.text) catch { std.sys.IoError { .. } => return .Err("Could not write ${job.path}") }
     .Ok(job)
+}
+
+/// Puts a text into a file. Whatever goes wrong, the file has all of the old text or all of the new one.
+fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Behind a link, this is the file that it leads to.
+    let file = std.sys.Fs.resolve(path)?
+    let bytes = std.bytes.of_str(text)
+    // `write` keeps the mode of a file, but makes a new one that only its owner can read.
+    if std.sys.Fs.exists(file)? { std.sys.Fs.write(file, bytes)? } else { std.sys.Fs.write_durable(file, bytes, .Stable)? }
 }
 
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }], start: keys }
-    let options = ichor.platform.WindowOptions { title: "Note", appearance: .Some(.Dark), size: SIZE }
+    let options = ichor.platform.WindowOptions { title: "Note", size: SIZE }
     provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
         // One worker, so that an older text never overwrites a newer one.
         let _ = ichor.work.staff<Write, Result<Write, str>, Note>({ orders, done =>
@@ -211,6 +220,24 @@ test "a save that waits for its worker reaches the file, although the window clo
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
         let says = std.test.with_temp_dir("note") { dir => save_twice_and_close("$dir/note.txt")? }?
         assert says == "ab"
+    }
+}
+
+/// The mode of what is at a path, and for a link that of the link.
+priv fn mode_of(path: str) -> u16 needs { std.os.Libc } fails { std.os.Errno } { std.sys.stat_mode(std.os.lstat(path)?) & 0o777 }
+
+test "a save keeps the mode of a file and the link to it, and gives a new file the usual mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.test.with_temp_dir("note") { dir =>
+            let (file, link, new, usual) = ("$dir/file", "$dir/link", "$dir/new", "$dir/usual")
+            std.os.replace_file_bytes_with_mode(std.bytes.of_str(file), std.bytes.of_str("old"), .RenameOnly, 0o755)?
+            std.os.symlink("file", link)?
+            replace(link, "text")?
+            assert std.sys.Fs.read_link(link)? == "file" && std.sys.Fs.read_text(file)? == "text" && mode_of(file)? == 0o755
+            std.sys.Fs.write_atomic(usual, std.bytes.of_str(""))?
+            replace(new, "text")?
+            assert mode_of(new)? == mode_of(usual)?
+        }?
     }
 }
 

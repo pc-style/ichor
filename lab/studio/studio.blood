@@ -18,6 +18,8 @@ struct Tab {
     sent: u64 = 0
     /// That text, while the one before it is still on its way.
     then: Option<str> = .None
+    /// The user wants to write into the file although it is read-only.
+    unlocked: bool = false
     leaving: ichor.Leaving = .No
     /// Each tab has its own. With one for all, every text that opens would answer the call that was for the one before.
     to_text: ichor.FocusTarget = ichor.FocusTarget.new()
@@ -44,7 +46,9 @@ pub struct Studio {
     next: u64 = 1
     /// The tab that waits for an answer before it closes.
     closing: Option<u64> = .None
-    palette: Palette = Palette {}
+    /// The palette, and what it finds.
+    finder: ichor.Finder = ichor.Finder.new()
+    kind: Kind = .Files
     pub asks: ichor.work.Asks<Job>
 }
 
@@ -103,7 +107,7 @@ fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
 }
 
 fn Tab.write(mut t: Tab, mut asks: ichor.work.Asks<Job>, move text: str, over: bool) {
-    t.saving.ask(mut asks, Job.Write { path: t.path.clone(), text: move text, stamp: t.sent, seen: if over { .None } else { .Some(t.seen) } })
+    t.saving.ask(mut asks, Job.Write { path: t.path.clone(), text: move text, stamp: t.sent, seen: if over { .None } else { .Some(t.seen) }, unlock: t.unlocked })
 }
 
 /// Whether all of the text is in the file, or on its way there.
@@ -134,7 +138,8 @@ fn Studio.drop_tab(mut me: Studio, i: u64) {
     me.tabs[i].reading.cancel(mut me.asks)
     let gone = me.tabs[i].id
     if move me.tabs.try_remove(i) is .Some(tab) && tab.saving.waiting() { me.closed.push(move tab) }
-    if me.front == gone && !me.tabs.is_empty() { me.write_in(std.num.min(i, me.tabs.len() - 1)) }
+    // The focus goes on to the next text only from the text that is gone, and not from the bar.
+    if me.front == gone && !me.tabs.is_empty() { me.bring(std.num.min(i, me.tabs.len() - 1)) }
 }
 
 /// Puts a closed tab back, at the end.
@@ -155,26 +160,26 @@ impl ichor.work.Program<Job, Reply> for Studio {
         match move answer {
             .Listed(names) => if me.listing.land(ticket, true) {
                 me.names = move names
-                me.palette.forget()
+                me.finder.forget()
             }
             .Looked(found) => {
                 let problem: Option<str> = if found is .Err(why) { .Some(why.clone()) } else { .None }
                 if me.opening.land(ticket, problem) { if found is .Ok(folder) { me.show_folder(folder) } } else { me.files.land(mut me.asks, ticket, found) }
             }
             .Read(found) => {
-                let i = std.slice.find_index(me.tabs, { t => t.reading is .Waiting(w) && w.id == ticket.id }) ?? return
+                let i = std.slice.find_index(me.tabs, { t => t.reading.awaits(ticket) }) ?? return
                 match move found {
                     .Ok(file) => me.take_in(i, move file)
                     .Err(why) => me.tabs[i].reading = .Ready(.Some(move why))
                 }
             }
             .Wrote(done) => {
-                if std.slice.find_index(me.tabs, { t => t.saving is .Waiting(w) && w.id == ticket.id }) is .Some(i) {
+                if std.slice.find_index(me.tabs, { t => t.saving.awaits(ticket) }) is .Some(i) {
                     me.tabs[i].end_save(mut me.asks, move done)
                     if me.closing == .Some(me.tabs[i].id) && me.tabs[i].is_safe() { me.drop_tab(i) }
                     return
                 }
-                let i = std.slice.find_index(me.closed, { t => t.saving is .Waiting(w) && w.id == ticket.id }) ?? return
+                let i = std.slice.find_index(me.closed, { t => t.saving.awaits(ticket) }) ?? return
                 me.closed[i].end_save(mut me.asks, move done)
                 match me.closed[i].saving {
                     .Waiting(_) => {}
@@ -193,7 +198,7 @@ fn Studio.take_in(mut me: Studio, i: u64, move file: File) {
     me.tabs[i].seen = seen
     me.tabs[i].reading = .Ready(.None)
     if new { me.tabs[i].text = move text } else {
-        me.tabs[i].text.edit([ichor.buffer.Edit { at: 0, cut: me.tabs[i].text.text().len(), add: text.read() }])
+        me.tabs[i].text.replace(text.read())
         me.tabs[i].text.mark_saved(me.tabs[i].text.stamp())
     }
 }
@@ -204,7 +209,7 @@ fn Studio.show_folder(mut me: Studio, folder: Folder) {
     me.files.all[0].reading = .Ready(.None)
     me.files.put(0, folder.inside)
     me.names.clear()
-    me.palette.forget()
+    me.finder.forget()
     me.read_names()
 }
 

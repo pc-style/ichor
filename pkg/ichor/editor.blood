@@ -10,11 +10,15 @@ pub struct EditorOptions {
     pub placeholder: Option<str> = .None
     pub placeholder_color: ichor.Color = PLACEHOLDER
     pub selection: ichor.Color = SELECTION
+    /// What Tab writes, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter
+    /// begins the new line as far in as the one before. Tab goes to the next control only after Escape, so that nobody who
+    /// has no pointer is stuck here. Tell your users. Without it Tab always goes there.
+    pub indent: str = ""
     /// Shows the number of each line on its left, in the font of the text.
     pub numbers: bool = false
     pub number_color: ichor.Color = LINE_NUMBER
-    /// How the parts of a document with a `language` look, such as `CODE_LIGHT` in an editor that is light in every window. In a jump to the
-    /// far end of a long file they come a few pictures after the text.
+    /// How the parts of a document with a `language` look, such as `CODE_LIGHT` in an editor that is light in every
+    /// window. In a jump to the far end of a long file they come a few pictures after the text.
     pub colors: CodeColors = CodeColors {}
     /// The lines under what `Document.put_notes` has put into the document, such as `NOTES_LIGHT`.
     pub note_colors: NoteColors = NoteColors {}
@@ -50,6 +54,8 @@ priv struct Unfinished {
     /// long as the caret is at `left_at`, where the last of them put it.
     goal: Option<f32>
     left_at: u32
+    /// Escape was the last key that did something, so Tab leaves the editor.
+    freed: bool
 }
 
 /// What the interface remembers of an editor to know what has changed since it drew it. All of it follows
@@ -65,6 +71,8 @@ struct Editor {
     /// list holds, so that this row keeps its key and stays in place.
     shift: u64
     selection: ichor.buffer.Selection
+    /// How often the caret had been put somewhere.
+    went: u64
     /// The line of the caret, and where it is drawn, if it is.
     line: u32
     caret: Option<(ichor.core.NodeId, ichor.text.Position)>
@@ -105,7 +113,7 @@ struct Pull { pointer: ichor.event.Pointer, at: u64 }
 /// ```
 ///
 /// Up, Down, Page Up, Page Down and Enter are the editor's. Tab and Escape go on to the containers around it,
-/// and so does Enter with Ctrl or Command, for a program that sends what was written.
+/// and so does Enter with Ctrl or Command, for a program that sends what was written. For code, `indent` keeps Tab here.
 ///
 /// What a letter costs hardly depends on how long the text is, but on how long its line is, because the whole
 /// line is broken into rows and drawn again. A letter takes about 1 million instructions in a short line,
@@ -119,7 +127,7 @@ pub fn Ui.editor(mut ui: Ui, name: str, mut doc: ichor.edit.Document, options: E
     if options.disabled { style.cursor = .None } else if style.cursor is .None { style.cursor = .Some(.Text) }
     let old = ui.tree.added.len()
     // The list has the padding, so that its scroll bar is at the edge and text scrolls through to there.
-    let box = ui.open_node(site, Node { flow: .Column, style: Style { pad: ichor.Edges {}, ..style }, disabled: options.disabled })
+    let box = ui.open_node(site_of(site, .Editor), Node { flow: .Column, style: Style { pad: ichor.Edges {}, ..style }, disabled: options.disabled })
     defer ui.close(move box)
     if options.focus && (ui.tree.added.len() > old || ui.is_returning(ui.here())) { ui.input.focus_new(ui.here()) }
     if options.target.calls != 0 && ui.pass is .Build { ui.answer_target(options.target) }
@@ -128,6 +136,7 @@ pub fn Ui.editor(mut ui: Ui, name: str, mut doc: ichor.edit.Document, options: E
         if ui.pass is .Build {
             let e = ui.meet_editor(doc, mut kept)
             if options.disabled || ui.composing != .Some(ui.here()) { kept.composed.clear() }
+            if !ui.has_focus(ui.here()) { kept.freed = false }
             ui.choose_note(e, mut doc, !kept.composed.is_empty(), options.disabled)
             ui.draw_lines(e, site, name, mut doc, kept, options)
             ui.tell_text(e, doc)
@@ -138,7 +147,7 @@ pub fn Ui.editor(mut ui: Ui, name: str, mut doc: ichor.edit.Document, options: E
             ui.tip = .None
             ui.done()?
         }
-        if !options.disabled { ui.editor_input(mut doc, mut kept)? }
+        if !options.disabled { ui.editor_input(mut doc, mut kept, options.indent)? }
     }
 }
 
@@ -173,7 +182,7 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
     if e == ui.editors.len() {
         ui.editors.push(Editor {
             id, stamp: doc.stamp(), lines: [], starts: ichor.buffer.Marks { at: [], side: .After, revision: text.revision }, shift: 0
-            selection: now, line: 0, caret: .None, chase: !doc.selects_all(), chase_far: false, seat: .None, told: .None, whole: true, numbers: .None, colors: CodeColors {}
+            selection: now, went: doc.went, line: 0, caret: .None, chase: !doc.selects_all(), chase_far: false, seat: .None, told: .None, whole: true, numbers: .None, colors: CodeColors {}
         })
     }
     let was = ui.editors[e].selection.caret
@@ -195,11 +204,13 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
             }
             if ui.grip is .Some(g) && g.node == id { ui.grip = .None }
             was = std.u32.MAX
+            ui.editors[e].went = std.u64.MAX
         }
     }
     // Text that came or went before the caret moves it along, and that is no reason to scroll. Neither is
     // that all of the text is selected now, because the user did not ask for its end.
-    if was != now.caret && !doc.selects_all() { ui.editors[e].chase = true }
+    if was != now.caret && doc.went != ui.editors[e].went && !doc.selects_all() { ui.editors[e].chase = true }
+    ui.editors[e].went = doc.went
     ui.editors[e].stamp = doc.stamp()
     ui.editors[e].selection = now
     ui.editors[e].line = text.place(now.caret).line
@@ -378,11 +389,14 @@ priv fn Ui.scroll_list(mut ui: Ui, list: ichor.core.NodeId, by: f32) { ui.put_sc
 // ---- What the user does
 
 /// Takes the input that is for the editor, which is the container around this call.
-priv fn Ui.editor_input(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished) fails { Done } {
+priv fn Ui.editor_input(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished, indent: str) fails { Done } {
     let id = ui.here()
     // Only one key for up or down after another goes on from where the first set out.
-    if ui.pass is .Input && ui.target == id && !(ui.delivers is .Key) { kept.goal = .None }
-    if ui.takes(id, .Key) { ui.answer_key(ui.press_key(mut doc, mut kept))? }
+    if ui.pass is .Input && ui.target == id && !(ui.delivers is .Key) {
+        kept.goal = .None
+        kept.freed = false
+    }
+    if ui.takes(id, .Key) { ui.answer_key(ui.press_key(mut doc, mut kept, indent))? }
     // `place_caret` says where the caret is, once that is known.
     ui.on_text(ichor.Rect {}) { t =>
         match t {
@@ -417,9 +431,17 @@ priv fn Ui.editor_input(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfi
 }
 
 /// Does what the key means. Returns whether it means anything here.
-priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished) -> bool {
+priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished, indent: str) -> bool {
+    if !indent.is_empty() && ui.key.down {
+        if ui.key.name is .Escape { kept.freed = true }
+        if moves_focus(ui.key) && !kept.freed {
+            doc.indent(indent, ui.key.mods.shift)
+            return true
+        }
+    }
     let rtl = ui.key.name is .Left | .Right && ui.runs_left(doc)
     let what = ichor.edit.text_key_of(ui.key, mac: ui.mac_keys, rtl: rtl) ?? return false
+    kept.freed = false
     match what {
         .GoLine { down, extend } => {
             ui.go_down(mut doc, mut kept, down, extend, false)
@@ -447,7 +469,7 @@ priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinis
             return any
         }
         .Delete(by) => return doc.delete(by)
-        .Break => doc.insert_break()
+        .Break => doc.insert_break(!indent.is_empty())
         .GoLine { .. } | .GoPage { .. } => {}
     }
     true
