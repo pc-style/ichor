@@ -1,0 +1,500 @@
+# Building an app with Ichor
+
+This guide builds a small app from an empty window: a list of books, with a text field, a menu for each book, and a job that looks up the author in the background. Tests click through it as a person would.
+
+![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
+
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide) and [`lab/guide_window`](../lab/guide_window), and [a test keeps it that way](#how-this-page-stays-true).
+
+## What Ichor cannot do yet
+
+Ichor is an early version, so check this list first.
+
+- Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
+- An app has to live in a checkout of this repository. Blood refuses Ichor as a dependency from elsewhere.
+- An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
+- There is no multi-line text editor. `ui.field` holds one line.
+- Few controls are ready: text, buttons, text fields, lists, popovers, modals and tooltips. A checkbox, a tab bar or a slider you build yourself.
+- An app cannot add entries to the menu bar, open a file dialog, or choose between a light and a dark window.
+- Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
+
+## Set up
+
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Then run these in a checkout of this repository:
+
+```sh
+blood pkg fetch               # once, for the packages that Ichor uses
+blood test lab/guide          # the tests of the finished app
+blood run guide.books.main    # opens it, on a Mac
+```
+
+Put your own app in a new folder in `lab/`, which belongs to the workspace already. The easiest start is a copy of `lab/guide_window` with another `name`, `entry` and `namespace`.
+
+## 1. Open a window
+
+A program that uses Ichor is a view and a `main`:
+
+```blood lab/guide_window/main.blood
+struct Books {}
+
+fn books(mut ui: ichor.Ui, mut _me: Books) {
+    ui.text("No books yet")
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    let options = ichor.platform.WindowOptions { title: "Books", size: ichor.core.Size { w: 420.0, h: 360.0 } }
+    provide { ichor.desktop.Mac } {
+        let _ = ichor.desktop.run(options, Books {}, books, move setup)?
+    }
+}
+```
+
+`books` is the **view**, an ordinary function that says what the window shows. It gets the interface, `ui`, and the state of the app, `Books`, which is still empty.
+
+`main` reads a font and opens the window. The path of the font starts at the folder you run the program in, so stay in the root of the repository. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
+
+The program is a package, and this is all of its `package.blood`:
+
+```blood lab/guide_window/package.blood
+Package {
+    name: "lab.guide_window"
+    entry: "guide.window.main"
+    deps: [Dep { name: "ichor.desktop" }, Dep { name: "ichor.testing" }]
+    // Blood asks for this before `main` may provide the Mac.
+    ffi: Ffi {}
+}
+```
+
+`main` stays the same until section 8, so the next sections leave it out.
+
+## 2. Change the state in a handler
+
+The app keeps its data in one struct, and a button changes it:
+
+```blood lab/guide/adding.blood
+@derive(Eq, Hash)
+struct Books { titles: Vec<str> = [] }
+
+fn books(mut ui: ichor.Ui, mut me: Books) {
+    try {
+        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+            ui.text("Books: ${me.titles.len()}")
+            ui.button("Add") { me.titles.push("Untitled") }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+```
+
+The block after `ui.button("Add")` is its **handler**. It changes `me` directly. Nothing has to be told that `me` changed, because after each handler Ichor runs the view again and draws the result.
+
+**A handler ends the run of the view.** Ichor calls `books` for two reasons. To draw, it runs the whole function and no handler. To deliver a click, it runs the function until it reaches the button that was clicked, runs the handler, and stops there. So the lines below a handler never see a state that changed halfway.
+
+`?` is how the view stops. A button fails with `ichor.Done` after its handler ran, `?` passes that on, and the `catch` around the whole view ends it. Three rules follow:
+
+- Write `?` after everything that has a handler, such as `ui.button`, `ui.field` and `ui.on_key`.
+- Write no `?` after a container such as `ui.column`. It passes on what is inside it.
+- Write `try` and `catch` once, in the view that you give to `run`.
+
+A handler cannot use `ui`. It changes the state, and the view shows the result.
+
+## 3. Test it with clicks
+
+`ichor.testing.show` opens a view without a window, also on Linux:
+
+```blood lab/guide/adding.blood
+test "each click adds a book" {
+    let s = ichor.testing.show(books, Books {})
+    s.see(.Text, "Books: 0")
+    s.click(.Button, "Add")
+    s.click(.Button, "Add")
+    s.see(.Text, "Books: 2")
+}
+```
+
+A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
+
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6 and 9. `blood test lab/NAME` runs the tests of one app.
+
+## 4. Take text
+
+A text field edits a `str` that belongs to the app:
+
+```blood lab/guide/typing.blood
+@derive(Eq, Hash)
+struct Books {
+    titles: Vec<str> = []
+    draft: str = ""
+}
+
+fn Books.add(mut me: Books) {
+    if me.draft.is_empty() { return }
+    me.titles.push(me.draft.clone())
+    me.draft.clear()
+}
+
+fn books(mut ui: ichor.Ui, mut me: Books) {
+    try {
+        ui.column(pad: ichor.layout.Edges.all(16.0), gap: 12.0) { ui =>
+            ui.on_key() { k =>
+                let enter = k.is_press(.Enter)
+                if enter { me.add() }
+                enter
+            }?
+            ui.field("Title", mut me.draft, focus: true)?
+            ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty()) { me.add() }?
+            ui.text("Books: ${me.titles.len()}")
+        }
+    } catch { ichor.Done {} => {} }
+}
+```
+
+`ui.field` takes care of the caret, the selection, copying, undo and input methods. To empty the field, the app empties `me.draft`. `"Title"` is the field's name, and it shows while the field is empty. `focus: true` puts the keyboard in the field when the window opens.
+
+`ui.on_key` belongs to the container around it, here the column. A key goes first to the control that has the focus, then outwards from container to container, until a handler returns true. The field has no use for Enter, so the column gets it.
+
+With `focus_on_click: false` the keyboard stays in the field when somebody clicks "Add", and they can type the next title.
+
+A test types like this:
+
+```blood lab/guide/typing.blood
+s.type_text("Dune")
+s.press("Enter")
+s.see(.Text, "Books: 1")
+assert s.find(.TextField, "Title").value == ""
+```
+
+## 5. Show a list
+
+Each book becomes a row with buttons of its own. Two books may have the same title, so a book gets an `id`:
+
+```blood lab/guide/listing.blood
+@derive(Eq, Hash)
+struct Book { id: u64, title: str, read: bool = false }
+
+@derive(Eq, Hash)
+struct Books {
+    all: Vec<Book> = []
+    next: u64 = 1
+    draft: str = ""
+}
+```
+
+The list goes into the column, below the field. The column now needs `width: .Fill(1.0), height: .Fill(1.0)` to take up the window, because a list fills the room that it is given:
+
+```blood lab/guide/listing.blood
+ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut ui, mut me, i)? }
+```
+
+`ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list.
+
+The block gets the state back as `me`, so a handler in a row can change the list itself:
+
+```blood lab/guide/listing.blood
+/// The row of one book.
+fn book(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
+    let (title, read) = (me.all[i].title.clone(), me.all[i].read)
+    ui.row(width: .Fill(1.0), gap: 8.0, align_y: .Center) { ui =>
+        ui.role(.Item, title)
+        ui.text(if read { "$title (read)" } else { title }, width: .Fill(1.0))
+        ui.button(if read { "Unread" } else { "Read" }) { me.all[i].read = !read }?
+        ui.button("Remove") { let _ = me.all.try_remove(i) }?
+    }
+}
+```
+
+`book` is a **component**, which is a function like any other. One that contains handlers says `fails { ichor.Done }`, and its caller writes `?`. You can cut lines out of a view and put them in such a function at any time.
+
+`ui.role` tells screen readers what the row is and what it is called. Tests use that too:
+
+```blood lab/guide/listing.blood
+s.click(.Button, "Read", within: "Emma")
+s.see(.Text, "Emma (read)")
+```
+
+For a few items that are always in view, a loop does as well. Give each turn its key with `ui.keyed(key) { ui => .. }`.
+
+## 6. Open a menu
+
+Two buttons in every row are a lot. The row now ends in one button that opens a menu, drawn by `menu(mut ui, mut me, i)?`:
+
+```blood lab/guide/menu.blood
+/// A button, and the menu it opens.
+fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
+    let read = me.all[i].read
+    ui.row() { ui =>
+        ui.local<bool>() { ui, open =>
+            ui.button("More") { open = !open }?
+            if open {
+                ui.popover(align: .End, focus: true) { ui =>
+                    ui.on_dismiss() { open = false }?
+                    ui.button(if read { "Mark as unread" } else { "Mark as read" }) {
+                        me.all[i].read = !read
+                        open = false
+                    }?
+                    ui.button("Remove") { let _ = me.all.try_remove(i) }?
+                }
+            }
+        }
+    }
+}
+```
+
+`ui.local<bool>` keeps a value for this place in the view, so each row has its own `open`. Use it for what only the screen cares about. What has to last belongs in `Books`, because a row that is scrolled far out of view loses its local values.
+
+A popover is open for as long as the view calls `ui.popover`. It appears next to the container around the call. That is why the button has a `ui.row` to itself. `ui.on_dismiss` runs when the user presses Escape or clicks outside. `focus: true` moves the keyboard into the menu, where the arrow keys work, and back to "More" when the menu closes. For a question that blocks the whole window, use `ui.modal`.
+
+The program for this section leaves out the text field, and is then small enough to check completely:
+
+```blood lab/guide/menu.blood
+test "no order of clicks and keys breaks a rule" {
+    let app = ichor.testing.app(books)
+    ichor.testing.prove(app, app.start(sample()), ichor.testing.basics())
+}
+```
+
+`prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste.
+
+## 7. Give it a look
+
+A style is a value. Colors and styles are constants with names, and other styles build on them:
+
+```blood lab/guide/books.blood
+const ACCENT: ichor.scene.Color = ichor.scene.Color.hex(0x2d54c2)
+const ACCENT_LIT: ichor.scene.Color = ichor.scene.Color.hex(0x3f68d4)
+```
+
+```blood lab/guide/books.blood
+const ROW: ichor.Style = ichor.Style {
+    width: .Fill(1.0)
+    pad: ichor.layout.Edges.xy(12.0, 8.0)
+    gap: 8.0
+    align_y: .Center
+    radius: 8.0
+    fill: PANEL
+    hover: ichor.Tint { fill: LIT }
+}
+const PRIMARY: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT_LIT }, ..ichor.BUTTON }
+```
+
+`..ichor.BUTTON` takes everything else from the look that buttons have anyway. `hover`, `pressed` and `disabled` hold the colors for those states.
+
+A container takes a style as a whole, `ui.row(ROW) { .. }`, or single fields, `ui.row(gap: 8.0) { .. }`. A button takes one beside its other options:
+
+```blood lab/guide/books.blood
+ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PRIMARY) { me.add() }?
+```
+
+A window has no background color of its own, so give the outermost container a `fill`.
+
+## 8. Work in the background
+
+A view cannot read a file, use the network or look at the clock. It asks for a job, a worker does the job on another thread, and the answer comes back into the state.
+
+A job is a plain value that says what the worker has to know. A book keeps the open question, and later its answer, in a `Fetch`:
+
+```blood lab/guide/books.blood
+@derive(Eq, Hash)
+struct Book {
+    id: u64
+    title: str
+    read: bool = false
+    author: ichor.work.Fetch<str> = .Idle
+}
+
+/// What a worker is asked: who wrote the book with this title. It answers with a name.
+@derive(Eq, Hash)
+pub struct WhoWrote { title: str }
+```
+
+The app keeps one `Asks`, which collects the jobs until Ichor hands them to a worker:
+
+```blood lab/guide/books.blood
+@derive(Eq, Hash)
+pub struct Books {
+    all: Vec<Book> = []
+    next: u64 = 1
+    draft: str = ""
+    pub asks: ichor.work.Asks<WhoWrote>
+}
+
+fn Books.new() -> Books { Books { asks: ichor.work.Asks.new() } }
+```
+
+A new entry in the menu calls `look_up`, which asks. The row shows how far it is:
+
+```blood lab/guide/books.blood
+fn Books.look_up(mut me: Books, i: u64) {
+    me.all[i].author.ask(mut me.asks, WhoWrote { title: me.all[i].title.clone() })
+}
+```
+
+```blood lab/guide/books.blood
+match me.all[i].author {
+    .Idle => {}
+    .Waiting(_) => ui.text("Looking it up", text_size: 12.0, color: QUIET)
+    .Ready(name) => ui.text(name, text_size: 12.0, color: QUIET)
+}
+```
+
+The app says how to collect its jobs and where an answer goes. Every question has a ticket, and `land` returns true at the `Fetch` that holds it. An answer that nobody waits for any more never arrives:
+
+```blood lab/guide/books.blood
+impl ichor.work.Program<WhoWrote, str> for Books {
+    fn take_asks(mut me: Books) -> ichor.work.Asks<WhoWrote> { me.asks.take() }
+    fn land(mut me: Books, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: str) {
+        for i in 0..me.all.len() { if me.all[i].author.land(ticket, answer.clone()) { return } }
+    }
+}
+```
+
+`find_author` does the work. Only this function may be slow. When the answer is no longer wanted, `stop` says so:
+
+```blood lab/guide/books.blood
+/// Runs on a worker. This one waits a second and knows two books. Yours would ask a server.
+fn find_author(job: WhoWrote, stop: std.tasks.CancelSource) -> str needs { std.tasks.Tasks } {
+    if stop.token().wait_timeout(1_000_000_000) { return "" }
+    match job.title {
+        "Dune" => "Frank Herbert"
+        "Emma" => "Jane Austen"
+        _ => "Nobody knows"
+    }
+}
+```
+
+`main` starts two workers around the window, and calls `run_jobs` in place of `run`:
+
+```blood lab/guide/books.blood
+provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+    let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
+        ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
+    }) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
+}
+```
+
+In a test no worker runs. The test gives the answers, in the order it likes:
+
+```blood lab/guide/books.blood
+test "the answer lands at the book that it was asked for" {
+    let s = ichor.testing.show_jobs(books, sample(), job_name, answer)
+    s.click(.Button, "More", within: "Dune")
+    s.click(.Button, "Who wrote it?")
+    s.see(.Text, "Looking it up", within: "Dune")
+    s.click(.Button, "More", within: "Emma")
+    s.click(.Button, "Who wrote it?")
+    s.finish("who wrote Emma", .Done("Jane Austen"))
+    s.see(.Text, "Jane Austen", within: "Emma")
+    s.see(.Text, "Looking it up", within: "Dune")
+}
+```
+
+`job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
+
+## 9. Let a test look for trouble
+
+The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
+
+```blood lab/guide/books.blood
+test "whatever the user does, no rule breaks" {
+    let app = ichor.testing.job_app(books, job_name, answer)
+    let _ = ichor.testing.explore(app, app.start(sample()), ichor.testing.basics(), states: 1_000, walks: 20)
+}
+```
+
+It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
+
+## Mistakes that the compiler does not catch
+
+These compile. For the first three, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
+
+### Work after a handler
+
+```blood lab/guide/mistakes.blood
+let clicked = false
+ui.button("Add") { clicked = true }?
+// A click never gets here.
+if clicked { me.titles.push("Untitled") }
+```
+
+The handler ends the run, so the last line does nothing. Put the whole change into the handler. A test says:
+
+```text lab/guide/mistakes.blood
+would have changed the state, but a handler ends the pass: move it into the handler
+```
+
+**No test notices when the handler does half of the work** and only the other half comes after it. The same goes for code after `ui.field`: typing ends the run there. If something follows from the text, such as search results, compute it above the field, where the next run gets to it.
+
+### A view that changes the state while it draws
+
+```blood lab/guide/mistakes.blood
+me.drawn += 1
+ui.text("Drawn ${me.drawn} times")
+```
+
+Ichor decides when to run a view, so this number means nothing. Change the state in handlers. A view may put a value right that would come out the same each time, such as an index that has become too large.
+
+### Two rows with the same key
+
+```blood lab/guide/mistakes.blood
+for title in me.titles { ui.keyed(title) { ui => ui.text(title) } }
+```
+
+With two books called "Dune", the focus and the local values of one row can end up in the other. A test says:
+
+```text lab/guide/mistakes.blood
+rows have keys of their own: two rows of one loop have the key Dune
+```
+
+### A key that says where a row is
+
+```blood lab/guide/mistakes.blood
+ui.list(mut me, me.titles.len(), { _, i => i }) { ui, me, i => row(mut ui, mut me, i)? }
+```
+
+**No test finds this one.** The keys differ, but when the first book is removed, the second takes over its key. If a menu was open in the first row, it is now open in the second.
+
+### A job that nobody cancels
+
+A `Fetch` that goes away with its book does not stop its job. Cancel it first:
+
+```blood lab/guide/books.blood
+fn Books.remove(mut me: Books, i: u64) {
+    me.all[i].author.cancel(mut me.asks)
+    let _ = me.all.try_remove(i)
+}
+```
+
+A test can check that nothing is left with `assert s.now().pending.is_empty()`.
+
+## What the compiler says
+
+Mistakes that are easy to make in a view, with the start of each message:
+
+| Message | What it means |
+|---|---|
+| `unhandled_failure: ichor.Ui.button raises ichor.Done` | `?` is missing after the button. |
+| `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`, or the outermost view its `try` and `catch`. |
+| `type_mismatch: the operand of ? is a call that can fail` | There is a `?` after a container. Take it out. |
+| `call_aliases: this call's arguments alias one another` | A handler uses `ui`. It can only change the state. |
+| `aliased_loop_source: cannot mutate me while iterating over it` | A handler changes the `Vec` that the loop around it goes through. Loop over `0..me.all.len()`. |
+| `cannot_mutate_immutable_borrow` | The component takes its state without `mut`. |
+| `service_wiring: this call needs std.sys.Fs` | A view reads a file. Ask for a job. |
+| `foreign symbol 'objc:release' is @target(os = "macos")` | The program opens a window, and you are not on a Mac. |
+
+## Where to look next
+
+| For | See |
+|---|---|
+| A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
+| A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
+| A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |
+| Several windows with one state | [`windows.blood`](../pkg/app/windows.blood) |
+| Keyboard shortcuts | [`action.blood`](../pkg/ichor/action.blood) |
+| Things that fade, grow and move | [`motion.blood`](../pkg/ichor/motion.blood) |
+| How Ichor works inside, and why | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
+
+## How this page stays true
+
+Each block of code names the program that it comes from, after the three backquotes in the source of this page. [`guide_tests.blood`](../lab/guide/guide_tests.blood) reads this page and fails when a block is not in that program line for line. The programs themselves are compiled and tested like the rest of the repository. So `blood test` fails when Ichor changes and this page does not.
+
+The test does not check the text between the blocks, the table of compiler messages or the picture. `blood run lab.guide_picture.main` draws the picture again.
