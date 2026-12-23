@@ -221,15 +221,31 @@ A `Tint` has the names `fill`, `color` and `border_color` of the style, and what
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
 
+## Proposed: the rows that Page Up and Page Down go to
+
+**`ui.page(at)` would say which rows lie one page before and after row `at`.** Only the list knows how many rows fit, so `lab/api_examples/files.blood` moves by 10, whatever the size of the window. Not built.
+
+```blood
+let page = ui.page(me.at)
+ui.on_key() { k => me.key(k, page) }?
+// in Files.key
+.PageUp => me.choose(page.up)
+.PageDown => me.choose(page.down)
+```
+
+- **It answers with rows, not with a count,** because rows differ in height. `down` is the last row that is wholly in view. If `at` is that row or is out of view, `down` is the row one viewport further. The list knows the heights of the rows it drew and takes the average for others, so among tall rows a page can pass one that was never in view. Both stop at the ends of the list.
+- **It asks the list inside the container around the call,** as `ui.on_key` belongs to that container. Arrow keys can only move through one list, so its keys already have a container of their own. With several lists it is the first. Asking by the `ListTarget` fails, because two lists can hold equal ones.
+- **It comes before the handler,** because a handler cannot use `ui` (`call_aliases`). I compiled both orders with a stub.
+- It tells what the last build drew, so it is for handlers and not for text on the screen. Before the first build both rows are `at`.
+
 ## Not verified
 
-- The virtualized list, command palette, animated modal, drawing surface and multi-window app are not written in any of the forms. Threads 07 and 06 are building the list and the modal in `pkg/ichor`.
+- Command palette, text editor and multi-window app are not written in any of the forms. The searchable list with its menu is `lab/api_examples/files.blood`, and the cart is `cart.blood` beside it.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
-- A large application. The longest one in the comparison has 28 lines. `lab/api_examples/cart.blood` is the first on `pkg/ichor`: a cart with shared state, state of its own in each item, and a card that wraps content.
-- Requests on real threads in this form.
-- A custom drawing surface. Nothing here says how a view paints its own shapes.
+- A large application. The longest view in the examples has about 20 lines.
+- The field with a real input method, dead keys in a secret field, and VoiceOver.
 
 ## Next
 
-1. Write the example applications on `pkg/ichor`, and then `docs/GUIDE.md` with code taken from them. The drawing surface comes last, because thread 05 is building it.
-2. Let `hover` and `pressed` change text and border as well, once thread 04 agrees on how motion animates them.
+1. A login form as the third example, and then `docs/GUIDE.md` with code taken from the examples.
+2. `ui.page`, once the lead agrees with its form.
