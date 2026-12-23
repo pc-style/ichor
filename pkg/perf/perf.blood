@@ -67,7 +67,7 @@ pub fn Count.name(c: Count) -> str {
 }
 
 /// What one frame cost.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Frame {
     /// Nanoseconds in each phase, by `Phase.index`.
     pub ns: [u64; 6] = [0; 6]
@@ -102,45 +102,44 @@ pub layer Perf.Off: Perf {
     fn end() -> Frame { Frame {} }
 }
 
-/// The frame so far. `phase` is the running phase's index, or `IDLE`; `since` and `allocs_since` are
-/// the clock and the allocation counter when it started.
-priv struct Open {
-    ns: std.cell.Cell<[u64; 6]>
-    allocs: std.cell.Cell<[u64; 6]>
-    counts: std.cell.Cell<[u64; 4]>
-    phase: std.cell.Cell<u64>
-    since: std.cell.Cell<u64>
-    allocs_since: std.cell.Cell<u64>
+/// Adds up the phases of a frame, as a plain value, for code that cannot reach a service. `now` is in
+/// nanoseconds on any clock that stays the same, such as `std.perf.now_ns()`:
+///
+/// ```blood
+/// let was = meter.enter(now, .Some(.Layout))
+/// solve(mut layout)
+/// let _ = meter.enter(later, was)
+/// ```
+@derive(Copy, Eq)
+pub struct Meter {
+    priv frame: Frame = Frame {}
+    priv phase: Option<Phase> = .None
+    /// The clock and the allocation counter when that phase started.
+    priv since: u64 = 0
+    priv made: u64 = 0
 }
 
-priv const IDLE: u64 = 6
+pub fn Meter.new() -> Meter { Meter {} }
 
-priv fn Open.new() -> Open {
-    Open {
-        ns: std.cell.Cell.new([0; 6])
-        allocs: std.cell.Cell.new([0; 6])
-        counts: std.cell.Cell.new([0; 4])
-        phase: std.cell.Cell.new(IDLE)
-        since: std.cell.Cell.new(0)
-        allocs_since: std.cell.Cell.new(0)
-    }
-}
-
-/// Charges the time and allocations since the last switch to the running phase, then runs `next`.
-priv fn Open.switch(o: Open, now: u64, next: u64) {
+/// Ends the phase that is running and starts `next`. Without one, the time until the next call belongs to
+/// no phase. Returns the phase that was running.
+pub fn Meter.enter(mut m: Meter, now: u64, next: Option<Phase>) -> Option<Phase> {
     let made = std.perf.heap_allocs()
-    let p = o.phase.get()
-    if p != IDLE {
-        let ns = o.ns.get()
-        ns[p] += now - o.since.get()
-        o.ns.set(ns)
-        let allocs = o.allocs.get()
-        allocs[p] += made - o.allocs_since.get()
-        o.allocs.set(allocs)
+    if m.phase is .Some(p) {
+        m.frame.ns[p.index()] += now - m.since
+        m.frame.allocs[p.index()] += made - m.made
     }
-    o.phase.set(next)
-    o.since.set(now)
-    o.allocs_since.set(made)
+    m.since = now
+    m.made = made
+    std.mem.replace<Option<Phase>>(mut m.phase, next)
+}
+
+pub fn Meter.add(mut m: Meter, c: Count, n: u64) { m.frame.counts[c.index()] += n }
+
+/// Ends the phase and the frame, and returns what the frame cost.
+pub fn Meter.end(mut m: Meter, now: u64) -> Frame {
+    let _ = m.enter(now, .None)
+    std.mem.replace<Frame>(mut m.frame, Frame {})
 }
 
 /// Where `Perf.Live` reads the time, so that a test can say what time it is.
@@ -156,16 +155,22 @@ pub layer Time.Real: Time {
 
 /// Records on the thread that calls it.
 pub layer Perf.Live: Perf needs { Time } {
-    let open: Open = Open.new()
+    let open: std.cell.Cell<Meter> = std.cell.Cell.new(Meter {})
     fn on() -> bool { true }
-    fn enter(p: Phase) -> () { open.switch(Time.now(), p.index()) }
+    fn enter(p: Phase) -> () {
+        let m = open.get()
+        let _ = m.enter(Time.now(), .Some(p))
+        open.set(m)
+    }
     fn add(c: Count, n: u64) -> () {
-        let counts = open.counts.get()
-        counts[c.index()] += n
-        open.counts.set(counts)
+        let m = open.get()
+        m.add(c, n)
+        open.set(m)
     }
     fn end() -> Frame {
-        open.switch(Time.now(), IDLE)
-        Frame { ns: open.ns.replace([0; 6]), allocs: open.allocs.replace([0; 6]), counts: open.counts.replace([0; 4]) }
+        let m = open.get()
+        let f = m.end(Time.now())
+        open.set(m)
+        f
     }
 }

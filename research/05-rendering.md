@@ -112,9 +112,7 @@ A Gaussian blur of a rectangle has a closed form. Rounded corners do not, and th
 | Four rows, Wallace's method as in Rune | 0.6 | 17 |
 | Levien's closed form as in GPUI | 1.0 | 19 |
 
-We use the closed form between the corners and six Gauss-Legendre rows in each band that holds corners. Those rows are taken along the axis on which the nearest arc is steeper. Near the top of a wide arc one row differs a lot from the next, and a trial without that step was off by up to 19 (unverified here: the script was not kept).
-
-Each corner may have its own radius. The cost is up to 12 rows a pixel against Wallace's 4.
+We use the closed form between the corners and six Gauss-Legendre rows in each band that holds corners. Those rows are taken along the axis on which the nearest arc is steeper. Near the top of a wide arc one row differs a lot from the next, and a trial without that step was off by up to 19 (unverified here: the script was not kept). The cost is up to 12 rows a pixel against Wallace's 4.
 
 ## Color
 
@@ -134,6 +132,8 @@ The CPU renderer rounds to 8 bits after every blend, because the GPU does. Not d
 
 Each of three frames in flight has one buffer per array. Before the CPU writes to a set again, it waits until the frame that used it is done. Nothing needs a completion handler, which would call into Blood from a thread of Metal's. GPUI returns buffers to a shared pool from a completion handler (read, `metal_renderer.rs:588`). Texture changes are copied by the frame's own command buffer before its draws, so an earlier frame never sees a texel change.
 
+**The memory for a large picture goes back.** A buffer for texels above 4 MB is released once a frame needs less than a quarter of it and the GPU is done with it. After a picture of 16 MB went through all three sets, Metal held 1.7 to 1.9 MB again a few frames later, and 75 MB without this (verified, `lab/render_failures`). A texture that is replaced or removed before a backend took it leaves no bytes behind, so a hidden window whose view goes on does not grow (verified, `pkg/render/cpu_tests.blood`).
+
 ## When Metal or the GPU fails, a picture is lost and nothing else
 
 Verified with `lab/render_failures`, which replaces Objective-C methods at run time and so tests the renderer that programs use, on macOS 27.3 and the virtual GPU of a Mac satellite:
@@ -147,9 +147,8 @@ Verified with `lab/render_failures`, which replaces Objective-C methods at run t
 | The GPU fails a frame after `present` returned true | That picture is missing, or lacks new letters and images, **until the next frame is drawn** |
 
 - **Every call that may answer nil was refused once**: 21 in `new`, 23 in `present`, 25 in `render`. Each time the old scene still looked right, so nothing of the texture changes was applied, and the next frame drew the gallery as the CPU does.
-- **A frame that fails does not always set its event.** A command buffer that ran out of memory did, and one that Metal ended after 5.5 s of waiting did not (`lab.render_failures gpu`). So the renderer waits for the event in steps of 100 ms, asks the command buffer for its status after each, and gives up after a second. The code before this would have waited forever after three such frames in a row (from reading it).
+- **A frame that fails does not always set its event.** A command buffer that ran out of memory did, and one that Metal ended after 5.5 s of waiting did not (`lab.render_failures gpu`). So the renderer waits for the event in steps of 100 ms, asks the command buffer for its status after each, and gives up after a second. Until then it changes no buffer and commits nothing.
 - **After two or three failures Metal ignores everything the same queue is given**, and a new queue works. So the renderer makes a new one after any failure.
-- While frames wait, no byte in any buffer changes and nothing is committed. The first frame after the wait works.
 - The texture changes of a failed frame are made again by the next, together with those that came after it. A GPU that fails 400 frames in a row does not make that list longer.
 - `waitUntilCompleted` did not return within two minutes from a shader that never ends, and then no program could use that GPU. Do not try this again: only a new machine helped.
 - **During a resize `present` waits until the GPU has drawn the frame**, with the same limit. `waitUntilScheduled` would be shorter but has none. In 492 recorded frames of a drag through 156 sizes, a border around the content was at the right and bottom edge of the window in every one, and as many frames were drawn as before (verified, `lab/render_waits`).
@@ -241,8 +240,7 @@ Damaged files, all verified with `lab/render_icons`:
 - An entry lives as long as every frame draws it. One frame without it drops it, so nothing has to be counted or limited.
 - It costs 278 KB of data for the 200 icons: 125 KB of coverage a second time, 91 KB of steps, and 62 KB of tables. What arrays reserve beyond that is not counted. A chart line of 10,000 points takes about 1.4 MB (computed).
 - Positions are rounded to 1/256 of a pixel, because an outline that moves by whole pixels lands on almost the same part of one, but seldom on exactly the same. No pixel of the 200 icons changed at seven sizes.
-
-A list draws the same whatever it drew before: 300 random histories gave the same slots, patches and bytes as a new list (verified, `kept_tests.blood`).
+- A list draws the same whatever it drew before: 300 random histories gave the same slots, patches and bytes as a new list (verified, `kept_tests.blood`).
 
 ## Shapes that a view paints
 

@@ -1,0 +1,331 @@
+namespace ichor.tests
+
+/// An opaque picture. Two with another `mark` differ, and so do any two of its rows.
+priv fn plate(w: u32, h: u32, mark: u32) -> ichor.Picture fails { ichor.PictureError } {
+    let rgba: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for i in 0..w * h { rgba.push_bytes([(i & 255).to_u8(), (i / w & 255).to_u8(), (mark & 255).to_u8(), 255]) }
+    ichor.Picture.from_rgba(w, h, move rgba)?
+}
+
+/// What a renderer has of the textures after it took every change.
+struct Gpu { textures: Vec<(u32, u32, u32, Vec<u8>)> = [], given: u64 = 0 }
+
+fn Gpu.take(mut s: Gpu, mut u: ichor.scene.TextureUpdates) {
+    s.given = u.bytes.len()
+    for c in u.changes {
+        if c.id().kind() != .Image { continue }
+        let n = c.id().number()
+        match c {
+            .Create { width, height, .. } => {
+                s.textures = [t.clone() for t in s.textures if t.0 != n]
+                s.textures.push((n, width, height, Vec.filled(width.to_u64() * height.to_u64() * 4, 0)))
+            }
+            .Write { tile, first_byte, .. } => for t in mut s.textures {
+                if t.0 != n { continue }
+                let row = tile.w.to_u64() * 4
+                for y in 0..tile.h.to_u64() {
+                    let to = (tile.v.to_u64() + y) * t.1.to_u64() * 4 + tile.u.to_u64() * 4
+                    for i in 0..row { t.3[to + i] = u.bytes[first_byte + y * row + i] }
+                }
+            }
+            .Remove { .. } => { s.textures = [t.clone() for t in s.textures if t.0 != n] }
+        }
+    }
+    u.clear()
+}
+
+fn Gpu.holds(s: Gpu, id: ichor.scene.TextureId, p: ichor.Picture) -> bool {
+    s.textures.any({ t => t.0 == id.number() && t.1 == p.width() && t.2 == p.height() && t.3 == p.texels().to_vec() })
+}
+
+fn Gpu.bytes(s: Gpu) -> u64 { let n: u64 = 0; for t in s.textures { n += t.3.len() }; n }
+
+struct Frame {
+    picture: ichor.Picture
+    width: ichor.layout.Length = .Hug
+    height: ichor.layout.Length = .Hug
+    max_width: f32 = std.f32.INFINITY
+    max_height: f32 = std.f32.INFINITY
+    fit: ichor.Fit = .Inside
+    radius: f32 = 0.0
+    /// The width of the container.
+    room: f32 = 200.0
+    runs: u64 = 0
+}
+
+fn framed(mut ui: ichor.Ui, mut me: Frame) {
+    me.runs += 1
+    ui.column(width: .Fixed(me.room)) { ui =>
+        ui.image(me.picture, "photo", width: me.width, height: me.height, max_width: me.max_width, max_height: me.max_height, fit: me.fit, radius: me.radius)
+        ui.text("a")
+    }
+}
+
+priv const WALL: ichor.Size = ichor.Size { w: 400.0, h: 400.0 }
+
+/// The box of the picture and what is painted there.
+priv fn hung_in(mut me: Frame) -> (ichor.Rect, Vec<ichor.scene.Image>) {
+    let ui = ichor.Ui.new(WALL)
+    let scene = ichor.scene.Scene.new(WALL)
+    ui.build(mut me, framed)
+    ui.paint(mut scene)
+    (ui.rect(ui.find(.Image, "photo") ?? ui.tree.root()), scene.images.clone())
+}
+
+priv fn size_of(mut me: Frame) -> str { let r = hung_in(mut me).0; "${r.w}x${r.h}" }
+
+test "a picture has a point for each pixel, and keeps its shape in less room or at another size" {
+    let me = Frame { picture: plate(120, 80, 1)? }
+    assert size_of(mut me) == "120.0x80.0"
+    me.room = 60.0
+    assert size_of(mut me) == "60.0x40.0"
+    me.room = 200.0
+    me.max_width = 90.0
+    assert size_of(mut me) == "90.0x60.0"
+    // The box gets narrower as well, so nothing beside the picture stays empty.
+    me.max_height = 20.0
+    assert size_of(mut me) == "30.0x20.0"
+    me = Frame { picture: plate(100, 80, 1)?, width: .Fill(1.0) }
+    assert size_of(mut me) == "200.0x160.0" && me.runs == 1
+    me = Frame { picture: plate(120, 80, 1)?, height: .Fixed(40.0) }
+    assert size_of(mut me) == "60.0x40.0"
+    me = Frame { picture: plate(120, 80, 1)?, width: .Fixed(50.0), height: .Fixed(50.0) }
+    assert size_of(mut me) == "50.0x50.0"
+}
+
+/// Whether the one picture is painted at `r`, and shows what lies in `crop` of it.
+priv fn paints(images: Vec<ichor.scene.Image>, r: [f32; 4], crop: [f32; 4]) -> bool {
+    if images.len() != 1 { return false }
+    let it = images[0]
+    let near = true
+    for (a, b) in [(it.x, r[0]), (it.y, r[1]), (it.w, r[2]), (it.h, r[3]), (it.crop.u0, crop[0]), (it.crop.v0, crop[1]), (it.crop.u1, crop[2]), (it.crop.v1, crop[3])] {
+        if std.f32.abs(a - b) > 0.0001 { near = false }
+    }
+    near
+}
+
+test "a picture fits inside its box, or covers it and is cut off evenly" {
+    // In a box of 60 by 60 a wide picture is 60 by 20. To cover it, it is 180 by 60, of which the middle third shows.
+    let wide = Frame { picture: plate(150, 50, 1)?, width: .Fixed(60.0), height: .Fixed(60.0) }
+    assert paints(hung_in(mut wide).1, [0.0, 20.0, 60.0, 20.0], [0.0, 0.0, 1.0, 1.0])
+    wide.fit = .Cover
+    assert paints(hung_in(mut wide).1, [0.0, 0.0, 60.0, 60.0], [1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0])
+    let tall = Frame { picture: plate(20, 80, 1)?, width: .Fixed(60.0), height: .Fixed(60.0), radius: 5.0 }
+    let (_, inside) = hung_in(mut tall)
+    assert paints(inside, [22.0, 0.0, 15.0, 60.0], [0.0, 0.0, 1.0, 1.0]) == false && paints(inside, [22.5, 0.0, 15.0, 60.0], [0.0, 0.0, 1.0, 1.0])
+    assert inside[0].radii == ichor.scene.Corners.all(5.0)
+    tall.fit = .Cover
+    assert paints(hung_in(mut tall).1, [0.0, 0.0, 60.0, 60.0], [0.0, 0.375, 1.0, 0.625])
+    // One that has the shape of the box looks the same either way.
+    let same = Frame { picture: plate(40, 40, 1)?, width: .Fixed(60.0), height: .Fixed(60.0) }
+    assert hung_in(mut same).1 == { same.fit = .Cover; hung_in(mut same).1 }
+    let none = Frame { picture: plate(40, 40, 1)?, width: .Fixed(0.0), height: .Fixed(60.0), fit: .Cover }
+    assert hung_in(mut none).1.is_empty()
+}
+
+test "a picture lies on whole pixels, so one that is shown pixel by pixel stays sharp" {
+    let ui = ichor.Ui.new(WINDOW, 2.0)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    // 15 points in a box of 20.5 would begin at 2.75, which is between two pixels at 2 pixels to a point.
+    let me = Frame { picture: plate(30, 30, 1)?, width: .Fixed(20.5), height: .Fixed(15.0) }
+    ui.build(mut me, framed)
+    ui.paint(mut scene)
+    let it = scene.images[0]
+    let x = it.x + scene.scopes[it.scope.raw].transform.tx
+    assert it.w == 15.0 && std.f32.floor(x * 2.0) == x * 2.0 && std.f32.abs(x - 2.75) <= 0.25
+}
+
+test "a large picture goes to the renderer in parts, and shows once all of it is there" {
+    let me = Frame { picture: plate(100, 100, 1)? }
+    let ui = ichor.Ui.new(WINDOW)
+    // Room for 30 rows in a frame.
+    ui.pictures.frame_bytes = 30 * 400 + 7
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let gpu = Gpu {}
+    ui.build(mut me, framed)
+    let box = ui.rect(ui.find(.Image, "photo") ?? ui.tree.root())
+    for n in 1..=4u64 {
+        assert !ui.wants_pixels() && ui.dirty
+        // Nothing gathers while no frame is drawn.
+        ui.build(mut me, framed)
+        ui.paint(mut scene)
+        gpu.take(mut ui.textures)
+        assert gpu.given == if n < 4 { 12_000 } else { 4_000 }
+        assert scene.images.len() == if n < 4 { 0 } else { 1 }
+        assert ui.wants_pixels() == (n < 4) && !ui.dirty
+        if n < 4 { ui.build(mut me, framed) }
+        // Its box does not wait for it.
+        assert ui.changed.is_empty() && ui.rect(ui.find(.Image, "photo") ?? ui.tree.root()) == box
+    }
+    assert gpu.holds(scene.images[0].texture, me.picture)
+}
+
+/// Pictures side by side, by their place in `all`.
+struct Wall { all: Vec<ichor.Picture>, shown: Vec<u64>, runs: u64 = 0 }
+
+fn wall(mut ui: ichor.Ui, mut me: Wall) {
+    me.runs += 1
+    ui.row(gap: 1.0) { ui => for i in 0..me.shown.len() { ui.keyed(i) { ui => ui.image(me.all[me.shown[i]], "", width: .Fixed(2.0), height: .Fixed(2.0)) } } }
+}
+
+/// A frame of an application: the view, the picture and the renderer.
+priv fn draw(mut ui: ichor.Ui, mut me: Wall, mut scene: ichor.scene.Scene, mut gpu: Gpu) {
+    ui.build(mut me, wall)
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+}
+
+test "boxes with one picture share a texture, and one that nothing shows stays until there are too many" {
+    let me = Wall { all: [plate(10, 10, n)? for n in 0..4u32], shown: [0, 0, 1] }
+    let ui = ichor.Ui.new(WINDOW)
+    let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+    // Room for two of the four.
+    ui.pictures.spare_bytes = 800
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert scene.images.len() == 3 && scene.images[0].texture == scene.images[1].texture && gpu.textures.len() == 2
+    for shown in ["2", "", "3"] {
+        me.shown = [n for n in 0..4u64 if shown == "$n"]
+        draw(mut ui, mut me, mut scene, mut gpu)
+    }
+    // Pictures 0 and 1 left first, and 0 comes before 1 no longer: both lost their box in one run. One of them is gone.
+    assert gpu.textures.len() == 3 && gpu.bytes() == 1200
+    me.shown = [2]
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert gpu.given == 0 && gpu.holds(scene.images[0].texture, me.all[2])
+    // A picture that comes back after its texture went is copied again.
+    me.shown = [0, 1]
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert gpu.given == 400 && gpu.holds(scene.images[0].texture, me.all[0]) && gpu.holds(scene.images[1].texture, me.all[1])
+}
+
+test "a picture that was replaced before a frame showed it costs the renderer nothing" {
+    let me = Wall { all: [plate(10, 10, n)? for n in 0..4u32], shown: [0] }
+    let ui = ichor.Ui.new(WINDOW)
+    let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+    ui.pictures.frame_bytes = 400
+    for n in 0..4u64 {
+        me.shown[0] = n
+        ui.build(mut me, wall)
+    }
+    // The first one filled the frame, so the last has to wait for the next.
+    ui.paint(mut scene)
+    gpu.take(mut ui.textures)
+    assert gpu.given == 0 && gpu.textures.is_empty() && scene.images.is_empty() && ui.wants_pixels()
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert gpu.textures.len() == 1 && gpu.holds(scene.images[0].texture, me.all[3])
+}
+
+test "a slide show of many pictures keeps no trace of the old ones" {
+    let me = Wall { all: [], shown: [0] }
+    let ui = ichor.Ui.new(WINDOW)
+    let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+    ui.pictures.spare_bytes = 0
+    for n in 0..50u32 {
+        me.all = [plate(10, 10, n)?]
+        draw(mut ui, mut me, mut scene, mut gpu)
+        assert gpu.textures.len() == 1 && scene.images[0].texture.number() < 2
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn free_frame(mut ui: ichor.Ui, mut me: Wall, mut scene: ichor.scene.Scene) {
+    ui.build(mut me, wall)
+    ui.paint(mut scene)
+}
+
+test "a picture that goes away before it is complete goes on from there when it comes back" {
+    let me = Wall { all: [plate(10, 10, n)? for n in 0..2u32], shown: [0] }
+    let ui = ichor.Ui.new(WINDOW)
+    let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+    // Room for 6 of its 10 rows.
+    ui.pictures.frame_bytes = 240
+    draw(mut ui, mut me, mut scene, mut gpu)
+    ui.build(mut me, wall)
+    me.shown = []
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert gpu.given == 0 && !ui.wants_pixels()
+    me.shown = [0]
+    draw(mut ui, mut me, mut scene, mut gpu)
+    assert gpu.given == 160 && gpu.holds(scene.images[0].texture, me.all[0])
+}
+
+test "another picture or fit in the same box shows at once" {
+    let me = Frame { picture: plate(20, 10, 1)?, width: .Fixed(20.0), height: .Fixed(20.0) }
+    let ui = ichor.Ui.new(WINDOW)
+    let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+    for (mark, fit) in [(1u32, ichor.Fit.Inside), (2, .Inside), (1, .Inside), (1, .Cover)] {
+        me.picture = plate(20, 10, mark)?
+        me.fit = fit
+        ui.build(mut me, framed)
+        assert ui.dirty
+        ui.paint(mut scene)
+        gpu.take(mut ui.textures)
+        assert gpu.holds(scene.images[0].texture, me.picture)
+        assert paints(scene.images, if fit is .Inside { [0.0, 5.0, 20.0, 10.0] } else { [0.0, 0.0, 20.0, 20.0] }, if fit is .Inside { [0.0, 0.0, 1.0, 1.0] } else { [0.25, 0.0, 0.75, 1.0] })
+        ui.build(mut me, framed)
+        assert !ui.dirty
+    }
+}
+
+test "a warm window of 200 pictures allocates nothing" {
+    let me = Wall { all: [plate(4, 4, n)? for n in 0..8u32], shown: [n % 8 for n in 0..200u64] }
+    let ui = ichor.Ui.new(WINDOW)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    for _ in 0..3 { ui.build(mut me, wall); ui.paint(mut scene) }
+    ui.textures.clear()
+    free_frame(mut ui, mut me, mut scene)
+    assert !ui.dirty && ui.textures.changes.is_empty() && me.runs == 4
+}
+
+test "whatever comes and goes, what shows is right and what is kept has a limit" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let all = try { [plate(1 + t.pick(9).to_u32(), 1 + t.pick(9).to_u32(), n)? for n in 0..6u32] } catch { ichor.PictureError { .. } => return false }
+        let me = Wall { all: move all, shown: [] }
+        let ui = ichor.Ui.new(WINDOW)
+        let (scene, gpu) = (ichor.scene.Scene.new(WINDOW), Gpu {})
+        // At least one row of the widest.
+        ui.pictures.frame_bytes = 36 + t.pick(400)
+        ui.pictures.spare_bytes = t.pick(900)
+        for _ in 0..20 {
+            for _ in 0..t.pick(4) {
+                let k = t.pick(me.shown.len() + 1)
+                if t.pick(3) == 0 && k < me.shown.len() { let _ = me.shown.try_remove(k) } else if k < me.shown.len() { me.shown[k] = t.pick(6) } else if k < 8 { me.shown.push(t.pick(6)) }
+                ui.build(mut me, wall)
+            }
+            ui.paint(mut scene)
+            gpu.take(mut ui.textures)
+            if gpu.given > ui.pictures.frame_bytes { t.show("too much for a frame", gpu.given); return false }
+            for it in scene.images { if !me.shown.any({ n => gpu.holds(it.texture, me.all[n]) }) { t.show("wrong texels", it.texture.number()); return false } }
+            // Sometimes nobody draws for a while.
+            if t.pick(3) != 0 { continue }
+            let frames: u64 = 0
+            while ui.wants_pixels() {
+                draw(mut ui, mut me, mut scene, mut gpu)
+                frames += 1
+                if frames > 60 { t.show("never done", frames); return false }
+            }
+            ui.build(mut me, wall)
+            ui.paint(mut scene)
+            gpu.take(mut ui.textures)
+            if scene.images.len() != me.shown.len() || ui.wants_pixels() || ui.dirty { t.show("missing", me.shown.len()); return false }
+            for i in 0..me.shown.len() { if !gpu.holds(scene.images[i].texture, me.all[me.shown[i]]) { t.show("wrong picture", i); return false } }
+            let used: u64 = 0
+            for n in 0..6 { if me.shown.contains(n) { used += me.all[n].texels().len() } }
+            if gpu.bytes() > used + ui.pictures.spare_bytes { t.show("kept too much", gpu.bytes()); return false }
+        }
+        true
+    }
+}
+
+test "a picture with a name is read out as one, and one without is passed over" {
+    let me = Frame { picture: plate(12, 8, 1)? }
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut me, framed)
+    let id = ui.find(.Image, "photo") ?? ui.tree.root()
+    assert ui.access(id.slot).role is .Image && ui.label(id.slot) == "photo"
+    let bare = Wall { all: [plate(12, 8, 1)?], shown: [0] }
+    ui = ichor.Ui.new(WINDOW)
+    ui.build(mut bare, wall)
+    let slot = ui.tree.first_child(ui.tree.first_child(0))
+    assert ui.access(slot).role is .Group && ui.access(slot).name == ""
+}

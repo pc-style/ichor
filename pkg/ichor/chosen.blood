@@ -1,0 +1,270 @@
+/// Which rows of a table are chosen, and what the keys and the pointer do to that. The application keeps
+/// it and knows its rows by their keys, so sorting and filtering cannot choose others.
+namespace ichor
+
+/// What the user did to choose rows, in a table or by a tool. A row is named by its index.
+@derive(Copy, Eq, Show)
+pub enum Pick {
+    /// A press on a row: alone, with Command or Ctrl, or with Shift.
+    Only(u64)
+    Toggle(u64)
+    Extend(u64)
+    /// A key that goes on from the row chosen last, with Shift or without.
+    Go { to: Goal, extend: bool = false }
+    /// Command or Ctrl with A.
+    All
+    /// A press below the last row.
+    Nothing
+    /// A double click, or Enter. What was chosen stays, and `Chosen.current` is the row it was on.
+    Open
+}
+
+/// Where a key goes.
+@derive(Copy, Eq, Show)
+pub enum Goal {
+    Up
+    Down
+    First
+    Last
+    /// `first` and `last` are the outermost rows that are wholly in view. A page goes to the last one, and
+    /// from there as far again.
+    PageUp { first: u64, last: u64 }
+    PageDown { first: u64, last: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Spot { key: u64, index: u64 }
+
+/// The rows that are chosen in a `ui.table`. Hand it what `ui.on_pick` says, with the key of a row as in
+/// `ui.list`, and give `show` to the list:
+///
+/// ```text
+/// fn Files.pick(mut me: Files, p: ichor.Pick) {
+///     me.chosen.pick(p, me.found.len()) { i => me.all[me.found[i]].id }
+/// }
+/// ```
+///
+/// A row that is filtered out stays chosen, and so does one that the application deletes, until the next
+/// pick that lets go of it.
+@derive(Eq, Hash)
+pub struct Chosen {
+    /// The row that a pick chose last, which the list has to bring into view.
+    pub show: ListTarget
+    priv one: bool
+    /// In ascending order.
+    priv keys: Vec<u64>
+    /// Where the keys go on from, and where a range begins.
+    priv at: Option<Spot>
+    priv from: Option<Spot>
+    /// For `pick`. Both are empty between two picks and keep their storage.
+    priv heard: Vec<u64>
+    priv on: Vec<u64>
+}
+
+/// Nothing is chosen yet.
+pub fn Chosen.new() -> Chosen { nothing_chosen(false) }
+
+/// The same for a table in which the user can choose no more than one row.
+pub fn Chosen.one() -> Chosen { nothing_chosen(true) }
+
+priv fn nothing_chosen(one: bool) -> Chosen {
+    Chosen { show: ListTarget.new(), one, keys: [], at: .None, from: .None, heard: [], on: [] }
+}
+
+pub fn Chosen.has(c: Chosen, key: u64) -> bool {
+    let at = c.place(key)
+    at < c.keys.len() && c.keys[at] == key
+}
+
+pub fn Chosen.len(c: Chosen) -> u64 { c.keys.len() }
+
+/// The keys of the chosen rows, in ascending order.
+pub fn Chosen.keys(c: Chosen) -> [u64] from { c } { c.keys }
+
+/// The key of the row that the keyboard goes on from.
+pub fn Chosen.current(c: Chosen) -> Option<u64> { if c.at is .Some(s) { .Some(s.key) } else { .None } }
+
+/// How far a pick has come, and which keys it still has to know.
+priv struct Job {
+    pick: Pick
+    count: u64
+    /// 0 looks for `Chosen.at`, 1 for `Chosen.from`, 2 goes through the rows of the range, 3 is done.
+    stage: u8 = 0
+    step: u64 = 0
+    at: Option<u64> = .None
+    from: Option<u64> = .None
+    /// The rows whose keys this asks for.
+    low: u64 = 0
+    high: u64 = 0
+    /// The range as it will be. The one before may reach beyond it.
+    first: u64 = 0
+    past: u64 = 0
+}
+
+/// Takes in what the user did. `key` names the row at an index, of `count` in all.
+///
+/// After the rows were sorted it looks for the current one from its old place outward, which can take as
+/// many keys as there are rows.
+@inline
+pub fn Chosen.pick(mut c: Chosen, p: Pick, count: u64, key: (u64) -> u64) {
+    if p is .Open { return }
+    let job = Job { pick: if c.one { p.alone(count) } else { p }, count }
+    while c.ask(mut job) is .Some(i) { c.hear(mut job, i, key(i)) }
+    c.take()
+}
+
+/// The same for a table that allows one row.
+priv fn Pick.alone(p: Pick, count: u64) -> Pick {
+    match p {
+        .Toggle(i) | .Extend(i) => .Only(i)
+        .Go { to, .. } => .Go { to }
+        .All if count == 1 => .Only(0)
+        _ => p
+    }
+}
+
+/// The next row whose key this pick has to know.
+priv fn Chosen.ask(mut c: Chosen, mut j: Job) -> Option<u64> {
+    loop {
+        if j.stage < 2 {
+            let spot = if j.stage == 0 { c.at } else { c.from }
+            // One end of the rows comes before the other.
+            while spot is .Some(s) && j.step <= 2 * j.count {
+                if near(s.index, j.step, j.count) is .Some(i) { return .Some(i) }
+                j.step += 1
+            }
+            c.settle(mut j, .None)
+        } else if j.stage == 2 && j.low < j.high { return .Some(j.low) } else { return .None }
+    }
+}
+
+/// The row to look at in step `n` of a search outward from `from`, if there is one that far away.
+priv fn near(from: u64, n: u64, count: u64) -> Option<u64> {
+    let start = std.num.min(from, count)
+    let far = (n + 1) / 2
+    if n % 2 == 0 { if start + far < count { .Some(start + far) } else { .None } } else if far <= start { .Some(start - far) } else { .None }
+}
+
+priv fn Chosen.hear(mut c: Chosen, mut j: Job, i: u64, key: u64) {
+    if j.stage < 2 {
+        let spot = if j.stage == 0 { c.at } else { c.from }
+        j.step += 1
+        if spot is .Some(s) && s.key == key { c.settle(mut j, .Some(i)) }
+        return
+    }
+    // Without anything chosen before, there is nothing to let go of.
+    if !c.keys.is_empty() { c.heard.push(key) }
+    if if j.pick is .Toggle(_) { !c.has(key) } else { i >= j.first && i < j.past } { c.on.push(key) }
+    j.low += 1
+    // The keys go on from the row where they were, which may have another index by now.
+    if j.pick is .All { return }
+    if c.at is .Some(s) && s.index == i { c.at = .Some(Spot { key, index: i }) }
+    if c.from is .Some(s) && s.index == i { c.from = .Some(Spot { key, index: i }) }
+}
+
+/// Ends a search, and knows the range after the second.
+priv fn Chosen.settle(mut c: Chosen, mut j: Job, found: Option<u64>) {
+    if j.stage == 0 { j.at = found } else { j.from = found }
+    j.stage += 1
+    j.step = 0
+    if j.stage < 2 { return }
+    if j.pick is .Nothing {
+        c.keys.clear()
+        c.at = .None
+        c.from = .None
+    }
+    let last = j.count.saturating_sub(1)
+    let to: u64 = match j.pick {
+        .Only(i) | .Toggle(i) | .Extend(i) => i
+        .Go { to, .. } => to.from(j.at, last)
+        .All => last
+        .Nothing | .Open => std.u64.MAX
+    }
+    if j.count == 0 || to > last {
+        j.stage = 3
+        return
+    }
+    let extends = j.pick is .Extend(_) | .Go { extend: true, .. }
+    if !extends && !(j.pick is .Toggle(_)) { c.keys.clear() }
+    if j.pick is .All {
+        j.past = j.count
+        j.high = j.count
+        return
+    }
+    let start = if extends { j.from ?? j.at ?? to } else { to }
+    j.first = std.num.min(start, to)
+    j.past = std.num.max(start, to) + 1
+    j.low = j.first
+    j.high = j.past
+    // What the range had before and has no more is let go.
+    if extends && j.at is .Some(a) {
+        j.low = std.num.min(j.low, a)
+        j.high = std.num.max(j.high, a + 1)
+    }
+    // `hear` fills in the keys.
+    c.at = .Some(Spot { key: 0, index: to })
+    c.from = .Some(Spot { key: 0, index: start })
+    c.show.row(to)
+}
+
+/// Where a key goes from row `at`, or from outside the rows when none was chosen.
+priv fn Goal.from(w: Goal, at: Option<u64>, last: u64) -> u64 {
+    let .Some(i) = at else { return if w is .Up | .Last | .PageUp { .. } { last } else { 0 } }
+    match w {
+        .Up => i.saturating_sub(1)
+        .Down => std.num.min(i + 1, last)
+        .First => 0
+        .Last => last
+        .PageUp { first, last: end } => if i > first && i <= end { first } else { i.saturating_sub(page(first, end)) }
+        .PageDown { first, last: end } => std.num.min(if i >= first && i < end { end } else { i + page(first, end) }, last)
+    }
+}
+
+priv fn page(first: u64, last: u64) -> u64 { std.num.max(last.saturating_sub(first), 1) }
+
+/// Where `key` is, or belongs.
+priv fn Chosen.place(c: Chosen, key: u64) -> u64 {
+    let (low, high) = (0u64, c.keys.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if c.keys[mid] < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Lets go of the rows in `heard` and adds those in `on`, which are among them. Both are sorted first and
+/// go in together, because one insertion after another would move all keys each time.
+priv fn Chosen.take(mut c: Chosen) {
+    if !c.heard.is_empty() {
+        c.heard.sort()
+        let (kept, h): (u64, u64) = (0, 0)
+        for a in 0..c.keys.len() {
+            while h < c.heard.len() && c.heard[h] < c.keys[a] { h += 1 }
+            if h < c.heard.len() && c.heard[h] == c.keys[a] { continue }
+            c.keys[kept] = c.keys[a]
+            kept += 1
+        }
+        c.keys.truncate(kept)
+        empty(mut c.heard)
+    }
+    if c.on.is_empty() { return }
+    c.on.sort()
+    // From the end, so that no key is in the way of another.
+    let (a, n) = (c.keys.len(), c.on.len())
+    for _ in 0..n { c.keys.push(0) }
+    let to = a + n
+    while n > 0 {
+        to -= 1
+        if a > 0 && c.keys[a - 1] > c.on[n - 1] {
+            a -= 1
+            c.keys[to] = c.keys[a]
+        } else {
+            n -= 1
+            c.keys[to] = c.on[n]
+        }
+    }
+    empty(mut c.on)
+}
+
+/// Keeps the storage for the next pick, unless that is what is left of a much larger one.
+priv fn empty(mut v: Vec<u64>) { if v.cap() > 4096 && v.len() < 1024 { v = [] } else { v.clear() } }
