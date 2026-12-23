@@ -18,7 +18,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
-- VoiceOver has read one small program aloud, and no more than that. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -696,6 +696,18 @@ test "whatever the user does, no rule breaks" {
 ```
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
+
+## 15. Build it for others
+
+While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
+
+```sh
+blood build --release --lto full guide.books.main -o books
+```
+
+On a Mac, `--lto full` made the CPU part of a picture 7% to 17% faster in [eight test screens](../research/12-performance.md), and the finished app of this guide a little smaller. From an empty cache its build took 9 seconds instead of 4.
+
+The program still reads its font from the path in `main`, starting at the folder it is run in. So give the font along with it.
 
 ## Mistakes that the compiler does not catch
 
