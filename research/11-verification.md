@@ -243,7 +243,6 @@ GPUI runs a test under many seeds (`gpui/crates/gpui_macros/src/test.rs:48`), wh
 - Two equal jobs that wait at the same time can be confused. Exploring notices this and says "passed".
 - A copy of a target that `targets` does not name can hide a screen. So can a list that goes to another target and back within one event.
 - **A handler that does half of the work, with the rest after it, is not noticed.** To run the view on past the handler and compare finds it, but also ends the test of correct apps: the handler removes a row, and the view goes on with the old count (`files.blood`, `books.blood`, `menu.blood`). If steps that remove something are left out, a view that picks its rows before the button that hides some still stops. A trap cannot be caught in a test, so there is no check.
-- **One correct app fails its test.** Scrolling by less than a pixel, such as from 81 to an end at 81.25, moves the thumb of the scroll bar and leaves the content. `Ui` does not ask for a picture then, on purpose, and the test says "the picture changed, but the app did not ask for a new one".
 - A trap in the app ends the test before anything is printed. Set `trace: true`, and the last line shows the way.
 - "Escape closes the top dialog" does not fit a dialog that has to be answered. Leave that rule out there.
 
