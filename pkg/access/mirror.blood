@@ -23,8 +23,8 @@ pub enum Notice {
     /// Nodes came, went or moved.
     Arranged
     Focused(ichor.core.NodeId)
-    /// This alert appeared, or its `Mirror.message` is another one. Say it now. It comes last, because a tool
-    /// may drop what it is saying when the focus or the caret moves.
+    /// This alert appeared, or its `Mirror.message` is another one, or this dialog opened. Say it now. It comes last,
+    /// because a tool may drop what it is saying when the focus or the caret moves.
     Said(ichor.core.NodeId)
 }
 
@@ -100,8 +100,9 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
         from += l.count.to_u64()
         arranged = true
     }
+    let opened: Option<ichor.core.NodeId> = .None
     if !c.layers.is_empty() {
-        m.stack(c.layers)
+        opened = m.stack(c.layers)
         arranged = true
     }
     if arranged {
@@ -110,7 +111,10 @@ pub fn Mirror.apply(mut m: Mirror, c: Changes) {
     }
     if c.focus is .Some(id) { m.focus = id }
     if m.focused() != focused { m.notices.push(.Focused(m.focused())) }
-    if !starts { for i in 0..m.worded.len() { m.tell_alert(m.worded[i]) } }
+    if !starts {
+        if opened is .Some(id) { m.tell_dialog(id) }
+        for i in 0..m.worded.len() { m.tell_alert(m.worded[i]) }
+    }
     m.worded.clear()
 }
 
@@ -152,6 +156,75 @@ pub fn Mirror.children(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core
     }
 }
 
+/// Fills `out` with what a tool finds in the pane before the divider `id`, or in the one after it: the pane, or what
+/// is in it when it only serves layout.
+pub fn Mirror.pane(m: Mirror, id: ichor.core.NodeId, after: bool, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
+    out.clear()
+    let pane = ichor.tree.NONE
+    let at = if after { m.next[id.slot] } else { m.first[m.parents[id.slot]] }
+    while at != ichor.tree.NONE && at != id.slot {
+        // What was opened there takes no room beside the divider.
+        if m.starts[at] == 0 {
+            pane = at
+            if after { break }
+        }
+        at = m.next[at]
+    }
+    if pane == ichor.tree.NONE { return }
+    if m.is_shown(pane) { out.push(m.id_at(pane)) } else { m.children(m.id_at(pane), mut out) }
+}
+
+/// Fills `out` with the rows right inside the branch of a tree that the row `id` stands for. Rows that are not drawn have
+/// no node, and those after them are left out.
+pub fn Mirror.branch_rows(m: Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) requires m.contains(id) {
+    out.clear()
+    let (.Row(at), .Some(top)) = (m.entries[id.slot].grid, m.entries[id.slot].branch) else { return }
+    let next = at + 1
+    for r in m.rows_beside(id) {
+        let (.Row(i), .Some(b)) = (m.entries[r.slot].grid, m.entries[r.slot].branch) else { continue }
+        if i < next { continue }
+        if i > next || b.level <= top.level { return }
+        if b.level == top.level + 1 { out.push(r) }
+        next += 1
+    }
+}
+
+/// The row of the branch that the row `id` of a tree is in. `None` at the top, and when that row, or one between them, has
+/// no node.
+pub fn Mirror.branch_around(m: Mirror, id: ichor.core.NodeId) -> Option<ichor.core.NodeId> requires m.contains(id) {
+    let (.Row(at), .Some(b)) = (m.entries[id.slot].grid, m.entries[id.slot].branch) else { return .None }
+    let found: Option<ichor.core.NodeId> = .None
+    let next: u64 = 0
+    for r in m.rows_beside(id) {
+        let (.Row(i), .Some(up)) = (m.entries[r.slot].grid, m.entries[r.slot].branch) else { continue }
+        if i > next { found = .None }
+        if i >= at { return found }
+        if up.level + 1 == b.level { found = .Some(r) }
+        next = i + 1
+    }
+    .None
+}
+
+/// What a row says: the texts in it, or its name when it has none.
+pub fn Mirror.words(m: Mirror, id: ichor.core.NodeId) -> str requires m.contains(id) {
+    let inside: Vec<ichor.core.NodeId> = []
+    m.children(id, mut inside)
+    let out = ""
+    for c in inside {
+        if !(m.entries[c.slot].role is .Text) || m.entries[c.slot].name.is_empty() { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(m.entries[c.slot].name)
+    }
+    if out.is_empty() { m.entries[id.slot].name.clone() } else { out }
+}
+
+/// All rows that a tool finds in the table or tree around the row `id`.
+priv fn Mirror.rows_beside(m: Mirror, id: ichor.core.NodeId) -> Vec<ichor.core.NodeId> {
+    let out: Vec<ichor.core.NodeId> = []
+    if m.table_of(id.slot, m.entries[id.slot].role) is .Some(t) { m.children(t, mut out) }
+    out
+}
+
 /// What a tooltip says about `id`, or nothing. It explains the container that it was opened in. A tool does not
 /// find one that only serves layout, so there it explains each thing in it, as it shows for the user when one of
 /// them has the focus. A tooltip that only repeats the name is left out, or a tool would say it twice.
@@ -169,13 +242,17 @@ pub fn Mirror.help(m: Mirror, id: ichor.core.NodeId) -> view str requires m.cont
     }
 }
 
-/// What an alert says: its name, or the texts in it when it has none.
+/// What an alert says: its name, or the texts in it when it has none. A dialog says its name and then the texts in it
+/// up to the first control.
 pub fn Mirror.message(m: Mirror, id: ichor.core.NodeId) -> str requires m.contains(id) {
     let out = m.entries[id.slot].name.clone()
-    if !out.is_empty() { return out }
+    let asks = m.entries[id.slot].role is .Dialog
+    if !out.is_empty() && !asks { return out }
     let at = m.first[id.slot]
     while at != ichor.tree.NONE {
-        if m.entries[at].role is .Text && m.is_shown(at) && !m.entries[at].name.is_empty() {
+        if asks && m.is_shown(at) && m.entries[at].role.acts() { break }
+        // The title of a dialog is often its name.
+        if m.entries[at].role is .Text && m.is_shown(at) && !m.entries[at].name.is_empty() && !(asks && m.entries[at].name == m.entries[id.slot].name) {
             if !out.is_empty() { out.push(" ") }
             out.push(m.entries[at].name)
         }
@@ -254,6 +331,7 @@ pub fn Mirror.takes(m: Mirror, id: ichor.core.NodeId, action: Action) -> bool re
         .Write(_) => can.edit && enabled
         .Caret(_) => can.caret && enabled
         .Step { .. } => can.step && enabled
+        .Size(_) => can.step && m.entries[id.slot].role is .Splitter && enabled
         .Select(_) => can.select && enabled
         .Expand(_) => can.expand && enabled
         .Reveal => true
@@ -289,7 +367,7 @@ priv fn Mirror.says_something(m: Mirror, slot: u32) -> bool {
     while up != ichor.tree.NONE {
         // The rows of a table scroll in a part of it, and a tool looks for them in the table itself. A table can
         // have the focus, so this comes first.
-        if scrolls && m.entries[up].role is .Table { return false }
+        if scrolls && m.entries[up].role is .Table | .Tree { return false }
         if m.entries[up].hides_text() is .Some(hides) { return !hides }
         // What scrolls inside a row is not that part.
         if scrolls && m.entries[up].role is .Row { return true }
@@ -361,8 +439,9 @@ priv fn Mirror.fill(mut m: Mirror, parent: u32, children: [ichor.core.NodeId]) {
     }
 }
 
-/// Takes over the layers, of which the first is the root.
-priv fn Mirror.stack(mut m: Mirror, layers: [Layer]) {
+/// Takes over the layers, of which the first is the root. Returns the topmost modal if it did not show before.
+priv fn Mirror.stack(mut m: Mirror, layers: [Layer]) -> Option<ichor.core.NodeId> {
+    let shown: Vec<ichor.core.NodeId> = [l.id for l in m.layers if l.modal && !l.hidden]
     for l in m.layers { if l.id.slot.to_u64() < m.starts.len() { m.starts[l.id.slot] = 0 } }
     m.layers.clear()
     m.floor = 0
@@ -371,6 +450,7 @@ priv fn Mirror.stack(mut m: Mirror, layers: [Layer]) {
         m.starts[layers[k].id.slot] = k.to_u32()
         if layers[k].modal && !layers[k].hidden { m.floor = k.to_u32() }
     }
+    if m.floor == 0 || shown.contains(m.layers[m.floor].id) { .None } else { .Some(m.layers[m.floor].id) }
 }
 
 /// Lists what is about to change in an entry that the tool already knows.
@@ -401,6 +481,13 @@ priv fn Mirror.tell_alert(mut m: Mirror, id: ichor.core.NodeId) {
     if up == ichor.tree.NONE || !m.is_reachable(up) || up != id.slot && !m.entries[up].name.is_empty() { return }
     let alert = m.id_at(up)
     if !m.notices.contains(.Said(alert)) && !m.message(alert).is_empty() { m.notices.push(.Said(alert)) }
+}
+
+/// Says what the dialog asks that opened in the layer `id`. The layer covers the window, and the dialog lies in it.
+priv fn Mirror.tell_dialog(mut m: Mirror, id: ichor.core.NodeId) {
+    let at = id.slot
+    while at != ichor.tree.NONE && !(m.entries[at].role is .Dialog) { at = m.after(at, id.slot, true) }
+    if at != ichor.tree.NONE && !m.message(m.id_at(at)).is_empty() { m.notices.push(.Said(m.id_at(at))) }
 }
 
 /// The table or tree around the node in `slot` if that is a row.
