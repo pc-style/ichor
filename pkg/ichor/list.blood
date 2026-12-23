@@ -4,7 +4,7 @@
 /// A list keeps no table of heights and no distance from its first row. It remembers one row that is
 /// in view and where that row sits in the viewport, and lays out the others from there. So nothing
 /// that happens to rows further up can move what is in view, and `f32` stays exact in a list of any
-/// length.
+/// length. At its very top it holds the top instead of a row.
 ///
 /// Which rows to draw follows from the layout before. When the rows that were drawn do not fill the
 /// viewport, the view runs again before anyone sees the result.
@@ -15,7 +15,7 @@ pub struct ListOptions {
     /// It always scrolls up and down. One that hugs its rows is never taller than the window.
     pub style: Style = Style { width: .Fill(1.0), height: .Fill(1.0) }
     /// Starts at the end, and stays there while rows are added or grow, until the user scrolls away.
-    /// For a chat or a log.
+    /// For a chat or a log. It also holds its row at the very top, where older messages come in above.
     pub follow: bool = false
     /// The row to bring into view.
     pub show: ListTarget = ListTarget {}
@@ -53,6 +53,9 @@ priv const SPARE: f32 = 0.25
 /// Up to this many viewports away the list draws every row on the way, so that it scrolls exactly as
 /// far as it was told. Beyond that it goes by the average height.
 priv const EXACT: f32 = 4.0
+/// How far rows that lie above or below the viewport are from its edge. At the edge itself a menu that is open
+/// in one of them would count as in sight, and take the focus.
+priv const CLEAR: f32 = 1.0
 /// A row that is cut off by less than this counts as wholly in view.
 priv const ROUND: f32 = 0.5
 /// The height assumed for rows before any was laid out.
@@ -241,6 +244,9 @@ struct List {
 /// for more, and what comes after them never shows. So leave rows out of `count` instead of drawing nothing
 /// for them.
 ///
+/// When rows come, go or are sorted, a list that is scrolled holds the first row in view where it is. At its
+/// very top it stays at the top and shows what comes in there, except with `follow`.
+///
 /// `key` names a row, whatever its index. No two rows share one. What a row keeps in the interface goes
 /// when it is out of view, except for a row that has the focus or gets it back from a menu or a modal, is
 /// pressed, or has a popover or a modal open.
@@ -365,6 +371,7 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
     for n in 0..ui.input.state.traps.len() {
         if ui.drawn_around(k, ui.behind_trap(n)) is .Some(r) { ui.lists[k].stay.push(r) }
     }
+    if ui.drawn_around(k, ui.files.open_node()) is .Some(r) { ui.lists[k].stay.push(r) }
     ui.lists[k].repeats = ui.repeats
     if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
     ui.lists[k].begin(count, options, !input, focused, pressed, target, ui.size.h)
@@ -437,7 +444,7 @@ priv fn Ui.pressed_node(ui: Ui) -> Option<ichor.core.NodeId> {
 }
 
 /// The node that gets the focus back when layer `n` of those that hold it closes.
-priv fn Ui.behind_trap(ui: Ui, n: u64) -> Option<ichor.core.NodeId> {
+fn Ui.behind_trap(ui: Ui, n: u64) -> Option<ichor.core.NodeId> {
     let traps = ui.input.state.traps.len()
     let from = ui.input.state.traps[n].from.to_u64()
     let end = if n + 1 < traps { ui.input.state.traps[n + 1].from.to_u64() } else { ui.input.state.behind.len() }
@@ -585,7 +592,7 @@ priv fn List.look_for(mut l: List, what: Seek) {
     l.met = false
     match what {
         .Clicked => match l.clicked {
-            .Some(r) => if l.now.hold is .End { l.look_for(.Focused) } else { l.look_near(r) }
+            .Some(r) => if l.now.hold is .Start | .End { l.look_for(.Held) } else { l.look_near(r) }
             .None => l.look_for(.Held)
         }
         .Held => match l.now.hold {
@@ -985,12 +992,12 @@ fn Ui.seat_lists(mut ui: Ui) {
             .Bottom { index } => match ui.row_rect(k, index) { .Some(r) => if r.h > box.h { r.y } else { r.y + r.h - box.h }, .None => 0.0 }
             .Start => 0.0
             .End => std.f32.INFINITY
-            .Above => ui.layout.content_size(id).h
-            .Below => 0.0 - box.h
+            .Above => ui.layout.content_size(id).h + CLEAR
+            .Below => 0.0 - box.h - CLEAR
         }
         // What is held stays where it is in the viewport. Otherwise the rows stay in the content.
         let hold = ui.lists[k].plan.hold
-        let stays = hold is .Top { .. } && !ui.lists[k].jumps
+        let stays = hold is .Top { .. } | .Start && !ui.lists[k].jumps
         let by: Option<f32> = if stays { .Some(whole_units(y) - ui.lists[k].scroll) } else { ui.shift_of_rows(k) }
         if !ui.mover.items.is_empty() { ui.carry_motion(k, by ?? 0.0) }
         // A held row without a key was not drawn before, so `y` is a guess and the rows around it are new too.
@@ -1075,7 +1082,9 @@ fn Ui.note_lists(mut ui: Ui) {
         }
         let .Some(h) = held else { continue }
         ui.lists[k].at_end = scroll >= whole_units(ui.list_ends(k).1)
-        ui.lists[k].plan.hold = if ui.lists[k].follow && ui.lists[k].at_end { .End } else { .Top { index: h.index, key: .Some(h.key), y: h.y } }
+        ui.lists[k].plan.hold = if ui.lists[k].follow && ui.lists[k].at_end { .End }
+            else if l.first == 0 && scroll == 0.0 && !ui.lists[k].follow { .Start }
+            else { .Top { index: h.index, key: .Some(h.key), y: h.y } }
         let gap = ui.nodes[id.slot.to_u64()].style.gap
         let stride = (bottom - top + gap) / (l.last - l.first).to_f32()
         ui.lists[k].stride = if stride > 1.0 { stride } else { 1.0 }

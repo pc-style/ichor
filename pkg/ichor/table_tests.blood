@@ -29,6 +29,7 @@ struct Shop {
     plain: bool = false
     /// What the containers around the table hear.
     log: str = ""
+    sorts: u64 = 0
     opened: u64 = 0
     bought: u64 = 0
 }
@@ -36,6 +37,7 @@ struct Shop {
 priv fn count_of(key: u64) -> u64 { key * 7919 % 1000 }
 
 fn Shop.sort(mut me: Shop) {
+    me.sorts += 1
     if me.columns.sort is .Some(.Count) { me.rows.sort_by({ a, b => Ord.cmp(count_of(a), count_of(b)) }) } else { me.rows.sort() }
     if me.columns.down { me.rows.reverse() }
 }
@@ -269,9 +271,20 @@ test "another order keeps the place in the list and not the row that was there" 
     let t = till(stock(1000))
     t.me.rows.retain({ it => it != 0 })
     t.ui.build(mut t.me, shop)
+    t.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 100.0, y: row.y + 5.0 }, dx: 0.0, dy: -20.5 * row.h, unit: .Points, phase: .Notch }))
+    let y = t.box(.Row, "Thing 22").y
     t.me.rows.insert(0, 0)?
     t.ui.build(mut t.me, shop)
-    assert t.box(.Row, "Thing 1").y == row.y
+    assert t.box(.Row, "Thing 22").y == y
+    // At the top it does not matter when the rows get their order, as after a job.
+    let t = till(stock(1000))
+    t.click_row("Thing 2")
+    t.me.columns.down = true
+    t.ui.build(mut t.me, shop)
+    assert t.top() == "Thing 0"
+    t.me.sort()
+    t.ui.build(mut t.me, shop)
+    assert t.top() == "Thing 999" && t.says() == "2 at 2"
 }
 
 test "Tab stops once in the header and once in the rows, and Left and Right pass over names that sort nothing" {
@@ -514,7 +527,7 @@ test "a tool learns how large a table is, where a row is in it and how it is sor
     t.send(.Access(.Listen))
     let _ = ichor.tests.hear(mut t.ui, mut tool)
     let (table, row, head) = (t.id(.Table, "Things"), t.id(.Row, "Thing 3"), t.id(.ColumnHeader, "Count"))
-    assert tool.entry(table).grid == .Size { rows: 1000, columns: 5 } && tool.entry(table).can.focus
+    assert tool.entry(table).grid == .Size { rows: 1000, columns: 5 } && tool.entry(table).can.focus && !tool.entry(table).can.caret
     assert tool.entry(row).grid == .Row(3) && tool.entry(row).can.select && tool.entry(row).state.selected == .Some(false)
     assert tool.entry(head).grid == .Column(3) && tool.entry(head).can.press && tool.entry(head).sorted is .None
     assert !tool.entry(t.id(.ColumnHeader, "Note")).can.press
@@ -546,6 +559,20 @@ test "a tool learns how large a table is, where a row is in it and how it is sor
         let at = t.ui.tree.id_at(t.ui.tree.first_child(r.id.slot))
         assert tool.contains(at) && tool.entry(at).grid == .Row(r.index)
     }
+}
+
+test "a tool finds the headers and the rows in the table itself, although the rows scroll in a part of it" {
+    let t = till(stock(100))
+    let tool = ichor.access.Mirror.new()
+    t.send(.Access(.Listen))
+    let _ = ichor.tests.hear(mut t.ui, mut tool)
+    let table = t.id(.Table, "Things")
+    let inside: Vec<ichor.core.NodeId> = []
+    tool.children(table, mut inside)
+    let rows = [id for id in inside if tool.entry(id).role is .Row]
+    assert inside.len() == COLUMNS.len() + rows.len() && rows.len() > 8
+    for i in 0..COLUMNS.len() { assert tool.entry(inside[i]).role is .ColumnHeader && tool.parent(inside[i]) == table }
+    for i in 0..rows.len() { assert tool.entry(rows[i]).grid == .Row(i) && tool.parent(rows[i]) == table }
 }
 
 test "a tool hears that other rows are selected when a key goes to rows that were not drawn" {
@@ -611,4 +638,61 @@ test "a wheel notch and Shift with an arrow allocate nothing once warm" {
     let was = t.says()
     warm_steps(mut t, mut scene)
     assert t.says() != was && t.me.chosen.len() == 1
+}
+
+test "while a menu is open over the rows, no key and no Select All chooses rows behind it" {
+    for mac in [false, true] {
+        let shift = ichor.event.Mods { shift: true }
+        let command = ichor.event.Mods { meta: mac, ctrl: !mac }
+        for k in [ichor.event.KeyName.Down, .Up, .Home, .End, .PageUp, .PageDown] {
+            let t = till(stock(100), 640.0, mac)
+            t.right_click(100.0, t.box(.Row, "Thing 5").y + 5.0)
+            t.press(k, shift)
+            assert t.says() == "5 at 5" && t.ui.find(.Button, "Throw away").is_some()
+        }
+        let t = till(stock(20), 640.0, mac)
+        t.right_click(100.0, t.box(.Row, "Thing 5").y + 5.0)
+        t.press(.Char, command, "a")
+        assert t.says() == "5 at 5" && !t.select_all() && t.says() == "5 at 5"
+        // What is around the table does not answer in its place.
+        assert t.me.log == ""
+        t.press(.Enter)
+        assert t.me.rows.len() == 19 && !t.me.rows.contains(5)
+        // The menu is closed, so both work again.
+        assert t.select_all() && t.me.chosen.len() == 19
+    }
+}
+
+test "a press on the edge of a column that is broken off changes no width" {
+    let t = till(stock(20), 1400.0)
+    let head = t.box(.ColumnHeader, "Name")
+    let was = t.me.columns.clone()
+    t.point(.Down { button: .Left, clicks: 1 }, head.x + head.w - 2.0, head.y + 5.0)
+    t.point(.Cancel, 0.0, 0.0)
+    assert t.me.columns == was
+    // After a drag it is as wide as before, and still takes the room that the others leave.
+    t.point(.Down { button: .Left, clicks: 1 }, head.x + head.w - 2.0, head.y + 5.0)
+    t.point(.Move, head.x + head.w + 40.0, head.y + 5.0)
+    assert t.box(.ColumnHeader, "Name").w == head.w + 42.0
+    t.point(.Cancel, 0.0, 0.0)
+    assert t.me.columns == was && t.box(.ColumnHeader, "Name").w == head.w
+    // The same for the columns before it, one of which the user had made wider.
+    for (name, by) in [("Count", -12.25f32), ("Note", 30.0), ("Place", -20.0)] {
+        let r = t.box(.ColumnHeader, name)
+        let was = t.me.columns.clone()
+        t.point(.Down { button: .Left, clicks: 1 }, r.x + r.w - 2.0, r.y + 5.0)
+        for k in 1..=4u64 { t.point(.Move, r.x + r.w - 2.0 + by * k.to_f32(), r.y + 5.0) }
+        assert t.me.columns != was
+        t.point(.Cancel, 0.0, 0.0)
+        assert t.me.columns == was
+        if name == "Count" {
+            t.point(.Down { button: .Left, clicks: 1 }, r.x + r.w - 2.0, r.y + 5.0)
+            t.point(.Move, r.x + r.w - 2.0 + by, r.y + 5.0)
+            t.point(.Up { button: .Left }, r.x + r.w - 2.0 + by, r.y + 5.0)
+        }
+    }
+    // None of this has anything to do with the order.
+    assert t.me.sorts == 0
+    t.click_head("Name")
+    assert t.me.sorts == 1
 }

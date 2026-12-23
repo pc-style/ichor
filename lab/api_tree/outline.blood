@@ -1,0 +1,168 @@
+/// Which rows of a tree show, and which branches are open. The application owns it, beside its data.
+namespace lab.api_tree
+
+/// What the application says about one child of a branch.
+@derive(Copy, Eq)
+pub struct Child { pub key: u64, pub branch: bool = false }
+
+/// A row that shows.
+@derive(Copy, Eq, Show)
+pub struct Twig {
+    pub key: u64
+    /// Which one it is of how many in its branch. A tool reads this out.
+    pub at: u32 = 0
+    pub of: u32 = 0
+    pub level: u32 = 0
+    /// `None` when it has nothing to open.
+    pub open: Option<bool> = .None
+}
+
+/// What the user did in a tree. In `ichor` the second would be one more variant of `Pick`.
+@derive(Copy, Eq, Show)
+pub enum Did {
+    Pick(ichor.Pick)
+    /// Opens or closes the branch in a row: the triangle or a tool names it, and Right and Left mean the
+    /// current one.
+    Turn { row: Option<u64>, open: bool }
+}
+
+pub struct Outline {
+    /// The rows that the user chose.
+    pub chosen: ichor.Chosen = ichor.Chosen.new()
+    priv rows: Vec<Twig> = []
+    /// The branches that are open, also those inside a closed one.
+    priv open: Set<u64> = Set.new()
+}
+
+pub fn new_outline() -> Outline { Outline {} }
+
+pub fn Outline.len(t: Outline) -> u64 { t.rows.len() }
+pub fn Outline.row(t: Outline, i: u64) -> Twig { t.rows[i] }
+
+/// Lists all rows again after the data changed. `children` adds those of a branch, and those at the top for
+/// `None`. It is asked once for each open branch that shows.
+@inline
+pub fn Outline.fill(mut t: Outline, children: (Option<u64>, mut Vec<Child>) -> ()) {
+    t.rows.clear()
+    let walk = Walk { ask: .Some(.None) }
+    while walk.next(t.open) is .Some(of) { children(of, mut walk.kids) }
+    t.take(mut walk)
+}
+
+/// Takes in what the user did. `children` is the same as in `fill`, and is asked only when a branch opens.
+@inline
+pub fn Outline.pick(mut t: Outline, d: Did, children: (Option<u64>, mut Vec<Child>) -> ()) {
+    let walk = t.begin(d)
+    while walk.next(t.open) is .Some(of) { children(of, mut walk.kids) }
+    t.take(mut walk)
+}
+
+/// Does what needs no more rows, and says which branch opens.
+priv fn Outline.begin(mut t: Outline, d: Did) -> Walk {
+    match t.means(d) {
+        .Turn { row: .Some(i), open: true } if t.rows[i].open == .Some(false) => {
+            t.rows[i].open = .Some(true)
+            let _ = t.open.insert(t.rows[i].key)
+            return Walk { ask: .Some(.Some(t.rows[i].key)), level: t.rows[i].level + 1, to: i + 1 }
+        }
+        .Turn { row: .Some(i), open: false } => t.fold(i)
+        .Turn { .. } => {}
+        .Pick(p) => t.choose(p)
+    }
+    Walk { ask: .None }
+}
+
+/// What the keys Right and Left do in the current row.
+priv fn Outline.means(t: Outline, d: Did) -> Did {
+    let .Turn { row: .None, open } = d else { return d }
+    let .Some(i) = t.current() else { return d }
+    let row = t.rows[i]
+    if row.open == .Some(!open) { return .Turn { row: .Some(i), open } }
+    if open { return if t.past(i) > i + 1 { .Pick(.Go { to: .Down }) } else { d } }
+    if t.parent(i) is .Some(up) { .Pick(.Only(up)) } else { d }
+}
+
+priv fn Outline.choose(mut t: Outline, p: ichor.Pick) { t.chosen.pick(p, t.rows.len()) { i => t.rows[i].key } }
+
+/// The index of the row that the keys go on from. `Chosen` knows where it was, and could look there first.
+pub fn Outline.current(t: Outline) -> Option<u64> {
+    let key = t.chosen.current()?
+    for i in 0..t.rows.len() { if t.rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Closes the branch in row `i`. What is open inside it stays so.
+pub fn Outline.fold(mut t: Outline, i: u64) {
+    if t.rows[i].open != .Some(true) { return }
+    t.rows[i].open = .Some(false)
+    let _ = t.open.remove(t.rows[i].key)
+    let past = t.past(i)
+    // The keys have to go on from a row that shows.
+    if t.current() is .Some(at) && at > i && at < past { t.choose(.Only(i)) }
+    t.rows.copy_within(i + 1, past, t.rows.len() - past)
+    t.rows.truncate(t.rows.len() - (past - i - 1))
+}
+
+/// The row of the branch that row `i` is in.
+pub fn Outline.parent(t: Outline, i: u64) -> Option<u64> {
+    let level = t.rows[i].level
+    if level == 0 { return .None }
+    let at = i
+    while t.rows[at].level >= level { at -= 1 }
+    .Some(at)
+}
+
+/// The first row after `i` and everything in it.
+pub fn Outline.past(t: Outline, i: u64) -> u64 {
+    let at = i + 1
+    while at < t.rows.len() && t.rows[at].level > t.rows[i].level { at += 1 }
+    at
+}
+
+/// Puts the rows of an opened branch where they belong.
+priv fn Outline.take(mut t: Outline, mut w: Walk) {
+    let more = w.found.len()
+    if more == 0 { return }
+    let tail = t.rows.len() - w.to
+    t.rows.append_copy(w.found)
+    if tail == 0 { return }
+    t.rows.copy_within(w.to + more, w.to, tail)
+    let to = t.rows.slice_mut(w.to, w.to + more)
+    for i in 0..more { to[i] = w.found[i] }
+}
+
+/// Goes through open branches in the order in which they show.
+struct Walk {
+    /// Whose children to ask for first.
+    ask: Option<Option<u64>>
+    kids: Vec<Child> = []
+    level: u32 = 0
+    /// Where the rows go that it finds.
+    to: u64 = 0
+    found: Vec<Twig> = []
+    /// Rows that are not in the list yet, the next one last.
+    priv todo: Vec<Twig> = []
+    priv asked: bool = false
+}
+
+/// Takes in the children that were asked for, and goes on to the next open branch.
+fn Walk.next(mut w: Walk, open: Set<u64>) -> Option<Option<u64>> {
+    if !w.asked {
+        w.asked = true
+        return w.ask
+    }
+    let n = w.kids.len()
+    for i in 0..n {
+        let k = w.kids[n - 1 - i]
+        w.todo.push(Twig { key: k.key, at: (n - 1 - i).to_u32(), of: n.to_u32(), level: w.level, open: if k.branch { .Some(open.contains(k.key)) } else { .None } })
+    }
+    w.kids.clear()
+    while w.todo.try_pop() is .Some(one) {
+        w.found.push(one)
+        if one.open == .Some(true) {
+            w.level = one.level + 1
+            return .Some(.Some(one.key))
+        }
+    }
+    .None
+}

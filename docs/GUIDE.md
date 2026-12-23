@@ -4,7 +4,7 @@ This guide builds a small app from an empty window: a list of books, with a text
 
 ![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
 
-You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window) and [`lab/guide_files`](../lab/guide_files), and [a test keeps it that way](#how-this-page-stays-true).
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
 
 ## What Ichor cannot do yet
 
@@ -15,11 +15,13 @@ Ichor is an early version, so check this list first.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
-- These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
+- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- The user can select and copy text only in a text field or an editor.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
-- VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has read three small programs aloud, and no whole app. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -228,7 +230,7 @@ To mark what a compiler has found, call `me.text.put_notes(found, revision)`. Ea
 
 `is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
@@ -263,6 +265,8 @@ ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut
 ```
 
 `ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list. To show only some of the books, count and draw only those: a row that draws nothing still counts, and hundreds of them hide what comes after.
+
+**A list that is scrolled holds the first row in view**, so nothing jumps when books come or go above it. At its very top it stays at the top instead, and shows what comes in there, also after you sort the books. `follow: true` is for a chat or a log: such a list starts at its end and stays there while rows are added. It holds its row at the top as well, because that is where older messages come in.
 
 The block gets the state back as `me`, so a handler in a row can change the list itself:
 
@@ -629,14 +633,12 @@ fn find_author(job: WhoWrote, stop: std.tasks.CancelSource) -> str needs { std.t
 }
 ```
 
-`main` starts two workers around the window, and calls `run_jobs` in place of `run`:
+`main` provides `std.tasks.PoolTasks` next to `ichor.desktop.Mac`. It starts two workers around the window, and calls `run_jobs` in place of `run`:
 
 ```blood lab/guide/books.blood
-provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
-    let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
-        ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
-    }) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
-}
+let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
+    ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
+}) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
 ```
 
 In a test no worker runs. The test gives the answers, in the order it likes:
@@ -679,7 +681,7 @@ fn load(job: Load) -> Loaded needs { std.sys.Fs } {
 }
 ```
 
-`longest` is the longer side in pixels. Pass about what you show: a picture that is drawn at less than half its size looks rough, and a larger one only takes memory. Whatever is in the file, `decode` gives a picture or an error.
+`longest` is the longer side in pixels. Pass about what you show, because a larger picture only takes memory. **The default of 4,096 is meant for one photo and not for a grid.** With it, 30 photos of 12 megapixels take 1,950 MB of your state. Decoded at 400 pixels, they take 19 MB. Whatever is in the file, `decode` gives a picture or an error.
 
 The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
 
@@ -702,10 +704,10 @@ The whole photo shows, as large as it fits. `fit: .Cover` fills the frame instea
 Know three things about photos:
 
 - **Colors outside sRGB look dull.** Ichor ignores color profiles. Many phones save photos with more colors, in Display P3.
-- **A photo on the screen takes its memory twice**, once in your state and once on the GPU, with 4 bytes for each pixel. At 1,600 by 1,200 that is 15 MB. A photo that leaves the screen may stay on the GPU for a while. All of those together take at most 64 MB.
+- **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
 
-A clone of a picture copies its pixels, which takes about 2.6 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
 
@@ -824,7 +826,99 @@ s.see(.Text, "The disk is full.")
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
 
-## 15. Let a test look for trouble
+## 15. Split the window into panes
+
+[`lab/guide_panes`](../lab/guide_panes) shows the titles on the left, and what the chosen book is about on the right. `blood run guide.panes.main` opens it on a Mac. A pane is an ordinary container in a row or a column, and `ui.divider` between two of them is the line that the user drags:
+
+```blood lab/guide_panes/main.blood
+ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+    ui.column(ichor.Style { width: .Fixed(me.side), min_width: 120.0, ..PANE }) { ui => titles(mut ui, mut me)? }
+    ui.divider("Titles", mut me.side)?
+    ui.column(ichor.Style { width: .Fill(1.0), min_width: 200.0, ..PANE }) { ui => about(mut ui, me) }
+}
+```
+
+**The size of the pane is a number in your state**, here `side: f32`. The divider changes that number, and the pane is drawn with it. So you can save it, and a pane that you hide with an `if` comes back as wide as it was.
+
+A drag stops at the `min_width` of each pane. In a column that is `min_height`. Tab stops at a divider too, and then the arrow keys, Home and End move it. Its name is that of the pane that it sizes, and only screen readers and tests get to see it.
+
+For a pane on the right or at the bottom, write `ui.divider("Terminal", mut me.terminal, after: true)?`. The divider then sizes the pane after it. Two panes that share their room draw with `.Fill(me.left)` and `.Fill(1.0 - me.left)`, and their divider takes `mut me.left`. Panes can hold other panes.
+
+**Give the window a `min_size`.** When the window gets narrower, the pane with `.Fill` gives way first and then the others, down to their minimums. `me.side` stays as it is, and in a wider window the pane has that width again. Below the sum of the minimums the last pane is cut off:
+
+```blood lab/guide_panes/main.blood
+/// Both panes at their smallest, and the line between them.
+const SMALLEST: ichor.Size = ichor.Size { w: 120.0 + 1.0 + 200.0, h: 200.0 }
+```
+
+```blood lab/guide_panes/main.blood
+let options = ichor.platform.WindowOptions { title: "Books", appearance: .Some(.Dark), size: ichor.Size { w: 520.0, h: 360.0 }, min_size: SMALLEST }
+```
+
+A test drags the divider by its name:
+
+```blood lab/guide_panes/main.blood
+s.drag(.Splitter, "Titles", 40, 0)
+assert s.state().app.side == 200.0
+```
+
+## 16. Write text with links
+
+`ui.text` draws all of its text alike. `ui.paragraph` puts pieces together that look different and wrap as one text:
+
+```blood lab/guide/reading.blood
+fn help(mut ui: ichor.Ui, mut me: Library) fails { ichor.Done } {
+    ui.paragraph(width: .Fill(1.0)) { ui =>
+        ui.span("Press ")
+        ui.span("Enter", KEY)
+        ui.span(" to add a book. You have read ")
+        ui.span("${me.read} of ${me.all}", weight: 700)
+        ui.span(". What to read next is in ")
+        ui.link("our tips") { me.page = .Tips }?
+        ui.span(".")
+    }
+}
+```
+
+The spaces are part of the text, so write them into the pieces. Of a style, a span uses the font, `text_size`, `weight`, `color`, `fill` and `radius`. The rest belongs to the paragraph:
+
+```blood lab/guide/reading.blood
+const KEY: ichor.Style = ichor.Style { font: .Mono, text_size: 13.0, fill: ichor.Color.hex(0x3a3a3a), radius: 4.0 }
+```
+
+`weight: 700` needs a bold font. Without one, the text looks the same as before.
+
+**What a link does is up to you.** Its handler changes the state, like that of a button. Ichor has no call yet that opens a web address in a browser. The user reaches a link with Tab and follows it with Enter or Space, and the pointer becomes a hand over it. Outside a paragraph, `ui.link` is a text of its own:
+
+```blood lab/guide/reading.blood
+ui.link("Back") { me.page = .Shelf }?
+```
+
+Links look like `ichor.LINK`. As with buttons, a style of your own replaces all of that, so write `style: ichor.Style { weight: 700, ..ichor.LINK }` to change one thing.
+
+A test finds a paragraph by the whole of its text, and a link by its own:
+
+```blood lab/guide/reading.blood
+s.see(.Text, "Press Enter to add a book. You have read 1 of 2. What to read next is in our tips.")
+s.click(.Link, "our tips")
+```
+
+**A paragraph takes only spans and links.** This compiles, and stops the program as soon as the view runs:
+
+```blood lab/guide/reading.blood
+ui.paragraph() { ui =>
+    ui.span("You are done? ")
+    ui.button("Mark as read") { me.read += 1 }?
+}
+```
+
+```text lab/guide/reading.blood
+requires_violation in ichor:ichor.paragraph_has_only_spans_and_links
+```
+
+The lines below that message name the view. Put the button next to the paragraph, or make it a link.
+
+## 17. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -837,7 +931,56 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
-## 16. Build it for others
+## 18. Ask the window why it looks as it does
+
+The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, point at something and click:
+
+![The books beside the inspector, which shows the title that was clicked](../lab/guide/inspect.png)
+
+From top to bottom, the sheet shows:
+
+- the line of your code that made it, and the containers around it, which you can click too
+- its box and padding, its style, and for colors and fonts the container they come from
+- the words of a text that look different from the rest of it
+- its role, name and key, and what it takes, such as clicks or keys
+- what the last frame cost, without the work of the GPU
+
+**Until you click, the app hears nothing of the pointer**, so a menu stays open while you look into it. After the click the app works as usual beside the sheet. "Pick" starts again, and "Close" or Cmd-Alt-I twice closes the sheet. It never shows a password or how long one is.
+
+**An app that you ship does not contain the inspector**, because the inspector comes with a `main` of its own. Move what `main` does into a function that both can call:
+
+```blood lab/guide/books.blood
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } { start()? }
+}
+
+/// Opens the window. `lab.guide_inspect` calls it too.
+pub fn start() needs { std.sys.Fs, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+```
+
+The other `main` provides `ichor.inspect.Mac`, and that is the only difference:
+
+```blood lab/guide_inspect/main.blood
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    provide { std.tasks.PoolTasks, ichor.inspect.Mac } { guide.books.start()? }
+}
+```
+
+It is in a small package that depends on the app. Add its folder to `members` in `workspace.blood`:
+
+```blood lab/guide_inspect/package.blood
+Package {
+    name: "lab.guide_inspect"
+    entry: "guide.inspect.main"
+    deps: [Dep { name: "lab.guide", allow_ffi: true }, Dep { name: "ichor.inspect", allow_ffi: true }]
+    // Blood asks for this before `main` may provide the Mac, and for `allow_ffi` to link it.
+    ffi: Ffi {}
+}
+```
+
+`blood run guide.inspect.main` opens the finished app of this guide with the inspector. The app's own package has to name its `entry`, as in section 1, or Blood does not build this one.
+
+## 19. Build it for others
 
 While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
 
@@ -966,4 +1109,4 @@ Mistakes that are easy to make in a view, with the start of each message:
 
 Each block of code names the program that it comes from, after the three backquotes in the source of this page. [`guide_tests.blood`](../lab/guide/guide_tests.blood) reads this page and fails when a block is not in that program line for line. The programs themselves are compiled and tested like the rest of the repository. So `blood test` fails when Ichor changes and this page does not.
 
-The test does not check the text between the blocks, the table of compiler messages or the picture. `blood run lab.guide_picture.main` draws the picture again.
+The test does not check the text between the blocks, the table of compiler messages or the pictures. `blood run lab.guide_picture.main` draws the pictures again.
