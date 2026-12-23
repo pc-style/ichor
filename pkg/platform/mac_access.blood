@@ -18,6 +18,8 @@ pub extern service CocoaAccess {
     @objc_class("NSAccessibilityElement") priv fn ns_element() -> objc.ObjcClass;
     /// `cls` is the class that makes the call, not its parent.
     @objc_super("isAccessibilitySelectorAllowed:") priv fn super_allows(o: Obj, cls: objc.ObjcClass, sel: objc.ObjcSel) -> bool;
+    @objc_super("accessibilityArrayAttributeCount:") priv fn super_count(o: Obj, cls: objc.ObjcClass, name: Obj) -> u64;
+    @objc_super("accessibilityArrayAttributeValues:index:maxCount:") priv fn super_part(o: Obj, cls: objc.ObjcClass, name: Obj, from: u64, most: u64) -> Option<Obj>;
     @objc("autorelease") priv fn autorelease(o: Obj) -> Obj;
     @objc("arrayWithObjects:count:") priv fn array_of(cls: objc.ObjcClass, @ptr items: [Obj], count: u64) -> Obj;
     @objc_class("NSNumber") priv fn ns_number() -> objc.ObjcClass;
@@ -582,6 +584,10 @@ pub fn mac_access_down(this: Obj, cmd: objc.ObjcSel) -> bool { provide { Cocoa }
 
 // What AppKit asks about a table. Only the rows near the viewport have nodes. A tool gets those as the rows, and
 // their index and the number of rows say where they are among all.
+//
+// VoiceOver selects a row by its index: it asks for that one entry of `AXRows`. So a part of the rows goes by the
+// number of the row and leaves out those without a node. Counting only the rows that have a node, as WebKit does,
+// is no way out: VoiceOver then loses its place when the table scrolls.
 
 /// What lies in the table and has this role.
 priv fn access_of_table(this: Obj, role: ichor.access.Role) -> Option<(u64, Vec<ichor.core.NodeId>)> needs { Cocoa } {
@@ -594,6 +600,41 @@ priv fn access_of_table(this: Obj, role: ichor.access.Role) -> Option<(u64, Vec<
 @c_fn("ichor_mac_access_rows")
 pub fn mac_access_rows(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } { if access_of_table(this, .Row) is .Some((h, rows)) { .Some(access_array(h, rows)) } else { .None } }
+}
+
+/// The rows that have a node, and the number of all, if this is a table and `name` asks for its rows.
+priv fn access_rows_named(this: Obj, name: Obj) -> Option<(u64, Vec<ichor.core.NodeId>, u64)> needs { Cocoa } {
+    if read_text(.Some(name)) != "AXRows" { return .None }
+    let .Some(e) = access_entry(this) else { return .None }
+    let .Size { rows, .. } = e.grid else { return .None }
+    let .Some((h, there)) = access_of_table(this, .Row) else { return .None }
+    .Some((h, there, rows))
+}
+
+/// How many entries `mac_access_part_of` can give.
+@c_fn("ichor_mac_access_count_of")
+pub fn mac_access_count_of(this: Obj, cmd: objc.ObjcSel, name: Obj) -> u64 {
+    provide { Cocoa, CocoaAccess } {
+        let h = access_handle(this)
+        if h == 0 { return 0 }
+        if access_rows_named(this, name) is .Some((_, _, rows)) { return rows }
+        CocoaAccess.super_count(this, access_with(h) { mut a => a.element }, name)
+    }
+}
+
+/// Up to `most` entries of a list, beginning with the one at `from`.
+@c_fn("ichor_mac_access_part_of")
+pub fn mac_access_part_of(this: Obj, cmd: objc.ObjcSel, name: Obj, from: u64, most: u64) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let h = access_handle(this)
+        if h == 0 { return .None }
+        if access_rows_named(this, name) is .Some((_, there, _)) {
+            let out: Vec<ichor.core.NodeId> = []
+            for id in there { if access_grid(h, id) is .Row(i) && i >= from && i - from < most { out.push(id) } }
+            return .Some(access_array(h, out))
+        }
+        CocoaAccess.super_part(this, access_with(h) { mut a => a.element }, name, from, most)
+    }
 }
 
 @c_fn("ichor_mac_access_headers")
@@ -774,6 +815,8 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_perform") fn perform() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
     @c_symbol("ichor_mac_access_set_selected") fn set_selected() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
     @c_symbol("ichor_mac_access_rows") fn rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_count_of") fn count_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>;
+    @c_symbol("ichor_mac_access_part_of") fn part_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, u64, u64) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_headers") fn headers() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_selected_rows") fn selected_rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_set_selected_rows") fn set_selected_rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
@@ -846,6 +889,8 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityIndex", AccessMethods.index(), "q@:")
     mac_method(mut b, c"accessibilityRowIndexRange", AccessMethods.row_range(), "$RANGE@:")
     mac_method(mut b, c"accessibilityColumnIndexRange", AccessMethods.column_range(), "$RANGE@:")
+    mac_method(mut b, c"accessibilityArrayAttributeCount:", AccessMethods.count_of(), "Q@:@")
+    mac_method(mut b, c"accessibilityArrayAttributeValues:index:maxCount:", AccessMethods.part_of(), "@@:@QQ")
     mac_method(mut b, c"accessibilitySortDirection", AccessMethods.sorted(), "q@:")
     mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
     mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
