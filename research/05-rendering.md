@@ -61,7 +61,7 @@ Instead, every primitive names a scope, a scope names a clip, and a clip names i
 
 GPUI clips primitives to a rectangle only (read, `content_mask` in `shaders.metal`). Ours can be rounded, nested, and turned against each other (verified, the fifth row of the gallery).
 
-One known flaw: a child that ends exactly on its parent's rounded edge is faded twice there, once by its own edge and once by the clip. Browsers show the same thin line.
+One known flaw: a child that ends exactly on its parent's rounded edge is faded twice there. Browsers show the same thin line.
 
 ## Antialiasing without derivatives
 
@@ -122,9 +122,7 @@ The target is 8-bit sRGB, and blending mixes the encoded values. That is physica
 
 Gradients are the exception. Encoded sRGB passes through gray between two hues, so a gradient can mix in Oklab instead (verified, the second row of the gallery). Stops are premultiplied, so a fade to transparent does not darken.
 
-The CPU renderer rounds to 8 bits after every blend, because the GPU does.
-
-Not done: Display P3, dithering of long gradients, and contrast adjustment for text.
+The CPU renderer rounds to 8 bits after every blend, because the GPU does. Not done: Display P3, dithering of long gradients, and contrast adjustment for text.
 
 ## `pkg/shader` cannot generate our shaders, `abi` can generate their structs
 
@@ -144,7 +142,8 @@ Verified with `lab/render_failures`, which replaces Objective-C methods at run t
 |---|---|
 | Metal refuses something while the renderer is made | The program gets a `MetalError`, before a window opens |
 | Metal refuses a buffer, texture, encoder or drawable for a frame | The window keeps its picture, and `present` returns false |
-| The GPU does not finish earlier frames | The same. The first `present` takes 1 s to say so, and the next ones up to 20 ms |
+| The GPU does not finish earlier frames, or one during a resize | The same. The first `present` takes 1 s to say so, and the next ones up to 20 ms |
+| An image has a side of 0 or of more than 16,384 texels | That image is missing. Handed to Metal, it **ends the program** (seen, exit code 134), so `TextureUpdates.create` leaves it out (verified, `cpu_tests.blood`) |
 | The GPU fails a frame after `present` returned true | That picture is missing, or lacks new letters and images, **until the next frame is drawn** |
 
 - **Every call that may answer nil was refused once**: 21 in `new`, 23 in `present`, 25 in `render`. Each time the old scene still looked right, so nothing of the texture changes was applied, and the next frame drew the gallery as the CPU does.
@@ -153,7 +152,19 @@ Verified with `lab/render_failures`, which replaces Objective-C methods at run t
 - While frames wait, no byte in any buffer changes and nothing is committed. The first frame after the wait works.
 - The texture changes of a failed frame are made again by the next, together with those that came after it. A GPU that fails 400 frames in a row does not make that list longer.
 - `waitUntilCompleted` did not return within two minutes from a shader that never ends, and then no program could use that GPU. Do not try this again: only a new machine helped.
-- **Not verified:** whether `waitUntilScheduled`, which `present` calls while a window is being resized, returns when the GPU hangs. A real GPU was not tested at all.
+- **During a resize `present` waits until the GPU has drawn the frame**, with the same limit. `waitUntilScheduled` would be shorter but has none. In 492 recorded frames of a drag through 156 sizes, a border around the content was at the right and bottom edge of the window in every one, and as many frames were drawn as before (verified, `lab/render_waits`).
+- **Not verified:** any of this on a real GPU.
+
+## One refresh is left out when the display falls behind
+
+A layer has three drawables. Once all are taken, `nextDrawable` blocks the main thread until the display gives one back, and as every refresh gets a new frame, that never ends by itself. `lab/render_waits/run.sh` slides 100 boxes for 900 frames through `ichor.desktop.run`, on the virtual Mac at 60 Hz (verified):
+
+| | Runs | Waits over half a refresh | Most in a row |
+|---|---:|---:|---:|
+| Before | 9 | 3,268 of 8,100 frames, in 7 runs | 796 |
+| Now | 15 | 41 of 13,500 frames | 1 |
+
+`ichor.desktop` tells `ichor.app` when `present` waited for more than a quarter of a refresh, and the app gives the next refresh no picture. Each such wait costs one picture. Motion goes by the time of a frame, so the next picture is where it would have been anyway, and a click shows one refresh later at most (verified, `pkg/app/run_tests.blood`). GPUI asks for its drawable on another thread (read by 12), which costs no picture but needs a renderer that two threads share. **Not verified:** a real display, and 120 Hz.
 
 ## Groups
 
@@ -166,13 +177,7 @@ Fading a group as one picture needs an offscreen texture only where its items ov
 - **Whole tiles of coverage** rasterized on the CPU need nothing new on the GPU. Their cost grows with the area.
 - **Coverage along the edge only** keeps bytes for the pixels near the outline and fills the inside as plain boxes. Its cost grows with the length of the outline.
 
-Blood's `svg` package draws whole tiles. It takes these times with one allocation each, parsing included (verified, `lab/render_paths`, best of 200):
-
-| Icon | 16 px | 32 px | 256 px | 1024 px |
-|---|---|---|---|---|
-| Filled heart | 3 us | 5 us | 32 us | 0.34 ms |
-| Stroked magnifier | 12 us | 15 us | 140 us | 1.1 ms |
-| Stroked gear | 40 us | 55 us | 380 us | 2.4 ms |
+Blood's `svg` package draws whole tiles, with one allocation each. A stroked gear takes 40 us at 16 px, 380 us at 256 px and 2.4 ms at 1024 px, parsing included (verified, `lab/render_paths`, best of 200).
 
 `Scene.fill` and `Scene.stroke` take the last way, and icons do too. `DrawList.build` cuts curves into lines at most 0.05 pixels off, widens strokes in the outline's own points, and adds up signed areas in tiles of 8 by 8 pixels. Tiles that an edge crosses get a byte for each pixel. The others need one slot for a whole run of them. Both renderers read the same bytes, so they cannot disagree about a shape.
 
@@ -187,9 +192,7 @@ A chart at 2400 by 800 pixels, 0 allocations once warm (verified, `lab/render_pa
 
 So the gain is in bytes more than in time. Half of the instructions turn sums into bytes, at about 50 for each pixel, and that loop works on one pixel at a time. Doing eight rows at once should help most (unverified). A frame with many long curves is too slow until then.
 
-Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shape or a smooth stroke is off by more than 0.09, and no pixel that is wholly inside or outside is off by a quarter in any shape (verified, `lab/render_outlines`). **Where edges of one outline overlap inside a pixel, that pixel can be wrong**: 182 of 983,040 pixels were off by more than a quarter, the worst by 0.77. Sums of areas cannot tell an overlap from two neighbors, so two strokes that lie on each other and cover half a pixel fill it. FreeType has the same flaw as far as we know (unverified).
-
-Dashes are not there.
+Compared with 64 samples a pixel on 240 random shapes, no pixel of a simple shape or a smooth stroke is off by more than 0.09, and no pixel that is wholly inside or outside is off by a quarter in any shape (verified, `lab/render_outlines`). **Where edges of one outline overlap inside a pixel, that pixel can be wrong**: 182 of 983,040 pixels were off by more than a quarter, the worst by 0.77. Sums of areas cannot tell an overlap from two neighbors, so two strokes that lie on each other and cover half a pixel fill it. FreeType has the same flaw as far as we know (unverified). Dashes are not there.
 
 ## Icons: whole SVG files, drawn as outlines
 
