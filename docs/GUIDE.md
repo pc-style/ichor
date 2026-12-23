@@ -172,7 +172,7 @@ fn books(mut ui: ichor.Ui, mut me: Books) {
 
 `ui.on_key` belongs to the container around it, here the column. A key goes first to the control that has the focus, then outwards from container to container, until a handler returns true. The field has no use for Enter, so the column gets it.
 
-Enter and Space press the button that has the focus, if the user can tell which one that is: it has an outline, which shows from the first key until the next click. After a click elsewhere, Enter goes on to the containers, and the button only gets its outline back. A button that was just clicked answers Space.
+Enter and Space press the button that has the focus, if the user can tell which one that is: it has an outline, which shows from the first key until the next click. After a click elsewhere, Enter goes on to the containers and to a [default button](#13-ask-before-unsaved-work-is-lost). If none of these uses it, the button only gets its outline back. A button that was just clicked answers Space.
 
 With `focus_on_click: false` the keyboard stays in the field when somebody clicks "Add", and they can type the next title.
 
@@ -647,7 +647,7 @@ const DAY: ichor.Colors = ichor.LIGHT.with(CARD, ichor.Color.hex(0xe4ecfa))
 const NIGHT: ichor.Colors = ichor.DARK.with(CARD, ichor.Color.hex(0x22304a))
 ```
 
-`.with` can also change a name of Ichor, such as `ichor.ACCENT`. The first line of the view says which colors count:
+`.with` can also change a name of Ichor, such as `ichor.ACCENT`. Then change `ACCENT_HOVER` and `ACCENT_PRESSED` too, or a default button turns blue under the pointer. The first line of the view says which colors count:
 
 ```blood lab/guide/looks.blood
 ui.theme(me.look, light: DAY, dark: NIGHT)
@@ -863,7 +863,7 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
         ui.on_dismiss() { me.leaving = .No }?
         ui.text("Your changes are lost if you don't save them.")
         ui.row(gap: 8.0) { ui =>
-            ui.button("Save") { me.save() }?
+            ui.default_button("Save") { me.save() }?
             ui.button("Don't Save") { me.leaving = .Yes }?
             ui.button("Cancel") { me.leaving = .No }?
         }
@@ -871,7 +871,11 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 }
 ```
 
-**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again. If the question opens after a click, Enter saves nothing until Tab goes to "Save", as in every modal.
+**"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
+
+**Enter saves, because "Save" is an `ui.default_button`.** It has the color `ichor.ACCENT`, and Enter presses it from anywhere in the question. After Tab has gone to "Don't Save", that one has an outline and gets Enter itself. The Enter that opened a question never answers it. Make the button a default that most people want, and never one like "Delete", which cannot be undone.
+
+A window can have a default button too, such as "Sign in" below two fields. An editor, a table, and an `ui.on_key` around the focus get Enter before it. Without a default button, Enter in a modal presses nothing until Tab goes to a button.
 
 **An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
@@ -885,6 +889,12 @@ A test closes the window like this:
 s.close()
 s.click(.Button, "Cancel")
 assert !s.closed()
+```
+
+```blood lab/guide/unsaved.blood
+s.close()
+s.press("Enter")
+assert s.closed() && s.state().app.saved == "Milk"
 ```
 
 ## 14. Fill the menu bar and ask for a file
