@@ -1,6 +1,6 @@
 # 11. Verification: how an Ichor app is tested
 
-**An Ichor app can be explored by itself: `ichor.testing` presses everything on screen in every order, checks rules after each step, and prints the shortest way to a failure as a test.** On the real `ichor.Ui` it checks a component with 15,000 to 25,000 different screens completely in about ten seconds. It and the random tests beside it have found about 30 bugs in Ichor itself. Two of those are still open.
+**An Ichor app can be explored by itself: `ichor.testing` presses everything on screen in every order, checks rules after each step, and prints the shortest way to a failure as a test.** On the real `ichor.Ui` it checks a component with 15,000 to 25,000 different screens completely in about ten seconds. It and the random tests beside it have found about 30 bugs in Ichor itself.
 
 This works because Blood keeps views pure and Ichor keeps all of its state in one value that can be copied and compared. Most of this report is about what that allows, what it costs, and where a green result says less than it seems to.
 
@@ -138,7 +138,7 @@ It works the same on the real `Ui`:
 | Table | `Simple`, which chooses one key at a time | 8,000 walks of rows and 8,000 of columns (`table_random_tests`) | Five faults, such as keys that chose rows behind an open menu |
 | Tree | A list of the open branches, and `Simple` | 16,000 walks of 30 steps (`outline_random_tests`) | Nothing |
 | Pictures that change size and fade, with frames lost | The picture that should show | Random (`image_random_tests`) | Nothing |
-| Lines under what a check found in an editor | The letters one by one | Random (`note_tests`) | Two, **both open**: an empty row with unfinished text gets no line, and `put_notes` takes the answer about another document |
+| Lines under what a check found in an editor | The letters one by one | Random (`note_tests`) | Two: an empty row with unfinished text got no line, and `put_notes` took the answer about another document. Fixed in aaa3218 |
 | Two panes that share their room | The basic rules, and that they fill the window | All 187 states, for a divider that owns the first share or the second (`lab/testing_ui/panes_tests.blood`) | A drag and the way back left another number. Fixed in 78d6993 |
 
 Four more compare moves that are interrupted, the glyph atlas, the text cache, and an old window with a new one pixel by pixel. They are tests in `pkg/motion`, `pkg/text` and `lab/testing_pixels`.
