@@ -1,0 +1,308 @@
+/// A text of several lines while it is edited: what it says, where the caret is and what can be undone. An
+/// application keeps one in its state, and `ui.editor` shows it.
+///
+/// Every step is a grapheme cluster, as in a `Line`, and a line break counts as one. Places are bytes into
+/// the whole text.
+namespace ichor.edit
+
+/// Two documents are equal when they read the same and the same is selected. What can be undone does not
+/// count, so a test that looks for all states of an application takes two for one that differ only there.
+pub struct Document {
+    priv buffer: ichor.buffer.Buffer
+    /// The buffer takes any number of them. So far there is always one.
+    priv carets: Vec<ichor.buffer.Selection>
+    /// The caret belongs to the text before it. This matters where a long line goes on below, and where the
+    /// writing direction changes: one place in the text is then two places on the screen.
+    priv before: bool
+    /// The line that is being looked at.
+    priv scratch: str
+}
+
+/// How much a press with the pointer selects at once: nothing for one click, and more for two and three.
+@derive(Copy, Eq, Show)
+pub enum Unit { Place, Word, Line }
+
+/// A document with the caret at its start. `text` may have any line breaks, and keeps them.
+pub fn Document.new(text: str) -> Document requires text.len() <= std.u32.MAX.to_u64() {
+    Document { buffer: ichor.buffer.Buffer.new(text), carets: [at_place(0)], before: false, scratch: "" }
+}
+
+pub impl std.Eq for Document {
+    fn eq(a: Document, b: Document) -> bool { a.before == b.before && a.carets == b.carets && a.buffer.text() == b.buffer.text() }
+}
+
+pub impl std.Hash for Document {
+    fn hash(d: Document) -> u64 {
+        let s = d.carets[0]
+        std.hash.wymix(Hash.hash(d.buffer.text()) ^ 0x9E37_79B9_7F4A_7C15, (s.anchor.to_u64() << 32 | s.caret.to_u64()) ^ 0xD6E8_FEB8_6659_FD93)
+    }
+}
+
+/// The text by lines and places. `read` copies all of it.
+pub fn Document.text(d: Document) -> view ichor.buffer.Text { d.buffer.text() }
+
+pub fn Document.read(d: Document) -> str {
+    let out = ""
+    let t = d.buffer.text()
+    out.reserve(t.len().to_u64())
+    t.read(0, t.len(), mut out)
+    out
+}
+
+/// Names what the text says now, whatever is selected. Keep the stamp of what was saved: while it is the
+/// same, there is nothing to save. That holds again once the changes since then are undone.
+pub fn Document.stamp(d: Document) -> u64 { d.buffer.stamp() }
+
+pub fn Document.selection(d: Document) -> ichor.buffer.Selection { d.carets[0] }
+
+/// The selected bytes, from the first to the one after the last.
+pub fn Document.selected(d: Document) -> (u32, u32) {
+    let s = d.carets[0]
+    if s.anchor < s.caret { (s.anchor, s.caret) } else { (s.caret, s.anchor) }
+}
+
+pub fn Document.has_selection(d: Document) -> bool { d.carets[0].anchor != d.carets[0].caret }
+
+/// A copy of the selected text, with its line breaks.
+pub fn Document.selected_text(d: Document) -> str {
+    let (from, to) = d.selected()
+    let out = ""
+    out.reserve((to - from).to_u64())
+    d.buffer.text().read(from, to, mut out)
+    out
+}
+
+/// Makes changes that do not come from the user's keys, such as those of a formatter. The user can undo
+/// them, and the caret moves along with its text. Offsets are those of the text before all of them.
+pub fn Document.edit(mut d: Document, edits: [ichor.buffer.Edit]) {
+    d.buffer.apply(edits, .Other, mut d.carets)
+    let s = d.carets[0]
+    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(s.anchor), caret: d.settle(s.caret) }
+}
+
+/// Puts the caret at a place in the text. `extend` keeps the other end of the selection.
+pub fn Document.place(mut d: Document, at: u32, before: bool = false, extend: bool = false) {
+    let to = d.settle(at)
+    d.put(to, before, extend)
+}
+
+/// Moves the caret, across line breaks too. `Start` and `End` are those of the line. Without `extend`, a
+/// selection collapses to the end that the movement points at.
+pub fn Document.go(mut d: Document, by: Step, extend: bool = false) {
+    let (from, to) = d.selected()
+    let start = if extend { d.carets[0].caret } else if goes_back(by) { from } else { to }
+    let at = if !extend && from != to && by is .Back | .Forward { start } else { d.reach(start, by) }
+    d.put(at, !goes_back(by), extend)
+}
+
+pub fn Document.select_all(mut d: Document) {
+    d.carets[0] = ichor.buffer.Selection { anchor: 0, caret: d.buffer.text().len() }
+    d.before = true
+}
+
+/// Selects the word or the line around a place, or puts the caret there. With `extend` the selection
+/// reaches from the one that it began with to this one, on either side.
+pub fn Document.press(mut d: Document, at: u32, before: bool, unit: Unit, extend: bool = false) {
+    if unit is .Place { return d.place(at, before, extend) }
+    let (from, to) = d.around(at, before, unit)
+    let s = d.carets[0]
+    if !extend { s = ichor.buffer.Selection { anchor: from, caret: to } } else {
+        // The anchor is the start of the first one, or its end while the selection goes backward.
+        let (first, last) = d.around(s.anchor, s.caret < s.anchor, unit)
+        s = if from < first { ichor.buffer.Selection { anchor: last, caret: from } } else { ichor.buffer.Selection { anchor: first, caret: std.num.max(last, to) } }
+    }
+    d.carets[0] = s
+    d.before = s.caret > s.anchor
+}
+
+/// Puts `new` in place of the selection, or at the caret. Its line breaks become those of the text, and
+/// control characters other than tabs go. What was `written`, by key or with an input method, is undone
+/// together with the word around it, and anything else on its own.
+pub fn Document.insert(mut d: Document, new: str, written: bool = false) {
+    let (from, to) = d.selected()
+    let how: ichor.buffer.Kind = if written || is_cluster(new) { .Typing } else { .Other }
+    if is_plain(new) { d.replace(from, to, new, how) } else {
+        let kept = with_breaks(new, d.buffer.text().line_break())
+        d.replace(from, to, kept, how)
+    }
+}
+
+/// Starts a new line at the caret.
+pub fn Document.insert_break(mut d: Document) {
+    let (from, to) = d.selected()
+    let new = d.buffer.text().line_break()
+    d.replace(from, to, new, .Typing)
+}
+
+/// Deletes the selection, or else everything up to where the step leads. Where that is nothing, as at the
+/// end of a line for `End`, one cluster goes. Returns whether there was anything to delete.
+pub fn Document.delete(mut d: Document, by: Step) -> bool {
+    let to = d.reach(d.carets[0].caret, by)
+    d.delete_to(to, goes_back(by))
+}
+
+/// `delete` for a step that leads to `at`, for an editor that knows where its lines end on the screen.
+pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
+    let (from, to) = d.selected()
+    if from == to {
+        let end = d.settle(at)
+        if end == from { end = d.reach(from, if back { .Back } else { .Forward }) }
+        from = std.num.min(from, end)
+        to = std.num.max(to, end)
+    }
+    if from == to { return false }
+    d.replace(from, to, "", if back { .DeleteBack } else { .DeleteForward })
+    true
+}
+
+/// Takes the selection away for the input method's unfinished text. What is `written` next is undone
+/// together with it.
+pub fn Document.make_room(mut d: Document) {
+    let (from, to) = d.selected()
+    d.replace(from, to, "", .Typing)
+}
+
+/// Takes back the last step and selects what was selected before it. Returns whether there was one.
+pub fn Document.undo(mut d: Document) -> bool {
+    let found = d.buffer.undo()
+    d.take_carets(move found)
+}
+
+/// Does the last step again that was taken back. Returns whether there was one.
+pub fn Document.redo(mut d: Document) -> bool {
+    let found = d.buffer.redo()
+    d.take_carets(move found)
+}
+
+priv fn Document.take_carets(mut d: Document, move found: Option<Vec<ichor.buffer.Selection>>) -> bool {
+    let .Some(carets) = move found else { return false }
+    d.carets = move carets
+    d.before = true
+    true
+}
+
+priv fn at_place(at: u32) -> ichor.buffer.Selection { ichor.buffer.Selection { anchor: at, caret: at } }
+
+priv fn goes_back(by: Step) -> bool { by is .Back | .WordBack | .Start }
+
+priv fn is_cluster(text: str) -> bool { !text.is_empty() && text.next_grapheme(0) == text.len() }
+
+priv fn Document.put(mut d: Document, at: u32, before: bool, extend: bool) {
+    d.carets[0] = ichor.buffer.Selection { anchor: if extend { d.carets[0].anchor } else { at }, caret: at }
+    d.before = before
+}
+
+/// Reads line number `line` into `scratch` and returns where it begins.
+priv fn Document.look_at(mut d: Document, line: u32) -> u32 {
+    let t = d.buffer.text()
+    t.line(line, mut d.scratch)
+    t.line_start(line)
+}
+
+/// The nearest place at or after `at` where a caret can be, or the end of the text.
+priv fn Document.settle(mut d: Document, at: u32) -> u32 {
+    if at >= d.buffer.text().len() { return d.buffer.text().len() }
+    let p = d.buffer.text().place(at)
+    d.look_at(p.line) + settle(d.scratch, p.column)
+}
+
+/// Where a step from `at` leads. For words, a line break is a space.
+priv fn Document.reach(mut d: Document, at: u32, by: Step) -> u32 {
+    let p = d.buffer.text().place(at)
+    let start = d.look_at(p.line)
+    let to = reach(d.scratch, p.column, by)
+    match by {
+        .Start | .End => {}
+        .Back => if to == p.column && p.line > 0 { return d.buffer.text().line_end(p.line - 1) }
+        .Forward => if to == p.column && p.line + 1 < d.buffer.text().lines() { return d.buffer.text().line_start(p.line + 1) }
+        .WordBack => while p.line > 0 && (to == p.column || !(kind_at(d.scratch, to.to_u64()) is .Word)) {
+            p.line -= 1
+            start = d.look_at(p.line)
+            p.column = d.scratch.len().to_u32()
+            to = reach(d.scratch, p.column, by)
+        }
+        .WordForward => while p.line + 1 < d.buffer.text().lines() && (to == p.column || !(kind_at(d.scratch, d.scratch.prev_grapheme(to.to_u64())) is .Word)) {
+            p.line += 1
+            start = d.look_at(p.line)
+            p.column = 0
+            to = reach(d.scratch, 0, by)
+        }
+    }
+    start + to
+}
+
+/// The word or the line around a place. A line goes on to where the next one begins. With `before` it is
+/// what ends at the place, and otherwise what begins there.
+priv fn Document.around(mut d: Document, at: u32, before: bool, unit: Unit) -> (u32, u32) {
+    let p = d.buffer.text().place(at)
+    if unit is .Word {
+        let start = d.look_at(p.line)
+        let (from, to) = word_at(d.scratch, p.column, before)
+        return (start + from, start + to)
+    }
+    let t = d.buffer.text()
+    let line = if before && p.column == 0 && p.line > 0 { p.line - 1 } else { p.line }
+    (t.line_start(line), if line + 1 < t.lines() { t.line_start(line + 1) } else { t.len() })
+}
+
+priv fn Document.replace(mut d: Document, from: u32, to: u32, new: str, how: ichor.buffer.Kind) {
+    if from == to && new.is_empty() { return }
+    d.buffer.apply([ichor.buffer.Edit { at: from, cut: to - from, add: new.clone() }], how, mut d.carets)
+    d.before = true
+    // The new text can join what follows it into one cluster, such as a letter before an accent.
+    let at = d.settle(d.carets[0].caret)
+    if at == d.carets[0].caret { return }
+    d.carets[0] = at_place(at)
+    d.buffer.put_carets(d.carets)
+}
+
+/// `text` with every line break as `line_break`, and without control characters other than tabs.
+priv fn with_breaks(text: str, line_break: str) -> str {
+    let out = ""
+    out.reserve(text.len())
+    let returned = false
+    for c in text.chars() {
+        let ends = c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029
+        if ends && !(c == '\n' && returned) { out.push(line_break) }
+        returned = c == '\r'
+        if !ends && (c == '\t' || !is_control(c)) { out.push_char(c) }
+    }
+    out
+}
+
+/// What a key does to a text of several lines.
+@derive(Copy, Eq, Show)
+pub enum TextKey {
+    Go { by: Step, extend: bool }
+    /// To the next line on the screen, or the one before.
+    GoLine { down: bool, extend: bool }
+    GoPage { down: bool, extend: bool }
+    /// To the end of the whole text, or to its start.
+    GoFar { end: bool, extend: bool }
+    Delete(Step)
+    Break
+}
+
+/// What a key means, or none if it is not for the text. Escape and Tab are left to others, and so is Enter
+/// with Ctrl or Command, which sends a message in many programs. Text that a key types is not looked at.
+pub fn text_key_of(k: ichor.event.Key, keys: Keys = Keys {}) -> Option<TextKey> {
+    if !k.down { return .None }
+    let m = k.mods
+    let extend = m.shift
+    let bare = !m.ctrl && !m.alt && !m.meta
+    // Ctrl alone, or Command alone on macOS.
+    let main = !m.alt && (if keys.mac { m.meta && !m.ctrl } else { m.ctrl && !m.meta })
+    match k.name {
+        .Enter => if m.ctrl || m.meta { .None } else { .Some(.Break) }
+        .Up | .Down if bare => .Some(.GoLine { down: k.name is .Down, extend })
+        .Up | .Down => if main && keys.mac { .Some(.GoFar { end: k.name is .Down, extend }) } else { .None }
+        .PageUp | .PageDown => if bare { .Some(.GoPage { down: k.name is .PageDown, extend }) } else { .None }
+        .Home | .End if main => .Some(.GoFar { end: k.name is .End, extend })
+        .Char if keys.mac && m.ctrl && !m.alt && !m.meta && (k.base == "p" || k.base == "n") => .Some(.GoLine { down: k.base == "n", extend })
+        _ => match edit_of(k, keys) {
+            .Some(.Go { by, extend }) => .Some(.Go { by, extend })
+            .Some(.Delete(by)) => .Some(.Delete(by))
+            .None => .None
+        }
+    }
+}
