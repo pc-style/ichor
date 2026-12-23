@@ -200,7 +200,7 @@ The list goes into the column, below the field. The column now needs `width: .Fi
 ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut ui, mut me, i)? }
 ```
 
-`ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list.
+`ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list. To show only some of the books, count and draw only those: a row that draws nothing still counts, and hundreds of them hide what comes after.
 
 The block gets the state back as `me`, so a handler in a row can change the list itself:
 
@@ -217,7 +217,7 @@ fn book(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
 }
 ```
 
-`book` is a **component**, which is a function like any other. One that contains handlers says `fails { ichor.Done }`, and its caller writes `?`. You can cut lines out of a view and put them in such a function at any time.
+`book` is a **component**, which is a function like any other. One that contains handlers says `fails { ichor.Done }`, and its caller writes `?`. You can cut lines out of a view and put them in such a function at any time. If one container calls it twice, give each call [a key](#a-component-twice-in-one-container).
 
 `ui.role` tells screen readers what the row is and what it is called. Tests use that too:
 
@@ -466,6 +466,20 @@ ui.list(mut me, me.titles.len(), { _, i => i }) { ui, me, i => row(mut ui, mut m
 ```
 
 **No test finds this one.** The keys differ, but when the first book is removed, the second takes over its key. If a menu was open in the first row, it is now open in the second.
+
+### A component twice in one container
+
+```blood lab/guide/mistakes.blood
+if !me.titles.is_empty() { folder(mut ui, "New")? }
+folder(mut ui, "Old")?
+```
+
+**No test finds this one either.** Both calls run the same lines, so Ichor tells what they draw apart only by its order. When the first folder goes away, the second takes its place: if "New" was open, "Old" is open now. With fields in them, the focus and the next letter go to the wrong one. Give each call a key:
+
+```blood lab/guide/mistakes.blood
+if !me.titles.is_empty() { ui.keyed("new") { ui => folder(mut ui, "New")? } }
+ui.keyed("old") { ui => folder(mut ui, "Old")? }
+```
 
 ### A job that nobody cancels
 
