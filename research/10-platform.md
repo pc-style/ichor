@@ -126,7 +126,7 @@ The outline costs one more instruction for each node, 0.05% of all instructions 
 
 ## A window can choose its look
 
-macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.title_bar` changes it while the window is open, and an open file dialog follows its window (verified, `lab/platform_look`).
+macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.theme` changes it while the window is open, together with the colors, and an open file dialog follows its window (verified, `lab/platform_look`).
 
 `Platform.appearance` and its event stay about the system. A view hears only when its own look changes, which a window that chose one never does, so the platform observes the application instead. With one light and one dark window open, switching the system brought one event, and opening them brought none (verified, `lab/platform_windows`).
 
