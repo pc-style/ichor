@@ -1,0 +1,111 @@
+/// The colors of a document in a programming language. Each row that an editor draws is read once and keeps its
+/// colors until its text changes or what is open where it begins, such as a comment of several lines.
+namespace ichor
+
+/// The color for each kind of text in a language. The defaults are for a dark editor. One without a color, such as
+/// `ichor.Color {}`, looks like the text around it.
+@derive(Copy, Eq)
+pub struct CodeColors {
+    pub keyword: ichor.Color = ichor.Color.hex(0xff7b72)
+    pub string: ichor.Color = ichor.Color.hex(0xa5d6ff)
+    pub comment: ichor.Color = ichor.Color.hex(0x8b949e)
+    pub number: ichor.Color = ichor.Color.hex(0x79c0ff)
+    pub constant: ichor.Color = ichor.Color.hex(0x79c0ff)
+    pub type_name: ichor.Color = ichor.Color.hex(0xffa657)
+    pub function: ichor.Color = ichor.Color.hex(0xd2a8ff)
+    pub property: ichor.Color = ichor.Color.hex(0x79c0ff)
+    pub parameter: ichor.Color = ichor.Color {}
+    pub variable: ichor.Color = ichor.Color {}
+    pub operator: ichor.Color = ichor.Color {}
+    pub punctuation: ichor.Color = ichor.Color {}
+    /// Lines that a diff adds and removes, and what it says about them.
+    pub added: ichor.Color = ichor.Color.hex(0x7ee787)
+    pub removed: ichor.Color = ichor.Color.hex(0xffa198)
+    pub info: ichor.Color = ichor.Color.hex(0xd2a8ff)
+}
+
+fn CodeColors.of(c: CodeColors, tone: syntax.Tone) -> ichor.Color {
+    match tone {
+        .Plain | .Space => ichor.Color {}
+        .Keyword => c.keyword
+        .StringLit => c.string
+        .Comment => c.comment
+        .Number => c.number
+        .Constant => c.constant
+        .Type => c.type_name
+        .Function => c.function
+        .Property => c.property
+        .Parameter => c.parameter
+        .Variable => c.variable
+        .Operator => c.operator
+        .Punctuation => c.punctuation
+        .Addition => c.added
+        .Deletion => c.removed
+        .Info => c.info
+    }
+}
+
+/// How many bytes all editors read in one event to learn how the lines in view begin. A megabyte takes about 19 ms,
+/// and a jump to the end of a long file must not hold up a picture. The rest is read in the next events.
+const READS: u32 = 100_000
+
+/// A row that has its colors, and how its line begins.
+@derive(Copy)
+struct Colored { id: ichor.core.NodeId, begins: syntax.Lexer }
+
+/// Colors the row `id`, which shows the line at `start` as `label`. `colors` is what the document knows.
+fn Ui.color_row(mut ui: Ui, e: u64, id: ichor.core.NodeId, mut colors: ichor.edit.Colors, text: ichor.buffer.Text, start: u32, label: str) {
+    if colors.is_plain() { return }
+    let begins = colors.start_of(text, start, mut ui.reads)
+    if begins is .None { ui.colors_late = true }
+    if ui.keep_tones(id) && ui.editors[e].begins_of(id) is .Some(had) && (begins ?? had) == had {
+        // Also while it is not known yet how the line begins now, because most changes above do not matter to it.
+        ui.editors[e].colored.push(Colored { id, begins: had })
+        return
+    }
+    let .Some(l) = begins else { return }
+    let tones = std.mem.take(mut ui.tones)
+    tones.clear()
+    for s in colors.read(l, label) {
+        let color = ui.editors[e].colors.of(s.tone)
+        if color.is_clear() { continue }
+        let (from, to) = (s.start.to_u32(), s.end.to_u32())
+        let n = tones.len()
+        if n > 0 && tones[n - 1].to == from && tones[n - 1].color == color { tones[n - 1].to = to } else { tones.push(Tone { from, to, color }) }
+    }
+    ui.tone(id, tones)
+    ui.tones = move tones
+    ui.editors[e].colored.push(Colored { id, begins: l })
+}
+
+/// How the line of a row began in the last build, if it had its colors then. Rows come in the same order again, so it
+/// looks behind the last one first.
+priv fn Editor.begins_of(mut e: Editor, id: ichor.core.NodeId) -> Option<syntax.Lexer> {
+    let n = e.was_colored.len()
+    for k in 0..n {
+        let at = (e.turn + k) % n
+        if e.was_colored[at].id != id { continue }
+        e.turn = at + 1
+        return .Some(e.was_colored[at].begins)
+    }
+    .None
+}
+
+/// Before the first row of a run. Other colors make those of all rows out of date.
+fn Editor.begin_colors(mut e: Editor, colors: CodeColors) {
+    std.mem.swap(mut e.colored, mut e.was_colored)
+    e.colored.clear()
+    e.turn = 0
+    if e.colors != colors { e.was_colored.clear() }
+    e.colors = colors
+}
+
+/// Whether an editor still has to read for the colors of lines in view. `next_wake` is then right away, and `wake`
+/// goes on with it.
+pub fn Ui.colors_are_late(ui: Ui) -> bool { ui.colors_late }
+
+fn Ui.read_on<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    if !ui.colors_late { return }
+    ui.describe(mut state, view)
+    ui.settle_view(mut state, view)
+}

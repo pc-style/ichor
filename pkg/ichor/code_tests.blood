@@ -1,0 +1,247 @@
+/// The colors in an editor, next to a lexer that reads the whole text for each picture.
+namespace ichor.code_tests
+
+priv const WINDOW: ichor.Size = ichor.Size { w: 200.0, h: 120.0 }
+priv const INK: ichor.Color = ichor.Color.hex(0xe6e6e6)
+/// A different color for each kind of text.
+priv const ALL: ichor.CodeColors = ichor.CodeColors {
+    keyword: ichor.Color.hex(1), string: ichor.Color.hex(2), comment: ichor.Color.hex(3), number: ichor.Color.hex(4), constant: ichor.Color.hex(5)
+    type_name: ichor.Color.hex(6), function: ichor.Color.hex(7), property: ichor.Color.hex(8), parameter: ichor.Color.hex(9), variable: ichor.Color.hex(10)
+    operator: ichor.Color.hex(11), punctuation: ichor.Color.hex(12), added: ichor.Color.hex(13), removed: ichor.Color.hex(14), info: ichor.Color.hex(15)
+}
+
+priv struct Code { body: ichor.edit.Document, colors: ichor.CodeColors = ALL }
+
+fn code(mut ui: ichor.Ui, mut me: Code) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), text_size: 10.0, color: INK) { ui =>
+            ui.editor("Code", mut me.body, style: ichor.Style { pad: ichor.Edges {}, border: 0.0, radius: 0.0, ..ichor.EDITOR }, colors: me.colors)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Desk { ui: ichor.Ui, me: Code, scene: ichor.scene.Scene }
+
+priv fn desk(text: str, language: str) -> Desk {
+    let ui = ichor.Ui.new(WINDOW, 1.0, false)
+    let me = Code { body: ichor.edit.Document.new(text, language: language.clone()) }
+    ui.build(mut me, code)
+    Desk { ui: move ui, me: move me, scene: ichor.scene.Scene.new(WINDOW) }
+}
+
+fn Desk.build(mut d: Desk) { d.ui.build(mut d.me, code) }
+fn Desk.send(mut d: Desk, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, e, code) }
+fn Desk.press(mut d: Desk, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(.Key(ichor.event.Key { down: true, name, mods })) }
+fn Desk.wheel(mut d: Desk, by: f32) { d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 20.0, y: 20.0 }, dx: 0.0, dy: by, unit: .Points, phase: .Notch })) }
+
+/// Lets the editor read until nothing is late, as the time between pictures does. Returns how many times it had to.
+fn Desk.wait(mut d: Desk) -> u64 {
+    let n: u64 = 0
+    while d.ui.colors_are_late() {
+        assert_due(d.ui.next_wake() == .Some(0))
+        d.ui.wake(mut d.me, 0, code)
+        n += 1
+    }
+    n
+}
+priv fn assert_due(ok: bool) requires ok {}
+
+/// The color of each byte of each row in view, or the ink. `Desk.painted` looks at the picture instead.
+priv fn Desk.wanted(d: Desk, language: str) -> Vec<(str, Vec<ichor.Color>)> {
+    let l = syntax.start(language)
+    let spans: Vec<syntax.Span> = []
+    let line = ""
+    let n: u64 = 0
+    let out: Vec<(str, Vec<ichor.Color>)> = []
+    for r in d.ui.lists[0].rows {
+        while n < r.index {
+            d.me.body.text().line(n.to_u32(), mut line)
+            syntax.lex_line(mut l, line, mut spans)
+            n += 1
+        }
+        // As drawn, with what the input method has not finished.
+        let shown: str = d.ui.label(d.ui.tree.first_child(r.id.slot)).to_owned()
+        let begins = l
+        syntax.lex_line(mut begins, shown, mut spans)
+        let colors = [INK for _ in 0..shown.len()]
+        for s in spans {
+            let c = d.me.colors.of(s.tone)
+            if !c.is_clear() { for i in s.start..s.end { colors[i] = c } }
+        }
+        // The name stands for a text that is empty, and is no code.
+        if shown == "Code" { colors = [ichor.Color.hex(0x8a8a8a) for _ in 0..4] }
+        out.push((shown, colors))
+    }
+    out
+}
+
+/// Compares the blocks in the picture with `want`, each at its place. Returns what is wrong.
+priv fn Desk.wrong(mut d: Desk, want: Vec<(str, Vec<ichor.Color>)>) -> str {
+    d.ui.paint(mut d.scene)
+    let blocks = [q for q in d.scene.quads if q.w == 4.0 && q.h == 6.0]
+    let at: u64 = 0
+    for k in 0..want.len() {
+        let box = d.ui.text_box(d.ui.tree.first_child(d.ui.lists[0].rows[k].id.slot).to_u64())
+        let fit = (box.w / 5.0).to_u64()
+        let byte: u64 = 0
+        let n: u64 = 0
+        for c in want[k].0.chars() {
+            let (x, y) = (box.x + (n % fit).to_f32() * 5.0 + 0.5, box.y + (n / fit).to_f32() * 15.0 + 5.0)
+            // One that is out of view is not in the picture.
+            if c != 32 && y + 6.0 > 0.0 && y < WINDOW.h {
+                if at == blocks.len() { return "blocks are missing in row $k" }
+                if blocks[at].x != x || blocks[at].y != y { return "byte $byte of row $k is elsewhere" }
+                if blocks[at].fill != .Solid(want[k].1[byte]) { return "byte $byte of row $k, ${want[k].0}" }
+                at += 1
+            }
+            byte += std.text.from_scalar(c).len()
+            n += 1
+        }
+    }
+    if at != blocks.len() { "${blocks.len() - at} blocks too many" } else { "" }
+}
+
+priv const PIECES: [str; 20] = ["/*", "*/", "\"\"\"", "`", "$${", "}", "(", ")", "{", "\"", "\\", "//", "#", "<<EOF", "EOF", "let x", " ", "日", "\n", "fn f(a: u8)"]
+priv const LANGUAGES: [str; 5] = ["blood", "tsx", "python", "bash", "rust"]
+
+priv fn some_code(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) {
+        out.push(PIECES[t.pick(PIECES.len())])
+        if t.pick(3) == 0 { out.push("\n") }
+    }
+    out
+}
+
+test "every row in view has the colors that a look at the whole text gives it" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t => colors_right(mut t) }
+}
+
+priv fn colors_right(mut t: std.Tape) -> bool {
+    let language = LANGUAGES[t.pick(LANGUAGES.len())].clone()
+    let d = desk(some_code(mut t, 80), language)
+    d.press(.Tab)
+    for _ in 0..t.pick(30) {
+        let len = d.me.body.text().len().to_u64()
+        match t.pick(12) {
+            0 | 1 => {
+                let piece = PIECES[t.pick(PIECES.len())]
+                t.show("write", piece)
+                d.send(.Commit(piece.clone()))
+            }
+            2 => { t.show("press", "Enter"); d.press(.Enter) }
+            3 => { t.show("press", "Backspace"); d.press(.Backspace) }
+            4 => { t.show("press", "PageDown"); d.press(.PageDown) }
+            5 => { t.show("press", "Up"); d.press(.Up) }
+            6 => {
+                let by = t.pick(400).to_f32() - 200.0
+                t.show("wheel", by)
+                d.wheel(by)
+            }
+            7 => {
+                // The program changes the text, wherever the user looks.
+                let text = d.me.body.read()
+                let at = text.floor_char_boundary(t.pick(len + 1)).to_u32()
+                t.show("edit", at)
+                d.me.body.edit([ichor.buffer.Edit { at, add: some_code(mut t, 3) }])
+                d.build()
+            }
+            8 => {
+                let what = PIECES[t.pick(PIECES.len())]
+                t.show("compose", what)
+                if !what.contains("\n") { d.send(.Compose(ichor.event.Composition { text: what.clone(), from: 0, to: 0 })) }
+            }
+            9 => { t.show("undo", d.me.body.undo()); d.build() }
+            10 => {
+                d.me.colors.comment = if t.pick(3) == 0 { ichor.Color {} } else { ichor.Color.hex(20 + t.pick(4).to_u32()) }
+                t.show("comment", d.me.colors.comment.rgba)
+                d.build()
+            }
+            _ => {
+                language = LANGUAGES[t.pick(LANGUAGES.len())].clone()
+                t.show("language", language)
+                // The same text in another one, or another text that may begin alike.
+                d.me.body = ichor.edit.Document.new(if t.pick(2) == 0 { d.me.body.read() } else { some_code(mut t, 80) }, language: language.clone())
+                d.build()
+            }
+        }
+        if d.ui.colors_are_late() { return false }
+        let bad = d.wrong(d.wanted(language))
+        if bad != "" { t.show("wrong", bad); return false }
+        d.build()
+        if d.ui.dirty { t.show("dirty", true); return false }
+    }
+    true
+}
+
+/// Many short lines. From the middle on they are in a comment that never ends.
+priv fn long_file(lines: u64) -> str {
+    let out = ""
+    for k in 0..lines { out.push(if k == lines / 2 { "/*\n" } else { "let x = 1\n" }) }
+    out
+}
+
+/// The glyphs without their colors.
+priv fn places(s: ichor.scene.Scene) -> Vec<(f32, f32, ichor.scene.Tile)> { [(g.x, g.y, g.tile) for g in s.glyphs] }
+
+test "after a jump the text is there at once, and its colors come without moving it" {
+    provide { std.sys.Host } {
+        for with_font in [false, true] {
+            // Three times what is read in one event, and a bit.
+            let d = desk(long_file(READS_IN_LINES * 3 + 100), "rust")
+            if with_font { d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)? }
+            assert !d.ui.colors_are_late() && d.ui.next_wake() is .None
+            d.press(.Tab)
+            d.press(.End, ichor.event.Mods { ctrl: true })
+            d.ui.paint(mut d.scene)
+            assert d.ui.colors_are_late() && d.ui.kept().colors_late
+            let (glyphs, boxes) = (places(d.scene), [d.ui.rect(r.id) for r in d.ui.lists[0].rows])
+            assert boxes.len() > 7 && glyphs.is_empty() != with_font
+            let shades = [g.color for g in d.scene.glyphs]
+            for c in shades { assert c == INK }
+            // No picture is drawn again until it has something new.
+            d.ui.wake(mut d.me, 0, code)
+            assert d.ui.colors_are_late() && !d.ui.dirty
+            assert d.wait() == 2 && d.ui.dirty && !d.ui.kept().colors_late
+            if !with_font { assert d.wrong(d.wanted("rust")) == "" }
+            d.ui.paint(mut d.scene)
+            assert places(d.scene) == glyphs && [d.ui.rect(r.id) for r in d.ui.lists[0].rows] == boxes
+            for g in d.scene.glyphs { assert g.color == ichor.Color.hex(3) }
+        }
+    }
+}
+
+/// Lines of ten bytes that fill what is read in one event.
+priv const READS_IN_LINES: u64 = 10_000
+
+test "rows keep their colors until it is known how they begin after a change above" {
+    let d = desk(long_file(READS_IN_LINES * 5), "rust")
+    d.press(.Tab)
+    d.press(.End, ichor.event.Mods { ctrl: true })
+    let _ = d.wait()
+    let commented = d.wanted("rust")
+    assert d.wrong(commented) == ""
+    // The comment is gone, but that is far above.
+    let at = d.me.body.text().line_start((READS_IN_LINES * 5 / 2).to_u32())
+    d.me.body.edit([ichor.buffer.Edit { at, cut: 2 }])
+    d.build()
+    assert d.ui.colors_are_late() && d.wrong(commented) == ""
+    // Also in the next builds.
+    d.build()
+    assert d.ui.colors_are_late() && !d.ui.dirty && d.wrong(commented) == ""
+    let _ = d.wait()
+    assert d.wrong(d.wanted("rust")) == "" && d.wanted("rust") != commented
+    // A change that opens nothing costs no picture beyond the numbers and the text that it moves.
+    d.me.body.edit([ichor.buffer.Edit { at: 0, add: "let" }])
+    d.build()
+    d.ui.paint(mut d.scene)
+    assert !d.ui.colors_are_late() && d.wrong(d.wanted("rust")) == ""
+}
+
+test "a text in no known language has no colors, and neither has the placeholder of an empty one" {
+    for (text, language) in [("let x = 1", ""), ("let x = 1", "klingon"), ("", "rust")] {
+        let d = desk(text, language)
+        d.ui.paint(mut d.scene)
+        for q in d.scene.quads { assert q.w != 4.0 || q.fill == .Solid(if text == "" { ichor.Color.hex(0x8a8a8a) } else { INK }) }
+    }
+}
