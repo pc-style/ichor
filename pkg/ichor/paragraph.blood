@@ -1,0 +1,218 @@
+/// Paragraphs whose words do not all look the same. A paragraph is one node with one label, which its spans put
+/// together. So it wraps, is measured and is read out like any other text.
+namespace ichor
+
+/// How some text of a paragraph looks, from the end of the phrase before.
+@derive(Copy, Eq)
+struct Phrase {
+    end: u32
+    font: Font
+    size: f32
+    weight: u32
+    /// Clear for the color of the paragraph.
+    color: ichor.Color
+    fill: ichor.Color
+    radius: f32
+}
+
+/// Whether both are shaped alike.
+priv fn Phrase.sits_like(a: Phrase, b: Phrase) -> bool { a.end == b.end && a.font == b.font && a.size == b.size && a.weight == b.weight }
+
+/// The part of one line that belongs to a phrase, from the corner of the text. It is as tall as the letters.
+@derive(Copy)
+struct Spot { phrase: u64, box: ichor.Rect }
+
+/// The paragraph that a view is inside of.
+struct Pen {
+    node: Option<ichor.core.NodeId> = .None
+    /// Whether this pass records what it says.
+    records: bool = false
+    /// `Ui.changed` has the node.
+    noted: bool = false
+    text: str = ""
+    phrases: Vec<Phrase> = []
+    /// Where `Ui.dress` puts the tones together.
+    tones: Vec<Tone> = []
+}
+
+fn Parts.is_paragraph(p: Parts) -> bool { !p.phrases.is_empty() }
+
+/// Text that wraps as one, although its words look different. It takes only calls of `span`, and anything else in it
+/// stops the program.
+///
+/// ```text
+/// ui.paragraph() { ui =>
+///     ui.span("Press ")
+///     ui.span("Enter", weight: 600)
+///     ui.span(" to open the file.")
+/// }
+/// ```
+///
+/// All lines are as tall as the largest text in it asks for. Assistive tools and tests get it as one text.
+@inline
+pub fn Ui.paragraph(mut ui: Ui, style: Style = Style {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    let box = ui.open_paragraph(site, style)
+    defer ui.close_paragraph(move box)
+    body(mut ui)?
+}
+
+/// Adds text to the paragraph around this call. Of the style, only the font, `text_size`, `weight`, `color`, `fill`
+/// and `radius` count, and what it leaves out is as in the paragraph. The fill is behind the letters, and with a
+/// `radius` it reaches out to the sides by half of that.
+pub fn Ui.span(mut ui: Ui, text: str, style: Style = Style {}) {
+    span_is_in_a_paragraph(ui.letters.pen.node == .Some(ui.tree.current()))
+    if !ui.letters.pen.records || text.is_empty() { return }
+    let look = style.text_in(ui.letters.styles[ui.tree.current().slot.to_u64()])
+    ui.letters.pen.text.push(text)
+    ui.letters.pen.phrases.push(Phrase {
+        end: ui.letters.pen.text.len().to_u32(), font: look.font, size: look.size, weight: look.weight
+        color: style.color, fill: style.fill, radius: style.radius
+    })
+}
+
+priv fn span_is_in_a_paragraph(ok: bool) requires ok {}
+priv fn paragraph_has_only_spans(ok: bool) requires ok {}
+
+fn Ui.open_paragraph(mut ui: Ui, site: std.Site, style: Style) -> Open {
+    paragraph_has_only_spans(ui.letters.pen.node is .None)
+    let changed = ui.changed.len()
+    // `enter` wants a label. With the one it has, a paragraph that stays the same is not measured again.
+    let said = ui.said_before(ichor.tree.key_of(site.raw, ui.salt))
+    let salt = ui.salt
+    let added = ui.tree.added.len()
+    let id = ui.enter(site, Node { role: .Text, flow: .Measured, style }, said)
+    ui.salt = 0
+    let k = ui.letters.drawn[id.slot.to_u64()].parts
+    if k != 0 { ui.letters.parts[k].text = move said }
+    ui.letters.pen.node = .Some(id)
+    // As `enter` does.
+    ui.letters.pen.records = !(ui.pass is .Input) || ui.tree.added.len() > added
+    ui.letters.pen.noted = ui.changed.len() > changed
+    ui.letters.pen.text.clear()
+    ui.letters.pen.phrases.clear()
+    Open { salt }
+}
+
+/// Takes the text of the paragraph that `enter` is going to find for `key`. After a paragraph was moved, that is
+/// another one, and then both are only measured again.
+priv fn Ui.said_before(mut ui: Ui, key: u64) -> str {
+    let next = ui.tree.stack[ui.tree.stack.len() - 1].cursor
+    if next == ichor.tree.NONE || ui.tree.key[next] != key { return "" }
+    let k = ui.letters.drawn[next].parts
+    if k == 0 { "" } else { std.mem.take(mut ui.letters.parts[k].text) }
+}
+
+fn Ui.close_paragraph(mut ui: Ui, move box: Open) {
+    let id = ui.tree.current()
+    let child = ui.tree.first_child(id.slot)
+    while child != ichor.tree.NONE {
+        paragraph_has_only_spans(ui.nodes[child.to_u64()].layer.starts())
+        child = ui.tree.next_sibling(child)
+    }
+    if ui.letters.pen.records { ui.say_paragraph(id) }
+    ui.letters.pen.node = .None
+    ui.close(move box)
+}
+
+/// Gives the node the text and the looks that the pen has collected.
+priv fn Ui.say_paragraph(mut ui: Ui, id: ichor.core.NodeId) {
+    let slot = id.slot.to_u64()
+    let k = ui.letters.parts_of(id, ui.run)
+    // `Ui.enter` clears it when the paragraph has other lines for its own reasons.
+    if ui.letters.drawn[slot].made is .None { ui.letters.parts[k].wide = UNKNOWN }
+    let retold = ui.labels[slot] != ui.letters.pen.text
+    if !retold && ui.letters.parts[k].phrases == ui.letters.pen.phrases { return }
+    let same = !retold && ui.letters.parts[k].phrases.len() == ui.letters.pen.phrases.len()
+    if same { for i in 0..ui.letters.pen.phrases.len() { if !ui.letters.pen.phrases[i].sits_like(ui.letters.parts[k].phrases[i]) { same = false; break } } }
+    std.mem.swap(mut ui.letters.parts[k].phrases, mut ui.letters.pen.phrases)
+    ui.letters.parts[k].wide = UNKNOWN
+    // An empty one is like any label, which keeps its tones.
+    if !ui.letters.parts[k].is_paragraph() { ui.letters.parts[k].tones.clear() }
+    if !same {
+        if retold {
+            ui.letters.parts[k].text.clear()
+            ui.letters.parts[k].text.push(ui.letters.pen.text)
+            std.mem.swap(mut ui.labels[slot], mut ui.letters.pen.text)
+        }
+        ui.letters.drawn[slot].made = .None
+        ui.layout.content_changed(id)
+    }
+    if !ui.letters.pen.noted { ui.changed.push(id.slot) }
+}
+
+/// `Typesetter.request` for a paragraph.
+@inline(never)
+fn Typesetter.request_paragraph(mut t: Typesetter, text: str, look: Look) -> ichor.text.SizeRequest {
+    t.spans.clear()
+    let tallest: f32 = 0.0
+    for i in 0..t.parts[look.parts].phrases.len() {
+        let p = t.parts[look.parts].phrases[i]
+        let style = ichor.text.Style { font: t.face(TextStyle { font: p.font, weight: p.weight, ..look.style }), size: p.size }
+        tallest = std.f32.max(tallest, p.size)
+        // Text that only has other colors is shaped as one.
+        let last = t.spans.len()
+        if last > 0 && t.spans[last - 1].style == style { t.spans[last - 1].end = p.end } else { t.spans.push(ichor.text.Span { end: p.end, style }) }
+    }
+    ichor.text.SizeRequest { text: t.cache.text(t.fonts, text, t.spans, .Auto), options: line_options(look.style, tallest, look.width) }
+}
+
+/// Before the letters of a paragraph: draws what is behind them, and gives them their colors.
+fn Ui.dress(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u64) {
+    let k = ui.letters.drawn[slot].parts.to_u64()
+    if !ui.letters.parts[k].is_paragraph() || !ui.shows(scene, scope, slot, ui.boxes[slot]) { return }
+    let box = ui.text_box(slot)
+    ui.find_spots(slot, box.w)
+    for i in 0..ui.letters.parts[k].spots.len() {
+        let s = ui.letters.parts[k].spots[i]
+        let p = ui.letters.parts[k].phrases[s.phrase]
+        let out = p.radius * 0.5
+        scene.quad(scope, ichor.scene.Quad {
+            radii: ichor.scene.Corners.all(p.radius), fill: .Solid(p.fill)
+            ..ichor.scene.Quad.at(ichor.Rect { x: box.x + s.box.x - out, y: box.y + s.box.y, w: s.box.w + 2.0 * out, h: s.box.h })
+        })
+    }
+    ui.letters.pen.tones.clear()
+    let from: u32 = 0
+    for p in ui.letters.parts[k].phrases {
+        if !p.color.is_clear() { ui.letters.pen.tones.push(Tone { from, to: p.end, color: p.color }) }
+        from = p.end
+    }
+    let tones = std.mem.take(mut ui.letters.pen.tones)
+    let _ = ui.letters.color(k, tones)
+    ui.letters.pen.tones = move tones
+}
+
+/// Works out where the phrases are that need a place of their own, unless that is known for this width.
+priv fn Ui.find_spots(mut ui: Ui, slot: u64, width: f32) {
+    let k = ui.letters.drawn[slot].parts.to_u64()
+    if ui.letters.parts[k].wide == width { return }
+    ui.letters.parts[k].wide = width
+    ui.letters.parts[k].spots.clear()
+    let from: u32 = 0
+    for i in 0..ui.letters.parts[k].phrases.len() {
+        let p = ui.letters.parts[k].phrases[i]
+        if !p.fill.is_clear() {
+            ui.cover(slot, width, from, p.end)
+            for j in 0..ui.letters.marked.len() {
+                let box = ui.fitted_to_letters(slot, width, from, ui.letters.marked[j])
+                if box.w > 0.0 { ui.letters.parts[k].spots.push(Spot { phrase: i, box }) }
+            }
+        }
+        from = p.end
+    }
+}
+
+/// `box` covers text from the phrase at `from`, as tall as its line. This gives the part with letters in it: without
+/// the spaces that hang past the end of the line, and as tall as the font.
+priv fn Ui.fitted_to_letters(mut ui: Ui, slot: u64, width: f32, from: u32, box: ichor.Rect) -> ichor.Rect {
+    if ui.letters.faces.is_empty() { return block_letters(box, ui.letters.styles[slot].size) }
+    let lines = ui.lines_of(slot, width)
+    let p = ui.letters.cache.paragraph(lines)
+    let line = p.lines.lines[p.lines.line_at(box.y + box.h * 0.5)]
+    let left = std.f32.max(box.x, line.x)
+    let right = std.f32.min(box.x + box.w, line.x + line.width)
+    for r in p.shaped.runs {
+        if r.end > from { return ichor.Rect { x: left, y: line.baseline - r.ascent, w: right - left, h: r.ascent + r.descent } }
+    }
+    ichor.Rect {}
+}

@@ -6,13 +6,23 @@ namespace ichor
 @derive(Copy, Eq)
 pub struct Tone { pub from: u32, pub to: u32, pub color: ichor.Color }
 
-/// The tones of one label. Those that are not in use keep their memory for the next one.
-struct Toned {
+/// What sets the parts of one label apart. An entry that is not in use keeps its memory for the next label.
+struct Parts {
     node: ichor.core.NodeId
     /// The run of the view that gave them or kept them last.
     run: u32 = 0
     tones: Vec<Tone> = []
+    /// Of a paragraph, and nothing else has any.
+    phrases: Vec<Phrase> = []
+    /// Its label once more, to open the node with before the view has said it.
+    text: str = ""
+    spots: Vec<Spot> = []
+    /// The width that `spots` are for.
+    wide: f32 = UNKNOWN
 }
+
+/// `Parts.wide` when nothing is known.
+const UNKNOWN: f32 = -1.0
 
 priv fn in_order(tones: [Tone]) -> bool {
     let end: u32 = 0
@@ -27,42 +37,55 @@ priv fn in_order(tones: [Tone]) -> bool {
 /// count from the start of the label as it is drawn. A glyph for several letters has the color of its first byte,
 /// and the ellipsis after text that is cut has the color of the text.
 fn Ui.tone(mut ui: Ui, id: ichor.core.NodeId, tones: [Tone]) requires ui.pass is .Build && ui.tree.contains(id) && in_order(tones) {
+    let k = ui.letters.parts_of(id, ui.run)
+    if ui.letters.color(k, tones) { ui.dirty = true }
+}
+
+/// The entry of `Typesetter.parts` for a label, empty if it had none.
+fn Typesetter.parts_of(mut t: Typesetter, id: ichor.core.NodeId, run: u32) -> u64 {
     let slot = id.slot.to_u64()
-    if ui.letters.drawn[slot].toned == 0 {
-        ui.letters.toning += 1
-        if ui.letters.toning == ui.letters.toned.len() { ui.letters.toned.push(Toned { node: id }) }
-        ui.letters.toned[ui.letters.toning].tones.clear()
-        ui.letters.drawn[slot].toned = ui.letters.toning.to_u32()
+    if t.drawn[slot].parts == 0 {
+        t.parted += 1
+        if t.parted == t.parts.len() { t.parts.push(Parts { node: id }) }
+        t.parts[t.parted].tones.clear()
+        t.parts[t.parted].phrases.clear()
+        t.parts[t.parted].text.clear()
+        t.drawn[slot].parts = t.parted.to_u32()
     }
-    let k = ui.letters.drawn[slot].toned.to_u64()
-    ui.letters.toned[k].node = id
-    ui.letters.toned[k].run = ui.run
-    if ui.letters.toned[k].tones == tones { return }
-    ui.letters.toned[k].tones.clear()
-    for t in tones { ui.letters.toned[k].tones.push(t) }
-    ui.letters.drawn[slot].made = .None
-    ui.dirty = true
+    let k = t.drawn[slot].parts.to_u64()
+    t.parts[k].node = id
+    t.parts[k].run = run
+    k
+}
+
+/// Gives the label of entry `k` these tones. Returns whether it had others.
+fn Typesetter.color(mut t: Typesetter, k: u64, tones: [Tone]) -> bool {
+    if t.parts[k].tones == tones { return false }
+    t.parts[k].tones.clear()
+    for it in tones { t.parts[k].tones.push(it) }
+    t.drawn[t.parts[k].node.slot.to_u64()].made = .None
+    true
 }
 
 /// Keeps the tones that the label had in the last build. Returns false when there were none, also not an empty
 /// list of them, because the node is new, its text has changed, or the last build gave it none.
 fn Ui.keep_tones(mut ui: Ui, id: ichor.core.NodeId) -> bool requires ui.pass is .Build && ui.tree.contains(id) {
-    let k = ui.letters.drawn[id.slot.to_u64()].toned.to_u64()
+    let k = ui.letters.drawn[id.slot.to_u64()].parts.to_u64()
     if k == 0 { return false }
-    ui.letters.toned[k].run = ui.run
+    ui.letters.parts[k].run = ui.run
     true
 }
 
-/// Takes the tones from the label in `slot`. The last ones in use take their place.
+/// Takes away what sets the parts of the label in `slot` apart. The last entry in use takes its place.
 @cold
-fn Typesetter.forget_tones(mut t: Typesetter, slot: u64) requires t.drawn[slot].toned != 0 {
-    let k = t.drawn[slot].toned.to_u64()
-    t.drawn[slot].toned = 0
+fn Typesetter.forget_parts(mut t: Typesetter, slot: u64) requires t.drawn[slot].parts != 0 {
+    let k = t.drawn[slot].parts.to_u64()
+    t.drawn[slot].parts = 0
     t.drawn[slot].made = .None
-    t.toning -= 1
-    if k > t.toning { return }
-    t.toned.swap(k, t.toning + 1)
-    t.drawn[t.toned[k].node.slot.to_u64()].toned = k.to_u32()
+    t.parted -= 1
+    if k > t.parted { return }
+    t.parts.swap(k, t.parted + 1)
+    t.drawn[t.parts[k].node.slot.to_u64()].parts = k.to_u32()
 }
 
 /// Whether the node is on its way out, or something that it is inside of.
@@ -73,14 +96,14 @@ priv fn leaves_with(tree: ichor.tree.Tree, slot: u32) -> bool {
     at != ichor.tree.NONE
 }
 
-/// Takes the tones from the labels that got none in this run of the view. What is leaving keeps its own.
-fn Ui.settle_tones(mut ui: Ui) {
-    let k = ui.letters.toning
+/// Does that to the labels that got nothing in this run of the view. What is leaving keeps its own.
+fn Ui.settle_parts(mut ui: Ui) {
+    let k = ui.letters.parted
     while k > 0 {
-        let id = ui.letters.toned[k].node
+        let id = ui.letters.parts[k].node
         let there = ui.tree.contains(id)
-        if ui.letters.toned[k].run != ui.run && !(there && leaves_with(ui.tree, id.slot)) {
-            ui.letters.forget_tones(id.slot.to_u64())
+        if ui.letters.parts[k].run != ui.run && !(there && leaves_with(ui.tree, id.slot)) {
+            ui.letters.forget_parts(id.slot.to_u64())
             if there { ui.dirty = true }
         }
         k -= 1

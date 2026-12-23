@@ -47,9 +47,13 @@ struct Typesetter {
     marked: Vec<ichor.Rect>
     /// For `numbers.blood`.
     digits: Digits
-    /// The tones of labels that have some, from 1 to `toning`. The entry at 0 is empty, for all other labels.
-    toned: Vec<Toned>
-    toning: u64
+    /// The parts of labels that do not look the same throughout, from 1 to `parted`. The entry at 0 is empty, for all
+    /// other labels.
+    parts: Vec<Parts>
+    parted: u64
+    /// For `paragraph.blood`.
+    pen: Pen
+    spans: Vec<ichor.text.Span>
 }
 
 /// The glyphs of a label as they were last drawn.
@@ -63,8 +67,8 @@ priv struct Letters {
     color: ichor.Color
     /// Some have colors of their own, and those can go by the color of the text.
     colorful: bool
-    /// The place of the label's tones in `Typesetter.toned`.
-    toned: u32
+    /// The place of the label in `Typesetter.parts`.
+    parts: u32
 }
 
 @derive(Copy, Eq)
@@ -78,7 +82,7 @@ struct Made {
     epoch: u32
 }
 
-fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, part: .None, color: ichor.Color {}, colorful: false, toned: 0 } }
+fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, part: .None, color: ichor.Color {}, colorful: false, parts: 0 } }
 
 /// Pages of the glyph atlas to keep between frames.
 priv const ATLAS_PAGES: u64 = 4
@@ -86,7 +90,7 @@ priv const ATLAS_PAGES: u64 = 4
 fn new_typesetter(scale: f32) -> Typesetter {
     Typesetter {
         fonts: ichor.text.Fonts.new(), faces: [], cache: ichor.text.TextCache.new(), atlas: ichor.text.Atlas.new(ATLAS_PAGES)
-        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], drawn: [new_letters()], marked: [], digits: Digits {}, toned: [Toned { node: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 } }], toning: 0
+        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], drawn: [new_letters()], marked: [], digits: Digits {}, parts: [Parts { node: ichor.core.NodeId { slot: ichor.tree.NONE, gen: 0 } }], parted: 0, pen: Pen {}, spans: []
     }
 }
 
@@ -121,13 +125,14 @@ pub fn Ui.add_font(mut ui: Ui, font: Font, weight: u32, move data: Vec<u8>) fail
         if ui.nodes[slot.to_u64()].flow is .Measured { ui.layout.content_changed(ui.tree.id_at(slot)) }
         slot = ui.after(slot)
     }
+    for p in mut ui.letters.parts { p.wide = UNKNOWN }
     ui.dirty = true
     ui.arrange()
     ui.settle()
 }
 
 /// The face for a style: its family's nearest weight, else that of `Sans`, else the first font.
-priv fn Typesetter.face(t: Typesetter, style: TextStyle) -> ichor.text.FontId {
+fn Typesetter.face(t: Typesetter, style: TextStyle) -> ichor.text.FontId {
     for font in [style.font, Font.Sans] {
         let best: Option<ichor.text.FontId> = .None
         let off = std.u32.MAX
@@ -143,26 +148,38 @@ priv fn Typesetter.face(t: Typesetter, style: TextStyle) -> ichor.text.FontId {
     t.faces[0].id
 }
 
-priv fn Typesetter.request(mut t: Typesetter, text: str, style: TextStyle, width: f32) -> ichor.text.SizeRequest {
-    let look = ichor.text.Style { font: t.face(style), size: style.size }
-    let spans = [ichor.text.Span { end: text.len().to_u32(), style: look }]
+priv fn Typesetter.request(mut t: Typesetter, text: str, look: Look) -> ichor.text.SizeRequest {
+    if look.parts != 0 { return t.request_paragraph(text, look) }
+    let style = look.style
+    let spans = [ichor.text.Span { end: text.len().to_u32(), style: ichor.text.Style { font: t.face(style), size: style.size } }]
     ichor.text.SizeRequest {
         text: t.cache.text(t.fonts, text, spans, .Auto)
-        options: ichor.text.LineOptions {
-            width: width, line_height: style.line_height * style.size, max_lines: style.max_lines
-            align: match style.align_x { .Start | .Baseline | .Between => .Start, .Center | .Around | .Evenly => .Center, .End => .End }
-        }
+        options: line_options(style, style.size, look.width)
+    }
+}
+
+/// `tallest` is the largest text size in the paragraph.
+fn line_options(style: TextStyle, tallest: f32, width: f32) -> ichor.text.LineOptions {
+    ichor.text.LineOptions {
+        width: width, line_height: style.line_height * tallest, max_lines: style.max_lines
+        align: match style.align_x { .Start | .Baseline | .Between => .Start, .Center | .Around | .Evenly => .Center, .End => .End }
     }
 }
 
 /// A text laid out at a width, whether a node shows it or not.
-fn Typesetter.lay(mut t: Typesetter, text: str, style: TextStyle, width: f32) -> ichor.text.LinesId {
-    let ask = t.request(text, style, width)
+fn Typesetter.lay(mut t: Typesetter, text: str, look: Look) -> ichor.text.LinesId {
+    let ask = t.request(text, look)
     t.cache.size(ask).lines
 }
 
+/// How the label of the node at `slot` is laid out at a width.
+fn Typesetter.look(t: Typesetter, slot: u64, width: f32) -> Look {
+    let k = t.drawn[slot].parts
+    Look { style: t.styles[slot], width, parts: if k != 0 && t.parts[k].is_paragraph() { k } else { 0 } }
+}
+
 /// The label of the node at `slot`, laid out at a width.
-fn Ui.lines_of(mut ui: Ui, slot: u64, width: f32) -> ichor.text.LinesId { ui.letters.lay(ui.labels[slot], ui.letters.styles[slot], width) }
+fn Ui.lines_of(mut ui: Ui, slot: u64, width: f32) -> ichor.text.LinesId { ui.letters.lay(ui.labels[slot], ui.letters.look(slot, width)) }
 
 /// Answers how wide each label would like to be.
 fn Ui.answer_widths(mut ui: Ui) {
@@ -173,7 +190,7 @@ fn Ui.answer_widths(mut ui: Ui) {
         let slot = ui.layout.width_asks[k].slot.to_u64()
         let style = ui.letters.styles[slot]
         if plain { ui.layout.answer_width(k, block_width(ui.labels[slot], style.size)) } else {
-            let ask = ui.letters.request(ui.labels[slot], style, std.f32.INFINITY)
+            let ask = ui.letters.request(ui.labels[slot], ui.letters.look(slot, std.f32.INFINITY))
             ui.letters.asks.push(ask)
         }
     }
@@ -191,7 +208,7 @@ fn Ui.answer_heights(mut ui: Ui) {
         let slot = ask.id.slot.to_u64()
         let style = ui.letters.styles[slot]
         if plain { ui.layout.answer_height(k, block_height(ui.labels[slot], Look { style, width: ask.width })) } else {
-            let request = ui.letters.request(ui.labels[slot], style, ask.width)
+            let request = ui.letters.request(ui.labels[slot], ui.letters.look(slot, ask.width))
             ui.letters.asks.push(request)
         }
     }
@@ -230,7 +247,7 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
     }
     if !ui.shows(scene, scope, slot, reach) { return }
     if ui.letters.faces.is_empty() {
-        paint_blocks(mut scene, scope, box, ui.labels[slot], style, ui.letters.toned[ui.letters.drawn[slot].toned].tones)
+        paint_blocks(mut scene, scope, box, ui.labels[slot], style, ui.letters.parts[ui.letters.drawn[slot].parts].tones)
         return
     }
     // Glyphs land on quarter pixels across and whole pixels down. Counted from the pixel that the box starts in,
@@ -247,9 +264,9 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
         let long = ui.letters.cache.paragraph(lines).shaped.glyphs.len() > SHORT
         let part: Option<ichor.scene.Bounds> = if long { .Some(with_margin(sight(scene, scope, corner, scale))) } else { .None }
         let run = std.mem.replace(mut ui.letters.drawn[slot].run, ichor.scene.GlyphRun.new())
-        let toned = ui.letters.drawn[slot].toned
-        let colorful = ui.letters.fill(mut run, made, color, part, toned)
-        ui.letters.drawn[slot] = Letters { run: move run, made: .Some(made), part, color, colorful, toned }
+        let parts = ui.letters.drawn[slot].parts
+        let colorful = ui.letters.fill(mut run, made, color, part, parts)
+        ui.letters.drawn[slot] = Letters { run: move run, made: .Some(made), part, color, colorful, parts }
     }
     scene.kept_run(scope, corner, ui.letters.drawn[slot].run)
 }
@@ -297,10 +314,10 @@ priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: 
 priv const SHORT: u64 = 256
 
 /// Fills `run` with the glyphs of a text, counted from the whole pixel that its box starts in. With a `part` it takes
-/// only those that can show there. `toned` is that of the `Letters`. Returns whether some have colors of their own.
-fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made, color: ichor.Color, part: Option<ichor.scene.Bounds> = .None, toned: u32 = 0) -> bool {
+/// only those that can show there. `parts` is that of the `Letters`. Returns whether some have colors of their own.
+fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made, color: ichor.Color, part: Option<ichor.scene.Bounds> = .None, parts: u32 = 0) -> bool {
     run.clear()
-    let colorful = !t.toned[toned].tones.is_empty()
+    let colorful = !t.parts[parts].tones.is_empty()
     let texel = 1.0 / t.scale
     let p = t.cache.paragraph(made.lines)
     let shade = color
@@ -321,10 +338,10 @@ fn Typesetter.fill(mut t: Typesetter, mut run: ichor.scene.GlyphRun, made: Made,
             // the labels that have only one.
             while from < to {
                 let stop = to
-                if toned != 0 && !(shaped.kind is .Ellipsis) {
-                    shade = finder.color(t.toned[toned].tones, p.shaped.glyphs[from].byte, color)
+                if parts != 0 && !(shaped.kind is .Ellipsis) {
+                    shade = finder.color(t.parts[parts].tones, p.shaped.glyphs[from].byte, color)
                     stop = from + 1
-                    while stop < to && finder.color(t.toned[toned].tones, p.shaped.glyphs[stop].byte, color) == shade { stop += 1 }
+                    while stop < to && finder.color(t.parts[parts].tones, p.shaped.glyphs[stop].byte, color) == shade { stop += 1 }
                 } else { shade = color }
                 let ink = [(shade.rgba & 255).to_u8(), ((shade.rgba >> 8) & 255).to_u8(), ((shade.rgba >> 16) & 255).to_u8()]
                 for g in from..stop {
