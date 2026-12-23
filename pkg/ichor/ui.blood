@@ -26,6 +26,7 @@ pub struct Node {
     pub role: ichor.access.Role = .Group
     pub flow: ichor.layout.Flow = .Column
     pub disabled: bool = false
+    pub layer: Layer = .None
     pub style: Style = Style {}
 }
 
@@ -34,7 +35,7 @@ priv enum Pass { Idle, Build, Input }
 
 /// What an input pass delivers to its target.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -65,6 +66,7 @@ pub struct Ui {
     /// By slot: the text color in the last picture.
     priv inks: Vec<Ink>
     priv letters: Typesetter
+    priv above: Above
     priv canvases: Canvases
     priv mover: Mover
     /// The controls have to be listed again: one came, went, moved or was disabled.
@@ -154,6 +156,7 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         scopes: [ichor.scene.ScopeId.window()]
         inks: [Ink {}]
         letters: new_typesetter(scale)
+        above: Above {}
         canvases: new_canvases()
         mover: new_mover()
         relist: false
@@ -216,11 +219,19 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.letters.scale = m.scale
         ui.dirty = true
         ui.unplaced = true
+        ui.fit_layers()
         ui.arrange()
         ui.skip_moves()
     }
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
-    if what is .Pointer(p) && p.kind is .Down { .. } { ui.finish_composition(mut state, view) }
+    if what is .Pointer(p) && p.kind is .Down { .. } {
+        ui.finish_composition(mut state, view)
+        if ui.press_outside(mut state, p.at, view) {
+            // Input still learns where the pointer is. The release that follows finds no button held.
+            ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, ..p }), view)
+            return
+        }
+    }
     ui.input.start(at, what)
     ui.follow(mut state, match what {
         .Pointer(p) => .Pointer(p)
@@ -253,7 +264,11 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
             }
             .Event => match news {
                 .Pointer(p) => ui.point(mut state, p, view)
-                .Wheel(w) => while ui.input.visit() is .Some(v) { if v.phase is .Bubble && ui.scroll_by(v.node, w) { ui.input.stop() } }
+                .Wheel(w) => while ui.input.visit() is .Some(v) {
+                    if v.phase is .Capture { continue }
+                    if ui.scroll_by(v.node, w) { ui.input.stop() }
+                    if ui.ends_pointer(v.node) { break }
+                }
                 .Text(t) => ui.type_text(mut state, t, view)
                 .Nothing => {}
             }
@@ -264,6 +279,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
                 // Enter and Space press the focused node itself and not a container around it.
                 if presses_control(k) && ui.focused() is .Some(id) { let _ = ui.activate(mut state, id, view) }
                 if moves_focus(k) { tab = ui.press_tab(mut state, k.mods.shift, view) }
+                ui.escape(mut state, k, view)
             }
         }
     }
@@ -328,7 +344,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
-    ui.is_clickable(target) && ui.deliver(mut state, target, .Click, view)
+    ui.is_clickable(target) && !ui.is_blocked(target) && ui.deliver(mut state, target, .Click, view)
 }
 
 /// Runs the view so that a handler for `target` can change the state, and builds. Returns whether one
@@ -430,6 +446,7 @@ priv fn Ui.begin_run(mut ui: Ui) {
 /// so each has to be told on its own.
 fn Ui.tell_followers(mut ui: Ui) {
     ui.layout.sync(ui.tree)
+    ui.prune_layers()
     ui.watch.follow(ui.tree)
     for id in ui.tree.removed {
         ui.targets.unlink(id)
@@ -656,11 +673,12 @@ fn Ui.leaf(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.Nod
 
 /// Finds or creates the node for a call. A build records what the node looks like. An input pass does
 /// so only for a node that it creates, which happens when the state changed since the last build.
-priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
+fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.core.NodeId {
     let found = ui.tree.open(ichor.tree.key_of(site.raw, ui.salt))
     if ui.pass is .Input && !found.fresh { return found.id }
     let i = found.id.slot.to_u64()
-    let text = node.style.text_in(ui.letters.styles[ui.tree.parent_of(found.id.slot).to_u64()])
+    // Text in a layer does not take after the heading or the row that it was opened in.
+    let text = node.style.text_in(ui.letters.styles[if node.layer.starts() { 0 } else { ui.tree.parent_of(found.id.slot).to_u64() }])
     if i == ui.nodes.len() {
         ui.nodes.push(node)
         ui.labels.push(label.clone())
@@ -674,7 +692,7 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
         ui.told.push(0)
         ui.about.push(About {})
         ui.letters.styles.push(text)
-        ui.layout.set_style(found.id, node.style.layout(node.flow))
+        ui.layout.set_style(found.id, ui.fitted(node))
         return found.id
     }
     if found.fresh {
@@ -685,9 +703,10 @@ priv fn Ui.enter(mut ui: Ui, site: std.Site, node: Node, label: str) -> ichor.co
     let restyled = found.fresh || ui.nodes[i] != node
     let relabeled = found.fresh || ui.labels[i] != label
     if restyled {
+        if ui.nodes[i].layer != node.layer { ui.relist = true }
         if !ui.nodes[i].places_like(node) { ui.unplaced = true }
         ui.nodes[i] = node
-        ui.layout.set_style(found.id, node.style.layout(node.flow))
+        ui.layout.set_style(found.id, ui.fitted(node))
     }
     // An ancestor can change how text looks here.
     let was = ui.letters.styles[i]

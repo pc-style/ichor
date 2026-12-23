@@ -1,6 +1,6 @@
 namespace ichor.scene
 
-/// One instance of a draw call: which row of its kind's array to read, how much to fade it, and the
+/// One instance of a draw call: which row of its kind's array to read (an outline has a patch per slot), how much to fade it, and the
 /// pixels to fill. Renderers touch no pixel outside `pixels`.
 @repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
 pub struct Slot {
@@ -14,6 +14,8 @@ pub struct Slot {
 pub enum BatchKind {
     Shadows
     Quads
+    /// Slots index `DrawList.patches`.
+    Outlines
     Images { texture: TextureId }
     Glyphs { texture: TextureId }
     /// The finished picture of `Scene.groups[id]`, in one slot.
@@ -65,6 +67,10 @@ pub struct DrawList {
     pub batches: Vec<Batch> = []
     pub passes: Vec<Pass> = []
     pub scopes: Vec<ScopeRow> = []
+    pub patches: Vec<Patch> = []
+    /// What patches cover of each pixel, from 0 to 255.
+    pub coverage: Vec<u8> = []
+    priv raster: Raster = Raster {}
     priv grid: Grid = Grid {}
     priv bins: Vec<Bin> = []
     /// The first bin of each level, by level. Level 0 is unused.
@@ -119,6 +125,8 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
     d.batches.clear()
     d.passes.clear()
     d.scopes.clear()
+    d.patches.clear()
+    d.coverage.clear()
     for scope in s.scopes {
         let flattened = Transform { a: 0.0, d: 0.0 }
         d.scopes.push(ScopeRow { to_window: scope.transform, to_local: scope.transform.inverse() ?? flattened, clip: scope.clip })
@@ -230,9 +238,10 @@ priv fn sort_of(it: Item) -> (u64, BatchKind) {
     match it.kind {
         .Shadow => (0, .Shadows)
         .Quad => (1 << 32, .Quads)
-        .Image(t) => ((2 << 32) | t.raw.to_u64(), .Images(t))
-        .Glyphs(t) => ((3 << 32) | t.raw.to_u64(), .Glyphs(t))
-        .Open | .Close => ((4 << 32) | it.first.to_u64(), .Group(it.first))
+        .Outline => (2 << 32, .Outlines)
+        .Image(t) => ((3 << 32) | t.raw.to_u64(), .Images(t))
+        .Glyphs(t) => ((4 << 32) | t.raw.to_u64(), .Glyphs(t))
+        .Open | .Close => ((5 << 32) | it.first.to_u64(), .Group(it.first))
     }
 }
 
@@ -267,6 +276,8 @@ priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox) {
                     d.slots.push(Slot { index: node.item, opacity: node.opacity, pixels: node.pixels })
                 } else if bin.kind is .Glyphs(_) {
                     emit_glyphs(mut d, s, s.items[node.item], node.opacity)
+                } else if bin.kind is .Outlines {
+                    emit_outline(mut d, s, s.items[node.item].first, node.pixels, node.opacity)
                 } else {
                     d.slots.push(Slot { index: s.items[node.item].first, opacity: node.opacity, pixels: node.pixels })
                 }
@@ -275,7 +286,7 @@ priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox) {
             let count = (d.slots.len() - first).to_u32()
             let k = d.batches.len()
             if count == 0 {
-                // Every glyph of the run fell between pixels.
+                // Every glyph of the run fell between pixels, or the outlines cover too little to show.
             } else if k > first_batch && d.batches[k - 1].kind == bin.kind {
                 d.batches[k - 1].count += count
             } else {
