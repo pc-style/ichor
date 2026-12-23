@@ -1,0 +1,88 @@
+namespace lab.render_failures
+
+/// One that works, and one that writes far outside its buffer. **There is no endless loop here on purpose.**
+/// One hung the GPU of the Mac for every program, and only a new machine helped.
+priv const KERNELS: std.ffi.CStr = c"
+#include <metal_stdlib>
+using namespace metal;
+kernel void good(device atomic_uint *p [[buffer(0)]]) { atomic_fetch_add_explicit(p, 1, memory_order_relaxed); }
+kernel void wild(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[(ulong(i) + 1) << 36] = i; }
+"
+
+/// A command buffer that runs the kernel `name` and is not committed yet.
+priv fn compute(device: Obj, queue: Obj, name: std.ffi.CStr) -> Obj needs { Rt } fails { Broken } {
+    let error: Option<Obj> = .None
+    let .Some(library) = Rt.library(device, Rt.text(Rt.string_class(), KERNELS), .None, mut error) else { fail Broken { what: said(error) } }
+    let .Some(pipeline) = Rt.pipeline(device, Rt.function(library, Rt.text(Rt.string_class(), name)), mut error) else { fail Broken { what: said(error) } }
+    let commands = Rt.commands(queue)
+    let e = Rt.compute(commands)
+    Rt.use_pipeline(e, pipeline)
+    Rt.set_buffer(e, Rt.buffer(device, 4096, 0), 0, 0)
+    Rt.dispatch(e, move Extent { w: 64, h: 1, d: 1 }, move Extent { w: 32, h: 1, d: 1 })
+    Rt.end(e)
+    commands
+}
+
+/// What the renderer needs to know about a GPU that fails: whether a command buffer that failed still
+/// signals its event, whether waiting for it ends, and whether the queue works afterwards.
+priv fn broken_gpu() needs { std.sys.Stdio, Rt } fails { std.sys.IoError, Broken } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let .Some(device) = Rt.device() else { fail Broken { what: "this machine has no Metal device" } }
+    say("${Rt.utf8(Rt.name(device)) ?? "a GPU"}, which likes to use at most ${Rt.memory(device) >> 20} MB")?
+    let queue = Rt.queue(device)
+    let event = Rt.event(device)
+    let value: u64 = 0
+    for name in ["good", "wild", "good", "greedy", "good", "greedy", "good", "stuck", "good", "three stuck", "good", "good", "good", "new queue", "good"] {
+        value += 1
+        let gate = Rt.event(device)
+        if name == "new queue" { queue = Rt.queue(device) }
+        let commands = match name {
+            "greedy" => ask_too_much(device, queue)
+            "wild" => compute(device, queue, c"wild")?
+            "stuck" | "three stuck" => {
+                // The others are committed first and end the same way.
+                for _ in 0..if name == "stuck" { 0u32 } else { 2 } {
+                    let other = Rt.commands(queue)
+                    Rt.wait_on(other, gate, 1)
+                    Rt.commit(other)
+                }
+                let c = Rt.commands(queue)
+                Rt.wait_on(c, gate, 1)
+                c
+            }
+            _ => compute(device, queue, c"good")?
+        }
+        Rt.signal(commands, event, value)
+        let start = std.perf.now_ns()
+        Rt.commit(commands)
+        // Not `waitUntilCompleted`, which has no limit.
+        let came = false
+        // "stuck" waits for what never comes, until Metal ends it.
+        for _ in 0..4000 {
+            if Rt.status(commands) >= 4 { break }
+            came = Rt.wait_for(event, value, 0)
+            let _ = Rt.wait_for(event, value + 1, 5)
+        }
+        came = came || Rt.wait_for(event, value, 500)
+        let took = (std.perf.now_ns() - start) / 1_000_000
+        say("$name: status ${Rt.status(commands)} after $took ms, ${said(Rt.error_of(commands))}; event ${if came { "signaled" } else { "not signaled" }}, at ${Rt.signaled(event)} of $value")?
+    }
+}
+
+/// Fills more memory than the machine has, all of it needed by one command buffer.
+priv fn ask_too_much(device: Obj, queue: Obj) -> Obj needs { Rt } {
+    let commands = Rt.commands(queue)
+    let piece: u64 = 1 << 30
+    let e = Rt.blit(commands)
+    for _ in 0..40 {
+        let b = Rt.buffer(device, piece, PRIVATE)
+        Rt.fill(e, b, move Span { start: 0, length: piece }, 7)
+        Rt.release(b)
+    }
+    Rt.end(e)
+    commands
+}
+
+/// Memory that only the GPU sees.
+priv const PRIVATE: u64 = 32
