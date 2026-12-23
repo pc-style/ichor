@@ -50,8 +50,8 @@ static ALLOCATOR: Counting = Counting;
 
 const FILES: usize = 10_000;
 const COLUMNS: usize = 20;
-const LINES: usize = 25;
 const LINE: f32 = 21.;
+const GAP: f32 = 4.;
 const REPS: usize = 9;
 const PANEL: u32 = 0x202020;
 const RAISED: u32 = 0x2c2c2c;
@@ -257,17 +257,18 @@ struct Cells {
 }
 
 impl Cells {
-    fn new() -> Self {
+    fn new(lines: usize) -> Self {
+        let count = COLUMNS * lines;
         Self {
-            values: (0..COLUMNS * LINES).map(|i| Self::value(0, i)).collect(),
+            values: (0..count).map(|i| Self::value(0, i, count)).collect(),
             turn: 0,
             renders: 0,
         }
     }
 
-    /// Always six digits, and no number twice in 1,800 turns.
-    fn value(turn: usize, i: usize) -> u64 {
-        ((turn * COLUMNS * LINES + i) as u64 * 7919) % 900_000 + 100_000
+    /// Always six digits. `count` is how many numbers the screen shows, and none comes twice in the turns of a case.
+    fn value(turn: usize, i: usize, count: usize) -> u64 {
+        ((turn * count + i) as u64 * 7919) % 900_000 + 100_000
     }
 }
 
@@ -288,7 +289,7 @@ fn cells(values: &[u64], line: usize, turn: usize) -> Div {
         .flex()
         .flex_row()
         .flex_none()
-        .gap(px(4.))
+        .gap(px(GAP))
         .children((0..COLUMNS).map(|column| {
             div()
                 .flex()
@@ -305,7 +306,7 @@ fn cells(values: &[u64], line: usize, turn: usize) -> Div {
 impl Render for Cells {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
-        root().gap(px(4.)).children(
+        root().gap(px(GAP)).children(
             self.values
                 .chunks(COLUMNS)
                 .enumerate()
@@ -318,12 +319,13 @@ impl Render for Cells {
 struct Lines(Vec<Entity<Line>>);
 
 impl Lines {
-    fn new(cx: &mut App) -> Self {
+    fn new(lines: usize, cx: &mut App) -> Self {
+        let count = COLUMNS * lines;
         Self(
-            (0..LINES)
+            (0..lines)
                 .map(|line| {
                     let values = (0..COLUMNS)
-                        .map(|i| Cells::value(0, line * COLUMNS + i))
+                        .map(|i| Cells::value(0, line * COLUMNS + i, count))
                         .collect();
                     cx.new(|_| Line {
                         values,
@@ -352,7 +354,7 @@ impl Render for Lines {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let style = || StyleRefinement::default().flex_none().w_full().h(px(LINE));
         root()
-            .gap(px(4.))
+            .gap(px(GAP))
             .children(self.0.iter().map(|line| line.clone().cached(style())))
     }
 }
@@ -394,44 +396,72 @@ struct Rig {
     cx: TestAppContext,
 }
 
+#[derive(Clone, Copy)]
 struct Case {
     name: &'static str,
     steps: usize,
+    /// Lines of cells. Without any the window shows the list.
+    lines: usize,
+}
+
+impl Case {
+    /// Higher than usual if the cells need it.
+    fn height(self) -> f32 {
+        (self.lines as f32 * (LINE + GAP)).max(1000.)
+    }
 }
 
 /// The same names and steps as in `main.blood`.
-const CASES: [Case; 8] = [
+const CASES: [Case; 10] = [
     Case {
         name: "wheel",
         steps: 120,
+        lines: 0,
     },
     Case {
         name: "back",
         steps: 120,
+        lines: 0,
     },
     Case {
         name: "jump",
         steps: 60,
+        lines: 0,
     },
     Case {
         name: "type",
         steps: 60,
+        lines: 0,
     },
     Case {
         name: "hover",
         steps: 60,
+        lines: 0,
     },
     Case {
         name: "cells",
         steps: 60,
+        lines: 25,
     },
     Case {
         name: "tints",
         steps: 60,
+        lines: 25,
     },
     Case {
         name: "one",
         steps: 60,
+        lines: 25,
+    },
+    Case {
+        name: "one-2k",
+        steps: 60,
+        lines: 100,
+    },
+    Case {
+        name: "one-5k",
+        steps: 60,
+        lines: 250,
     },
 ];
 
@@ -501,20 +531,25 @@ fn act(case: &str, screen: &Screen, i: usize, window: &mut Window, cx: &mut App)
             match case {
                 "cells" => {
                     me.turn = i;
+                    let count = me.values.len();
                     for (k, value) in me.values.iter_mut().enumerate() {
-                        *value = Cells::value(i, k);
+                        *value = Cells::value(i, k, count);
                     }
                 }
                 "tints" => me.turn = i,
-                _ => me.values[i * 37 % (COLUMNS * LINES)] = Cells::value(i, 0),
+                _ => {
+                    let count = me.values.len();
+                    me.values[i * 37 % count] = Cells::value(i, 0, count);
+                }
             }
             cx.notify();
         }),
         (case, Screen::Lines(view)) => {
             let lines = view.read(cx).0.clone();
-            let changed = i * 37 % (COLUMNS * LINES);
+            let count = COLUMNS * lines.len();
+            let changed = i * 37 % count;
             for (k, line) in lines.iter().enumerate() {
-                if case == "one" && k != changed / COLUMNS {
+                if case.starts_with("one") && k != changed / COLUMNS {
                     continue;
                 }
                 line.update(cx, |me, cx| {
@@ -522,11 +557,11 @@ fn act(case: &str, screen: &Screen, i: usize, window: &mut Window, cx: &mut App)
                         "cells" => {
                             me.turn = i;
                             for (c, value) in me.values.iter_mut().enumerate() {
-                                *value = Cells::value(i, k * COLUMNS + c);
+                                *value = Cells::value(i, k * COLUMNS + c, count);
                             }
                         }
                         "tints" => me.turn = i,
-                        _ => me.values[changed % COLUMNS] = Cells::value(i, 0),
+                        _ => me.values[changed % COLUMNS] = Cells::value(i, 0, count),
                     }
                     cx.notify();
                 });
@@ -566,26 +601,26 @@ fn describe(screen: &Screen, window: &Window, cx: &App) -> String {
 }
 
 impl Rig {
-    fn new(case: &'static str, kind: Kind) -> Self {
+    fn new(case: Case, kind: Kind) -> Self {
         let builder =
             TestAppContext::builder().with_text_system(gpui_platform::current_text_system());
         #[cfg(target_os = "macos")]
         let builder = builder.with_renderer_factory(gpui_platform::current_headless_renderer);
         let mut cx = builder.build();
         cx.update(prepare);
-        let extent = size(px(1200.), px(1000.));
+        let extent = size(px(1200.), px(case.height()));
         let (screen, window) = if kind == Kind::Cached {
-            let window = cx.open_window(extent, |_, cx| Lines::new(cx));
+            let window = cx.open_window(extent, |_, cx| Lines::new(case.lines, cx));
             (Screen::Lines(window.entity(&cx).unwrap()), window.into())
-        } else if matches!(case, "cells" | "tints" | "one") {
-            let window = cx.open_window(extent, |_, _| Cells::new());
+        } else if case.lines > 0 {
+            let window = cx.open_window(extent, |_, _| Cells::new(case.lines));
             (Screen::Cells(window.entity(&cx).unwrap()), window.into())
         } else {
             let window = cx.open_window(extent, |window, cx| Browser::new(kind, window, cx));
             (Screen::Browser(window.entity(&cx).unwrap()), window.into())
         };
         let mut rig = Self {
-            case,
+            case: case.name,
             screen,
             window,
             cx,
@@ -595,7 +630,7 @@ impl Rig {
             .update(&mut rig.cx, |_, window, cx| point_at(500., window, cx))
             .unwrap();
         rig.settle();
-        for i in warm_steps(case) {
+        for i in warm_steps(case.name) {
             rig.step(i);
         }
         rig
@@ -732,7 +767,7 @@ fn on_linux() {
         );
     }
     for case in CASES {
-        let is_cells = matches!(case.name, "cells" | "tints" | "one");
+        let is_cells = case.lines > 0;
         if only.is_some_and(|name| name != case.name)
             || (kind == Kind::Any && is_cells)
             || (kind == Kind::Cached && !is_cells)
@@ -740,7 +775,7 @@ fn on_linux() {
             continue;
         }
         if counting {
-            let mut rig = Rig::new(case.name, kind);
+            let mut rig = Rig::new(case, kind);
             for i in 0..case.steps {
                 counted_input(&mut rig, i);
                 counted_scene(&mut rig);
@@ -753,7 +788,7 @@ fn on_linux() {
         let mut parts = vec![[u64::MAX; 3]; case.steps];
         let (mut allocs, mut renders, mut shows) = (0, 0, String::new());
         for rep in 0..REPS {
-            let mut rig = Rig::new(case.name, kind);
+            let mut rig = Rig::new(case, kind);
             let ran = rig.renders();
             let mut made = 0;
             for (i, best) in parts.iter_mut().enumerate() {

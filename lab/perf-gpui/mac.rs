@@ -37,7 +37,7 @@ fn on_a_mac() {
 fn offscreen(case: Case, kind: Kind, log: &str) {
     let (mut marks, mut shows) = (String::new(), String::new());
     for rep in 0..REPS {
-        let mut rig = Rig::new(case.name, kind);
+        let mut rig = Rig::new(case, kind);
         for i in 0..case.steps {
             let start = now();
             rig.phase_input(i);
@@ -91,9 +91,9 @@ fn in_a_window(case: Case, kind: Kind, log: String) {
     gpui_platform::application().run(move |cx| {
         prepare(cx);
         if kind == Kind::Cached {
-            open(case, log, Screen::Lines, |_, cx| cx.new(|cx| Lines::new(cx)), cx);
-        } else if matches!(case.name, "cells" | "tints" | "one") {
-            open(case, log, Screen::Cells, |_, cx| cx.new(|_| Cells::new()), cx);
+            open(case, log, Screen::Lines, move |_, cx| cx.new(|cx| Lines::new(case.lines, cx)), cx);
+        } else if case.lines > 0 {
+            open(case, log, Screen::Cells, move |_, cx| cx.new(|_| Cells::new(case.lines)), cx);
         } else {
             open(
                 case,
