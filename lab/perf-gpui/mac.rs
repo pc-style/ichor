@@ -91,9 +91,21 @@ fn in_a_window(case: Case, kind: Kind, log: String) {
     gpui_platform::application().run(move |cx| {
         prepare(cx);
         if kind == Kind::Cached {
-            open(case, log, Screen::Lines, move |_, cx| cx.new(|cx| Lines::new(case.lines, cx)), cx);
+            open(
+                case,
+                log,
+                Screen::Lines,
+                move |_, cx| cx.new(|cx| Lines::new(case.lines, cx)),
+                cx,
+            );
         } else if case.lines > 0 {
-            open(case, log, Screen::Cells, move |_, cx| cx.new(|_| Cells::new(case.lines)), cx);
+            open(
+                case,
+                log,
+                Screen::Cells,
+                move |_, cx| cx.new(|_| Cells::new(case.lines)),
+                cx,
+            );
         } else {
             open(
                 case,
