@@ -135,6 +135,9 @@ priv struct MacAccess {
     objects: Vec<Option<Obj>>
     nodes: Vec<ichor.core.NodeId>
     asked: bool = false
+    /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
+    arranged: bool = false
+    says: Vec<str> = []
 }
 
 priv fn access_with<R>(h: u64, f: (mut MacAccess) -> R from { f }) -> R { std.hot.with_box_mut<MacAccess, R>(h, f) }
@@ -181,8 +184,10 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
     }
     for n in notices {
         match n {
-            // AppKit drops what is posted on a view that is no element itself.
-            .Arranged => if Cocoa.window(view) is .Some(window) { CocoaAccess.announce(window, SAY_ARRANGED) }
+            .Arranged => {
+                access_with(h) { mut a => a.arranged = true }
+                mac_with(slot) { mut s => s.tells = true }
+            }
             .Focused(_) => CocoaAccess.announce(access_object(h, access_with(h) { mut a => a.mirror.focused() }), SAY_FOCUSED)
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
             .Valued(id) => access_tell(h, id, SAY_VALUE)
@@ -195,8 +200,33 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
             .Counted(id) => access_tell(h, id, SAY_COUNT)
             // Nor for this. The rows move, which is `Arranged`.
             .Sorted(_) => {}
-            .Said(id) => if Cocoa.window(view) is .Some(window) { CocoaAccess.say(window, access_text(access_with(h) { mut a => a.mirror.message(id) })) }
+            .Said(id) => {
+                access_with(h) { mut a => a.says.push(a.mirror.message(id)) }
+                mac_with(slot) { mut s => s.tells = true }
+            }
         }
+    }
+}
+
+/// Tells the tools which windows have another layout, once the program is done with what happened, and then what
+/// alerts say.
+///
+/// When the layout changes, VoiceOver looks for the element under its cursor. If that is gone, it goes to one next to
+/// it and brings its window to the front. So when the user answers a question and the program then raises another
+/// window, VoiceOver has to hear of that window first, or it takes the user back. If the element is still there,
+/// VoiceOver may read it again, and that would cut off an alert that came before.
+priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
+    if !mac_with(slot, { mut s => std.mem.replace(mut s.tells, false) }) { return }
+    let n = mac_with(slot) { mut s => s.windows.len() }
+    for i in 0..n {
+        let there: Option<(Obj, Obj)> = mac_with(slot) { mut s => if s.slots.open[i] { .Some((s.windows[i].window, s.windows[i].view)) } else { .None } }
+        let .Some((window, view)) = there else { continue }
+        let h = access_handle(view)
+        if h == 0 { continue }
+        let (arranged, says) = access_with(h) { mut a => (std.mem.replace(mut a.arranged, false), std.mem.take(mut a.says)) }
+        // AppKit drops what is posted on a view that is no element itself.
+        if arranged { CocoaAccess.announce(window, SAY_ARRANGED) }
+        for text in says { CocoaAccess.say(window, access_text(text)) }
     }
 }
 
@@ -816,6 +846,11 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
     }
 }
 
+/// AppKit asks this when `mac_access_allows` has said that a tool may not set something. AppKit's own answer would
+/// be yes for each setter that the class has, so a tool would take the value of a button for one that it can write.
+@c_fn("ichor_mac_access_settable")
+pub fn mac_access_settable(this: Obj, cmd: objc.ObjcSel, name: Obj) -> bool { false }
+
 priv fn access_is_table_only(name: str) -> bool {
     match name {
         "accessibilityRows" | "accessibilityVisibleRows" | "accessibilitySelectedRows" | "setAccessibilitySelectedRows:" => true
@@ -861,6 +896,7 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_perform") fn perform() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
     @c_symbol("ichor_mac_access_set_selected") fn set_selected() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
     @c_symbol("ichor_mac_access_rows") fn rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_settable") fn settable() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> bool>;
     @c_symbol("ichor_mac_access_count_of") fn count_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> u64>;
     @c_symbol("ichor_mac_access_part_of") fn part_of() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, u64, u64) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_headers") fn headers() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
@@ -942,4 +978,5 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilitySortDirection", AccessMethods.sorted(), "q@:")
     mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
     mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
+    mac_method(mut b, c"accessibilityIsAttributeSettable:", AccessMethods.settable(), "B@:@")
 }
