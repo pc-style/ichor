@@ -52,7 +52,7 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **Keys become actions.** An application lists its actions in an enum, ties chords to them with `ui.bind` before the first build, and says in the view who does them: `ui.on_action(Act.Save) { file.save() }?`. The innermost container around the focus that has a handler runs it. A key that begins a chord and also means something alone is held back for one second at most, so a loop of its own has to call `Ui.wake` at `Ui.deadline`.
 
-**Keys, text and presses reach a view the same way as clicks.** `ui.on_key() { k => .. }?`, `ui.on_text(caret) { t => .. }?` and `ui.on_pointer() { p => .. }?` belong to the container they are called in. A key goes to the keymap first, then from the focus outwards, to each node as a key and then as the text it types. Tab, Enter and Space act only when nobody took them. A drag stays with the box it began on. A view cannot call the system, so copying, pasting and the place of the input method are requests that `ichor.app.run` carries out after each event.
+**Keys, text and presses reach a view the same way as clicks.** `ui.on_key() { k => .. }?`, `ui.on_text(caret) { t => .. }?` and `ui.on_pointer() { p => .. }?` belong to the container they are called in. A key goes to the keymap first, then from the focus outwards, to each node as a key and then as the text it types. Enter and Space press the control that has the focus before the containers around it hear them, and Tab acts only when nobody took it. A drag stays with the box it began on. A view cannot call the system, so copying, pasting and the place of the input method are requests that `ichor.app.run` carries out after each event.
 
 **A container says what it is** with `ui.role(.Checkbox, task.title, value: .Checked(task.done))`. Screen readers and tests read the same entry, so a test finds a control by the name a user hears. `ichor.access.Role` is the only list of roles.
 
@@ -61,7 +61,7 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 **A list draws only the rows near the viewport.** `ui.list(mut me, count, { me, i => key }) { ui, me, i => .. }` keeps no table of heights. It remembers one row in view and where that row sits, and lays out the others from there, so nothing that happens further up moves what the user reads. With 100,000 rows a wheel step takes 0.3 ms and a jump to rows that were never shown takes 3 ms, mostly to shape their text (`lab/perf-controls`).
 
 - Two rows never share a key, and a key stays with its row when rows move.
-- `ui.local` state in a row is dropped when the row is out of view, unless the row has the focus. What has to last belongs in the application's state.
+- `ui.local` state in a row is dropped when the row is out of view, unless the row has the focus, is pressed, or has a popover or a modal open. What has to last belongs in the application's state.
 - `ListTarget.row` brings a row into view by its index. `ListTarget.key` may ask for the key of every row.
 - When the row that the list holds is gone, the list asks for every key once. That takes 13 ms with 1,000,000 rows.
 
