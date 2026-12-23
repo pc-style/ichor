@@ -9,7 +9,7 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `lab/perf-gpui/run.sh`, `mac.sh` | Shell | Build and measure both programs of that comparison, one of them with cargo. Evidence for `research/12-performance.md`. |
 | `lab/perf-gpui/mac.rs` | Rust | The part of `gpui.rs` that runs GPUI with Metal and in a real window. |
 | `lab/perf-gpui/probe.m` | Objective-C | Loaded into both programs on a Mac. It notes when Metal and the display finish a frame, which Metal tells only to Objective-C blocks. |
-| `lab/perf-gpui/ichor.patch`, `lab/perf-fixes/shader.patch` | Diff | Change Blood files and the Metal shaders for a measurement only. Evidence for `research/12-performance.md`. |
+| `lab/perf-gpui/ichor.patch` | Diff | Changes the renderer for a measurement only, so that it does not read the picture back. Evidence for `research/12-performance.md`. |
 | `lab/text-oracle/compare/*.py` | Python | Compare our glyphs, pixels and times with HarfBuzz, FreeType and Chrome, which have Python bindings or a command line. `damage.py` and `slowest.py` make broken and slow fonts with fonttools. Evidence for `research/08-text.md`. |
 | `lab/text-oracle/compare/harfbuzz.sh` | Shell | Runs the HarfBuzz comparison over 21 pairs of a font and a range of characters. Evidence for `research/08-text.md`. |
 | `lab/image_oracle/compare/*.py` | Python | Compare our decoded pictures with Pillow, which has no other interface, and write damaged and slow files. Evidence for `research/14-images.md`. |
