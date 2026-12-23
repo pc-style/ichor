@@ -2,6 +2,8 @@ namespace ichor.text
 
 /// Where `test_fonts` has its emoji.
 priv const EMOJI: FontId = FontId { index: 4 }
+/// Where it has its Japanese.
+priv const JAPANESE: FontId = FontId { index: 5 }
 
 test "an emoji sequence is one cluster and one glyph, and text around it keeps its font" {
     provide { std.sys.Host } {
@@ -66,7 +68,7 @@ test "color glyphs have the colors that Chrome gives them" {
         let b = Bitmap.new()
         for dot in DOTS {
             set(mut s, dot.text, INTER, LineOptions {})
-            r.glyph(s.fonts.face(EMOJI), s.shaped.glyphs[0].id, 48.0, 0, mut b)
+            r.glyph(s.fonts.face(EMOJI), s.shaped.glyphs[0].id, 48.0, 0, BLACK, mut b)
             assert b.kind == .Color && b.bytes.len() == b.w.to_u64() * b.h.to_u64() * 4
             let at = ((b.top - dot.y) * b.w.to_i32() + dot.x - b.left).to_u64() * 4
             for n in 0..3 { assert std.num.max(b.bytes[at + n].to_i32() - dot.rgb[n], dot.rgb[n] - b.bytes[at + n].to_i32()) <= 2 }
@@ -82,11 +84,87 @@ test "a color glyph has one tile, which goes to the nearest pixel" {
         let glyph = s.shaped.glyphs[0].id
         let a = Atlas.new(1)
         a.begin_frame()
-        let tile = a.glyph(s.fonts, EMOJI, glyph, 30.0, 0)
+        let tile = a.glyph(s.fonts, EMOJI, glyph, 30.0, 0, BLACK)
         assert tile.kind == .Color && tile.w > 0
         for phase in 1u32..PHASES {
-            assert a.glyph(s.fonts, EMOJI, glyph, 30.0, phase) == Tile { left: tile.left + (if phase >= 2 { 1 } else { 0 }), ..tile }
+            assert a.glyph(s.fonts, EMOJI, glyph, 30.0, phase, BLACK) == Tile { left: tile.left + (if phase >= 2 { 1 } else { 0 }), ..tile }
         }
         assert a.updates.rects.len() == 1 && a.updates.bytes.len() == tile.w.to_u64() * tile.h.to_u64() * 4
+    }
+}
+
+test "between letters of a coding font an emoji takes two cells" {
+    provide { std.sys.Host } {
+        let s = new_setting()?
+        for spacing in [0.0f32, 1.5] {
+            let style = Style { letter_spacing: spacing, ..MONO }
+            // JetBrains Mono is 600 units wide to an em of 1000.
+            let cell = MONO.size * 0.6 + spacing
+            for emoji in ["😀", "👍🏽", "👩\u{200d}💻", "🇵🇱", "1\u{fe0f}\u{20e3}", "⚠\u{fe0f}", "❤\u{fe0f}"] {
+                set(mut s, "ab${emoji}${emoji}c", style, LineOptions {})
+                let c = s.shaped.clusters.view_of()
+                assert c.len() == 5 && s.shaped.runs[1].font == EMOJI
+                for i in 2..4 { assert (c[i].width - cell * 2.0).abs() < 0.001 }
+                assert (c[3].x - c[2].x - cell * 2.0).abs() < 0.001
+                assert (s.lines.size.w - cell * 7.0).abs() < 0.001
+                // It is no wider than the room it has, and in the middle of it.
+                let run = s.shaped.runs[1]
+                let drawn = s.fonts.face(EMOJI).advance(s.shaped.glyphs[run.glyph_start].id) * run.size / 1024.0
+                assert drawn <= MONO.size * 1.2 + 0.001
+                assert (s.shaped.glyphs[run.glyph_start].x * 2.0 + drawn - MONO.size * 1.2).abs() < 0.001
+            }
+        }
+        // Other fonts leave an emoji its own width.
+        set(mut s, "a😀", INTER, LineOptions {})
+        assert (s.shaped.clusters[1].width - INTER.size * 1275.0 / 1024.0).abs() < 0.001
+    }
+}
+
+/// The first solid color that a paint leads to.
+priv fn first_solid(f: Face, at: u64) -> u64 {
+    let d: [u8] = f.data
+    match u8_at(d, at) {
+        1 => {
+            let list = f.colr.at + u32_at(d, f.colr.at + 18).to_u64()
+            first_solid(f, list + u32_at(d, list + 4 + u32_at(d, at + 2).to_u64() * 4).to_u64())
+        }
+        2 => at,
+        _ => first_solid(f, at + u24_at(d, at + 1)),
+    }
+}
+
+/// Whether some pixel has exactly this color, opaque.
+priv fn has_pixel(bytes: [u8], rgb: [u8; 3]) -> bool {
+    for i in 0..bytes.len() / 4 {
+        let at = i * 4
+        if bytes[at] == rgb[0] && bytes[at + 1] == rgb[1] && bytes[at + 2] == rgb[2] && bytes[at + 3] == 255 { return true }
+    }
+    false
+}
+
+test "a layer in the color of the text follows it, with a tile for each color" {
+    provide { std.sys.Host } {
+        let s = new_setting()?
+        set(mut s, "✅", INTER, LineOptions {})
+        let glyph = s.shaped.glyphs[0].id
+        let a = Atlas.new(1)
+        a.begin_frame()
+        let red: [u8; 3] = [200, 30, 10]
+        let blue: [u8; 3] = [10, 30, 200]
+        // As it comes, the glyph has colors of its own and one tile.
+        assert a.glyph(s.fonts, EMOJI, glyph, 40.0, 0, red) == a.glyph(s.fonts, EMOJI, glyph, 40.0, 0, blue)
+        // Noto has no layer in the color of the text, so turn one into that.
+        let solid_at = first_solid(s.fonts.faces[4], paint_of(s.fonts.faces[4], glyph))
+        for i in 1..3 { s.fonts.faces[4].data[solid_at + i] = 0xFF }
+        a.updates.clear()
+        let first = a.glyph(s.fonts, EMOJI, glyph, 48.0, 0, red)
+        assert has_pixel(a.updates.bytes, red) && !has_pixel(a.updates.bytes, blue)
+        a.updates.clear()
+        let second = a.glyph(s.fonts, EMOJI, glyph, 48.0, 0, blue)
+        assert has_pixel(a.updates.bytes, blue) && !has_pixel(a.updates.bytes, red)
+        assert first != second && a.updates.rects.len() == 1
+        // Both are kept.
+        assert a.glyph(s.fonts, EMOJI, glyph, 48.0, 0, red) == first && a.glyph(s.fonts, EMOJI, glyph, 48.0, 0, blue) == second
+        assert a.updates.rects.len() == 1
     }
 }

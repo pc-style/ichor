@@ -9,7 +9,8 @@ pub enum FontError {
     NoSuchFace
     /// A table the engine needs is missing, or too short to read.
     MissingTable { tag: u32 }
-    /// It has no outlines the engine can read.
+    /// It has no outlines the engine can read. A font of pictures (`sbix`) counts, though it can have boxes
+    /// that stand in for them.
     NoGlyphs
 }
 
@@ -40,15 +41,15 @@ pub struct Face {
     priv loca_long: bool
     priv loca: Table
     priv glyf: Table
-    priv cff: Table
+    priv cff: Cff
     priv gdef: Table
     priv gsub: Table
     priv gpos: Table
     priv kern: Table
     priv colr: Table
     priv cpal: Table
-    /// Every glyph has the same advance, as in a coding font.
-    priv monospace: bool
+    /// The advance that letters, digits and signs share in a coding font, or 0 in other fonts.
+    priv cell: u32
     /// It has color glyphs the engine can draw, so emoji prefer it.
     priv color: bool
 }
@@ -88,6 +89,7 @@ priv const TAG_KERN: u32 = 0x6B65726E
 priv const TAG_LOCA: u32 = 0x6C6F6361
 priv const TAG_MAXP: u32 = 0x6D617870
 priv const TAG_POST: u32 = 0x706F7374
+priv const TAG_SBIX: u32 = 0x73626978
 
 /// Finds a table in the directory at `font`. One that runs past the file counts as absent.
 priv fn find_table(d: [u8], font: u64, tag: u32) -> Table {
@@ -146,21 +148,23 @@ pub fn Face.load(move data: Vec<u8>, index: u32) -> Face fails { FontError } {
         loca_long: i16_at(data, head.at + 50) != 0,
         loca: find_table(data, font, TAG_LOCA),
         glyf: find_table(data, font, TAG_GLYF),
-        cff: find_table(data, font, TAG_CFF),
+        cff: read_cff(data, find_table(data, font, TAG_CFF)),
         gdef: find_table(data, font, TAG_GDEF),
         gsub: find_table(data, font, TAG_GSUB),
         gpos: find_table(data, font, TAG_GPOS),
         kern: find_table(data, font, TAG_KERN),
-        monospace: true,
+        cell: 0,
         color: colr.len >= 14 && cpal.len >= 14,
         colr,
         cpal,
         data: move data,
     }
-    if face.glyf.len == 0 && face.cff.len == 0 { fail .NoGlyphs }
+    let pictures = find_table(face.data, font, TAG_SBIX).len > 0 && !face.color
+    if pictures || (face.glyf.len == 0 && face.cff.glyphs.count == 0) { fail .NoGlyphs }
     face.read_vertical(os2, post)
     face.read_advances(hhea, hmtx)
     face.read_cmap(cmap)
+    face.cell = shared_advance(face)
     face
 }
 
@@ -195,15 +199,20 @@ priv fn Face.read_advances(mut f: Face, hhea: Table, hmtx: Table) {
     let end = hmtx.at + hmtx.len
     f.advances.reserve(f.glyph_count.to_u64())
     let last: u32 = 0
-    let common: u32 = 0
     for g in 0..f.glyph_count.to_u64() {
         if g < long && hmtx.at + g * 4 + 2 <= end { last = u16_at(f.data, hmtx.at + g * 4) }
         f.advances.push(last.to_u16())
-        if last != 0 {
-            if common == 0 { common = last }
-            if last != common { f.monospace = false }
-        }
     }
+}
+
+/// The advance of every printable ASCII character, or 0 when they differ or one is missing.
+priv fn shared_advance(f: Face) -> u32 {
+    let first = f.glyph(' ')
+    for c in 0x20u32..0x7F {
+        let g = f.glyph(c)
+        if g == 0 || f.advances[g] != f.advances[first] { return 0 }
+    }
+    f.advances[first].to_u32()
 }
 
 /// Unpacks the best Unicode subtable (format 12, then 4, 6 or 0) into pages.

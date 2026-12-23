@@ -1,0 +1,212 @@
+namespace ichor.tests
+
+struct Note { log: str = "", field: bool = true, slider: bool = true }
+
+priv fn Note.say(mut n: Note, what: str) {
+    if !n.log.is_empty() { n.log.push(" ") }
+    n.log.push(what)
+}
+
+/// A field from 0 to 20, a slider from 20 to 60 with a button in it, and a button below. All are in a
+/// column that takes J and the right button.
+fn note(mut ui: ichor.Ui, mut me: Note) {
+    try {
+        ui.column(width: .Fixed(100.0), height: .Fixed(100.0)) { ui =>
+            ui.on_key() { k => if k.down && k.base == "j" { me.say("J"); true } else { false } }?
+            ui.on_pointer(.Right) { p => me.say(pressed("menu", p)) }?
+            ui.row(width: .Fixed(100.0), height: .Fixed(20.0)) { ui =>
+                if me.field {
+                    ui.on_key() { k => if k.name is .Left { me.say(if k.down { "left" } else { "-left" }); true } else { false } }?
+                    ui.on_text(ichor.core.Rect { x: 30.0, y: 2.0, w: 1.0, h: 16.0 }) { t => me.say(match t { .Insert(s) => "+$s", .Compose(c) => "~${c.text}" }) }?
+                }
+                if ui.has_focus(ui.here()) { ui.text("caret") }
+            }
+            if me.slider {
+                ui.row(width: .Fixed(100.0), height: .Fixed(40.0)) { ui =>
+                    ui.on_pointer() { p => me.say(pressed("slide", p)) }?
+                    ui.on_click() { me.say("row") }?
+                    ui.button("Reset", style: ichor.Style { width: .Fixed(20.0), height: .Fixed(20.0) }) { me.say("reset") }?
+                }
+            }
+            ui.button("Go", style: ichor.Style { width: .Fixed(100.0), height: .Fixed(20.0) }) { me.say("go") }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn pressed(who: str, p: ichor.Press) -> str {
+    let kind = match p.kind { .Down => "down", .Drag => "drag", .Up => "up", .Cancel => "cancel" }
+    "$who:$kind@${p.at.x.to_i64()},${p.at.y.to_i64()}x${p.clicks}"
+}
+
+priv struct Paper { ui: ichor.Ui, me: Note }
+
+priv fn paper() -> Paper {
+    let p = Paper { ui: ichor.Ui.new(WINDOW), me: Note {} }
+    p.ui.build(mut p.me, note)
+    p
+}
+
+/// What the handlers heard of these events.
+priv fn heard(mut p: Paper, events: Vec<ichor.event.WindowEvent>) -> str {
+    p.me.log = ""
+    for e in events { p.ui.handle(mut p.me, 0, e, note) }
+    p.me.log.clone()
+}
+
+priv fn key(k: ichor.event.Key) -> ichor.event.WindowEvent { .Key(k.clone()) }
+priv fn compose(text: str) -> ichor.event.WindowEvent { .Compose(ichor.event.Composition { text: text.clone() }) }
+
+priv fn mouse(kind: ichor.event.PointerKind, x: f32, y: f32) -> ichor.event.WindowEvent {
+    .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x, y } })
+}
+priv fn push(x: f32, y: f32) -> ichor.event.WindowEvent { mouse(.Down { button: .Left, clicks: 1 }, x, y) }
+priv fn let_go(x: f32, y: f32) -> ichor.event.WindowEvent { mouse(.Up { button: .Left }, x, y) }
+
+priv const ARROW: ichor.event.Key = ichor.event.Key { down: true, name: .Left }
+
+test "a node hears a key and the text of it before the nodes around it hear of either" {
+    let p = paper()
+    // Nothing has the focus, so the column is not on the way.
+    assert heard(mut p, [key(letter("j"))]) == ""
+    assert heard(mut p, [key(TAB), key(letter("j")), key(ctrl("j")), key(ARROW)]) == "+j J left"
+    assert heard(mut p, [key(ichor.event.Key { down: false, ..ARROW }), key(ichor.event.Key { down: false, ..letter("a") })]) == "-left"
+    // Nobody took these, so they mean what they always do. Then the button has the focus.
+    assert heard(mut p, [key(TAB), key(TAB), key(TAB), key(letter("j")), key(letter("x")), key(ENTER)]) == "J go"
+}
+
+test "what takes text can have the focus, by Tab and by a press, only while it takes it" {
+    let p = paper()
+    assert heard(mut p, [push(50.0, 10.0), let_go(50.0, 10.0), .Commit("é"), .Paste("two\nlines")]) == "+é +two\nlines"
+    let place = p.ui.text_input()
+    assert place is .Some(at) && at.caret == ichor.core.Rect { x: 30.0, y: 2.0, w: 1.0, h: 16.0 }
+    p.me.field = false
+    p.ui.build(mut p.me, note)
+    assert p.ui.text_input() is .None
+    assert heard(mut p, [push(50.0, 10.0), let_go(50.0, 10.0), .Commit("é")]) == ""
+}
+
+test "the caret is given in window points and follows a call after the build" {
+    let p = paper()
+    assert heard(mut p, [key(TAB)]) == ""
+    let field = p.ui.focused() ?? p.ui.tree.root()
+    p.ui.set_caret(field, ichor.core.Rect { x: 5.0, w: 2.0, h: 9.0 })
+    assert p.ui.text_input() is .Some(at) && at.caret == ichor.core.Rect { x: 5.0, w: 2.0, h: 9.0 }
+    // A container further out takes no text, and the button has none.
+    assert heard(mut p, [key(TAB)]) == "" && p.ui.text_input() is .None
+}
+
+test "a composition ends with its text, with nothing, or is kept when the user goes elsewhere" {
+    let p = paper()
+    assert heard(mut p, [key(TAB), compose("n"), compose("ni"), .Commit("に")]) == "~n ~ni +に"
+    assert heard(mut p, [compose("n"), compose("")]) == "~n ~"
+    let before = p.ui.text_input()
+    assert before is .Some(a) && heard(mut p, [compose("ni"), push(50.0, 10.0)]) == "~ni +ni"
+    // The platform still ends it, which must not take the text away again.
+    assert heard(mut p, [compose("")]) == ""
+    // The input method has to start over, though the caret is where it was.
+    let after = p.ui.text_input()
+    assert after is .Some(b) && before is .Some(a) && a.session != b.session && a.caret == b.caret
+    assert heard(mut p, [let_go(50.0, 10.0), compose("ni"), key(TAB), compose("")]) == "~ni +ni"
+}
+
+test "a drag stays with the box it began on, with positions from its corner, and is no click" {
+    let p = paper()
+    let events: Vec<ichor.event.WindowEvent> = [mouse(.Move, 50.0, 30.0), mouse(.Down { button: .Left, clicks: 2 }, 50.0, 30.0), mouse(.Move, 150.0, 5.0), let_go(50.0, 31.0)]
+    assert heard(mut p, events) == "slide:down@50,10x2 slide:drag@150,-15x2 slide:up@50,11x2"
+    assert heard(mut p, [mouse(.Move, 50.0, 30.0)]) == ""
+    // Another button means nothing during a drag, neither down nor up.
+    let other: Vec<ichor.event.WindowEvent> = [push(50.0, 30.0), mouse(.Down { button: .Right, clicks: 1 }, 50.0, 30.0), mouse(.Up { button: .Right }, 50.0, 30.0), mouse(.Cancel, 0.0, 0.0), let_go(50.0, 30.0)]
+    assert heard(mut p, other) == "slide:down@50,10x1 slide:cancel@0,-20x1"
+}
+
+test "a button inside keeps its click and lets the right button through" {
+    let p = paper()
+    assert heard(mut p, [push(5.0, 25.0), mouse(.Move, 6.0, 25.0), let_go(6.0, 25.0)]) == "reset"
+    let right: Vec<ichor.event.WindowEvent> = [mouse(.Down { button: .Right, clicks: 1 }, 5.0, 25.0), mouse(.Up { button: .Right }, 5.0, 26.0)]
+    assert heard(mut p, right) == "menu:down@5,25x1 menu:up@5,26x1"
+}
+
+test "nobody takes over the drag of a box that is gone" {
+    let p = paper()
+    assert heard(mut p, [push(50.0, 30.0)]) == "slide:down@50,10x1"
+    p.me.slider = false
+    p.ui.build(mut p.me, note)
+    assert heard(mut p, [mouse(.Move, 50.0, 30.0), let_go(50.0, 30.0)]) == ""
+    // "Go" has moved up to where the slider was.
+    assert heard(mut p, [push(50.0, 30.0), let_go(50.0, 30.0)]) == "go"
+}
+
+test "a view that asks for the focus follows it, also when no handler ran" {
+    let p = paper()
+    assert p.ui.find(.Text, "caret") is .None
+    assert heard(mut p, [key(TAB)]) == "" && p.ui.find(.Text, "caret").is_some()
+    assert heard(mut p, [key(TAB)]) == "" && p.ui.find(.Text, "caret") is .None
+}
+
+fn maybe(mut ui: ichor.Ui, mut takes: bool) {
+    try {
+        ui.row(width: .Fixed(50.0), height: .Fixed(20.0)) { ui => if takes { ui.on_text(ichor.core.Rect {}) { _ => {} }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a box that starts or stops to take text joins or leaves the tab order, though no box changed" {
+    let ui = ichor.Ui.new(WINDOW)
+    let takes = false
+    for now in [false, true, false] {
+        takes = now
+        ui.build(mut takes, maybe)
+        // A box that lost its place in the order has also lost the focus.
+        ui.handle(mut takes, 0, key(TAB), maybe)
+        assert ui.focused().is_some() == now
+    }
+}
+
+/// Counts the text it takes, and copies and cuts the count.
+fn clip(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.row(width: .Fixed(50.0), height: .Fixed(20.0)) { ui =>
+            ui.on_text(ichor.core.Rect {}) { t => if t is .Insert(s) { n += s.len() } }?
+            ui.on_copy() { "n is $n" }?
+            ui.on_copy(.Cut) {
+                n = 0
+                "cut"
+            }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the usual keys copy, cut and paste, and the program is asked to do it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, clip)
+    // These tests run on Linux, where Ctrl is the key for it and the older keys work too.
+    let insert = ichor.event.Key { down: true, name: .Insert }
+    let delete = ichor.event.Key { down: true, name: .Delete, mods: SHIFT }
+    let old_copy = ichor.event.Key { mods: ichor.event.Mods { ctrl: true }, ..insert.clone() }
+    ui.handle(mut n, 0, key(TAB), clip)
+    for (copy, cut, paste) in [(ctrl("c"), ctrl("x"), ctrl("v")), (old_copy, delete, ichor.event.Key { mods: SHIFT, ..insert })] {
+        n = 7
+        ui.copied = .None
+        ui.wants_paste = false
+        ui.handle(mut n, 0, key(copy), clip)
+        assert ui.copied == .Some("n is 7") && n == 7 && !ui.wants_paste
+        ui.handle(mut n, 0, key(cut), clip)
+        assert ui.copied == .Some("cut") && n == 0 && !ui.wants_paste
+        ui.handle(mut n, 0, key(paste), clip)
+        assert ui.wants_paste && n == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn type_warm(mut ui: ichor.Ui, mut n: u64, events: Vec<ichor.event.WindowEvent>) { for e in events { ui.handle(mut n, 0, e, clip) } }
+
+test "typing, composing and pointing allocate nothing once warm" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, clip)
+    let events: Vec<ichor.event.WindowEvent> = [key(letter("a")), compose("ni"), .Commit("に"), push(10.0, 10.0), mouse(.Move, 90.0, 90.0), let_go(90.0, 90.0)]
+    ui.handle(mut n, 0, key(TAB), clip)
+    for e in events { ui.handle(mut n, 0, e, clip) }
+    type_warm(mut ui, mut n, events)
+    assert n == 8
+}

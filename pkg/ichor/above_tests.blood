@@ -73,7 +73,7 @@ priv fn aim(mut d: FileDesk, kind: ichor.event.PointerKind, at: ichor.core.Point
     d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind, at }), files)
 }
 
-priv fn tap(mut d: FileDesk, at: ichor.core.Point) {
+priv fn tap_at(mut d: FileDesk, at: ichor.core.Point) {
     aim(mut d, .Down { button: LEFT, clicks: 1 }, at)
     aim(mut d, .Up { button: LEFT }, at)
 }
@@ -89,7 +89,7 @@ priv fn on(d: FileDesk, name: str) -> ichor.core.Point {
 
 priv fn tap_on(mut d: FileDesk, name: str) {
     let at = on(d, name)
-    tap(mut d, at)
+    tap_at(mut d, at)
 }
 
 priv fn point(x: f32, y: f32) -> ichor.core.Point { ichor.core.Point { x, y } }
@@ -105,7 +105,7 @@ test "a menu opens below its container, takes no room there, and gets the clicks
     tap_on(mut d, "New")
     assert d.me.log == "new " && d.me.menu
     // The padding below the last entry belongs to the menu, not to the row that can be clicked.
-    tap(mut d, point(50.0, 179.0))
+    tap_at(mut d, point(50.0, 179.0))
     assert d.me.log == "new " && d.me.menu
 }
 
@@ -124,7 +124,7 @@ test "a menu follows its container when that scrolls, past its clip, and hides w
     let scene = ichor.scene.Scene.new(SPACE)
     d.ui.paint(mut scene)
     for q in scene.quads { assert q.y >= 200.0 }
-    tap(mut d, point(50.0, 60.0))
+    tap_at(mut d, point(50.0, 60.0))
     assert d.me.log == "" && d.me.menu
     d.ui.scroll_to(list, 0.0, 0.0)
     tap_on(mut d, "New")
@@ -207,7 +207,7 @@ test "a modal blocks what is behind it, and goes with a press on what it dims" {
     assert box_of(d, "Really delete") == box(150.0, 114.0, 100.0, 30.0)
     assert !d.ui.click(mut d.me, behind, files)
     // A press between its two buttons does nothing.
-    tap(mut d, point(200.0, 150.0))
+    tap_at(mut d, point(200.0, 150.0))
     assert d.me.asking
     tap_on(mut d, "Status")
     assert !d.me.asking && d.me.menu && d.me.log == ""
@@ -450,15 +450,20 @@ test "a warm frame with two menus and a modal allocates nothing" {
     assert d.ui.find(.Button, "Rename").is_some() && d.ui.find(.Button, "Keep").is_some()
 }
 
-struct Keys { menu: bool = true, asking: bool = false, inner: bool = false, log: str = "" }
+struct Keys { menu: bool = true, asking: bool = false, inner: bool = false, writes: bool = false, log: str = "" }
 
-/// The window and a row in it do actions, and so does the menu opened in that row, with `inner`.
+/// The window and a row in it do actions, and so does the menu opened in that row, with `inner`. The
+/// window also hears J and Escape. With `writes` it takes text, the row takes the right button, and the
+/// modal has something to focus.
 fn layered_keys(mut ui: ichor.Ui, mut me: Keys) {
     try {
         ui.on_action(Act.Save) { me.log.push("saved ") }?
         ui.on_action(Act.Close) { me.log.push("window ") }?
+        ui.on_key() { k => if k.down && (k.name is .Escape || k.base == "j") { me.log.push("key "); true } else { false } }?
+        if me.writes { ui.on_text(ichor.core.Rect {}) { t => if t is .Insert(s) { me.log.push("+$s ") } }? }
         ui.row() { ui =>
             ui.on_action(Act.Go(1)) { me.log.push("row ") }?
+            if me.writes { ui.on_pointer(.Right) { p => if p.kind is .Down { me.log.push("right ") } }? }
             ui.button("File", style: PLAIN) { me.log.push("file ") }?
             if me.menu {
                 ui.popover(focus: true) { ui =>
@@ -472,6 +477,7 @@ fn layered_keys(mut ui: ichor.Ui, mut me: Keys) {
             ui.modal() { ui =>
                 ui.on_action(Act.Go(2)) { me.log.push("modal ") }?
                 ui.text("Wait")
+                if me.writes { ui.button("Yes", style: PLAIN) { me.log.push("yes ") }? }
             }
         }
     } catch { ichor.Done {} => {} }
@@ -519,6 +525,38 @@ test "keys go on from a menu to what opened it, but not past a modal" {
     k.ui.build(mut k.me, layered_keys)
     hit_key(mut k, ctrl("1"))
     assert k.me.log == "saved row modal row "
+}
+
+priv fn press_right(mut k: KeyDesk, x: f32, y: f32) {
+    k.ui.handle(mut k.me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Right, clicks: 1 }, at: point(x, y) }), layered_keys)
+    k.ui.handle(mut k.me, 0, .Pointer(ichor.event.Pointer { kind: .Up { button: .Right }, at: point(x, y) }), layered_keys)
+}
+
+test "text and plain keys leave a menu but not a modal, and a press leaves neither" {
+    let k = key_desk(Keys { writes: true })
+    hit_key(mut k, letter("x"))
+    hit_key(mut k, letter("j"))
+    k.ui.handle(mut k.me, 0, .Commit("yz"), layered_keys)
+    // On the button in the menu, which leaves the right button to what is around it.
+    press_right(mut k, 20.0, 50.0)
+    assert k.me.log == "+x key +yz " && k.ui.text_input().is_some()
+    // Escape closes the menu before the window hears of it.
+    hit_key(mut k, ESCAPE)
+    assert k.me.log == "+x key +yz " && !k.me.menu
+    press_right(mut k, 20.0, 10.0)
+    hit_key(mut k, ESCAPE)
+    assert k.me.log == "+x key +yz right key "
+
+    k.me.log = ""
+    k.me.asking = true
+    k.ui.build(mut k.me, layered_keys)
+    assert k.ui.focused() == k.ui.find(.Button, "Yes") && k.ui.text_input().is_none()
+    hit_key(mut k, letter("x"))
+    hit_key(mut k, letter("j"))
+    hit_key(mut k, ESCAPE)
+    k.ui.handle(mut k.me, 0, .Commit("yz"), layered_keys)
+    press_right(mut k, 20.0, 10.0)
+    assert k.me.log == "" && k.me.asking
 }
 
 test "a key that waits for a chord reaches the menu that a press then closes" {
