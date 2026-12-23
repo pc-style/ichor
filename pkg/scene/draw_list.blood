@@ -25,12 +25,15 @@ pub enum BatchKind {
     Group { id: u32 }
 }
 
-/// One draw call: `count` slots from `DrawList.slots[first]`.
+/// One draw call: `count` slots from `DrawList.slots[first]`, or glyphs from `Scene.glyphs[first]` if it is `direct`.
+/// `DrawList.slot` reads both.
 @derive(Copy, Eq, Show)
 pub struct Batch {
     pub kind: BatchKind
     pub first: u32
     pub count: u32
+    /// It has no slots: a renderer finds the pixels of each glyph by itself. No such glyph fades.
+    pub direct: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -129,8 +132,8 @@ pub fn DrawList.new() -> DrawList { DrawList {} }
 /// places so that more of them fit in one call. Items that do share a pixel keep painter's order.
 pub fn DrawList.build(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, true) }
 
-/// Plans the same picture without moving anything, and draws every quad like any other. It is what
-/// `build` is checked against.
+/// Plans the same picture without moving anything, draws every quad like any other, and gives every glyph a
+/// slot. It is what `build` is checked against.
 pub fn DrawList.build_in_order(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, false) }
 
 priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.open.len() == 0 {
@@ -165,11 +168,11 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
             d.spans[g].flat = true
         } else {
             let pixels = room_to_snap(s.groups[g].bounds.pixels(scale), d.width, d.height)
-            emit(mut d, s, .Group(g.to_u32()), pixels)
+            emit(mut d, s, .Group(g.to_u32()), pixels, reorder)
         }
     }
     let _ = place(mut d, s, 0, s.items.len().to_u32(), reorder, false)
-    emit(mut d, s, .Window, PixelBox { x1: d.width, y1: d.height })
+    emit(mut d, s, .Window, PixelBox { x1: d.width, y1: d.height }, reorder)
     d.end_outlines(s)
 }
 
@@ -449,12 +452,17 @@ priv fn bin_at(mut d: DrawList, key: u64, it: Item) -> u32 {
 }
 
 /// Writes the bins as one pass, joining neighbors that need the same draw call.
-priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox) {
+priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox, reorder: bool) {
     let first_batch = d.batches.len()
     for level in 1..d.levels.len() {
         let b = d.levels[level]
         while b != NONE {
             let bin = d.bins[b]
+            if reorder && bin.kind is .Glyphs(_) && d.direct(s, bin) is .Some(batch) {
+                d.batches.push(batch)
+                b = bin.next
+                continue
+            }
             let first = d.slots.len()
             let n = bin.head
             while n != NONE {
@@ -474,7 +482,7 @@ priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox) {
             let k = d.batches.len()
             if count == 0 {
                 // Every glyph of the run fell between pixels, or the outlines cover too little to show.
-            } else if k > first_batch && d.batches[k - 1].kind == bin.kind {
+            } else if k > first_batch && d.batches[k - 1].kind == bin.kind && !d.batches[k - 1].direct {
                 d.batches[k - 1].count += count
             } else {
                 d.batches.push(Batch { kind: bin.kind, first: first.to_u32(), count })
@@ -483,6 +491,39 @@ priv fn emit(mut d: DrawList, s: Scene, target: Target, pixels: PixelBox) {
         }
     }
     d.passes.push(Pass { target, pixels, first_batch: first_batch.to_u32(), batch_count: (d.batches.len() - first_batch).to_u32() })
+}
+
+/// The draw call for the glyphs of `bin` without slots, if they follow each other in the scene and none fades.
+// Inlined, it makes `emit` slower for everything else.
+@inline(never)
+priv fn DrawList.direct(d: DrawList, s: Scene, bin: Bin) -> Option<Batch> {
+    let first = s.items[d.nodes[bin.head].item].first
+    let end = first
+    let n = bin.head
+    while n != NONE {
+        let node = d.nodes[n]
+        let it = s.items[node.item]
+        if it.first != end || node.opacity != 1.0 { return .None }
+        end += it.count
+        n = node.next
+    }
+    .Some(Batch { kind: bin.kind, first, count: end - first, direct: true })
+}
+
+/// Slot `i` of those that `b` draws. For a glyph without one it is worked out here, as renderers do, and has no
+/// pixels if a clip hides the glyph.
+pub fn DrawList.slot(d: DrawList, s: Scene, b: Batch, i: u32) -> Slot {
+    let index = b.first + i
+    if !b.direct { return d.slots[index] }
+    let g = s.glyphs[index]
+    let row = d.scopes[g.scope.raw]
+    let t = row.to_window
+    let (w, h) = (g.tile.w.to_f32(), g.tile.h.to_f32())
+    let pixels = if g.is_native(t, d.scale) {
+        let (x, y) = (snap((t.a * g.x + t.tx) * d.scale), snap((t.d * g.y + t.ty) * d.scale))
+        PixelBox { x0: x.to_u16(), y0: y.to_u16(), x1: (x + w).to_u16(), y1: (y + h).to_u16() }
+    } else { t.bounds(g.x, g.y, w * g.texel, h * g.texel).pixels(d.scale) }
+    Slot { index, opacity: 1.0, pixels: pixels.intersect(s.clip_bounds[row.clip.raw].pixels(d.scale)) }
 }
 
 /// Whether a glyph's texels land one to one on device pixels under `t`.

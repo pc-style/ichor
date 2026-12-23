@@ -1,7 +1,7 @@
 namespace ichor.list_tests
 
 @derive(Eq, Hash)
-struct Line { id: u64, tall: f32, button: bool, hits: u64 = 0 }
+struct Line { id: u64, tall: f32, button: bool, hits: u64 = 0, more: bool = false }
 
 @derive(Eq, Hash)
 struct Doc { lines: Vec<Line>, presses: u64 = 0, target: ichor.ListTarget = ichor.ListTarget.new(), follow: bool = false, asks: bool = false }
@@ -18,7 +18,9 @@ fn line(mut ui: ichor.Ui, mut l: Line) fails { ichor.Done } {
     ui.row(height: .Fixed(l.tall)) { ui =>
         ui.column(width: .Fixed(20.0), height: .Fixed(2.0)) { ui => ui.text("${l.id}", height: .Fixed(2.0)) }
         // Tab passes over some of them.
+        if l.more { ui.button("pass ${l.id}", style: ichor.Style { height: .Fixed(4.0) }, focus_on_tab: false) {}? }
         if l.button { ui.button("hit ${l.id} ${l.hits}", style: ichor.Style { height: .Fixed(4.0) }, focus_on_tab: l.id % 5 != 0) { l.hits += 1 }? }
+        if l.more { ui.button("more ${l.id}", style: ichor.Style { height: .Fixed(4.0) }) {}? }
     }
 }
 
@@ -275,16 +277,33 @@ test "Tab goes where it would go in a column while rows come and go" {
         for _ in 0..150 {
             let n = p.x.lines.len()
             let at = next(mut seed) % (n + 1)
-            match next(mut seed) % 7 {
+            // Half of the changes are about the row with the focus.
+            if next(mut seed) % 2 == 0 {
+                let on = focus_of(p.b)
+                for i in 0..n { if on == "hit ${p.x.lines[i].id} 0" || on == "pass ${p.x.lines[i].id}" || on == "more ${p.x.lines[i].id}" { at = i } }
+            }
+            match next(mut seed) % 8 {
                 0 | 1 => both(mut p, tab(false))
                 2 => both(mut p, tab(true))
+                // A click or a screen reader can bring the focus to one that Tab passes over.
+                7 => {
+                    let skipped = ["hit ${l.id} 0" for l in p.y.lines if l.id % 5 == 0 && p.b.find(.Button, "hit ${l.id} 0").is_some()]
+                    for l in p.y.lines { if p.b.find(.Button, "pass ${l.id}").is_some() { skipped.push("pass ${l.id}") } }
+                    if !skipped.is_empty() {
+                        let name = skipped[at % skipped.len()]
+                        let (a, b) = (p.a.find(.Button, name) ?? p.a.tree.root(), p.b.find(.Button, name) ?? p.b.tree.root())
+                        p.a.handle(mut p.x, 0, .Access(.Act { node: a, action: .Focus }), plain)
+                        p.b.handle(mut p.y, 0, .Access(.Act { node: b, action: .Focus }), listed)
+                        assert focus_of(p.b) == name
+                    }
+                }
                 3 => {
                     let d = (next(mut seed) % 200).to_f32()
                     both(mut p, wheel(if next(mut seed) % 2 == 0 { d } else { 0.0 - d }))
                 }
                 4 => {
                     fresh += 1
-                    let l = Line { id: fresh, tall: (next(mut seed) % 40 + 5).to_f32(), button: fresh % 3 != 0 }
+                    let l = Line { id: fresh, tall: (next(mut seed) % 40 + 5).to_f32(), button: fresh % 3 != 0, more: fresh % 4 == 0 }
                     p.x.lines.insert(at, l.clone())?
                     p.y.lines.insert(at, move l)?
                 }
@@ -302,6 +321,31 @@ test "Tab goes where it would go in a column while rows come and go" {
             let _ = origin(p.b, p.y)
             assert focus_of(p.b) == focus_of(p.a)
         }
+    }
+}
+
+/// Rows 0, 100 and 201 have a button that Tab stops at, row 200 one that it passes over. The pointer can hold row 0.
+fn sparse(mut ui: ichor.Ui, mut n: u64) {
+    try {
+        ui.list(mut n, 300, { _, i => i }) { ui, _, i =>
+            ui.row(width: .Fill(1.0), height: .Fixed(10.0)) { ui =>
+                if i == 0 { ui.on_pointer() { _ => }? }
+                if i == 0 || i == 100 || i == 200 || i == 201 { ui.button("$i", focus_on_tab: i != 200, style: ichor.Style { height: .Fixed(4.0) }) {}? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "Tab from a button that it passes over finds the next one that is not drawn, past a row held out of view" {
+    for (back, to) in [(true, "100"), (false, "201")] {
+        let ui = ichor.Ui.new(VIEW)
+        let n: u64 = 0
+        ui.build(mut n, sparse)
+        for e in [click_at(.Down { button: .Left, clicks: 1 }, 150.0, 5.0), wheel(-1950.0)] { ui.handle(mut n, 0, e, sparse) }
+        ui.handle(mut n, 0, .Access(.Act { node: ui.find(.Button, "200") ?? ui.tree.root(), action: .Focus }), sparse)
+        assert focus_of(ui) == "200" && ui.find(.Button, "0").is_some() && ui.find(.Button, "100") is .None
+        ui.handle(mut n, 0, tab(back), sparse)
+        assert focus_of(ui) == to
     }
 }
 
@@ -408,7 +452,7 @@ test "a list brings the row it is asked for into view, just far enough, once" {
 }
 
 @derive(Eq, Hash)
-struct Long { count: u64, target: ichor.ListTarget = ichor.ListTarget.new(), open: u64 = 0, runs: u64 = 0 }
+struct Long { count: u64, target: ichor.ListTarget = ichor.ListTarget.new(), open: u64 = 0, runs: u64 = 0, most: f32 = 70.0 }
 
 fn tall(i: u64) -> f32 { 10.0 + (i * 7919 % 31).to_f32() }
 
@@ -570,7 +614,7 @@ fn steady_row(ui: ichor.Ui) -> (u64, f32) needs { std.test.Asserts } {
 }
 
 fn hugging(mut ui: ichor.Ui, mut me: Long) {
-    ui.list(mut me, me.count, { _, i => i }, style: ichor.Style { width: .Fill(1.0), max_height: 70.0 }) { ui, _, i => ui.text("$i", height: .Fixed(tall(i))) }
+    ui.list(mut me, me.count, { _, i => i }, style: ichor.Style { width: .Fill(1.0), max_height: me.most }) { ui, _, i => ui.text("$i", height: .Fixed(tall(i))) }
 }
 
 test "a list that hugs its rows is as tall as they are, up to its limit" {
@@ -591,6 +635,20 @@ test "a list that hugs its rows is as tall as they are, up to its limit" {
         me.count = n
         ui.build(mut me, hugging)
         assert ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h == (if n == 2 { tall(0) + tall(1) } else { 70.0 })
+    }
+}
+
+test "a list that hugs its rows fits a window of another size before the view runs again" {
+    for most in [70.0f32, std.f32.INFINITY] {
+        let me = Long { count: 100, most }
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, hugging)
+        for h in [60.0f32, 300.0, 90.0] {
+            ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.Size { w: 200.0, h } }), hugging)
+            assert ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h == most.min(h)
+            ui.build(mut me, hugging)
+            assert ui.changed.is_empty() && ui.tree.added.is_empty() && ui.tree.removed.is_empty()
+        }
     }
 }
 
@@ -1157,7 +1215,8 @@ fn card(mut ui: ichor.Ui, mut me: Cards, i: u64) fails { ichor.Done } {
                 me.ids.insert(to, id) ?? ()
             }
         }?
-        ui.button("open $id", style: ichor.Style { width: .Fixed(60.0), height: .Fixed(20.0) }) { me.menu = .Some(id) }?
+        // Tab passes over some of them, but a click on one, or its menu, leaves the focus there.
+        ui.button("open $id", focus_on_tab: id % 3 != 0, style: ichor.Style { width: .Fixed(60.0), height: .Fixed(20.0) }) { me.menu = .Some(id) }?
         if me.menu == .Some(id) {
             ui.popover(focus: true) { ui =>
                 if !me.stays { ui.on_dismiss() { me.menu = .None }? }
@@ -1313,4 +1372,22 @@ test "Tab goes back into a list to its last control, past a row out of view whos
     a.handle(mut x, 0, tab(true), card_column)
     b.handle(mut y, 0, tab(true), card_list)
     assert painted(a) == painted(b) && focus_of(b) == "open 104" && y.menu == .Some(2)
+}
+
+/// Calls on one line have one call site, as all calls have in an `@inline` function with a block.
+fn names_or_text(mut ui: ichor.Ui, mut names: Vec<str>) {
+    if names.is_empty() { ui.text("none") } else { ui.list(mut names, names.len(), { _, i => i }) { ui, names, i => ui.text(names[i]) } }
+}
+
+test "a text takes the place of a list that comes from the same call site" {
+    let names = ["a", "b"].to_vec()
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut names, names_or_text)
+    let shown = painted(ui)
+    names.clear()
+    ui.build(mut names, names_or_text)
+    assert painted(ui) != shown
+    names = ["a", "b"].to_vec()
+    ui.build(mut names, names_or_text)
+    assert painted(ui) == shown
 }

@@ -1,0 +1,161 @@
+/// The files of the folder as a tree. A worker reads each folder when it opens.
+namespace studio
+
+/// A file or a folder. Its place in `Files.all` never changes, so that is its key.
+@derive(Eq, Hash)
+struct Entry {
+    /// From the folder that is open, without a slash at the end.
+    path: str
+    folder: bool
+    inside: Vec<u64> = []
+    /// Reading the folder. The answer is what went wrong, if anything did.
+    reading: ichor.work.Fetch<Option<str>> = .Idle
+}
+
+@derive(Eq, Hash)
+struct Files {
+    /// The folder that is open.
+    root: str
+    /// The first one is the folder itself.
+    all: Vec<Entry>
+    tree: ichor.Outline
+    /// The file to show as soon as the folders around it have been read.
+    wanted: Option<str> = .None
+}
+
+fn Files.new(root: str) -> Files { Files { root: root.clone(), all: [Entry { path: "", folder: true }], tree: ichor.Outline.new() } }
+
+/// What the folder with this key holds, or for `None` what is at the top.
+priv fn inside(all: Vec<Entry>, folder: Option<u64>, mut out: Vec<ichor.Child>) {
+    for k in all[folder ?? 0].inside { out.push(ichor.Child { key: k, branch: all[k].folder }) }
+}
+
+/// Asks for what is in a folder.
+priv fn ask_for(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, k: u64) {
+    all[k].reading.ask(mut asks, .Look(if k == 0 { root.clone() } else { "$root/${all[k].path}" }))
+}
+
+/// A folder that opens is read, unless that was done or a worker is at it.
+fn Files.pick(mut f: Files, mut asks: ichor.work.Asks<Job>, p: ichor.Pick) {
+    f.tree.pick(p) { folder, out =>
+        let k = folder ?? 0
+        if !(f.all[k].reading is .Waiting(_) | .Ready(.None)) { ask_for(mut f.all, mut asks, f.root, k) }
+        inside(f.all, folder, mut out)
+    }
+}
+
+/// Reads every folder again that was read before. What is open stays open.
+fn Files.refresh(mut f: Files, mut asks: ichor.work.Asks<Job>) {
+    for k in 0..f.all.len() { if f.all[k].reading is .Ready(_) { ask_for(mut f.all, mut asks, f.root, k) } }
+}
+
+/// Takes in what a worker found, if it was asked for here.
+fn Files.land(mut f: Files, mut asks: ichor.work.Asks<Job>, ticket: ichor.state.Ticket, answer: Result<Folder, str>) {
+    let problem: Option<str> = if answer is .Err(why) { .Some(why.clone()) } else { .None }
+    for k in 0..f.all.len() {
+        if !f.all[k].reading.land(ticket, problem.clone()) { continue }
+        if answer is .Ok(found) { f.put(k, found.inside) }
+        f.seek(mut asks)
+        return
+    }
+}
+
+/// Notes what is in a folder now. What was there before keeps its key, and so stays open or chosen.
+fn Files.put(mut f: Files, folder: u64, found: Vec<Found>) {
+    let old = Map.new<str, u64>()
+    for k in f.all[folder].inside { old.insert(f.all[k].path.clone(), k) }
+    f.all[folder].inside.clear()
+    for one in found {
+        let path = if folder == 0 { one.name.clone() } else { "${f.all[folder].path}/${one.name}" }
+        let k = old.get(path) ?? f.all.len()
+        if k == f.all.len() || f.all[k].folder != one.folder {
+            k = f.all.len()
+            f.all.push(Entry { path, folder: one.folder })
+        }
+        f.all[folder].inside.push(k)
+    }
+    f.tree.fill() { folder, out => inside(f.all, folder, mut out) }
+}
+
+/// Where a file or folder shows.
+priv fn Files.row_of(f: Files, k: u64) -> Option<u64> {
+    for i in 0..f.tree.len() { if f.tree.row(i).key == k { return .Some(i) } }
+    .None
+}
+
+/// Chooses a file, and opens the folders around it.
+fn Files.show(mut f: Files, mut asks: ichor.work.Asks<Job>, path: str) {
+    f.wanted = .Some(path.clone())
+    f.seek(mut asks)
+}
+
+/// Goes from folder to folder towards the file that is wanted. When it comes to one that a worker still reads, it
+/// goes on when the answer lands.
+priv fn Files.seek(mut f: Files, mut asks: ichor.work.Asks<Job>) {
+    let path = f.wanted.clone() ?? return
+    let at: u64 = 0
+    loop {
+        let next = f.all[at].inside.find({ k => f.all[k].path == path || f.all[k].folder && path.starts_with("${f.all[k].path}/") })
+        let .Some(k) = next else {
+            if f.all[at].reading.waiting() { return }
+            f.wanted = .None
+            f.pick(mut asks, .Nothing)
+            return
+        }
+        let row = f.row_of(k) ?? return
+        if !f.all[k].folder {
+            f.wanted = .None
+            f.pick(mut asks, .Only(row))
+            return
+        }
+        if f.tree.row(row).open == .Some(false) { f.pick(mut asks, .Fold { row: .Some(row), open: true }) }
+        at = k
+    }
+}
+
+const ROW: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(24.0), pad: ichor.Edges.xy(4.0, 0.0), gap: 4.0, align_y: .Center, hover: ichor.Tint { fill: LIT } }
+const FRONT_ROW: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..ROW }
+
+fn tree(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    if me.opening is .Ready(.Some(why)) { ui.text(why, pad: ichor.Edges.all(10.0), width: .Fill(1.0)) }
+    if me.opening.waiting() { ui.text("Loading", pad: ichor.Edges.all(10.0), color: QUIET) }
+    ui.tree("Files") { ui =>
+        ui.on_pick(one: true) { p => me.pick(p) }?
+        ui.on_letters() { word => me.files.tree.find(word) { key => name_of(me.files.all[key].path) } }?
+        ui.list(mut me, me.files.tree.len(), { me, i => me.files.tree.row(i).key }, show: me.files.tree.chosen.show) { ui, me, i =>
+            entry(mut ui, me.files, me.files.tree.row(i))
+        }
+    }
+}
+
+priv fn entry(mut ui: ichor.Ui, f: Files, row: ichor.OutlineRow) {
+    let (on, name) = (f.tree.chosen.has(row.key), name_of(f.all[row.key].path).to_owned())
+    ui.row(if on { FRONT_ROW } else { ROW }) { ui =>
+        ui.role(.Row, name, selected: .Some(on))
+        ui.branch(row)
+        // The least width makes a long name end in "…". Without it the tree would scroll sideways.
+        ui.text(name, max_lines: 1, width: .Fill(1.0), min_width: 1.0)
+        match f.all[row.key].reading {
+            .Waiting(_) => if f.all[row.key].inside.is_empty() { ui.text("Reading", color: QUIET) }
+            .Ready(.Some(why)) => ui.text(why, color: QUIET, max_lines: 1)
+            _ => {}
+        }
+    }
+}
+
+/// A press opens a file. Enter and a double click also go to its text, and open or close a folder.
+fn Studio.pick(mut me: Studio, p: ichor.Pick) {
+    me.files.wanted = .None
+    me.files.pick(mut me.asks, p)
+    if !(p is .Only(_) | .Open) { return }
+    let k = me.files.tree.chosen.current() ?? return
+    // The current one can be gone since the folder was read again.
+    let row = me.files.row_of(k) ?? return
+    if !me.files.all[k].folder {
+        let i = me.open("${me.files.root}/${me.files.all[k].path}")
+        if p is .Open { me.tabs[i].to_text.focus() }
+        return
+    }
+    if p is .Only(_) { return }
+    me.files.pick(mut me.asks, .Fold { row: .Some(row), open: me.files.tree.row(row).open == .Some(false) })
+}
