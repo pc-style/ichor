@@ -1,0 +1,193 @@
+namespace ichor.tests
+
+struct Fonts {
+    font: Sort = .Size
+    faces: Vec<(Sort, str)> = three_faces()
+    off: bool = false
+    log: str = ""
+}
+
+priv fn three_faces() -> Vec<(Sort, str)> { [(.Name, "Inter"), (.Size, "Plex"), (.Date, "Lora")] }
+
+fn fonts(mut ui: ichor.Ui, mut me: Fonts) {
+    try {
+        ui.column(width: .Fixed(150.0)) { ui =>
+            ui.on_key() { k => if !(k.name is .Tab) { me.log.push("${k.name} ") }; false }?
+            ui.button("Before") {}?
+            ui.select("Font", mut me.font, me.faces, disabled: me.off)?
+            ui.button("After") { me.log.push("after ") }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Fonter { ui: ichor.Ui, me: Fonts }
+
+fn fonter(move me: Fonts) -> Fonter {
+    let f = Fonter { ui: ichor.Ui.new(SPACE), me }
+    f.ui.build(mut f.me, fonts)
+    f
+}
+
+fn Fonter.send(mut f: Fonter, what: ichor.event.WindowEvent) { f.ui.handle(mut f.me, 0, what, fonts) }
+
+fn Fonter.press(mut f: Fonter, name: ichor.event.KeyName) { f.send(.Key(named_key(name))) }
+
+fn Fonter.id(f: Fonter, role: ichor.access.Role, name: str) -> ichor.core.NodeId { f.ui.find(role, name) ?? f.ui.tree.root() }
+
+fn Fonter.tap(mut f: Fonter, role: ichor.access.Role, name: str) {
+    let r = f.ui.rect(f.id(role, name))
+    let at = ichor.Point { x: r.right() - 5.0, y: r.y + 5.0 }
+    f.send(.Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at }))
+    f.send(.Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at }))
+}
+
+fn Fonter.holder(f: Fonter) -> str { match f.ui.focused() { .Some(id) => f.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// The entry that a tool hears is chosen, or nothing while the menu is closed.
+fn Fonter.ticked(f: Fonter) -> str {
+    let out = ""
+    let at = f.ui.after(0)
+    while at != ichor.tree.NONE {
+        if f.ui.role_of(at) is .Radio && f.ui.access(at).state.selected == .Some(true) { out.push(f.ui.label(at)) }
+        at = f.ui.after(at)
+    }
+    out
+}
+
+fn Fonter.shown(f: Fonter) -> str { f.ui.access(f.id(.Select, "Font").slot).text }
+
+fn Fonter.is_open(f: Fonter) -> bool { f.ui.access(f.id(.Select, "Font").slot).state.expanded == .Some(true) }
+
+test "a select shows what is chosen, and a click on an entry chooses another and closes the menu" {
+    let f = fonter(Fonts {})
+    assert f.shown() == "Plex" && !f.is_open() && f.ui.find(.Radio, "Lora").is_none()
+    f.tap(.Select, "Font")
+    assert f.is_open() && f.ticked() == "Plex" && f.holder() == "Plex"
+    let (button, entry) = (f.ui.rect(f.id(.Select, "Font")), f.ui.rect(f.id(.Radio, "Inter")))
+    assert entry.y >= button.bottom()
+    f.tap(.Radio, "Lora")
+    assert f.me.font == .Date && f.shown() == "Lora" && !f.is_open() && f.holder() == "Font"
+    // A press outside and a second click close it, and change nothing.
+    f.tap(.Select, "Font")
+    f.tap(.Select, "Font")
+    assert !f.is_open()
+    f.tap(.Select, "Font")
+    f.tap(.Button, "Before")
+    assert !f.is_open() && f.me.font == .Date
+}
+
+test "a select works with the keyboard alone" {
+    for open in [ichor.event.KeyName.Down, .Up, .Enter] {
+        let f = fonter(Fonts {})
+        f.press(.Tab)
+        f.press(.Tab)
+        assert f.holder() == "Font"
+        f.press(open)
+        assert f.is_open() && f.holder() == "Plex"
+        f.press(.Down)
+        // Nothing is chosen on the way, and another build leaves the focus where the user has it.
+        f.ui.build(mut f.me, fonts)
+        assert f.holder() == "Lora" && f.me.font == .Size
+        f.press(.Enter)
+        assert f.me.font == .Date && !f.is_open() && f.holder() == "Font"
+        f.press(open)
+        assert f.holder() == "Lora"
+        f.press(.Up)
+        f.press(.Escape)
+        assert f.me.font == .Date && !f.is_open() && f.holder() == "Font"
+        f.press(.Tab)
+        assert f.holder() == "After" && f.me.log == ""
+    }
+}
+
+test "other keys on a select go on to what is around it" {
+    let f = fonter(Fonts {})
+    f.press(.Tab)
+    f.press(.Tab)
+    f.press(.Left)
+    f.send(.Key(ichor.event.Key { mods: ichor.event.Mods { shift: true }, ..named_key(.Down) }))
+    assert f.me.log == "KeyName.Left KeyName.Down " && !f.is_open()
+}
+
+test "a tool opens a select, reads its entries and picks one" {
+    let f = fonter(Fonts {})
+    let tool = ichor.access.Mirror.new()
+    f.send(.Access(.Listen))
+    let _ = hear(mut f.ui, mut tool)
+    let button = f.id(.Select, "Font")
+    assert tool.entry(button).text == "Plex" && tool.entry(button).state.expanded == .Some(false)
+    let inside: Vec<ichor.core.NodeId> = []
+    tool.children(button, mut inside)
+    assert inside.is_empty()
+    let .Some(ask) = tool.act(button, .Press) else { return assert false }
+    f.send(.Access(ask))
+    let _ = hear(mut f.ui, mut tool)
+    let entry = f.id(.Radio, "Inter")
+    assert tool.entry(entry).state.selected == .Some(false)
+    let .Some(pick) = tool.act(entry, .Press) else { return assert false }
+    f.send(.Access(pick))
+    let _ = hear(mut f.ui, mut tool)
+    assert f.me.font == .Name && tool.entry(button).text == "Inter" && tool.entry(button).state.expanded == .Some(false)
+    // It hears of a value that the program chose, and of nothing else.
+    f.me.font = .Date
+    f.ui.build(mut f.me, fonts)
+    let news = hear(mut f.ui, mut tool)
+    assert news.entries.any({ it => it.id == button && it.entry.text == "Lora" }) && tool.entry(button).text == "Lora"
+    f.ui.build(mut f.me, fonts)
+    assert hear(mut f.ui, mut tool).is_empty()
+}
+
+test "a select without a chosen value is as high as one with, and opens at the first entry" {
+    let f = fonter(Fonts { font: .Never })
+    let high = f.ui.rect(f.id(.Select, "Font")).h
+    assert f.shown() == "" && high == fonter(Fonts {}).ui.rect(fonter(Fonts {}).id(.Select, "Font")).h
+    f.tap(.Select, "Font")
+    assert f.ticked() == "" && f.holder() == "Inter"
+}
+
+test "a disabled select closes, keeps its value and opens nothing" {
+    let f = fonter(Fonts {})
+    f.tap(.Select, "Font")
+    f.me.off = true
+    f.ui.build(mut f.me, fonts)
+    assert !f.is_open() && f.ui.find(.Radio, "Lora").is_none()
+    // It got the focus back from the menu, and lets keys go on.
+    f.tap(.Select, "Font")
+    f.press(.Down)
+    assert !f.is_open() && f.shown() == "Plex" && !f.ui.is_focusable(f.id(.Select, "Font")) && f.me.log == "KeyName.Down "
+}
+
+test "a long menu of a select scrolls to the chosen entry" {
+    let faces: Vec<(u64, str)> = []
+    for i in 0..60 { faces.push((i, "Face $i")) }
+    let me = Faces { at: 40, all: move faces }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, many_faces)
+    let _ = ui.click(mut me, ui.find(.Select, "Face") ?? ui.tree.root(), many_faces)
+    let on = ui.find(.Radio, "Face 40") ?? ui.tree.root()
+    assert ui.focused() == .Some(on)
+    assert ui.is_in_sight(on)
+    assert !ui.is_in_sight(ui.find(.Radio, "Face 1") ?? ui.tree.root())
+}
+
+struct Faces { at: u64, all: Vec<(u64, str)> }
+
+fn many_faces(mut ui: ichor.Ui, mut me: Faces) {
+    try { ui.column() { ui => ui.select("Face", mut me.at, me.all)? } } catch { ichor.Done {} => {} }
+}
+
+test "an open select that does not change allocates nothing" {
+    let f = fonter(Fonts {})
+    f.ui.build(mut f.me, one_font)
+    let _ = f.ui.click(mut f.me, f.id(.Select, "Font"), one_font)
+    f.ui.build(mut f.me, one_font)
+    same_font(mut f.ui, mut f.me)
+    assert f.is_open()
+}
+
+fn one_font(mut ui: ichor.Ui, mut me: Fonts) {
+    try { ui.column() { ui => ui.select("Font", mut me.font, me.faces)? } } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_font(mut ui: ichor.Ui, mut me: Fonts) { ui.build(mut me, one_font) }

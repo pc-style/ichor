@@ -1,0 +1,220 @@
+namespace ichor.tests
+
+struct Mix {
+    size: f32 = 12.0
+    volume: f32 = 0.5
+    done: f32 = 0.0
+    off: bool = false
+    log: str = ""
+}
+
+/// The knob of the slider for the size has 104 to go, which is 4 for each step: 136 without 6 on either side,
+/// the knob of 16 and 2 on either side of that.
+fn mix(mut ui: ichor.Ui, mut me: Mix) {
+    try {
+        ui.column(width: .Fixed(136.0)) { ui =>
+            ui.on_key() { k => me.log.push("${k.name} "); false }?
+            ui.slider("Size", mut me.size, from: 6.0, to: 32.0, step: 1.0, disabled: me.off)?
+            ui.slider("Volume", mut me.volume)?
+            ui.progress("Done", me.done, to: 8.0)
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Mixer { ui: ichor.Ui, me: Mix }
+
+fn mixer(move me: Mix) -> Mixer {
+    let m = Mixer { ui: ichor.Ui.new(WINDOW), me }
+    m.ui.build(mut m.me, mix)
+    m
+}
+
+fn Mixer.send(mut m: Mixer, what: ichor.event.WindowEvent) { m.ui.handle(mut m.me, 0, what, mix) }
+
+fn Mixer.press(mut m: Mixer, name: ichor.event.KeyName) { m.send(.Key(named_key(name))) }
+
+fn Mixer.id(m: Mixer, role: ichor.access.Role, name: str) -> ichor.core.NodeId { m.ui.find(role, name) ?? m.ui.tree.root() }
+
+/// The middle of the knob when it is at the left end.
+priv const START: f32 = 16.0
+
+/// A pointer event on the slider for the size, `x` points to the right of there.
+fn Mixer.point(mut m: Mixer, kind: ichor.event.PointerKind, x: f32) {
+    let r = m.ui.rect(m.id(.Slider, "Size"))
+    m.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: r.x + START + x, y: r.y + 12.0 } }))
+}
+
+fn Mixer.value(m: Mixer, role: ichor.access.Role, name: str) -> ichor.access.Value { m.ui.access(m.id(role, name).slot).state.value }
+
+/// How far the knob is from its left end. Layout works in parts of a point, so it is rounded.
+fn Mixer.knob(m: Mixer) -> f32 {
+    let id = m.id(.Slider, "Size")
+    let knob = m.ui.rect(m.ui.tree.id_at(m.ui.tree.next_sibling(m.ui.tree.first_child(id.slot))))
+    std.f32.floor((knob.x + knob.w * 0.5 - m.ui.rect(id).x - START) * 10.0 + 0.5) / 10.0
+}
+
+priv const GRAB: ichor.event.PointerKind = .Down { button: LEFT, clicks: 1 }
+priv const LET_GO: ichor.event.PointerKind = .Up { button: LEFT }
+
+test "a press beside the knob brings it there, and a drag takes it along to the ends" {
+    let m = mixer(Mix {})
+    assert m.knob() == 24.0
+    // Nearer to 22 than to 21.
+    m.point(GRAB, 63.0)
+    assert m.me.size == 22.0 && m.knob() == 64.0 && m.ui.focused() == .Some(m.id(.Slider, "Size"))
+    m.point(.Move, 68.0)
+    assert m.me.size == 23.0
+    // Outside of the box it goes on, and it stops at the ends.
+    m.point(.Move, 500.0)
+    assert m.me.size == 32.0 && m.knob() == 104.0
+    m.point(.Move, -500.0)
+    assert m.me.size == 6.0 && m.knob() == 0.0
+    m.point(.Move, 20.0)
+    m.point(LET_GO, 20.0)
+    m.point(.Move, 89.0)
+    assert m.me.size == 11.0
+}
+
+test "the knob does not jump when it is taken at its edge" {
+    let m = mixer(Mix {})
+    let kept = Hash.hash(m.ui.locals)
+    m.point(GRAB, 30.0)
+    assert m.me.size == 12.0
+    m.point(.Move, 31.0)
+    assert m.me.size == 12.0
+    m.point(.Move, 34.0)
+    assert m.me.size == 13.0
+    m.point(LET_GO, 34.0)
+    // Nothing of the press is left, or exploring would take equal screens for different ones.
+    assert Hash.hash(m.ui.locals) == kept
+    // The next press counts from its own place.
+    m.point(GRAB, 60.0)
+    m.point(.Move, 64.0)
+    assert m.me.size == 22.0
+}
+
+test "a drag that the system takes away leaves the value as it was" {
+    let m = mixer(Mix { size: 9.5 })
+    m.point(GRAB, 79.0)
+    m.point(.Move, 89.0)
+    assert m.me.size > 20.0
+    m.point(.Cancel, 0.0)
+    assert m.me.size == 9.5
+}
+
+test "arrow keys move a slider by a step, and Home and End to its ends" {
+    let m = mixer(Mix {})
+    m.press(.Tab)
+    assert m.ui.focused() == .Some(m.id(.Slider, "Size"))
+    for (key, value) in [(ichor.event.KeyName.Right, 13.0_f32), (.Up, 14.0), (.Left, 13.0), (.Down, 12.0), (.End, 32.0), (.Right, 32.0), (.Home, 6.0), (.Left, 6.0)] {
+        m.press(key)
+        assert m.me.size == value
+    }
+    // What is around it hears only of the other keys.
+    assert m.me.log == ""
+    m.press(.PageUp)
+    assert m.me.log == "KeyName.PageUp " && m.me.size == 6.0
+    m.send(.Key(ichor.event.Key { mods: ichor.event.Mods { shift: true }, ..named_key(.Right) }))
+    assert m.me.size == 6.0
+    m.press(.Tab)
+    m.press(.Right)
+    assert std.f32.abs(m.me.volume - 0.55) < 0.0001
+}
+
+test "a slider goes on from a value between two steps or beyond its ends" {
+    for (from, key, to) in [(12.6_f32, ichor.event.KeyName.Right, 13.0_f32), (12.6, .Left, 12.0), (99.0, .Left, 31.0), (-5.0, .Right, 7.0)] {
+        let m = mixer(Mix { size: from })
+        m.press(.Tab)
+        // Only the user changes it.
+        assert m.me.size == from
+        m.press(key)
+        assert m.me.size == to
+    }
+    let m = mixer(Mix { size: 99.0 })
+    assert m.knob() == 104.0 && m.value(.Slider, "Size") == .Number { at: 32.0, from: 6.0, to: 32.0 }
+    assert mixer(Mix { size: std.f32.from_bits(0x7fc0_0000) }).knob() == 0.0
+}
+
+struct Odd { at: f32 = 0.0, to: f32 = 1.0, step: f32 = 0.1 }
+
+fn odd(mut ui: ichor.Ui, mut me: Odd) {
+    try { ui.column() { ui => ui.slider("Odd", mut me.at, to: me.to, step: me.step)? } } catch { ichor.Done {} => {} }
+}
+
+priv fn slid_by(move me: Odd, key: ichor.event.KeyName, times: u64) -> f32 {
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut me, odd)
+    ui.handle(mut me, 0, .Key(named_key(.Tab)), odd)
+    for _ in 0..times { ui.handle(mut me, 0, .Key(named_key(key)), odd) }
+    me.at
+}
+
+test "steps add up to the end, also those that are no round number, and stop at the last whole one" {
+    assert slid_by(Odd {}, .Right, 7) == 0.0_f32 + 7.0 * 0.1
+    assert slid_by(Odd {}, .Right, 10) == 1.0 && slid_by(Odd {}, .Right, 30) == 1.0
+    assert slid_by(Odd { at: 1.0 }, .Left, 10) == 0.0
+    // Divided by the step, these come out just beside a whole number.
+    assert slid_by(Odd { step: 0.01 }, .Right, 20) == 20.0_f32 * 0.01
+    assert slid_by(Odd { at: 2.1, to: 3.0 }, .Left, 21) == 0.0
+    assert slid_by(Odd { to: 2.1 }, .End, 1) == 2.1
+    assert slid_by(Odd { to: 10.5, step: 3.0 }, .End, 1) == 9.0
+    // There is nowhere to go.
+    assert slid_by(Odd { to: 0.0 }, .Right, 2) == 0.0 && slid_by(Odd { to: -1.0, step: 0.0 }, .End, 1) == 0.0
+}
+
+test "a tool reads a slider and moves it by steps" {
+    let m = mixer(Mix {})
+    assert m.value(.Slider, "Size") == .Number { at: 12.0, from: 6.0, to: 32.0 }
+    let tool = ichor.access.Mirror.new()
+    m.send(.Access(.Listen))
+    let _ = hear(mut m.ui, mut tool)
+    let id = m.id(.Slider, "Size")
+    for (up, value) in [(true, 13.0_f32), (true, 14.0), (false, 13.0)] {
+        let .Some(ask) = tool.act(id, .Step { up }) else { return assert false }
+        m.send(.Access(ask))
+        assert m.me.size == value && m.ui.focused() is .None
+    }
+    let _ = hear(mut m.ui, mut tool)
+    assert tool.entry(id).state.value == .Number { at: 13.0, from: 6.0, to: 32.0 } && !tool.entry(id).can.press
+    // A bar that only shows something does not move.
+    assert tool.act(m.id(.Progress, "Done"), .Step { up: true }) is .None
+}
+
+test "a disabled slider keeps its value, also while it has the focus" {
+    let m = mixer(Mix {})
+    m.press(.Tab)
+    m.me.off = true
+    m.ui.build(mut m.me, mix)
+    let id = m.id(.Slider, "Size")
+    m.press(.Right)
+    m.point(GRAB, 79.0)
+    m.point(LET_GO, 79.0)
+    m.send(.Access(.Act { node: id, action: .Step { up: true } }))
+    let e = m.ui.access(id.slot)
+    assert m.me.size == 12.0 && e.disabled && !e.can.step && !m.ui.is_focusable(id)
+}
+
+test "a progress bar fills up to its end and no further" {
+    let widths: Vec<f32> = []
+    for done in [0.0_f32, 2.0, 8.0, 9.0, -1.0] {
+        let m = mixer(Mix { done })
+        let id = m.id(.Progress, "Done")
+        widths.push(m.ui.rect(m.ui.tree.id_at(m.ui.tree.first_child(id.slot))).w)
+        assert !m.ui.is_focusable(id)
+    }
+    assert widths == [0.0, 34.0, 136.0, 136.0, 0.0]
+    assert mixer(Mix { done: 2.0 }).value(.Progress, "Done") == .Number { at: 2.0, from: 0.0, to: 8.0 }
+}
+
+test "a slider that is dragged allocates nothing" {
+    let m = mixer(Mix {})
+    m.point(GRAB, 29.0)
+    for x in [39.0_f32, 49.0, 39.0] { m.point(.Move, x) }
+    let r = m.ui.rect(m.id(.Slider, "Size"))
+    drag_on(mut m, ichor.Point { x: r.x + START + 49.0, y: r.y + 12.0 })
+    // It was taken 5 to the right of its middle.
+    assert m.me.size == 17.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drag_on(mut m: Mixer, at: ichor.Point) { m.send(.Pointer(ichor.event.Pointer { kind: .Move, at })) }
