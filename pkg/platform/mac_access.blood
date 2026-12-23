@@ -41,10 +41,15 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilitySliderRole") fn slider() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTableRole") fn table() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRowRole") fn row() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityCellRole") fn cell() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityScrollAreaRole") fn scroll_area() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySwitchSubrole") fn switch_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTabButtonSubrole") fn tab_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySecureTextFieldSubrole") fn secure_subrole() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTableRowSubrole") fn row_subrole() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilitySortButtonSubrole") fn sort_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityPressAction") fn press() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityIncrementAction") fn up() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityDecrementAction") fn down() -> std.ffi.Ptr<Obj>;
@@ -55,6 +60,8 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilitySelectedTextChangedNotification") fn caret() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityFocusedUIElementChangedNotification") fn focused() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySelectedChildrenChangedNotification") fn selected() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilitySelectedRowsChangedNotification") fn rows() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityRowCountChangedNotification") fn count() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRowExpandedNotification") fn expanded() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRowCollapsedNotification") fn collapsed() -> std.ffi.Ptr<Obj>;
 }
@@ -68,6 +75,8 @@ priv const SAY_SELECTED: u32 = 5
 priv const SAY_EXPANDED: u32 = 6
 priv const SAY_COLLAPSED: u32 = 7
 priv const SAY_CARET: u32 = 8
+priv const SAY_ROWS: u32 = 9
+priv const SAY_COUNT: u32 = 10
 
 /// Tells the tools one of the things above about an object. A C function, because only one of those
 /// may take the `std.Unsafe` that reading AppKit's strings needs.
@@ -83,6 +92,8 @@ pub fn mac_access_post(o: Obj, what: u32) {
             SAY_SELECTED => AccessNames.selected()
             SAY_EXPANDED => AccessNames.expanded()
             SAY_CARET => AccessNames.caret()
+            SAY_ROWS => AccessNames.rows()
+            SAY_COUNT => AccessNames.count()
             _ => AccessNames.collapsed()
         }
         CocoaAccess.post(o, name.read())
@@ -155,8 +166,10 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
             .Expanded(id) => access_tell(h, id, if access_is_open(h, id) { SAY_EXPANDED } else { SAY_COLLAPSED })
             // AppKit has no notification for this. A tool reads `isAccessibilityEnabled` when it gets there.
             .Enabled(_) => {}
-            // Nothing says these to AppKit yet.
-            .RowsSelected(_) | .Counted(_) | .Sorted(_) => {}
+            .RowsSelected(id) => access_tell(h, id, SAY_ROWS)
+            .Counted(id) => access_tell(h, id, SAY_COUNT)
+            // Nor for this. The rows move, which is `Arranged`.
+            .Sorted(_) => {}
         }
     }
 }
@@ -233,12 +246,19 @@ priv fn access_entry(o: Obj) -> Option<ichor.access.Entry> needs { Cocoa } {
 }
 
 /// The objects in a node, as an autoreleased `NSArray`.
-priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } {
-    let ids: Vec<ichor.core.NodeId> = access_with(h) { mut a =>
+priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } { access_array(h, access_inside(h, id)) }
+
+/// What a tool finds in a node.
+priv fn access_inside(h: u64, id: ichor.core.NodeId) -> Vec<ichor.core.NodeId> {
+    access_with(h) { mut a =>
         let ids: Vec<ichor.core.NodeId> = []
         if a.mirror.contains(id) { a.mirror.children(id, mut ids) }
         ids
     }
+}
+
+/// The objects of some nodes, as an autoreleased `NSArray`.
+priv fn access_array(h: u64, ids: Vec<ichor.core.NodeId>) -> Obj needs { Cocoa, CocoaAccess } {
     let list: Vec<Obj> = []
     for c in ids { list.push(access_object(h, c)) }
     CocoaAccess.array_of(Cocoa.ns_array(), list, list.len())
@@ -336,10 +356,10 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
         .Progress => AccessNames.progress()
         .TextField => AccessNames.field()
         .List => AccessNames.list()
-        // A table still counts as a list of groups here.
-        .Table => AccessNames.list()
-        .Row | .Cell => AccessNames.group()
-        .ColumnHeader => AccessNames.button()
+        .Table => AccessNames.table()
+        .Row => AccessNames.row()
+        .Cell => AccessNames.cell()
+        .ColumnHeader => if e.can.press { AccessNames.button() } else { AccessNames.text() }
     }
     .Some(name.read())
 }
@@ -356,6 +376,8 @@ priv fn access_subrole(this: Obj) -> Option<Obj> needs { Cocoa, CocoaAccess, Acc
         .Switch => .Some(AccessNames.switch_subrole().read())
         .Tab => .Some(AccessNames.tab_subrole().read())
         .TextField if e.secret => .Some(AccessNames.secure_subrole().read())
+        .Row => .Some(AccessNames.row_subrole().read())
+        .ColumnHeader if e.can.press => .Some(AccessNames.sort_subrole().read())
         .Dialog => .Some(access_text("AXApplicationDialog"))
         .Alert => .Some(access_text("AXApplicationAlert"))
         _ => .None
@@ -374,18 +396,21 @@ pub fn mac_access_description(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 /// What a user presses is spoken by its title. A select is not, because its value is on it instead.
 @c_fn("ichor_mac_access_title")
 pub fn mac_access_title(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
-    provide { Cocoa, CocoaAccess } { if access_entry(this) is .Some(e) && access_has_title(e.role) { access_name(e.name) } else { .None } }
+    provide { Cocoa, CocoaAccess } { if access_entry(this) is .Some(e) && access_has_title(e) { access_name(e.name) } else { .None } }
 }
 
 /// The name of everything that has no title and whose value is not its name.
 @c_fn("ichor_mac_access_label")
 pub fn mac_access_label(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
-        if access_entry(this) is .Some(e) && !access_has_title(e.role) && !(e.role is .Text) { access_name(e.name) } else { .None }
+        if access_entry(this) is .Some(e) && !access_has_title(e) && !access_is_text(e) { access_name(e.name) } else { .None }
     }
 }
 
-priv fn access_has_title(role: ichor.access.Role) -> bool { role.is_pressed() && !(role is .Select) }
+priv fn access_has_title(e: ichor.access.Entry) -> bool { e.role.is_pressed() && !(e.role is .Select) || e.role is .ColumnHeader && e.can.press }
+
+/// Something to read and no more. That is also the header of a column that cannot sort the rows.
+priv fn access_is_text(e: ichor.access.Entry) -> bool { e.role is .Text || e.role is .ColumnHeader && !e.can.press }
 
 /// One of several choices. AppKit has its `State.selected` as the value.
 priv fn access_is_choice(role: ichor.access.Role) -> bool { role is .Radio | .Tab }
@@ -395,7 +420,7 @@ priv fn access_is_choice(role: ichor.access.Role) -> bool { role is .Radio | .Ta
 pub fn mac_access_value(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
         let .Some(e) = access_entry(this) else { return .None }
-        if e.role is .Text { return access_name(e.name) }
+        if access_is_text(e) { return access_name(e.name) }
         // An empty field has a value too, which a missing one would not say.
         if e.role is .TextField | .Select { return .Some(access_text(e.text)) }
         if access_is_choice(e.role) { return .Some(CocoaAccess.number(CocoaAccess.ns_number(), if e.state.selected == .Some(true) { 1 } else { 0 })) }
@@ -477,6 +502,11 @@ pub fn mac_access_selected(this: Obj, cmd: objc.ObjcSel) -> bool {
     provide { Cocoa } { if access_entry(this) is .Some(e) { e.state.selected == .Some(true) } else { false } }
 }
 
+@c_fn("ichor_mac_access_set_selected")
+pub fn mac_access_set_selected(this: Obj, cmd: objc.ObjcSel, on: bool) {
+    provide { Cocoa } { let _ = access_act(this, .Select(if on { .Add } else { .Remove })) }
+}
+
 @c_fn("ichor_mac_access_expanded")
 pub fn mac_access_expanded(this: Obj, cmd: objc.ObjcSel) -> bool {
     provide { Cocoa } { if access_entry(this) is .Some(e) { e.state.expanded == .Some(true) } else { false } }
@@ -548,6 +578,101 @@ pub fn mac_access_up(this: Obj, cmd: objc.ObjcSel) -> bool { provide { Cocoa } {
 @c_fn("ichor_mac_access_down")
 pub fn mac_access_down(this: Obj, cmd: objc.ObjcSel) -> bool { provide { Cocoa } { access_act(this, .Step { up: false }) } }
 
+// What AppKit asks about a table. Only the rows near the viewport have nodes. A tool gets those as the rows, and
+// their index and the number of rows say where they are among all.
+
+/// What lies in the table and has this role.
+priv fn access_of_table(this: Obj, role: ichor.access.Role) -> Option<(u64, Vec<ichor.core.NodeId>)> needs { Cocoa } {
+    let .Some((h, id)) = access_node(this) else { return .None }
+    let out: Vec<ichor.core.NodeId> = []
+    for c in access_inside(h, id) { if access_role_of(h, c) == role { out.push(c) } }
+    .Some((h, out))
+}
+
+@c_fn("ichor_mac_access_rows")
+pub fn mac_access_rows(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } { if access_of_table(this, .Row) is .Some((h, rows)) { .Some(access_array(h, rows)) } else { .None } }
+}
+
+@c_fn("ichor_mac_access_headers")
+pub fn mac_access_headers(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } { if access_of_table(this, .ColumnHeader) is .Some((h, headers)) { .Some(access_array(h, headers)) } else { .None } }
+}
+
+@c_fn("ichor_mac_access_selected_rows")
+pub fn mac_access_selected_rows(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, rows)) = access_of_table(this, .Row) else { return .None }
+        let out: Vec<ichor.core.NodeId> = []
+        for id in rows { if access_with(h, { mut a => a.mirror.entry(id).state.selected == .Some(true) }) { out.push(id) } }
+        .Some(access_array(h, out))
+    }
+}
+
+/// Selects these rows and no others. Without any, one is selected alone and then taken out, so that rows without
+/// a node go too.
+@c_fn("ichor_mac_access_set_selected_rows")
+pub fn mac_access_set_selected_rows(this: Obj, cmd: objc.ObjcSel, list: Option<Obj>) {
+    provide { Cocoa, CocoaAccess } {
+        let count = if list is .Some(l) { Cocoa.array_count(l) } else { 0 }
+        if list is .Some(l) { for i in 0..count { let _ = access_act(Cocoa.array_at(l, i), .Select(if i == 0 { .Only } else { .Add })) } }
+        if count == 0 && access_of_table(this, .Row) is .Some((h, rows)) && !rows.is_empty() {
+            let first = access_object(h, rows[0])
+            if access_act(first, .Select(.Only)) { let _ = access_act(first, .Select(.Remove)) }
+        }
+    }
+}
+
+@c_fn("ichor_mac_access_row_count")
+pub fn mac_access_row_count(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) && e.grid is .Size { rows, .. } { rows.to_i64() } else { 0 } }
+}
+
+@c_fn("ichor_mac_access_column_count")
+pub fn mac_access_column_count(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) && e.grid is .Size { columns, .. } { columns.to_i64() } else { 0 } }
+}
+
+/// The cell in a column and a row, if that row has a node.
+@c_fn("ichor_mac_access_cell")
+pub fn mac_access_cell(this: Obj, cmd: objc.ObjcSel, column: i64, row: i64) -> Option<Obj> {
+    provide { Cocoa } {
+        let .Some((h, rows)) = access_of_table(this, .Row) else { return .None }
+        for r in rows {
+            if access_grid(h, r) != ichor.access.Grid.Row(row.to_u64()) { continue }
+            for c in access_inside(h, r) { if access_grid(h, c) == ichor.access.Grid.Column(column.to_u64()) { return .Some(access_object(h, c)) } }
+        }
+        .None
+    }
+}
+
+priv fn access_grid(h: u64, id: ichor.core.NodeId) -> ichor.access.Grid { access_with(h) { mut a => a.mirror.entry(id).grid } }
+
+/// Which row this is, or which column a header is in.
+@c_fn("ichor_mac_access_index")
+pub fn mac_access_index(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { match e.grid { .Row(i) | .Column(i) => i.to_i64(), _ => 0 } } else { 0 } }
+}
+
+/// The row of a cell, as a range of one. The row is the node around it.
+@c_fn("ichor_mac_access_row_range")
+pub fn mac_access_row_range(this: Obj, cmd: objc.ObjcSel) -> TextRange {
+    provide { Cocoa } {
+        if access_node(this) is .Some((h, id)) && access_grid(h, access_parent(h, id)) is .Row(i) { TextRange { at: i, len: 1 } } else { TextRange { at: 0, len: 0 } }
+    }
+}
+
+@c_fn("ichor_mac_access_column_range")
+pub fn mac_access_column_range(this: Obj, cmd: objc.ObjcSel) -> TextRange {
+    provide { Cocoa } { if access_entry(this) is .Some(e) && e.grid is .Column(i) { TextRange { at: i, len: 1 } } else { TextRange { at: 0, len: 0 } } }
+}
+
+/// `NSAccessibilitySortDirection`: 0 for a column that the rows are not sorted by.
+@c_fn("ichor_mac_access_sorted")
+pub fn mac_access_sorted(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { match access_entry(this).and_then({ move e => e.sorted }) { .Some(.Ascending) => 1, .Some(.Descending) => 2, .None => 0 } }
+}
+
 /// AppKit has no constant for this one.
 priv const REVEAL: str = "AXScrollToVisible"
 
@@ -594,8 +719,21 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "setAccessibilitySelectedTextRange:" || name == "setAccessibilitySelectedText:" { return false }
         if name == "accessibilityNumberOfCharacters" || name == "accessibilitySelectedTextRange" || name == "accessibilitySelectedText" || name == "accessibilityStringForRange:" { return e.role is .TextField }
         if name == "isAccessibilitySelected" { return e.state.selected.is_some() }
+        if name == "setAccessibilitySelected:" { return e.can.select }
+        if name == "accessibilityIndex" { return e.role is .Row | .ColumnHeader }
+        if name == "accessibilityRowIndexRange" || name == "accessibilityColumnIndexRange" { return e.role is .Cell }
+        if name == "accessibilitySortDirection" { return e.role is .ColumnHeader && e.can.press }
+        if access_is_table_only(name) { return e.role is .Table }
         if name == "isAccessibilityExpanded" { return e.state.expanded.is_some() }
         CocoaAccess.super_allows(this, access_with(access_handle(this)) { mut a => a.element }, sel)
+    }
+}
+
+priv fn access_is_table_only(name: str) -> bool {
+    match name {
+        "accessibilityRows" | "accessibilityVisibleRows" | "accessibilitySelectedRows" | "setAccessibilitySelectedRows:" => true
+        "accessibilityRowCount" | "accessibilityColumnCount" | "accessibilityColumnHeaderUIElements" | "accessibilityCellForColumn:row:" => true
+        _ => false
     }
 }
 
@@ -632,6 +770,18 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_down") fn down() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
     @c_symbol("ichor_mac_access_actions") fn actions() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_perform") fn perform() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
+    @c_symbol("ichor_mac_access_set_selected") fn set_selected() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
+    @c_symbol("ichor_mac_access_rows") fn rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_headers") fn headers() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_selected_rows") fn selected_rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_set_selected_rows") fn set_selected_rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Option<Obj>) -> ()>;
+    @c_symbol("ichor_mac_access_row_count") fn row_count() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_column_count") fn column_count() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_cell") fn cell() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, i64, i64) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_index") fn index() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_row_range") fn row_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
+    @c_symbol("ichor_mac_access_column_range") fn column_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
+    @c_symbol("ichor_mac_access_sorted") fn sorted() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
     @c_symbol("ichor_mac_access_allows") fn allows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, objc.ObjcSel) -> bool>;
 }
 
@@ -682,6 +832,19 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityPerformIncrement", AccessMethods.up(), "B@:")
     mac_method(mut b, c"accessibilityPerformDecrement", AccessMethods.down(), "B@:")
     mac_method(mut b, c"accessibilityActionNames", AccessMethods.actions(), "@@:")
+    mac_method(mut b, c"setAccessibilitySelected:", AccessMethods.set_selected(), "v@:B")
+    mac_method(mut b, c"accessibilityRows", AccessMethods.rows(), "@@:")
+    mac_method(mut b, c"accessibilityVisibleRows", AccessMethods.rows(), "@@:")
+    mac_method(mut b, c"accessibilitySelectedRows", AccessMethods.selected_rows(), "@@:")
+    mac_method(mut b, c"setAccessibilitySelectedRows:", AccessMethods.set_selected_rows(), "v@:@")
+    mac_method(mut b, c"accessibilityRowCount", AccessMethods.row_count(), "q@:")
+    mac_method(mut b, c"accessibilityColumnCount", AccessMethods.column_count(), "q@:")
+    mac_method(mut b, c"accessibilityColumnHeaderUIElements", AccessMethods.headers(), "@@:")
+    mac_method(mut b, c"accessibilityCellForColumn:row:", AccessMethods.cell(), "@@:qq")
+    mac_method(mut b, c"accessibilityIndex", AccessMethods.index(), "q@:")
+    mac_method(mut b, c"accessibilityRowIndexRange", AccessMethods.row_range(), "$RANGE@:")
+    mac_method(mut b, c"accessibilityColumnIndexRange", AccessMethods.column_range(), "$RANGE@:")
+    mac_method(mut b, c"accessibilitySortDirection", AccessMethods.sorted(), "q@:")
     mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
     mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
 }
