@@ -206,3 +206,113 @@ test "a warm window of 200 icons allocates nothing" {
     show_again(mut ui, mut me, mut scene, mut list)
     assert scene.outlines.len() == 200 && !ui.dirty
 }
+
+/// A row that starts at (`x`, `y`) and slides there from `slide`: an icon, letters, and a canvas with the
+/// drawing of the icon.
+struct Ledge { icon: ichor.scene.Scene, x: f32 = 0.0, y: f32 = 0.0, slide: ichor.Point = ichor.Point {} }
+
+fn ledge(mut ui: ichor.Ui, mut me: Ledge) {
+    ui.column(pad: ichor.Edges { left: me.x, top: me.y }) { ui =>
+        ui.row() { ui =>
+            ui.animate(enter: .Some(ichor.motion.Look { offset: me.slide }))
+            ui.icon(me.icon, "icon")
+            ui.text("Hx")
+            ui.canvas(width: .Fixed(24.0), height: .Fixed(24.0)) { s => s.place(.window(), me.icon) }
+        }
+    }
+}
+
+/// A drawing that fills its square, so that whatever is cut off or lies between pixels shows.
+priv fn block() -> ichor.scene.Scene fails { ichor.scene.SvgError } {
+    ichor.scene.Scene.svg("<svg viewBox=\"0 0 24 24\"><rect width=\"24\" height=\"24\"/></svg>")?
+}
+
+/// The pixels that a list fills for the outlines `from..to` of its scene.
+priv fn filled(d: ichor.scene.DrawList, from: u32, to: u32) -> ichor.scene.PixelBox {
+    let out = ichor.scene.PixelBox { x0: 0xffff, y0: 0xffff, x1: 0, y1: 0 }
+    for b in d.batches {
+        if !(b.kind is .Outlines) { continue }
+        for s in d.slots[b.first.to_u64()..(b.first + b.count).to_u64()] {
+            let n = d.patches[s.index].outline
+            if n < from || n >= to { continue }
+            out.x0 = std.num.min(out.x0, s.pixels.x0)
+            out.y0 = std.num.min(out.y0, s.pixels.y0)
+            out.x1 = std.num.max(out.x1, s.pixels.x1)
+            out.y1 = std.num.max(out.y1, s.pixels.y1)
+        }
+    }
+    out
+}
+
+test "an icon fills whole pixels wherever it is, and nothing of it is cut off" {
+    let me = Ledge { icon: block()? }
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let list = ichor.scene.DrawList.new()
+    for scale in [1.0f32, 1.5, 2.0] {
+        for n in 0..64u64 {
+            let ui = ichor.Ui.new(WINDOW, scale)
+            me.x = 4.0 + (n % 8).to_f32() / 8.0 / scale
+            me.y = 6.0 + (n / 8).to_f32() / 8.0 / scale
+            ui.build(mut me, ledge)
+            ui.paint(mut scene)
+            // Its box stays where layout puts it, in steps of a 64th of a point.
+            let r = ui.rect(ui.find(.Text, "icon") ?? ui.tree.root())
+            assert std.f32.abs(r.x - me.x) < 0.01 && std.f32.abs(r.y - me.y) < 0.01 && r.w == 16.0 && r.h == 16.0
+            // The canvas is drawn exactly where layout puts it, after the letters.
+            let free = scene.scopes[scene.outlines[1].scope.raw].transform
+            assert free == ichor.scene.Transform.translate(ui.rect(ui.find(.Text, "Hx") ?? ui.tree.root()).right(), r.y)
+            let it = scene.items[0]
+            assert it.kind == .Outline && std.f32.abs(it.bounds.x1 - it.bounds.x0 - 16.0) < 0.001 && std.f32.abs(it.bounds.y1 - it.bounds.y0 - 16.0) < 0.001
+            scene.items.truncate(1)
+            list.build(scene, scale)
+            let side = (16.0 * scale).to_u16()
+            let at = filled(list, 0, 1)
+            // From the half on it goes to the next pixel.
+            assert at.x0 == (4.0 * scale).to_u16() + (if n % 8 < 4 { 0 } else { 1 })
+            assert at.y0 == (6.0 * scale).to_u16() + (if n / 8 < 4 { 0 } else { 1 })
+            assert at.x1 - at.x0 == side && at.y1 - at.y0 == side
+            // Every pixel in there is covered in full.
+            let area: u64 = 0
+            for s in list.slots {
+                assert s.opacity == 1.0
+                area += (s.pixels.x1 - s.pixels.x0).to_u64() * (s.pixels.y1 - s.pixels.y0).to_u64()
+            }
+            assert area == side.to_u64() * side.to_u64()
+            for c in list.coverage { assert c == 255 }
+        }
+    }
+}
+
+test "a sliding icon steps from pixel to pixel in the same frames as the letters beside it" {
+    provide { std.sys.Host } {
+        for (scale, slide) in [(1.0f32, ichor.Point { x: 4.0, y: 9.0 }), (2.0, ichor.Point { x: -2.5, y: 6.0 }), (1.5, ichor.Point { x: 0.0, y: -5.0 })] {
+            let ui = ichor.Ui.new(WINDOW, scale)
+            ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+            let me = Ledge { icon: block()?, x: 10.3, y: 20.4, slide }
+            ui.build(mut me, ledge)
+            let scene = ichor.scene.Scene.new(WINDOW)
+            let list = ichor.scene.DrawList.new()
+            let apart: Option<(i32, i32)> = .None
+            let last: Option<(i32, i32)> = .None
+            let steps: u64 = 0
+            let n: u64 = 0
+            loop {
+                ui.paint(mut scene, .Some(T0 + n * TICK))
+                list.build(scene, scale)
+                let icon = filled(list, 0, 1)
+                let letter = Option<ichor.scene.PixelBox>.None
+                for b in list.batches { if b.kind is .Glyphs(_) { letter = .Some(list.slots[b.first].pixels) } }
+                let .Some(l) = letter else { assert false; break }
+                let here = (icon.x0.to_i32(), icon.y0.to_i32())
+                let gap = (l.x0.to_i32() - here.0, l.y0.to_i32() - here.1)
+                if apart is .Some(g) { assert g == gap }
+                apart = .Some(gap)
+                if last is .Some(p) && p != here { steps += 1 }
+                last = .Some(here)
+                n += 1
+                if !ui.dirty { break }
+            }
+            assert steps >= 5 && n > 20
+        }
+    }
+}
