@@ -275,6 +275,17 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 - **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
 - **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
 
+## Letters typed in a menu go to an entry
+
+**Typing "sa" in an open menu, submenu or select moves the focus to the first entry that begins with it,** large or small. A second without a letter, or a key that moves the focus, ends the word. The rules are those of the lists in a browser, with two additions:
+
+- **Space belongs to the word only if a name goes on with it.** After "new", Space leads on to "New file". After "n" it picks the entry, as it does without a word.
+- **A letter that leads to no name is left out.** So "sxa" finds "Save" too, and what `Ui.kept` has to hold is never longer than a name.
+- The same letter again goes to the next entry that begins with it, and around.
+- **An open menu keeps all letters from what is around it,** also from the text of an editor and from shortcuts that are a plain letter. They would work on something behind the menu. This is new only for popovers with entries. Without any, letters still go on.
+- In a `ui.list` inside a menu, only the rows that are drawn can be found, because only the view knows the names of the others.
+- An accent has to be typed: "e" does not find "Écrire".
+
 ## Page Up and Page Down ask the list for a row
 
 **`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
