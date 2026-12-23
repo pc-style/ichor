@@ -16,6 +16,8 @@ pub struct Document {
     /// The caret belongs to the text before it. This matters where a long line goes on below, and where the
     /// writing direction changes: one place in the text is then two places on the screen.
     priv before: bool
+    /// How often the caret was put somewhere. An editor then shows it, but not when it only moved along with its text.
+    priv went: u64
     /// Names the text that was saved last.
     priv saved: u64
     /// The line that is being looked at.
@@ -23,7 +25,7 @@ pub struct Document {
     priv colors: Colors
     /// In the order of the text of the revision `noted`, and how long the longest one is.
     priv notes: Vec<Note>
-    priv noted: u32
+    priv noted: u64
     priv longest: u32
     /// Where `go_to_note` went, while the editor shows what is said there.
     priv shown: Option<u32>
@@ -54,7 +56,7 @@ pub struct CaretOptions {
 pub fn Document.new(text: str, options: DocumentOptions = DocumentOptions {}) -> Document requires text.len() <= std.u32.MAX.to_u64() {
     let buffer = ichor.buffer.Buffer.new(text)
     let saved = buffer.stamp()
-    Document { buffer, carets: [at_place(0)], before: false, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
+    Document { buffer, carets: [at_place(0)], before: false, went: 0, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
 }
 
 pub impl std.Eq for Document {
@@ -128,7 +130,13 @@ pub fn Document.edit(mut d: Document, edits: [ichor.buffer.Edit]) {
     d.shown = .None
     d.move_notes()
     let s = d.carets[0]
-    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(s.anchor), caret: d.settle(s.caret) }
+    d.carry(s.anchor, s.caret)
+}
+
+/// Says where the selection is after a change that the user did not make.
+fn Document.carry(mut d: Document, anchor: u32, caret: u32) {
+    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(anchor), caret: d.settle(caret) }
+    d.buffer.put_carets(d.carets)
 }
 
 /// Puts the caret at a place in the text.
@@ -167,6 +175,7 @@ pub fn Document.press(mut d: Document, at: u32, unit: Unit, options: CaretOption
         s = if from < first { ichor.buffer.Selection { anchor: last, caret: from } } else { ichor.buffer.Selection { anchor: first, caret: to } }
     }
     d.carets[0] = s
+    d.went += 1
     d.shown = .None
     d.before = s.caret > s.anchor
 }
@@ -177,17 +186,85 @@ pub fn Document.press(mut d: Document, at: u32, unit: Unit, options: CaretOption
 pub fn Document.insert(mut d: Document, new: str, written: bool = false) {
     let (from, to) = d.selected()
     let how: ichor.buffer.Kind = if written || is_cluster(new) { .Typing } else { .Other }
-    if is_plain(new) { d.replace(from, to, new, how) } else {
+    if is_plain(new) { d.change(from, to, new, how) } else {
         let kept = with_breaks(new, d.buffer.text().line_break())
-        d.replace(from, to, kept, how)
+        d.change(from, to, kept, how)
     }
 }
 
-/// Starts a new line at the caret.
-pub fn Document.insert_break(mut d: Document) {
+/// Starts a new line at the caret. With `indented` it begins with the spaces and tabs that the line has before the caret
+/// and before its text. If nothing else is before the caret, they move there, so that no line is left with spaces only.
+pub fn Document.insert_break(mut d: Document, indented: bool = false) {
     let (from, to) = d.selected()
     let new = d.buffer.text().line_break()
-    d.replace(from, to, new, .Typing)
+    if indented {
+        let p = d.buffer.text().place(from)
+        let start = d.look_at(p.line)
+        let n = std.num.min(blank(d.scratch), p.column.to_u64())
+        new.push(d.scratch[0..n])
+        if n == p.column.to_u64() { from = start }
+    }
+    d.change(from, to, new, .Typing)
+}
+
+/// Moves the selected lines in by `step`, which is a tab or some spaces, or out with `back`. What is selected stays so,
+/// and lines without text stay empty. Without a selection, or with a part of one line selected, `step` goes in at the caret
+/// instead. Spaces then go up to the next column that is a multiple of them. The user can undo it at once.
+///
+/// `ui.editor` does this for Tab and Shift+Tab when it has an `indent`.
+pub fn Document.indent(mut d: Document, step: str, back: bool = false) requires !step.is_empty() {
+    let (from, to) = d.selected()
+    let (first, last) = (d.buffer.text().place(from).line, d.buffer.text().place(to).line)
+    let start = d.look_at(first)
+    if !back && first == last && (from == to || from > start || to < d.buffer.text().line_end(last)) {
+        let over = if step == "\t" { 0 } else { columns(d.scratch[0..(from - start).to_u64()], step.len()) % step.len() }
+        let new = step[over..].clone()
+        return d.change(from, to, new, .Other)
+    }
+    // One that ends where a line begins takes nothing of that line in.
+    if last > first && to == d.buffer.text().line_start(last) { last -= 1 }
+    let edits: Vec<ichor.buffer.Edit> = []
+    for line in first..=last {
+        let at = d.look_at(line)
+        if !back { if !d.scratch.is_empty() { edits.push(ichor.buffer.Edit { at, add: step.clone() }) } } else {
+            let cut = out_by(d.scratch, step)
+            if cut > 0 { edits.push(ichor.buffer.Edit { at, cut }) }
+        }
+    }
+    if edits.is_empty() { return }
+    let s = d.carets[0]
+    d.edit(edits)
+    // From the start of a line on it still takes in the whole line.
+    if from < to && from == start {
+        let now = d.carets[0]
+        if s.anchor < s.caret { d.carry(start, now.caret) } else { d.carry(now.anchor, start) }
+    }
+}
+
+/// How many spaces and tabs a line begins with.
+priv fn blank(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
+/// How wide a text is in columns, when a tab goes to the next multiple of `step`.
+priv fn columns(text: str, step: u64) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    while at < text.len() {
+        n = if text.byte(at) == '\t' { (n / step + 1) * step } else { n + 1 }
+        at = text.next_grapheme(at)
+    }
+    n
+}
+
+/// How many bytes a line loses when it moves out by `step`: a tab, or as many spaces. A tab counts as four of them.
+priv fn out_by(line: str, step: str) -> u32 {
+    if line.starts_with("\t") { return 1 }
+    let most: u64 = if step == "\t" { 4 } else { step.len() }
+    let n: u64 = 0
+    while n < most && n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n.to_u32()
 }
 
 /// Deletes the selection, or else everything up to where the step leads. Where that is nothing, as at the
@@ -207,7 +284,7 @@ pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
         to = std.num.max(to, end)
     }
     if from == to { return false }
-    d.replace(from, to, "", if back { .DeleteBack } else { .DeleteForward })
+    d.change(from, to, "", if back { .DeleteBack } else { .DeleteForward })
     true
 }
 
@@ -215,7 +292,7 @@ pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
 /// together with it.
 pub fn Document.drop_selection(mut d: Document) {
     let (from, to) = d.selected()
-    d.replace(from, to, "", .Typing)
+    d.change(from, to, "", .Typing)
 }
 
 /// Takes back the last step and selects what was selected before it. Returns whether there was one.
@@ -235,6 +312,7 @@ priv fn Document.take_carets(mut d: Document, move found: Option<Vec<ichor.buffe
     d.shown = .None
     d.move_notes()
     d.carets = move carets
+    d.went += 1
     d.before = true
     true
 }
@@ -247,6 +325,7 @@ priv fn is_cluster(text: str) -> bool { !text.is_empty() && text.next_grapheme(0
 
 priv fn Document.put(mut d: Document, at: u32, before: bool, extend: bool) {
     d.carets[0] = ichor.buffer.Selection { anchor: if extend { d.carets[0].anchor } else { at }, caret: at }
+    d.went += 1
     d.shown = .None
     d.before = before
 }
@@ -306,7 +385,7 @@ priv fn Document.around(mut d: Document, at: u32, before: bool, unit: Unit) -> (
     (t.line_start(line), if line + 1 < t.lines() { t.line_start(line + 1) } else { t.len() })
 }
 
-priv fn Document.replace(mut d: Document, from: u32, to: u32, new: str, how: ichor.buffer.Kind) {
+priv fn Document.change(mut d: Document, from: u32, to: u32, new: str, how: ichor.buffer.Kind) {
     if from == to && new.is_empty() { return }
     d.buffer.apply([ichor.buffer.Edit { at: from, cut: to - from, add: new.clone() }], how, mut d.carets)
     d.shown = .None

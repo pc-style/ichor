@@ -238,7 +238,7 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
                 if goes { let _ = me.text.go_to_note(k.mods.shift) }
                 goes
             }?
-            ui.editor("Source", mut me.text, focus: true, numbers: true, style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
+            ui.editor("Source", mut me.text, focus: true, numbers: true, indent: "    ", style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
         }
     } catch { ichor.Done {} => {} }
 }
@@ -250,11 +250,17 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
+**For code, set `indent` to what Tab writes**, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter begins the new line as far in as the one before. Without a selection, Tab writes spaces up to the next column. **To leave the editor with the keyboard, press Escape and then Tab** or Shift+Tab. Anything else that the user does there gives Tab back to the text. Nobody can guess that, so say it where your users look for help. `me.text.indent("    ")` does the same as Tab, for a menu.
+
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
 To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
+
+When another program has changed the file, read it again and call `me.text.replace(new)`. Only what differs changes, so the caret, the notes and what the user is reading stay in place, and one undo brings back what they had. Then call `me.text.mark_saved(me.text.stamp())`, because the text is what the file says.
+
+For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
