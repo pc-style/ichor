@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text and cannot mark errors.
+- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
@@ -219,7 +219,9 @@ The editor fills the height that it is given, so the column around it needs one.
 
 For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
 
-Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. The others are made for a dark background, so a light editor has to set all of them. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
+Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. They are made for a dark background, and `ichor.CODE_LIGHT` has all of them for a light one. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
+
+To mark what a compiler has found, call `me.text.put_notes(found, revision)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.text().revision` when you ask for it. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since, and you check again. A note moves with its text and goes when its first or its last character does. The messages are yours to show, such as in a list below the editor. For a light editor there is `note_colors: ichor.NOTES_LIGHT`.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
