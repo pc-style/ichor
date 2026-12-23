@@ -66,7 +66,7 @@ priv struct Drawn {
     id: ichor.core.NodeId
     /// Its top in the viewport.
     y: f32
-    /// The focused row, drawn away from its place because it is out of view.
+    /// The row with the focus or the pressed one, drawn away from its place because it is out of view.
     apart: bool
 }
 
@@ -105,6 +105,7 @@ priv enum Seek {
     /// the held one, or for one that was nearer to it.
     Moved { row: Drawn, to: u64 }
     Focused
+    Pressed
     Target
     /// The outermost rows of the last run that are still in the list. What lies between them is drawn
     /// again, or a row that stays in view would lose what it keeps in the interface.
@@ -177,7 +178,9 @@ struct List {
     above: Option<(u64, u64)> = .None
     focused: Option<Drawn> = .None
     target: Option<Drawn> = .None
+    pressed: Option<Drawn> = .None
     focus_at: Option<u64> = .None
+    press_at: Option<u64> = .None
     target_at: Option<u64> = .None
     order: Vec<u64> = []
     turn: u64 = 0
@@ -196,7 +199,7 @@ struct List {
 /// ```
 ///
 /// `key` names a row, whatever its index. No two rows share one. What a row keeps in the interface goes
-/// when it is out of view, except for the row that has the focus.
+/// when it is out of view, except for the row that has the focus and the one that is pressed.
 @inline
 pub fn Ui.list<S>(mut ui: Ui, mut state: S, count: u64, key: (S, u64) -> u64, options: ListOptions = ListOptions {}, body: (mut Ui, mut S, u64) -> () fails E, @caller site: std.Site) fails E {
     let box = ui.open_list(site, count, options)
@@ -221,11 +224,12 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
     if k == ui.lists.len() { ui.lists.push(List { id }) }
     ui.open_lists.push(k)
     let focused = ui.drawn_around(k, ui.input.focused())
+    let pressed = ui.drawn_around(k, ui.pressed_node())
     let input = ui.pass is .Input
     let target = if input { ui.drawn_around(k, .Some(ui.target)) } else { Option<Drawn>.None }
     ui.lists[k].repeats = ui.repeats
     if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
-    ui.lists[k].begin(count, options, !input, focused, target, ui.size.h)
+    ui.lists[k].begin(count, options, !input, focused, pressed, target, ui.size.h)
     box
 }
 
@@ -286,6 +290,30 @@ fn Ui.list_at(ui: Ui, id: ichor.core.NodeId) -> Option<u64> {
     .None
 }
 
+/// The innermost node that a button went down on, until it is up again. Its row stays drawn, or it would
+/// not hear how the press goes on and ends.
+priv fn Ui.pressed_node(ui: Ui) -> Option<ichor.core.NodeId> {
+    let n = ui.input.state.press.len()
+    if n > 0 { .Some(ui.input.state.press[n - 1]) } else { .None }
+}
+
+/// How much further down `node` would be if every row was drawn. That is 0 unless it is in a row that is
+/// out of view and drawn beside those in view. Rows that are not drawn count with the average height.
+fn Ui.skipped_above(ui: Ui, node: ichor.core.NodeId) -> f32 {
+    let by: f32 = 0.0
+    for k in 0..ui.lists.len() {
+        let .Some(r) = ui.drawn_around(k, .Some(node)) else { continue }
+        if !r.apart { continue }
+        let l = ui.lists[k].plan
+        let (from, to) = if r.index < l.first { (r.index, l.first) } else { (l.last, r.index + 1) }
+        let n = to - from
+        for d in ui.lists[k].rows { if d.index >= from && d.index < to { n -= 1 } }
+        let room = n.to_f32() * ui.lists[k].stride
+        by += if r.index < l.first { 0.0 - room } else { room }
+    }
+    by
+}
+
 /// The row of list `k` that `node` is in.
 fn Ui.drawn_around(ui: Ui, k: u64, node: Option<ichor.core.NodeId>) -> Option<Drawn> {
     let .Some(id) = node else { return .None }
@@ -311,8 +339,9 @@ priv fn Ui.is_in_view(ui: Ui, k: u64, r: Drawn) -> bool {
 fn Ui.keeps_left_row(ui: Ui) -> bool {
     for k in 0..ui.lists.len() {
         let focused = ui.drawn_around(k, ui.input.focused())
+        let pressed = ui.drawn_around(k, ui.pressed_node())
         for r in ui.lists[k].rows {
-            if r.apart && !(focused is .Some(f) && f.id == r.id) { return true }
+            if r.apart && !(focused is .Some(f) && f.id == r.id) && !(pressed is .Some(p) && p.id == r.id) { return true }
         }
     }
     false
@@ -327,15 +356,17 @@ fn Ui.sweep_lists(mut ui: Ui) {
     }
 }
 
-priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool, focused: Option<Drawn>, target: Option<Drawn>, window: f32) {
+priv fn List.begin(mut l: List, count: u64, options: ListOptions, drawing: bool, focused: Option<Drawn>, pressed: Option<Drawn>, target: Option<Drawn>, window: f32) {
     l.drawing = drawing
     l.size = count
     l.now = l.plan
     l.follow = options.follow
     l.show = options.show
     l.focused = focused
+    l.pressed = pressed
     l.target = target
     l.focus_at = .None
+    l.press_at = .None
     l.target_at = .None
     l.was = 0
     l.is_now = 0
@@ -379,7 +410,8 @@ priv fn List.look_for(mut l: List, what: Seek) {
             }
         }
         .Moved { .. } => {}
-        .Focused => match l.focused { .Some(r) => l.look_near(r), .None => l.look_for(.Target) }
+        .Focused => match l.focused { .Some(r) => l.look_near(r), .None => l.look_for(.Pressed) }
+        .Pressed => match l.pressed { .Some(r) => l.look_near(r), .None => l.look_for(.Target) }
         .Target => match l.target { .Some(r) => l.look_near(r), .None => l.look_for(.First) }
         .First => if l.past.all { l.look_for_past(0) } else { l.look_for(.Shown) }
         .Last => l.look_for_past(l.past.rows.len() - 1)
@@ -464,14 +496,14 @@ priv fn List.hear(mut l: List, key: u64) {
             if r.index < index { l.settle_on(row, to) } else if r.index < row.index { l.look_for(.Moved { row: r, to: at }) }
         }
         // Rows were removed, and those around this one have closed up. Do not go through the whole list.
-        .Clicked | .Focused | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
+        .Clicked | .Focused | .Pressed | .Target => if l.size < l.count && l.closed_up(key, at) { l.found(.None) }
         .First | .Last | .Shown | .Draw => {}
     }
 }
 
 /// Whether a search of this run is about the row with `key`.
 priv fn List.is_sought(l: List, key: u64) -> bool {
-    (l.now.hold is .Top { key: .Some(k), .. } && k == key) || (l.focused is .Some(f) && f.key == key) || (l.target is .Some(t) && t.key == key)
+    (l.now.hold is .Top { key: .Some(k), .. } && k == key) || (l.focused is .Some(f) && f.key == key) || (l.pressed is .Some(p) && p.key == key) || (l.target is .Some(t) && t.key == key)
 }
 
 /// The row of the last run with `key`, if it was among those in view.
@@ -516,6 +548,10 @@ priv fn List.found(mut l: List, at: Option<u64>) {
         }
         .Focused => {
             l.focus_at = at
+            l.look_for(.Pressed)
+        }
+        .Pressed => {
+            l.press_at = at
             l.look_for(.Target)
         }
         .Target => {
@@ -670,14 +706,11 @@ priv fn List.line_up(mut l: List) {
     l.turn = 0
     l.past.at = 0
     l.step = 0
-    let (a, b) = match (l.focus_at, l.target_at) {
-        (.Some(f), .Some(t)) => if f == t { (l.focus_at, Option<u64>.None) } else if f < t { (l.focus_at, l.target_at) } else { (l.target_at, l.focus_at) }
-        (_, .None) => (l.focus_at, Option<u64>.None)
-        (.None, _) => (l.target_at, Option<u64>.None)
-    }
-    for i in [a, b] { if i is .Some(at) && at < l.now.first { l.order.push(at) } }
     for i in l.now.first..l.now.last { l.order.push(i) }
-    for i in [a, b] { if i is .Some(at) && at >= l.now.last { l.order.push(at) } }
+    for i in [l.focus_at, l.press_at, l.target_at] {
+        if i is .Some(at) && (at < l.now.first || at >= l.now.last) && !l.order.contains(at) { l.order.push(at) }
+    }
+    l.order.sort_unstable()
 }
 
 /// Makes a build what the next run starts from.
@@ -1093,6 +1126,11 @@ priv fn Ui.look_ahead<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
         let page = l.last - l.first
         if !r.apart {
             let near = if back { ui.first_control(list, .Some(id)) } else { ui.control_after(id.slot, list) }
+            // Between a pressed row that is out of view and the others there are rows that are not drawn.
+            while near is .Some(c) && ui.drawn_around(k, near) is .Some(n) && n.apart {
+                near = ui.control_after(c.slot, list)
+                if near == .Some(id) { near = .None }
+            }
             if near.is_some() { return true }
             if if back { l.first == 0 } else { l.last == ui.lists[k].count } { return false }
             page = std.num.min(page, BRIDGE)
@@ -1142,6 +1180,12 @@ priv fn Ui.go_to_edge<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
     let rows: u64 = 0
     let .Some(at) = ui.list_at(list) else { return false }
     let plan = ui.lists[at].plan
+    if ui.drawn_around(at, .Some(id)) is .Some(r) && r.apart {
+        // `id` is in the pressed row, which is out of view. If the focus stays there, so does the list.
+        let page = plan.last - plan.first
+        let count = ui.lists[at].count
+        plan = if r.index < plan.first { Plan { hold: .Above, first: r.index, last: std.num.min(r.index + page, count) } } else { Plan { hold: .Below, first: minus(r.index + 1, page), last: r.index + 1 } }
+    }
     for _ in 0..PAGES {
         let .Some(k) = ui.list_at(list) else { return false }
         let l = ui.lists[k].plan
@@ -1154,7 +1198,7 @@ priv fn Ui.go_to_edge<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.cor
         if found is .Some(to) && to != id && ui.input.focus(ui.targets, .Some(to)) { return true }
         if rows == count { break }
     }
-    // Nothing there. The list goes back to where it was.
+    // Nothing there. The list goes back to where it was, or to the row of `id`.
     if ui.list_at(list) is .Some(k) { ui.lists[k].plan = plan }
     ui.run_view(mut state, view)
     false
