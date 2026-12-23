@@ -74,12 +74,12 @@ priv struct Item {
     leaving: bool = false
 }
 
-/// The fill of a node that fades, as the picture with this number was to show it in the end.
+/// The colors of a node that fades, as the picture with this number was to show them in the end.
 @derive(Copy)
 priv struct Painted {
     gen: u32 = 0
     picture: u64 = 0
-    fill: ichor.scene.Color = ichor.scene.Color {}
+    colors: Tint = Tint {}
 }
 
 /// Everything that `Ui` keeps for motion.
@@ -91,7 +91,7 @@ priv struct Mover {
     /// Boxes came, went or were placed since the last picture, so `items` has to be compared with it.
     stale: bool
     /// By slot, for nodes that fade.
-    fills: Vec<Painted>
+    painted: Vec<Painted>
     /// Counts the pictures.
     picture: u64
     /// While painting: the nodes around the current one that fade as a whole, outermost first.
@@ -100,7 +100,7 @@ priv struct Mover {
 }
 
 fn new_mover() -> Mover {
-    Mover { tracks: ichor.motion.Tracks.new(), items: [], of: [], stale: true, fills: [], picture: 1, fading: [], gone: [] }
+    Mover { tracks: ichor.motion.Tracks.new(), items: [], of: [], stale: true, painted: [], picture: 1, fading: [], gone: [] }
 }
 
 /// Where `id` is in `items`. It is added if it is not there yet.
@@ -163,16 +163,11 @@ fn Ui.still_shows(ui: Ui, slot: u32) -> bool {
 }
 
 /// A layer can be out before the box that it was opened in, and must not show again until that is gone
-/// too. The box of a modal takes along what dims the window.
+/// too.
 priv fn Ui.hide_gone_layers(mut ui: Ui) {
     for k in 0..ui.mover.gone.len() {
         let id = ui.mover.gone[k]
-        if !ui.tree.contains(id) || !is_going(ui.tree, ui.nodes, id.slot) { continue }
-        if ui.nodes[id.slot.to_u64()].layer is .Panel {
-            id = ui.tree.id_at(ui.tree.parent_of(id.slot))
-            ui.mover.gone[k] = id
-        }
-        if ui.tree.is_leaving(id.slot) { continue }
+        if !ui.tree.contains(id) || ui.tree.is_leaving(id.slot) || !is_going(ui.tree, ui.nodes, id.slot) { continue }
         let at = ui.mover.find(id.slot)
         ui.mover.items[at].box = .None
     }
@@ -307,19 +302,29 @@ fn Ui.next_painted(mut ui: Ui, mut scene: ichor.scene.Scene, slot: u32, mut walk
     }
 }
 
-/// Changes the fill of `style`, which the node in `slot` has now, to the one to draw on the way there
-/// from the fill in the last picture.
-fn Ui.fade_fill(mut ui: Ui, slot: u32, mut style: Style, at: Option<u64>) {
+/// Changes the colors of `style` and `ink`, which the node in `slot` has now, to those to draw on the
+/// way there from the last picture.
+fn Ui.fade_colors(mut ui: Ui, slot: u32, mut style: Style, mut ink: Ink, at: Option<u64>) {
     let id = ui.tree.id_at(slot)
-    while ui.mover.fills.len() <= slot.to_u64() { ui.mover.fills.push(Painted {}) }
-    let was = ui.mover.fills[slot]
-    let to = style.fill
-    ui.mover.fills[slot] = Painted { gen: id.gen, picture: ui.mover.picture, fill: to }
+    while ui.mover.painted.len() <= slot.to_u64() { ui.mover.painted.push(Painted {}) }
+    let was = ui.mover.painted[slot]
+    // Text that takes the color around it aims at where that color ends, not at where it is now.
+    let to = Tint { fill: style.fill, color: ink.goal, border_color: style.border_color }
+    ui.mover.painted[slot] = Painted { gen: id.gen, picture: ui.mover.picture, colors: to }
     let .Some(now) = at else { return }
-    if was.gen == id.gen && was.picture + 1 == ui.mover.picture && was.fill != to {
-        ui.mover.tracks.animate(id, .Color { from: lanes(was.fill), to: lanes(to) }, ichor.motion.Transition.fade(style.fade), now)
+    let seen = was.gen == id.gen && was.picture + 1 == ui.mover.picture
+    let from = if seen { was.colors } else { to }
+    style.fill = ui.fade_color(id, .Fill, from.fill, to.fill, style.fade, now)
+    ink.shown = ui.fade_color(id, .Text, from.color, to.color, style.fade, now)
+    style.border_color = ui.fade_color(id, .Border, from.border_color, to.border_color, style.fade, now)
+}
+
+/// The color to draw at `now` for one that is `to` from this picture on.
+priv fn Ui.fade_color(mut ui: Ui, id: ichor.core.NodeId, part: ichor.motion.Part, from: ichor.scene.Color, to: ichor.scene.Color, seconds: f32, now: u64) -> ichor.scene.Color {
+    if from != to {
+        ui.mover.tracks.animate(id, .Color { part, from: lanes(from), to: lanes(to) }, ichor.motion.Transition.fade(seconds), now)
     }
-    if ui.mover.tracks.color(id, now) is .Some(c) { style.fill = from_lanes(c) }
+    if ui.mover.tracks.color(id, part, now) is .Some(c) { from_lanes(c) } else { to }
 }
 
 /// Whether the picture painted for `at` is not the last one.
