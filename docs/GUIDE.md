@@ -80,7 +80,7 @@ Package {
 }
 ```
 
-`main` stays the same until section 9, so the next sections leave it out.
+`main` stays the same until section 10, so the next sections leave it out.
 
 ## 2. Change the state in a handler
 
@@ -128,7 +128,7 @@ test "each click adds a book" {
 
 A test names a control by its role and by the name that a screen reader says. It needs no position and no test ID. If a step cannot be done, because the button is missing, disabled or behind something, the test fails and prints what is on the screen.
 
-The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 6, 7 and 11. `blood test app` runs the tests.
+The state needs `@derive(Eq)` for this, and `Hash` for the tests of sections 7, 8 and 12. `blood test app` runs the tests.
 
 ## 4. Take text
 
@@ -178,7 +178,61 @@ s.see(.Text, "Books: 1")
 assert s.find(.TextField, "Title").value == ""
 ```
 
-## 5. Show a list
+## 5. Take a longer text
+
+`ui.field` holds one line. For notes about a book there is `ui.editor`, with as many lines as the user likes:
+
+```blood lab/guide/writing.blood
+@derive(Eq, Hash)
+struct Notes {
+    text: ichor.edit.Document
+    /// What the file says.
+    file: str
+}
+
+fn open(file: str) -> Notes { Notes { text: ichor.edit.Document.new(file), file: file.clone() } }
+
+fn Notes.save(mut me: Notes) {
+    me.file = me.text.read()
+    me.text.mark_saved(me.text.stamp())
+}
+
+fn notes(mut ui: ichor.Ui, mut me: Notes) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
+            ui.on_key() { k =>
+                let saves = k.down && k.name is .Enter && (k.mods.ctrl || k.mods.meta)
+                if saves { me.save() }
+                saves
+            }?
+            ui.editor("Notes", mut me.text, focus: true)?
+            ui.button("Save", focus_on_click: false, disabled: me.text.is_saved()) { me.save() }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+```
+
+A **document** is the text together with the caret, the selection and what can be undone. It belongs to the app, like the `str` of a field. `Document.new` makes one from a text, and `read` copies the whole text out again, so call `read` to save and not in every run of the view.
+
+The editor fills the height that it is given, so the column around it needs one. Long lines wrap, and only the lines near the visible part are drawn, so a text may have a hundred thousand of them.
+
+**Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
+
+`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 10. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 11 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
+
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+
+A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
+
+```blood lab/guide/writing.blood
+s.press("Main+a")
+s.type_text("Read it")
+s.press("Enter")
+s.type_text("twice.")
+assert s.find(.TextField, "Notes").value == "Read it\ntwice."
+```
+
+## 6. Show a list
 
 Each book becomes a row with buttons of its own. Two books may have the same title, so a book gets an `id`:
 
@@ -228,7 +282,7 @@ s.see(.Text, "Emma (read)")
 
 For a few items that are always in view, a loop does as well. Give each turn its key with `ui.keyed(key) { ui => .. }`.
 
-## 6. Open a menu
+## 7. Open a menu
 
 Two buttons in every row are a lot. The row now ends in one button that opens a menu, drawn by `menu(mut ui, mut me, i)?`:
 
@@ -272,7 +326,7 @@ test "no order of clicks and keys breaks a rule" {
 
 `prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste.
 
-## 7. Offer choices
+## 8. Offer choices
 
 Two controls above the list say which books it shows and in what order. Both edit a value of the app, as the text field does:
 
@@ -286,7 +340,7 @@ ui.row(width: .Fill(1.0), gap: 16.0, align_y: .Center) { ui =>
 }
 ```
 
-A select takes its choices as pairs of a value and the name to show. The value can be of any type that is `Eq` and `Clone`, here an enum:
+A select takes its choices as pairs of a value and the name to show. The value can be of any type that is `Eq`, `Hash` and `Clone`, here an enum:
 
 ```blood lab/guide/choosing.blood
 @derive(Copy, Eq, Hash)
@@ -323,7 +377,7 @@ s.click(.Radio, "By title")
 assert s.find(.Select, "Order").value == "By title"
 ```
 
-## 8. Give it a look
+## 9. Give it a look
 
 A style is a value. Colors and styles are constants with names, and other styles build on them:
 
@@ -357,7 +411,7 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 A window has no background color of its own, so give the outermost container a `fill`.
 
-## 9. Work in the background
+## 10. Work in the background
 
 A view cannot read a file, use the network or look at the clock. It asks for a job, a worker does the job on another thread, and the answer comes back into the state.
 
@@ -460,7 +514,7 @@ test "the answer lands at the book that it was asked for" {
 
 `job_name` says what the test calls a job, and `answer` turns `.Done(..)` or `.Failed(..)` into what a worker would return.
 
-## 10. Ask before unsaved work is lost
+## 11. Ask before unsaved work is lost
 
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
@@ -497,7 +551,7 @@ s.click(.Button, "Cancel")
 assert !s.closed()
 ```
 
-## 11. Let a test look for trouble
+## 12. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 
@@ -615,7 +669,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 |---|---|
 | A long list with a search field, arrow keys and a drawing | [`files.blood`](../lab/api_examples/files.blood) |
 | A form with a password and messages about mistakes | [`login.blood`](../lab/api_examples/login.blood) |
-| Settings with every control of section 7 | [`prefs.blood`](../lab/api_examples/prefs.blood) |
+| Settings with every control of section 8 | [`prefs.blood`](../lab/api_examples/prefs.blood) |
 | A component that wraps content, such as a card | [`look.blood`](../lab/api_examples/look.blood) |
 | Several windows with one state | [`windows.blood`](../pkg/app/windows.blood) |
 | Keyboard shortcuts | [`action.blood`](../pkg/ichor/action.blood) |

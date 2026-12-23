@@ -264,7 +264,7 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 
 ## Choices are pairs of a value and its name
 
-**`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
+**`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq`, `Hash` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
 
 ## A submenu is an entry that opens a menu
 
