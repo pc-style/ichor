@@ -7,7 +7,7 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `lab/gpui/ichor_probe.rs` | Rust | Runs inside GPUI to observe how GPUI behaves. Evidence for `research/03-gpui.md`. |
 | `lab/perf-gpui/gpui.rs` | Rust | The screens of `lab/perf-gpui/main.blood` built with GPUI, to compare the cost of a frame. Evidence for `research/12-performance.md`. |
 | `lab/perf-gpui/run.sh` | Shell | Builds and measures both programs of that comparison, one of them with cargo. Evidence for `research/12-performance.md`. |
-| `lab/text-oracle/compare/*.py` | Python | Compare our glyphs, pixels and times with HarfBuzz, FreeType and Chrome, which have Python bindings or a command line. Evidence for `research/08-text.md`. |
+| `lab/text-oracle/compare/*.py` | Python | Compare our glyphs, pixels and times with HarfBuzz, FreeType and Chrome, which have Python bindings or a command line. `damage.py` and `slowest.py` make broken and slow fonts with fonttools. Evidence for `research/08-text.md`. |
 | `lab/text-oracle/compare/harfbuzz.sh` | Shell | Runs the HarfBuzz comparison over 21 pairs of a font and a range of characters. Evidence for `research/08-text.md`. |
 | `lab/render_icons/run.sh`, `truth.sh`, `big.py` | Shell, Python | Have Chrome draw the same icons as we do, and write large hostile files. Evidence for `research/05-rendering.md`. |
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
