@@ -1,45 +1,129 @@
-/// Light and dark: how the system looks, and how the title bar of the window does.
+/// Light and dark: how the system looks, and how this window does.
 namespace ichor
 
-@derive(Copy)
 struct Looks {
     system: ichor.event.Appearance = .Light
     /// The last build asked for it.
     asked: bool = false
-    /// What the last build said about the title bar, if it did.
-    title: Option<Option<ichor.event.Appearance>> = .None
+    /// What the window was opened with.
+    opened: Option<ichor.event.Appearance> = .None
+    /// What the last build chose, if it did.
+    chosen: Option<Option<ichor.event.Appearance>> = .None
+    /// The colors that the last build gave for each. They are kept so that a view which runs because the system
+    /// has changed finds the right ones there from the start.
+    light: ichor.Colors = LIGHT
+    dark: ichor.Colors = DARK
+    /// This build has changed `Ui.colors`, and what came before that has the old ones.
+    late: bool = false
+    /// With `Ui.check_keys`: a role in a canvas of the last build that has no value in one of the two.
+    lacks: Option<ichor.Color> = .None
+}
+
+/// What the named colors are in a light window and in a dark one.
+pub struct Theme {
+    pub light: ichor.Colors = LIGHT
+    pub dark: ichor.Colors = DARK
 }
 
 /// Whether the user has set the system to light or to dark. A view that asks runs again when they change it.
-/// The look of the system is not always that of this window, which `title_bar` can hold on to the other one.
+/// The look of the system is not always that of this window, for which `theme` can choose the other one.
+///
+/// Colors need no question, because `ichor.TEXT` and the others go by the window. It is for what has none, such
+/// as a picture:
 ///
 /// ```text
 /// let look = me.look ?? ui.appearance()
-/// ui.title_bar(me.look)
-/// ui.column(fill: if look is .Dark { NIGHT } else { DAY }) { ui => .. }
+/// ui.image(if look is .Dark { me.night } else { me.day })
 /// ```
 pub fn Ui.appearance(mut ui: Ui) -> ichor.event.Appearance {
     if ui.pass is .Build { ui.looks.asked = true }
     ui.looks.system
 }
 
-/// How the system draws the title bar of this window and the dialogs on it, for an app that lets the user choose.
-/// `.None` follows the system. It counts for as long as every build calls this. Without a call, and until the
-/// first build, `WindowOptions.appearance` counts.
-pub fn Ui.title_bar(mut ui: Ui, look: Option<ichor.event.Appearance>) {
-    if ui.pass is .Build { ui.looks.title = .Some(look) }
+/// Whether this window is light or dark, together with its title bar and its dialogs, and what the named colors
+/// are in each case. `.None` follows the system.
+///
+/// ```text
+/// ui.theme(me.look)
+/// ui.theme(me.look, light: DAY, dark: NIGHT)
+/// ```
+///
+/// It counts for as long as every build calls this, and should be the first thing that a view does. Without a
+/// call, and until the first build, `WindowOptions.appearance` counts, with `ichor.LIGHT` and `ichor.DARK`.
+pub fn Ui.theme(mut ui: Ui, look: Option<ichor.event.Appearance>, move colors: Theme = Theme {}) {
+    if !(ui.pass is .Build) { return }
+    ui.looks.chosen = .Some(look)
+    let Theme { light, dark } = move colors
+    ui.looks.light = move light
+    ui.looks.dark = move dark
+    if ui.take_colors() { ui.looks.late = true }
 }
 
-/// Takes in how the system looks, and runs the view again if that is new and the last build asked for it. The
-/// program calls this before the first build and when the platform tells it of a change.
+/// Goes back to the colors of Ichor after a build that called no `theme`, if the one before did.
+fn Ui.end_theme(mut ui: Ui, had: bool) {
+    if !had || ui.looks.chosen.is_some() { return }
+    ui.looks.light = LIGHT
+    ui.looks.dark = DARK
+    if ui.take_colors() { ui.looks.late = true }
+}
+
+/// Makes `Ui.colors` those of the look that the window has now. Returns whether they are others. Then nothing
+/// fades: every color in the next picture is a new one.
+priv fn Ui.take_colors(mut ui: Ui) -> bool {
+    let look = ui.title_look() ?? ui.looks.system
+    if ui.colors == (if look is .Dark { ui.looks.dark } else { ui.looks.light }) { return false }
+    ui.colors = if look is .Dark { ui.looks.dark.clone() } else { ui.looks.light.clone() }
+    ui.end_fades()
+    ui.letters.forget_tones()
+    ui.dirty = true
+    true
+}
+
+/// Takes in how the system looks, and runs the view again if the last build asked for it or this window has other
+/// colors now. The program calls this before the first build and when the platform tells it of a change.
 pub fn Ui.system_look<S: std.Storable>(mut ui: Ui, mut state: S, look: ichor.event.Appearance, view: fn(mut Ui, mut S) -> ()) {
     if ui.looks.system == look { return }
     ui.looks.system = look
-    if ui.looks.asked { ui.build(mut state, view) }
+    let other = ui.take_colors()
+    // Before the first build there is nobody to tell.
+    if ui.run > 0 && (other || ui.looks.asked) { ui.build(mut state, view) }
 }
 
-/// What the platform should do with the title bar. `options` is what the window was opened with.
-pub fn Ui.title_look(ui: Ui, options: Option<ichor.event.Appearance>) -> Option<ichor.event.Appearance> { ui.looks.title ?? options }
+/// Takes in `WindowOptions.appearance`. The program calls this before the first build.
+pub fn Ui.opened_look(mut ui: Ui, look: Option<ichor.event.Appearance>) {
+    ui.looks.opened = look
+    let _ = ui.take_colors()
+}
+
+/// What the platform should do with the title bar.
+pub fn Ui.title_look(ui: Ui) -> Option<ichor.event.Appearance> { ui.looks.chosen ?? ui.looks.opened }
+
+/// Says which color in the last build has no value when the window is light or when it is dark, if there is one.
+/// For tests, after `check_keys`.
+pub fn Ui.unset_color(ui: Ui) -> Option<str> {
+    if ui.looks.lacks is .Some(c) { return .Some(ui.lack_of(c)) }
+    let slot = ui.tree.root().slot
+    while slot != ichor.tree.NONE {
+        let s = ui.nodes[slot].style
+        for c in [s.fill, s.color, s.border_color, s.ring, s.bar] { if ui.is_unset(c) { return .Some(ui.lack_of(c)) } }
+        for t in [s.hover, s.pressed, s.disabled] { for c in [t.fill, t.color, t.border_color] { if ui.is_unset(c) { return .Some(ui.lack_of(c)) } } }
+        let k = ui.letters.drawn[slot].parts
+        for t in ui.letters.parts[k].tones { if ui.is_unset(t.color) { return .Some(ui.lack_of(t.color)) } }
+        for p in ui.letters.parts[k].phrases { for c in [p.color, p.fill] { if ui.is_unset(c) { return .Some(ui.lack_of(c)) } } }
+        slot = ui.after(slot)
+    }
+    for u in ui.unders { if ui.is_unset(u.color) { return .Some(ui.lack_of(u.color)) } }
+    .None
+}
+
+/// `ui.color` has made it `NO_VALUE`, or `paint` would in one of the two looks.
+priv fn Ui.is_unset(ui: Ui, c: ichor.Color) -> bool { c == ichor.NO_VALUE.with_alpha((c.rgba >> 24).to_f32() / 255.0) || !ui.looks.light.has(c) || !ui.looks.dark.has(c) }
+
+priv fn Ui.lack_of(ui: Ui, c: ichor.Color) -> str {
+    let name = color_name(c) ?? "a color that `ui.color` looked up"
+    let whose = if !c.is_role() { "one of the windows" } else if ui.looks.light.has(c) { "a dark window" } else { "a light window" }
+    "$name has no value in $whose: add it with `.with(name, value)` to the colors that `ui.theme` gets"
+}
 
 /// How the system looks, if the last build asked for that. For tests, which then try both.
 pub fn Ui.asked_look(ui: Ui) -> Option<ichor.event.Appearance> { if ui.looks.asked { .Some(ui.looks.system) } else { .None } }

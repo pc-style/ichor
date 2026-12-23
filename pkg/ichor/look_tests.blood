@@ -6,48 +6,240 @@ struct Lantern { asks: bool = true, pin: Option<Option<ichor.event.Appearance>> 
 fn lantern(mut ui: ichor.Ui, mut me: Lantern) {
     me.runs += 1
     if me.asks { me.seen = if ui.appearance() is .Dark { "dark" } else { "light" } }
-    if me.pin is .Some(look) { ui.title_bar(look) }
+    if me.pin is .Some(look) { ui.theme(look) }
     ui.text(me.seen)
 }
 
-test "a view that asks how the system looks runs again when that changes, and no other does" {
+test "a view runs once when the system changes, unless its window keeps its look and it does not ask" {
     let ui = ichor.Ui.new(WINDOW)
     let me = Lantern {}
     // Before the first build there is nobody to tell.
     ui.system_look(mut me, .Dark, lantern)
-    assert me.runs == 0
+    assert me.runs == 0 && ui.color(ichor.TEXT) == ichor.DARK.at(ichor.TEXT)
     ui.build(mut me, lantern)
     assert me.seen == "dark"
-    let runs = me.runs
-    ui.system_look(mut me, .Dark, lantern)
-    assert me.runs == runs
-    ui.system_look(mut me, .Light, lantern)
-    assert me.seen == "light" && me.runs == runs + 1
-    me.asks = false
-    ui.build(mut me, lantern)
-    ui.system_look(mut me, .Dark, lantern)
-    assert me.runs == runs + 2
-    // The next build that asks gets the truth all the same.
-    me.asks = true
-    ui.build(mut me, lantern)
-    assert me.seen == "dark"
+    // `asks`, what the view chooses, and how often it runs for a system that goes light.
+    for (asks, pin, more) in [
+        (true, Option<Option<ichor.event.Appearance>>.None, 1u64), (false, .None, 1), (false, .Some(.None), 1)
+        (false, .Some(.Some(.Dark)), 0), (false, .Some(.Some(.Light)), 0), (true, .Some(.Some(.Dark)), 1)
+    ] {
+        me.asks = asks
+        me.pin = pin
+        ui.system_look(mut me, .Dark, lantern)
+        ui.build(mut me, lantern)
+        let runs = me.runs
+        ui.system_look(mut me, .Dark, lantern)
+        assert me.runs == runs
+        ui.system_look(mut me, .Light, lantern)
+        assert me.runs == runs + more
+        assert !asks || me.seen == "light"
+        let dark = pin is .Some(.Some(.Dark))
+        assert ui.color(ichor.TEXT) == (if dark { ichor.DARK } else { ichor.LIGHT }).at(ichor.TEXT)
+    }
 }
 
-test "the title bar is as the last build said, and otherwise as the window was opened" {
+test "the title bar and the colors are as the last build said, and otherwise as the window was opened" {
     let ui = ichor.Ui.new(WINDOW)
-    let me = Lantern {}
-    ui.build(mut me, lantern)
-    assert ui.title_look(.Some(.Dark)) == .Some(.Dark) && ui.title_look(.None) == .None
-    me.pin = .Some(.Some(.Light))
-    ui.build(mut me, lantern)
-    assert ui.title_look(.Some(.Dark)) == .Some(.Light)
+    let me = Lantern { asks: false }
+    assert ui.title_look() == .None
+    ui.opened_look(.Some(.Dark))
+    let light = ui.color(ichor.WINDOW) == ichor.LIGHT.at(ichor.WINDOW)
+    assert !light
     // To follow the system is something else than to say nothing.
-    me.pin = .Some(.None)
-    ui.build(mut me, lantern)
-    assert ui.title_look(.Some(.Dark)) == .None
-    me.pin = .None
-    ui.build(mut me, lantern)
-    assert ui.title_look(.Some(.Dark)) == .Some(.Dark)
+    for (pin, look, dark) in [
+        (Option<Option<ichor.event.Appearance>>.None, Option<ichor.event.Appearance>.Some(.Dark), true)
+        (.Some(.Some(.Light)), .Some(.Light), false), (.Some(.None), .None, false), (.Some(.Some(.Dark)), .Some(.Dark), true)
+        (.Some(.Some(.Light)), .Some(.Light), false), (.None, .Some(.Dark), true)
+    ] {
+        me.pin = pin
+        ui.build(mut me, lantern)
+        assert ui.title_look() == look
+        assert ui.color(ichor.WINDOW) == (if dark { ichor.DARK } else { ichor.LIGHT }).at(ichor.WINDOW)
+    }
+}
+
+/// Nothing in it has to shrink, because a canvas that does makes the view run again.
+const ROOMY: ichor.Size = ichor.Size { w: 300.0, h: 300.0 }
+const PANEL: ichor.Color = ichor.Color.own(0)
+const DAY: ichor.Colors = ichor.LIGHT.with(PANEL, ichor.Color.hex(0xfafafa)).with(ichor.ACCENT, ichor.Color.hex(0x116329))
+const NIGHT: ichor.Colors = ichor.DARK.with(PANEL, ichor.Color.hex(0x101010))
+
+/// `late` calls `theme` after everything else, and `themed` not at all.
+struct Billboard { look: Option<ichor.event.Appearance> = .None, late: bool = false, themed: bool = true, on: bool = true, runs: u64 = 0 }
+
+fn billboard(mut ui: ichor.Ui, mut me: Billboard) {
+    me.runs += 1
+    if me.themed && !me.late { ui.theme(me.look, light: DAY, dark: NIGHT) }
+    try {
+        ui.column(fill: PANEL, fade: 0.2, pad: ichor.Edges.all(10.0)) { ui =>
+            ui.canvas(width: .Fixed(20.0), height: .Fixed(8.0)) { s => s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.ACCENT), ..ichor.scene.Quad.at(ichor.Rect { w: 20.0, h: 8.0 }) }) }
+            ui.checkbox("On", mut me.on)?
+            ui.button("Go", style: ichor.Style { fade: 0.2, ..ichor.BUTTON }) {}?
+            ui.paragraph() { ui => ui.span("Read "); ui.span("this", color: ichor.ACCENT) }
+            ui.text("plain")
+        }
+    } catch { ichor.Done {} => {} }
+    if me.themed && me.late { ui.theme(me.look, light: DAY, dark: NIGHT) }
+}
+
+/// The picture at `at` of `me` in a window that was never anything else.
+priv fn fresh_billboard(me: Billboard, system: ichor.event.Appearance, at: u64) -> ichor.scene.Scene {
+    let ui = ichor.Ui.new(ROOMY)
+    let own = Billboard { runs: 0, ..me }
+    ui.system_look(mut own, system, billboard)
+    ui.build(mut own, billboard)
+    let scene = ichor.scene.Scene.new(ROOMY)
+    ui.paint(mut scene, .Some(at))
+    scene
+}
+
+test "after a switch, the next picture is that of a window which had this look from the start" {
+    for late in [false, true] {
+        let ui = ichor.Ui.new(ROOMY)
+        let me = Billboard { late }
+        ui.build(mut me, billboard)
+        let scene = ichor.scene.Scene.new(ROOMY)
+        let at = 1_000_000_000u64
+        ui.paint(mut scene, .Some(at))
+        for look in [ichor.event.Appearance.Dark, .Light, .Dark] {
+            let runs = me.runs
+            ui.system_look(mut me, look, billboard)
+            // Also if the view chooses its colors last.
+            assert me.runs == runs + 1
+            assert ui.dirty
+            at += 16_000_000
+            ui.paint(mut scene, .Some(at))
+            assert scene == fresh_billboard(me, look, at)
+            assert !ui.dirty
+        }
+        // The user chooses, so the colors are known only when the view has run.
+        for look in [Option<ichor.event.Appearance>.Some(.Light), .None, .Some(.Light), .Some(.Dark)] {
+            me.look = look
+            ui.build(mut me, billboard)
+            at += 16_000_000
+            ui.paint(mut scene, .Some(at))
+            assert scene == fresh_billboard(me, .Dark, at)
+        }
+        me.themed = false
+        ui.build(mut me, billboard)
+        assert ui.color(ichor.ACCENT) == ichor.DARK.at(ichor.ACCENT) && ui.color(PANEL) == ichor.NO_VALUE
+    }
+}
+
+/// Nothing but text in two colors, so that only the values of the colors can make a new picture necessary.
+struct Postcard { look: Option<ichor.event.Appearance> = .None, accent: ichor.Color = ichor.Color.hex(0x116329) }
+
+fn postcard(mut ui: ichor.Ui, mut me: Postcard) {
+    ui.theme(me.look, light: ichor.LIGHT.with(ichor.ACCENT, me.accent), dark: NIGHT)
+    ui.paragraph() { ui => ui.span("Read "); ui.span("this", color: ichor.ACCENT) }
+}
+
+/// Draws what has to be drawn, and says which background and which color of the last letter that gives.
+priv fn drawn_card(mut ui: ichor.Ui) -> (ichor.Color, ichor.Color) {
+    assert ui.dirty
+    let scene = ichor.scene.Scene.new(ROOMY)
+    ui.paint(mut scene)
+    assert !ui.dirty
+    (scene.background, scene.glyphs[scene.glyphs.len() - 1].color)
+}
+
+test "a window whose colors change draws its background and its text again, though the view names the same ones" {
+    provide { std.sys.Host } {
+        let ui = ichor.Ui.new(ROOMY)
+        // Only letters of a font are kept from one picture to the next.
+        ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+        let me = Postcard {}
+        ui.build(mut me, postcard)
+        assert drawn_card(mut ui) == (ichor.LIGHT.at(ichor.WINDOW), me.accent)
+        ui.build(mut me, postcard)
+        assert !ui.dirty
+        // Another accent leaves the color of the text around the word as it is.
+        me.accent = ichor.Color.hex(0x8250df)
+        ui.build(mut me, postcard)
+        assert drawn_card(mut ui) == (ichor.LIGHT.at(ichor.WINDOW), me.accent)
+        let night = (ichor.DARK.at(ichor.WINDOW), ichor.DARK.at(ichor.ACCENT))
+        ui.system_look(mut me, .Dark, postcard)
+        assert drawn_card(mut ui) == night
+        me.look = .Some(.Light)
+        ui.build(mut me, postcard)
+        assert drawn_card(mut ui) == (ichor.LIGHT.at(ichor.WINDOW), me.accent)
+        me.look = .Some(.Dark)
+        ui.build(mut me, postcard)
+        assert drawn_card(mut ui) == night
+    }
+}
+
+priv fn fill_in(shown: ichor.scene.Scene, r: ichor.Rect) -> ichor.scene.Paint { [q.fill for q in shown.quads if q.x == r.x && q.y == r.y && q.w == r.w][0] }
+
+test "a color that is on its way when the look changes is there at once, and fades again afterwards" {
+    let ui = ichor.Ui.new(ROOMY)
+    let me = Billboard {}
+    ui.build(mut me, billboard)
+    let scene = ichor.scene.Scene.new(ROOMY)
+    let at = 1_000_000_000u64
+    ui.paint(mut scene, .Some(at))
+    let go = ui.rect(ui.find(.Button, "Go") ?? ui.tree.root())
+    let on = ichor.Point { x: go.x + 3.0, y: go.y + 3.0 }
+    assert fill_in(scene, go) == .Solid(ichor.LIGHT.at(ichor.CONTROL))
+    // Over the button, and then a tenth of a second on the way.
+    ui.handle(mut me, at, .Pointer(ichor.event.Pointer { kind: .Move, at: on }), billboard)
+    for _ in 0..2 {
+        at += 100_000_000
+        ui.paint(mut scene, .Some(at))
+    }
+    assert ui.dirty && fill_in(scene, go) != .Solid(ichor.LIGHT.at(ichor.CONTROL)) && fill_in(scene, go) != .Solid(ichor.LIGHT.at(ichor.CONTROL_HOVER))
+    ui.system_look(mut me, .Dark, billboard)
+    at += 16_000_000
+    ui.paint(mut scene, .Some(at))
+    assert !ui.dirty && fill_in(scene, go) == .Solid(ichor.DARK.at(ichor.CONTROL_HOVER))
+    ui.handle(mut me, at, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: ROOMY.w - 1.0, y: ROOMY.h - 1.0 } }), billboard)
+    for _ in 0..2 {
+        at += 100_000_000
+        ui.paint(mut scene, .Some(at))
+    }
+    assert ui.dirty && fill_in(scene, go) != .Solid(ichor.DARK.at(ichor.CONTROL_HOVER)) && fill_in(scene, go) != .Solid(ichor.DARK.at(ichor.CONTROL))
+}
+
+/// Names a color of the application in one place, which `way` counts. Both looks have `PANEL`, only the light one
+/// has `ONLY_LIGHT`, and none has `IN_NEITHER`.
+struct OneColor { way: u64, color: ichor.Color, on: bool = true }
+
+const ONLY_LIGHT: ichor.Color = ichor.Color.own(1)
+const IN_NEITHER: ichor.Color = ichor.Color.own(31)
+const COLOR_WAYS: u64 = 9
+
+fn one_color(mut ui: ichor.Ui, mut me: OneColor) {
+    ui.theme(.None, light: DAY.with(ONLY_LIGHT, ichor.Color.hex(0xeeeeee)), dark: NIGHT)
+    let c = me.color
+    try {
+        match me.way {
+            0 => ui.column(fill: c) { _ => }
+            1 => ui.text("a", color: c)
+            2 => ui.button("a", style: ichor.Style { hover: ichor.Tint { fill: c }, ..ichor.BUTTON }) {}?
+            3 => ui.button("a", style: ichor.Style { disabled: ichor.Tint { border_color: c }, ..ichor.BUTTON }) {}?
+            4 => ui.paragraph() { ui => ui.span("a "); ui.span("b", color: c) }
+            5 => ui.canvas(width: .Fixed(9.0), height: .Fixed(9.0)) { s => s.quad(.window(), ichor.scene.Quad { fill: .Solid(c), ..ichor.scene.Quad.at(ichor.Rect { w: 9.0, h: 9.0 }) }) }
+            6 => { let mixed = ui.color(c).with_alpha(0.5); ui.column(fill: mixed) { _ => } }
+            7 => ui.checkbox("a", mut me.on, colors: ichor.Palette { on: c })?
+            _ => ui.checkbox("a", mut me.on, disabled: true, colors: ichor.Palette { on: c })?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a color without a value is reported wherever a view names it, also if only the other look lacks it" {
+    for way in 0..COLOR_WAYS {
+        for (color, wrong) in [(PANEL, false), (ONLY_LIGHT, true), (IN_NEITHER, true)] {
+            let ui = ichor.Ui.new(ROOMY)
+            ui.check_keys()
+            let me = OneColor { way, color }
+            // What was looked up is known only for the look that the window has.
+            if way >= 6 { ui.system_look(mut me, .Dark, one_color) }
+            ui.build(mut me, one_color)
+            assert ui.unset_color().is_some() == wrong
+            let scene = ichor.scene.Scene.new(ROOMY)
+            ui.paint(mut scene)
+        }
+    }
 }
 
 test "two screens are not the same when only the system looks different, because the next build can ask" {
