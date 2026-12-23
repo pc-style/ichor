@@ -12,6 +12,9 @@ pub struct Slot {
 /// What a draw call draws, and so which pipeline and texture it needs.
 @derive(Copy, Eq, Show)
 pub enum BatchKind {
+    /// Quads of which each is one opaque color at every pixel of its slot. A renderer writes that color
+    /// without looking at what is there. `Quads` can hold such a quad too.
+    Plain
     Shadows
     Quads
     /// Slots index `DrawList.patches`.
@@ -84,6 +87,8 @@ pub struct DrawList {
     priv nodes: Vec<Node> = []
     priv spans: Vec<Span> = []
     priv faded: Vec<f32> = []
+    /// Whether each clip of the scene and those around it are upright and have square corners.
+    priv square: Vec<bool> = []
 }
 
 /// Items that end up in the same draw call, in painter's order. The bins of a level are linked in the
@@ -120,7 +125,8 @@ pub fn DrawList.new() -> DrawList { DrawList {} }
 /// places so that more of them fit in one call. Items that do share a pixel keep painter's order.
 pub fn DrawList.build(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, true) }
 
-/// Plans the same picture without moving anything. It is what `build` is checked against.
+/// Plans the same picture without moving anything, and draws every quad like any other. It is what
+/// `build` is checked against.
 pub fn DrawList.build_in_order(mut d: DrawList, s: Scene, scale: f32) { plan(mut d, s, scale, false) }
 
 priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.open.len() == 0 {
@@ -135,6 +141,12 @@ priv fn plan(mut d: DrawList, s: Scene, scale: f32, reorder: bool) requires s.op
     for scope in s.scopes {
         let flattened = Transform { a: 0.0, d: 0.0 }
         d.scopes.push(ScopeRow { to_window: scope.transform, to_local: scope.transform.inverse() ?? flattened, clip: scope.clip })
+    }
+    d.square.clear()
+    for c in s.clips {
+        let upright = c.to_local.b == 0.0 && c.to_local.c == 0.0 && c.radii.is_square()
+        // The window is around itself.
+        d.square.push(upright && (d.square.is_empty() || d.square[c.parent.raw]))
     }
     d.spans.clear()
     if s.groups.len() > 0 { find_spans(mut d, s) }
@@ -205,6 +217,11 @@ priv fn place(mut d: DrawList, s: Scene, from: u32, to: u32, reorder: bool) -> b
         if pixels.is_empty() { continue }
         let (sort, kind) = sort_of(it)
         let below = if reorder { grid_top(d.grid, pixels) } else { last }
+        // Not where it would need a level of its own that the other quads do not.
+        if it.kind is .Quad && reorder && fade == 1.0 && !((below & SORT_MASK) > PLAIN && (below & SORT_MASK) <= sort) && d.is_plain(s, it, pixels) {
+            sort = PLAIN
+            kind = .Plain
+        }
         // Level 1 for the first item, then the level below if this kind is drawn after it there.
         let key = if below == 0 { LEVEL | sort }
             else if (below & SORT_MASK) <= sort && (reorder || (below & SORT_MASK) == sort) { (below - (below & SORT_MASK)) | sort }
@@ -242,14 +259,36 @@ priv fn room_to_snap(b: PixelBox, width: u16, height: u16) -> PixelBox {
 /// The part of a key that orders kinds within a level, and the draw call the item needs.
 priv fn sort_of(it: Item) -> (u64, BatchKind) {
     match it.kind {
-        .Shadow => (0, .Shadows)
-        .Quad => (1 << 32, .Quads)
-        .Outline => (2 << 32, .Outlines)
-        .Image(t) => ((3 << 32) | t.raw.to_u64(), .Images(t))
-        .Glyphs(t) => ((4 << 32) | t.raw.to_u64(), .Glyphs(t))
-        .Open | .Close => ((5 << 32) | it.first.to_u64(), .Group(it.first))
+        .Shadow => (1 << 32, .Shadows)
+        .Quad => (2 << 32, .Quads)
+        .Outline => (3 << 32, .Outlines)
+        .Image(t) => ((4 << 32) | t.raw.to_u64(), .Images(t))
+        .Glyphs(t) => ((5 << 32) | t.raw.to_u64(), .Glyphs(t))
+        .Open | .Close => ((6 << 32) | it.first.to_u64(), .Group(it.first))
     }
 }
+
+/// Where plain quads go in a level: under everything, because most of them are backgrounds.
+priv const PLAIN: u64 = 0
+
+/// Whether the quad `it` is one opaque color at each of `pixels`, which are those it touches.
+@inline
+priv fn DrawList.is_plain(d: DrawList, s: Scene, it: Item, pixels: PixelBox) -> bool {
+    let q = s.quads[it.first]
+    let .Solid(c) = q.fill else { return false }
+    if c.rgba < 0xff00_0000 || !q.radii.is_square() || q.border != (Edges {}) { return false }
+    let scope = s.scopes[q.scope.raw]
+    if scope.transform.b != 0.0 || scope.transform.c != 0.0 || !d.square[scope.clip.raw] { return false }
+    // The visible part ends where the quad or a clip does. If that is between pixels all around, no
+    // edge of them runs through a pixel that shows.
+    let b = it.bounds
+    between_pixels(b.x0 * d.scale, pixels.x0) && between_pixels(b.y0 * d.scale, pixels.y0)
+        && between_pixels(b.x1 * d.scale, pixels.x1) && between_pixels(b.y1 * d.scale, pixels.y1)
+}
+
+/// Whether an edge at `x` pixels is the one before pixel `at`, up to noise that no 8-bit channel shows.
+@inline(always)
+priv fn between_pixels(x: f32, at: u16) -> bool { std.f32.abs(x - at.to_f32()) < 0.001 }
 
 /// The bin for `sort` on `level`, made in its place if there is none.
 priv fn bin_at(mut d: DrawList, level: u64, sort: u64, kind: BatchKind) -> u32 {

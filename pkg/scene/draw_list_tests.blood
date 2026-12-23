@@ -3,6 +3,8 @@ namespace ichor.scene
 priv fn box(x: f32, y: f32, w: f32, h: f32) -> Quad {
     Quad { fill: .Solid(ichor.Color.hex(0x336699)), ..Quad.at(ichor.Rect { x, y, w, h }) }
 }
+/// One that is not plain, because pixels at its corners are cut.
+priv fn chip(x: f32, y: f32, w: f32, h: f32) -> Quad { Quad { radii: Corners.all(2.0), ..box(x, y, w, h) } }
 priv fn blur(x: f32, y: f32, w: f32, h: f32) -> Shadow {
     Shadow { blur: 4.0, color: ichor.Color.hex(0), ..Shadow.at(ichor.Rect { x, y, w, h }) }
 }
@@ -35,7 +37,7 @@ test "rows of cards that do not overlap take one draw call per kind" {
     for i in 0..10u32 {
         let y = i.to_f32() * 40.0 + 8.0
         s.shadow(root, blur(10.0, y, 100.0, 20.0))
-        s.quad(root, box(10.0, y, 100.0, 20.0))
+        s.quad(root, chip(10.0, y, 100.0, 20.0))
         write(mut s, root, 12.0, y + 4.0, 0)
     }
     let d = planned(s)
@@ -56,7 +58,7 @@ test "a quad over text is drawn after the text, and text beside it is not held b
     let d = planned(s)
     assert d.batches.len() == 3
     assert d.batches[1].kind == .Glyphs(TextureId.mask_page(0)) && d.batches[1].count == 2
-    assert d.batches[2].kind == .Quads && d.slots[d.batches[2].first].index == 1
+    assert d.batches[2].kind == .Plain && d.slots[d.batches[2].first].index == 1
 }
 
 test "neighbors that share an edge do not overlap" {
@@ -67,7 +69,7 @@ test "neighbors that share an edge do not overlap" {
     s.quad(ScopeId.window(), box(31.5, 1.0, 20.0, 20.0))
     let d = planned(s)
     assert d.batches.len() == 2
-    assert d.batches[0].kind == .Quads
+    assert d.batches[0].kind == .Plain && d.batches[0].count == 2
 }
 
 test "a clip cuts the pixels of what it holds, also inside another clip" {
@@ -98,7 +100,7 @@ test "a group fades one by one when flat, and as one picture when its items over
     s.quad(root, box(20.0, 0.0, 10.0, 10.0))
     s.end_group()
     s.end_group()
-    s.quad(root, box(40.0, 0.0, 10.0, 10.0))
+    s.quad(root, chip(40.0, 0.0, 10.0, 10.0))
     let d = planned(s)
     assert d.passes.len() == 1 && d.batches.len() == 1
     assert d.slots[0].opacity == 0.5 && d.slots[1].opacity == 0.25 && d.slots[2].opacity == 1.0
@@ -114,7 +116,61 @@ test "a group fades one by one when flat, and as one picture when its items over
     let shown = d.batches[d.passes[1].first_batch]
     assert shown.kind == .Group(0) && shown.count == 1
     assert d.slots[shown.first].opacity == 0.5
-    assert d.slots[0].opacity == 1.0
+    // Inside its picture nothing fades yet.
+    assert d.batches[0].kind == .Plain && d.batches[0].count == 2 && d.slots[0].opacity == 1.0
+}
+
+/// The draw call for one quad alone in a window, at 2 pixels per point.
+priv fn call_for(under: (mut Scene) -> ScopeId, q: Quad) -> BatchKind needs { std.test.Asserts } {
+    let s = Scene.new(ichor.Size { w: 200.0, h: 100.0 })
+    let at = under(mut s)
+    s.quad(at, q)
+    let d = planned(s)
+    assert d.batches.len() == 1 && d.slots.len() == 1
+    d.batches[0].kind
+}
+
+test "a quad is plain when it is one opaque color at every pixel it touches" {
+    let q = box(10.0, 10.5, 20.0, 7.5)
+    assert call_for({ _ => .window() }, q) == .Plain
+    for other in [
+        Quad { fill: .Solid(ichor.Color { rgba: 0xfe33_6699 }), ..q }, Quad { fill: .Gradient(GradientId { raw: 0 }), ..q }
+        Quad { radii: Corners { bl: 1.0 }, ..q }, Quad { border: Edges { left: 1.0 }, ..q }
+        Quad { x: 10.25, ..q }, Quad { y: 10.25, ..q }, Quad { w: 20.25, ..q }, Quad { h: 7.25, ..q }
+    ] { assert call_for({ _ => .window() }, other) == .Quads }
+    let pane = ichor.Rect { x: 12.0, y: 0.0, w: 10.0, h: 90.0 }
+    // What a scope does to the same quad, and whether that leaves it plain.
+    assert call_for({ mut s => s.translated(.window(), 0.5, -3.0) }, q) == .Plain
+    assert call_for({ mut s => s.translated(.window(), 0.25, 0.0) }, q) == .Quads
+    assert call_for({ mut s => s.transformed(.window(), Transform { a: 2.0, d: 3.0 }) }, q) == .Plain
+    // An eighth of a turn. The box around the quad then lies on whole pixels.
+    let (turn, back) = (Transform { a: 0.5, b: 0.5, c: -0.5, d: 0.5, tx: 50.0, ty: 0.0 }, Transform { a: 1.0, b: -1.0, c: 1.0, d: 1.0, tx: -50.0, ty: 50.0 })
+    assert turn.concat(back) == Transform.identity()
+    assert call_for({ mut s => s.transformed(.window(), turn) }, box(10.0, 10.0, 20.0, 20.0)) == .Quads
+    assert call_for({ mut s => s.clipped(.window(), pane, Corners {}) }, q) == .Plain
+    assert call_for({ mut s => s.clipped(.window(), ichor.Rect { x: 12.25, ..pane }, Corners {}) }, q) == .Quads
+    assert call_for({ mut s => s.clipped(.window(), pane, Corners.all(4.0)) }, q) == .Quads
+    assert call_for({ mut s => s.clipped(s.clipped(.window(), pane, Corners.all(4.0)), ichor.Rect { x: 0.0, y: 0.0, w: 20.0, h: 50.0 }, Corners {}) }, q) == .Quads
+    assert call_for({ mut s => s.transformed(s.clipped(s.transformed(.window(), turn), ichor.Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, Corners {}), back) }, box(20.0, 0.0, 60.0, 20.0)) == .Quads
+    // A clip can also hide the edges that lie between pixels.
+    assert call_for({ mut s => s.clipped(.window(), ichor.Rect { x: 12.0, y: 12.0, w: 4.0, h: 4.0 }, Corners {}) }, box(10.3, 10.3, 20.3, 20.3)) == .Plain
+}
+
+test "a plain quad takes no draw call of its own above a shadow or a rounded quad" {
+    let s = Scene.new(ichor.Size { w: 200.0, h: 100.0 })
+    let root = ScopeId.window()
+    s.quad(root, box(0.0, 0.0, 200.0, 100.0))
+    s.shadow(root, blur(10.0, 10.0, 50.0, 50.0))
+    s.quad(root, chip(10.0, 10.0, 50.0, 50.0))
+    s.quad(root, box(10.0, 20.0, 50.0, 1.0))
+    s.quad(root, box(100.0, 20.0, 50.0, 10.0))
+    let d = planned(s)
+    assert [(b.kind, b.count) for b in d.batches] == [(BatchKind.Plain, 2), (BatchKind.Shadows, 1), (BatchKind.Quads, 2)]
+    // Over text it needs another one in any case.
+    write(mut s, root, 20.0, 30.0, 0)
+    s.quad(root, box(20.0, 30.0, 5.0, 5.0))
+    d.build(s, 2.0)
+    assert d.batches.len() == 5 && d.batches[4].kind == .Plain
 }
 
 /// A small generator, so a failing scene can be built again from its seed.
@@ -139,7 +195,7 @@ priv fn scatter(mut s: Scene, mut dice: Dice, items: u32) {
         let h = dice.roll(if dice.roll(8) == 0 { 200 } else { 30 }).to_f32()
         match dice.roll(11) {
             0 | 1 => s.shadow(scope, blur(x, y, w, h)),
-            2 | 3 | 4 => s.quad(scope, box(x, y, w, h)),
+            2 | 3 | 4 => s.quad(scope, if dice.roll(2) == 0 { box(x, y, w, h) } else { chip(x, y, w, h) }),
             5 => s.image(scope, Image.at(ichor.Rect { x, y, w, h }, TextureId.image(dice.roll(3)))),
             6 | 7 => write(mut s, scope, x, y, dice.roll(2)),
             8 => {
@@ -174,7 +230,7 @@ priv fn painted_at(s: Scene, d: DrawList, kind: BatchKind, slot: u32) -> u64 {
         let it = s.items[i]
         let same = match kind {
             .Shadows => it.kind is .Shadow
-            .Quads => it.kind is .Quad
+            .Plain | .Quads => it.kind is .Quad
             .Outlines => it.kind is .Outline
             .Images(_) => it.kind is .Image(_)
             .Glyphs(_) => it.kind is .Glyphs(_)
@@ -189,14 +245,15 @@ test "items that share a pixel keep painter's order in every pass" {
     let s = Scene.new(ichor.Size {})
     let d = DrawList.new()
     let checked: u32 = 0
-    let saved: u64 = 0
+    let calls: u64 = 0
+    let sorted_calls: u64 = 0
     for seed in 1..60u32 {
         let dice = Dice { state: seed * 7919 }
         scatter(mut s, mut dice, 20 + seed * 2)
         d.build_in_order(s, 1.5)
-        let calls = d.batches.len()
+        calls += d.batches.len()
         d.build(s, 1.5)
-        saved += calls - d.batches.len()
+        sorted_calls += d.batches.len()
         for p in d.passes {
             let places: Vec<u64> = []
             let boxes: Vec<PixelBox> = []
@@ -218,7 +275,7 @@ test "items that share a pixel keep painter's order in every pass" {
         }
     }
     // The test means something only if items did trade places.
-    assert checked > 1000 && saved > 100
+    assert checked > 1000 && calls > sorted_calls + 100
 }
 
 /// 2,500 cards that do not touch, each a shadow, a panel, three quads on it and a letter over them.
