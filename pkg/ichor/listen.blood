@@ -36,7 +36,7 @@ pub struct Press {
     pub kind: PressKind
     pub button: ichor.event.Button
     /// From the top-left corner of the box.
-    pub at: ichor.core.Point
+    pub at: ichor.Point
     /// 2 for a double click. The same from `Down` to `Up`.
     pub clicks: u8
     pub mods: ichor.event.Mods
@@ -58,6 +58,9 @@ priv struct Wants {
     /// In the build that is running, if `run` is its number.
     next: u8 = 0
     run: u32 = 0
+    /// How many handlers for keys it has, as of the last build and in the one that is running.
+    keys: u32 = 0
+    next_keys: u32 = 0
 }
 
 /// The node that took a press gets the rest of it, wherever the pointer is.
@@ -71,7 +74,7 @@ priv struct Grip {
 @derive(Copy)
 priv struct Caret {
     node: ichor.core.NodeId
-    at: ichor.core.Rect
+    at: ichor.Rect
 }
 
 /// Where typed text goes.
@@ -81,12 +84,12 @@ pub struct TextPlace {
     /// it. Turn the text input off and on again then.
     pub session: u32
     /// In window points.
-    pub caret: ichor.core.Rect
+    pub caret: ichor.Rect
 }
 
-/// Runs `act` for a key while the focus is in the container around this call. `act` returns whether it
-/// used the key. **If it returns false it must not have changed anything:** the key goes on to
-/// `on_text`, to the containers further out, and then to Tab.
+/// Runs `act` for a key while the focus is in the container around this call, and ends the pass. `act`
+/// returns whether it used the key. If it did not, the key goes on to the next `on_key` here, to `on_text`,
+/// to the containers further out, and then to Tab. Each of them is one more run of the view.
 ///
 /// Enter and Space press the button that has the focus before a container around it hears of them. To
 /// have Enter do the same everywhere, bind it to an action. In a popover with `focus: true`, Tab, Up, Down,
@@ -94,14 +97,21 @@ pub struct TextPlace {
 @inline
 pub fn Ui.on_key(mut ui: Ui, act: (ichor.event.Key) -> bool) fails { Done } {
     let id = ui.tree.current()
-    if ui.takes(id, .Key) && act(ui.key) { ui.done()? }
+    if ui.takes(id, .Key) { ui.answer_key(act(ui.key))? }
+}
+
+/// Ends the pass after a handler for keys. It ends also when the handler did not use the key, because the
+/// handler may still have changed what the rest of the view has already looked at.
+fn Ui.answer_key(mut ui: Ui, used: bool) fails { Done } {
+    ui.declined = !used
+    ui.done()?
 }
 
 /// Runs `act` for text while the focus is in the container around this call, and lets the container
 /// have the focus. `caret` is where the text goes, from the top-left corner of the box. The input
 /// method shows its candidates there. The key for pasting brings the text of the clipboard here too.
 @inline
-pub fn Ui.on_text(mut ui: Ui, caret: ichor.core.Rect, act: (Typed) -> ()) fails { Done } {
+pub fn Ui.on_text(mut ui: Ui, caret: ichor.Rect, act: (Typed) -> ()) fails { Done } {
     let id = ui.tree.current()
     ui.set_caret(id, caret)
     if ui.asks_for(code_of(Edit.Paste)) {
@@ -138,12 +148,18 @@ fn Ui.takes(mut ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
     if ui.pass is .Build {
         let i = id.slot.to_u64()
         if ui.wants[i].run != ui.run {
-            ui.wants[i] = Wants { bits: ui.wants[i].bits, next: 0, run: ui.run }
+            ui.wants[i] = Wants { bits: ui.wants[i].bits, run: ui.run, keys: ui.wants[i].keys }
             ui.listeners.push(id)
         }
         ui.wants[i].next |= bit_of(what)
+        if what is .Key { ui.wants[i].next_keys += 1 }
     }
-    ui.hears(id, what)
+    if !ui.hears(id, what) { return false }
+    if what is .Key && ui.passed < ui.skip {
+        ui.passed += 1
+        return false
+    }
+    true
 }
 
 priv fn bit_of(what: Delivery) -> u8 { match what { .Click => 1, .Action => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32 } }
@@ -156,7 +172,10 @@ fn Ui.listens(ui: Ui, id: ichor.core.NodeId, what: Delivery) -> bool {
 /// Ends the notes of a build. What can have the focus and where the pointer stops follow from them.
 fn Ui.settle_listeners(mut ui: Ui) {
     for id in ui.listened { if ui.wants[id.slot.to_u64()].run != ui.run { ui.set_wants(id, 0) } }
-    for id in ui.listeners { ui.set_wants(id, ui.wants[id.slot.to_u64()].next) }
+    for id in ui.listeners {
+        ui.set_wants(id, ui.wants[id.slot.to_u64()].next)
+        ui.wants[id.slot.to_u64()].keys = ui.wants[id.slot.to_u64()].next_keys
+    }
     std.mem.swap(mut ui.listeners, mut ui.listened)
     ui.listeners.clear()
     // A field that is disabled keeps the focus, but not what the input method had not finished.
@@ -177,7 +196,7 @@ priv fn Ui.set_wants(mut ui: Ui, id: ichor.core.NodeId, bits: u8) {
 
 /// Says where the caret of a node that takes text is, from the top-left corner of its box. Each build
 /// forgets it, and it can be set again after the boxes are placed.
-fn Ui.set_caret(mut ui: Ui, id: ichor.core.NodeId, at: ichor.core.Rect) {
+fn Ui.set_caret(mut ui: Ui, id: ichor.core.NodeId, at: ichor.Rect) {
     for c in mut ui.carets {
         if c.node == id {
             c.at = at
@@ -197,9 +216,9 @@ pub fn Ui.text_input(ui: Ui) -> Option<TextPlace> {
         let id = ui.input.state.focus[n]
         if !ui.listens(id, .Text) || ui.is_blocked(id) { continue }
         let box = ui.boxes[id.slot.to_u64()]
-        let at = ichor.core.Rect { h: box.h }
+        let at = ichor.Rect { h: box.h }
         for c in ui.carets { if c.node == id { at = c.at } }
-        return .Some(TextPlace { session: ui.session, caret: ichor.core.Rect { x: box.x + at.x, y: box.y + at.y, w: at.w, h: at.h } })
+        return .Some(TextPlace { session: ui.session, caret: ichor.Rect { x: box.x + at.x, y: box.y + at.y, w: at.w, h: at.h } })
     }
     .None
 }
@@ -213,12 +232,32 @@ pub fn Ui.secret_input(ui: Ui) -> bool { ui.marks is .Some(m) && m.secret }
 /// a layer blocks. Returns whether one took it.
 fn Ui.type_key<S: std.Storable>(mut ui: Ui, mut state: S, move k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) -> bool {
     ui.key = k
+    let took = ui.offer_key(mut state, view)
+    // Only now, because most handlers that let a key go on have changed nothing.
+    if ui.stale { ui.describe(mut state, view) }
+    took
+}
+
+/// Asks the handlers of one node for the key, in their order, until one uses it.
+priv fn Ui.deliver_key<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if !ui.listens(id, .Key) { return false }
+    let took = false
+    ui.skip = 0
+    while !took && ui.skip < ui.wants[id.slot.to_u64()].keys {
+        took = ui.deliver(mut state, id, .Key, view)
+        ui.skip += 1
+    }
+    ui.skip = 0
+    took
+}
+
+priv fn Ui.offer_key<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) -> bool {
     let escape = ui.key.name is .Escape && ui.key.mods == ichor.event.Mods {}
     let walks = ui.walks(ui.key)
     while ui.input.visit() is .Some(v) {
         if v.phase is .Capture { continue }
         if ui.is_blocked(v.node, escape) || walks && ui.is_outside_menu(v.node) { return false }
-        if ui.listens(v.node, .Key) && ui.deliver(mut state, v.node, .Key, view) {
+        if ui.deliver_key(mut state, v.node, view) {
             ui.show_field(mut state, v.node, view)
             return true
         }
@@ -310,6 +349,6 @@ fn Ui.point<S: std.Storable>(mut ui: Ui, mut state: S, p: ichor.event.Pointer, v
 priv fn Ui.press_on<S: std.Storable>(mut ui: Ui, mut state: S, g: Grip, kind: PressKind, p: ichor.event.Pointer, view: fn(mut Ui, mut S) -> ()) -> bool {
     let box = ui.rect(g.node)
     box.y += ui.skipped_above(g.node)
-    ui.press = Press { kind, button: g.button, at: ichor.core.Point { x: p.at.x - box.x, y: p.at.y - box.y }, clicks: g.clicks, mods: p.mods }
+    ui.press = Press { kind, button: g.button, at: ichor.Point { x: p.at.x - box.x, y: p.at.y - box.y }, clicks: g.clicks, mods: p.mods }
     ui.deliver(mut state, g.node, .Pointer, view)
 }

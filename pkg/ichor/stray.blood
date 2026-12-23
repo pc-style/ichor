@@ -1,0 +1,321 @@
+/// Finds what stays in its place when the interface moves. Ichor tells the turns of a loop apart by their
+/// key, and the calls of a helper by their order. If the key is a row number, or there is none, what the
+/// first one keeps goes to the next as soon as the first is gone.
+namespace ichor
+
+/// Something that stayed in its place: a text next to it before, and the one that is there now.
+@derive(Eq, Show)
+pub struct Stray {
+    pub had: str
+    pub has: str
+    /// It is the focus, and otherwise the state of components.
+    pub focus: bool
+}
+
+/// Whether a step moved parts of the interface and not what they keep. `was` and `old` are the interface
+/// and the application's state before the step. `now` has to come from a clone of `was`. For tests: when a
+/// text changed while something is kept, this builds copies.
+///
+/// It compares the boxes that one call draws in one container, in the turns of a loop or because a helper
+/// is called more than once. A box is known by its texts, as they are when no component keeps anything and
+/// without a number that counts the boxes. So this says nothing where two of them show the same. Outside a
+/// `list` their number also has to change, because two may trade their texts for a good reason.
+pub fn Ui.stray<S: std.Storable + Clone>(now: Ui, new: S, was: Ui, old: S, view: fn(mut Ui, mut S) -> ()) -> Option<Stray> {
+    if !now.may_stray(was) { return .None }
+    let a = Bare.of(was, old, view)
+    let b = Bare.of(now, new, view)
+    for slot in 0..was.tree.slots().to_u32() {
+        let id = was.tree.id_at(slot)
+        if !a.ui.tree.contains(id) || !b.ui.tree.contains(id) || !now.tree.contains(id) { continue }
+        let before = a.rows(slot, was)
+        let after = b.rows(slot, now)
+        let listed = now.list_at(id) is .Some(_)
+        drop_places(mut before, mut after)
+        name_rows(mut before)
+        name_rows(mut after)
+        for x in after {
+            let o = before[place_of(before, x.id) ?? continue]
+            if o.shows == x.shows || (!listed && drawn_by(before, o.call) == drawn_by(after, x.call)) { continue }
+            if before.any({ r => r.call == o.call && !r.named }) || after.any({ r => r.call == x.call && !r.named }) { continue }
+            // Its new texts came from another one, or its old ones went there.
+            let from = with_texts(before, x)
+            let to = with_texts(after, o)
+            let other = (from is .Some(i) && differs(before[i], o)) || (to is .Some(i) && differs(after[i], o))
+            if other && o.known && x.known && o.keeps == x.keeps { return .Some(told_apart(o, x, false)) }
+            if o.focus.is_some() && o.focus == x.focus && (from.is_some() || to.is_some()) { return .Some(told_apart(o, x, true)) }
+        }
+    }
+    .None
+}
+
+/// Whether it is worth looking: something is kept, and one that stayed has other texts where a child came or
+/// went, or two of them have in a list.
+priv fn Ui.may_stray(now: Ui, was: Ui) -> bool {
+    let focus = now.focused().is_some() && now.focused() == was.focused()
+    if !focus && (now.locals.len() == 0 || was.locals.len() == 0) { return false }
+    for slot in 0..std.num.min(was.tree.slots(), now.tree.slots()).to_u32() {
+        let id = was.tree.id_at(slot)
+        if !was.tree.contains(id) || !now.tree.contains(id) { continue }
+        let same = now.has_children_of(was, slot)
+        if same && now.list_at(id) is .None { continue }
+        let others: u64 = 0
+        let c = now.tree.first_child(slot)
+        while c != ichor.tree.NONE {
+            if now.reads_unlike(was, c) { others += 1 }
+            c = now.tree.next_sibling(c)
+        }
+        if others > 1 || (others == 1 && !same) { return true }
+    }
+    false
+}
+
+priv fn Ui.has_children_of(now: Ui, was: Ui, slot: u32) -> bool {
+    let (c, d) = (now.tree.first_child(slot), was.tree.first_child(slot))
+    while c != ichor.tree.NONE && d != ichor.tree.NONE && now.tree.id_at(c) == was.tree.id_at(d) {
+        c = now.tree.next_sibling(c)
+        d = was.tree.next_sibling(d)
+    }
+    c == d
+}
+
+/// Whether the node or one inside it stayed and has another text.
+priv fn Ui.reads_unlike(now: Ui, was: Ui, slot: u32) -> bool {
+    if !was.tree.contains(now.tree.id_at(slot)) { return false }
+    if was.label(slot) != now.label(slot) || was.about[slot.to_u64()].text != now.about[slot.to_u64()].text { return true }
+    let c = now.tree.first_child(slot)
+    while c != ichor.tree.NONE {
+        if now.reads_unlike(was, c) { return true }
+        c = now.tree.next_sibling(c)
+    }
+    false
+}
+
+/// An interface as it is when no component keeps anything.
+priv struct Bare {
+    ui: Ui
+    /// The same one, but the turns of a loop share a key, as the calls of a helper do.
+    flat: Ui
+    /// By slot of `ui`: the slot in `flat`.
+    same: Vec<u32>
+}
+
+priv fn Bare.of<S: std.Storable + Clone>(real: Ui, state: S, view: fn(mut Ui, mut S) -> ()) -> Bare {
+    let ui = real.bare(state, view, false)
+    let flat = real.bare(state, view, true)
+    let same: Vec<u32> = [ichor.tree.NONE for _ in 0..ui.tree.slots()]
+    pair(ui, 0, flat, 0, mut same)
+    Bare { ui, flat, same }
+}
+
+priv fn Ui.bare<S: std.Storable + Clone>(ui: Ui, state: S, view: fn(mut Ui, mut S) -> (), flat: bool) -> Ui {
+    let out = ui.clone()
+    let copy: S = state.clone()
+    out.locals.clear()
+    out.checks_keys = true
+    out.flat = flat
+    out.build(mut copy, view)
+    out
+}
+
+priv fn pair(ui: Ui, slot: u32, flat: Ui, twin: u32, mut same: Vec<u32>) {
+    same[slot] = twin
+    let (c, d) = (ui.tree.first_child(slot), flat.tree.first_child(twin))
+    while c != ichor.tree.NONE && d != ichor.tree.NONE {
+        pair(ui, c, flat, d, mut same)
+        c = ui.tree.next_sibling(c)
+        d = flat.tree.next_sibling(d)
+    }
+}
+
+/// A child of some container.
+priv struct Shown {
+    id: ichor.core.NodeId
+    /// The same for all that one call draws there, and how many it drew before this one.
+    call: u64
+    turn: u64
+    /// All texts in it, with the empty ones.
+    texts: Vec<str>
+    /// The same texts, as far as they tell which one it is. `named` says that no other from the same call has
+    /// them all.
+    shows: Vec<str>
+    named: bool
+    /// What its components keep. `known` is false when the real interface does not draw it, or not all of it.
+    keeps: Vec<KeptLocal>
+    known: bool
+    /// The way to the focus, if it is in there.
+    focus: Option<u64>
+}
+
+/// The children of `parent`, with what `real` keeps for each.
+priv fn Bare.rows(b: Bare, parent: u32, real: Ui) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let listed = b.ui.list_at(b.ui.tree.id_at(parent)) is .Some(_)
+    let c = b.ui.tree.first_child(parent)
+    while c != ichor.tree.NONE {
+        let twin = b.same[c]
+        let call: u64 = if listed || twin == ichor.tree.NONE { 0 } else { b.flat.tree.key[twin] }
+        let row = Shown { id: b.ui.tree.id_at(c), call, turn: drawn_by(out, call), texts: [], shows: [], named: false, keeps: [], known: false, focus: .None }
+        b.ui.push_texts(c, mut row.texts)
+        row.shows = row.texts.clone()
+        if real.tree.contains(row.id) && !real.tree.is_leaving(c) {
+            real.push_kept(c, 0, mut row.keeps, mut row.focus)
+            row.known = true
+        }
+        out.push(row)
+        c = b.ui.tree.next_sibling(c)
+    }
+    b.share_out(parent, real, mut out)
+    out
+}
+
+/// Gives the rows what is kept next to them, by a component without a box of its own. A call that asked for
+/// as many states as there are rows asked for one in each turn.
+priv fn Bare.share_out(b: Bare, parent: u32, real: Ui, mut rows: Vec<Shown>) {
+    let twin = b.same[parent]
+    if twin == ichor.tree.NONE { return }
+    let (asked, calls, kept): (Vec<KeptLocal>, Vec<KeptLocal>, Vec<KeptLocal>) = ([], [], [])
+    b.ui.push_locals(b.ui.tree.id_at(parent), 0, mut asked)
+    b.flat.push_locals(b.flat.tree.id_at(twin), 0, mut calls)
+    real.push_locals(b.ui.tree.id_at(parent), 0, mut kept)
+    if asked.len() != calls.len() { return }
+    let drawn = [drawn_by(rows, r.call) for r in rows]
+    for i in 0..asked.len() {
+        let turn = nth(calls, i)
+        let turns: u64 = 0
+        for it in calls { if it.is_like(calls[i]) { turns += 1 } }
+        let among = nth(asked, i)
+        let mine: Option<u64> = .None
+        for j in 0..kept.len() { if kept[j].is_like(asked[i]) && nth(kept, j) == among { mine = .Some(j) } }
+        for k in 0..rows.len() {
+            if drawn[k] != turns || rows[k].turn != turn { continue }
+            if mine is .Some(j) { rows[k].keeps.push(KeptLocal { key: calls[i].key, ..kept[j].clone() }) } else { rows[k].known = false }
+        }
+    }
+}
+
+priv fn KeptLocal.is_like(a: KeptLocal, b: KeptLocal) -> bool { a.key == b.key && a.shape == b.shape }
+
+/// How many like it come before `i`.
+priv fn nth(all: Vec<KeptLocal>, i: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..i { if all[k].is_like(all[i]) { n += 1 } }
+    n
+}
+
+priv fn Ui.push_texts(ui: Ui, slot: u32, mut out: Vec<str>) {
+    out.push(ui.label(slot).to_owned())
+    out.push(if ui.told[slot.to_u64()] != 0 { ui.about[slot.to_u64()].text.clone() } else { "" })
+    let c = ui.tree.first_child(slot)
+    while c != ichor.tree.NONE {
+        ui.push_texts(c, mut out)
+        c = ui.tree.next_sibling(c)
+    }
+}
+
+/// Names each by the way from the row to it, which is the same in every row.
+priv fn Ui.push_kept(ui: Ui, slot: u32, way: u64, mut out: Vec<KeptLocal>, mut focus: Option<u64>) {
+    let from = out.len()
+    ui.push_locals(ui.tree.id_at(slot), 0, mut out)
+    for k in from..out.len() { out[k].key = ichor.tree.key_of(way, out[k].key) }
+    if ui.focused() == .Some(ui.tree.id_at(slot)) { focus = .Some(way) }
+    let c = ui.tree.first_child(slot)
+    while c != ichor.tree.NONE {
+        ui.push_kept(c, ichor.tree.key_of(way, ui.tree.key[c]), mut out, mut focus)
+        c = ui.tree.next_sibling(c)
+    }
+}
+
+/// Leaves out the numbers that say which place a row has, as in "2. Emma".
+priv fn drop_places(mut before: Vec<Shown>, mut after: Vec<Shown>) {
+    for i in 0..before.len() {
+        // One row alone does not count anything.
+        if before[i].turn != 1 { continue }
+        let call = before[i].call
+        for j in 0..before[i].shows.len() {
+            let far = before[i].far(j)
+            if far.is_none() || !counts(before, call, j, far) || !counts(after, call, j, far) { continue }
+            for r in mut before { if r.call == call { r.shows[j] = without_digits(r.shows[j]) } }
+            for r in mut after { if r.call == call { r.shows[j] = without_digits(r.shows[j]) } }
+        }
+    }
+}
+
+/// Whether text `j` counts the rows of `call` and has something else that tells them apart. The number in
+/// "Row 2" is its name.
+priv fn counts(rows: Vec<Shown>, call: u64, j: u64, far: Option<i64>) -> bool {
+    let rests: Vec<str> = []
+    for r in rows {
+        if r.call != call { continue }
+        if r.far(j) != far { return false }
+        let rest = without_digits(r.shows[j])
+        if rests.contains(rest) { return false }
+        rests.push(move rest)
+    }
+    true
+}
+
+/// How far the first number in text `j` is from the turn that drew the row.
+priv fn Shown.far(r: Shown, j: u64) -> Option<i64> {
+    if j >= r.shows.len() { return .None }
+    let n: Option<i64> = .None
+    for b in std.bytes.of_str(r.shows[j]) {
+        if b >= '0' && b <= '9' {
+            let more = (n ?? 0) * 10 + (b - '0').to_i64()
+            if more > 1_000_000_000 { return .None }
+            n = .Some(more)
+        } else if n.is_some() { break }
+    }
+    .Some((n ?? return .None) - r.turn.to_i64())
+}
+
+priv fn without_digits(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < '0' || c > '9' { out.push_char(c) } }
+    out
+}
+
+/// Finds out which rows their texts tell apart from the others of the same call.
+priv fn name_rows(mut rows: Vec<Shown>) {
+    for i in 0..rows.len() {
+        rows[i].named = rows[i].shows.any({ text => !text.is_empty() })
+        for k in 0..i {
+            if rows[k].call != rows[i].call || rows[k].shows != rows[i].shows { continue }
+            rows[k].named = false
+            rows[i].named = false
+        }
+    }
+}
+
+priv fn place_of(rows: Vec<Shown>, id: ichor.core.NodeId) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// How many of the rows `call` drew.
+priv fn drawn_by(rows: Vec<Shown>, call: u64) -> u64 {
+    let n: u64 = 0
+    for r in rows { if r.call == call { n += 1 } }
+    n
+}
+
+/// The row from the same call with the texts of `like`.
+priv fn with_texts(rows: Vec<Shown>, like: Shown) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].call == like.call && rows[i].shows == like.shows { return .Some(i) } }
+    .None
+}
+
+/// Whether `r` keeps something else than `o`.
+priv fn differs(r: Shown, o: Shown) -> bool { r.known && r.keeps != o.keeps }
+
+/// The first text in which the two differ.
+priv fn told_apart(o: Shown, x: Shown, focus: bool) -> Stray {
+    for i in 0..std.num.min(o.shows.len(), x.shows.len()) {
+        if o.shows[i] != x.shows[i] { return Stray { had: o.texts[i].clone(), has: x.texts[i].clone(), focus } }
+    }
+    Stray { had: o.title(), has: x.title(), focus }
+}
+
+priv fn Shown.title(r: Shown) -> str {
+    for text in r.texts { if !text.is_empty() { return text.clone() } }
+    ""
+}
