@@ -16,7 +16,7 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
-- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
@@ -251,6 +251,8 @@ An editor that fills its window needs no outline to show that it has the focus. 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
+
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -607,6 +609,22 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
+### A component around other content
+
+A card, or anything else that is drawn around what a caller passes in, takes a block. Its container is opened and closed by hand:
+
+```blood lab/api_examples/look.blood
+/// A panel around content that may hold buttons.
+@inline
+pub fn card(mut ui: ichor.Ui, body: (mut ichor.Ui) -> () fails E) fails E {
+    let box = ui.open(.Column, CARD)
+    defer ui.close(move box)
+    body(mut ui)?
+}
+```
+
+With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because Blood calls no block that can fail inside another one. A handler such as that of a button makes the block one that can fail.
+
 ### Light and dark
 
 **A window is light or dark as the system is**, and so is all that Ichor draws by itself: the window, text, buttons, fields and menus. You need no code for that.
@@ -818,7 +836,7 @@ s.finish("load /photos", .Failed("This file cannot be read."))
 
 ### Photos in a list
 
-A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
+A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` says `awaits(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
 
@@ -986,6 +1004,56 @@ s.see(.Text, "The disk is full.")
 ```
 
 `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
+
+### Find things by name
+
+An app with many files, books or commands can let the user type a few letters of the name instead of looking for it. `ui.finder` is that palette: a field, and below it what fits.
+
+![A field with the letter e in it, and below it three books, the first one chosen](../lab/guide/finding.png)
+
+The app keeps an `ichor.Finder` in its state, opens it with `me.find.start()`, and says what fits:
+
+```blood lab/guide/finding.blood
+me.find.search() { query, hits =>
+    for i in 0..me.titles.len() { if fits(me.titles[i], query) { hits.push(i) } }
+}
+```
+
+**`hits` are numbers, with the best one first.** Here they are places in `me.titles`. The block runs once for each query, and not each time the view does. When the titles change, call `me.find.forget()`, and it runs again. For letters that need not stand together, `lab/studio` ranks the names with Blood's package `fuzzy`.
+
+The first block of `ui.finder` names one of them, for screen readers and tests, and no two should have the same name. The second one draws its row:
+
+```blood lab/guide/finding.blood
+ui.finder("Go to book", mut me.find, { i => me.titles[i] }) { ui, i, _ => ui.text(me.titles[i]) } catch { done => {
+    if me.find.take() is .Some(i) { me.front = i }
+    fail done
+} }
+```
+
+`take` says what the user picked, with Enter or a click. The palette is closed by then. Up, Down, Page Up and Page Down move through the rows while the user types on. Escape and a click outside close it. It lies over the upper part of the container around the call, so call it in the outermost one.
+
+The chosen row has `ichor.ACCENT` behind it, and its text is `ichor.ON_ACCENT`. The last argument of the second block says whether the row is chosen. Look at it before you give a text a color of its own: gray is hard to read on `ichor.ACCENT`.
+
+A test opens it with a key and types:
+
+```blood lab/guide/finding.blood
+s.press("Main+p")
+s.type_text("e")
+assert s.find(.Item, "Dune").selected == .Some(true)
+s.press("Down")
+s.press("Enter")
+s.see(.Text, "Reading Emma")
+```
+
+For `prove` and `explore` the palette needs the same line as a table: `app.targets = { me, calls => calls.list(mut me.find.show) }`.
+
+**A search that takes long belongs into a job.** Then leave out `search`. `me.find.wants()` gives the query, once, whenever somebody has to look: ask for it after `start` and in the `catch` above. When the answer lands, hand it to `me.find.put(hits)`. Until then the old rows stay, and none of them looks chosen. The user keeps the row that they went to, by its name, also when the answer has other numbers. An Enter that came too early picks the best row of the answer, and `put` returns it.
+
+`ui.shortcut` writes the key of an action as people do, "⌘P" on a Mac and "Ctrl+P" elsewhere. Show it beside a button or in the row of a command:
+
+```blood lab/guide/finding.blood
+ui.text(ui.shortcut(Act.Find), color: ichor.PLACEHOLDER)
+```
 
 ## 15. Split the window into panes
 
@@ -1208,6 +1276,8 @@ If a folder could not be read, its row says why. Opening it once more reads it a
 A folder that closes lets go of the chosen files in it, so nobody deletes a file that does not show. If the current file was one of them, the folder is chosen in its place. What is chosen elsewhere stays.
 
 Each key may show only once in the tree. If the same file can be in two folders, give it a key for each place, as this program does. If a folder still has itself in it, with the same key, its row shows in there with a triangle, and pressing that does nothing. So a mistake in the data, or a link that leads back up, does not open folders without end. Both rows are chosen together, because the tree takes them for one.
+
+A row that is wider than the tree makes it scroll sideways. For a long name that ends in "…" instead, write `ui.text(name, max_lines: 1, width: .Fill(1.0), min_width: 1.0)`.
 
 With `ui.heads` a tree has columns, as in [section 9](#9-show-a-table). `ui.branch` and the name then go into a `ui.cell_box` for the first one. For `prove` the tree needs the same line as a table. An app with jobs has one more `app` in it:
 
@@ -1453,6 +1523,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | `unhandled_failure: ichor.Ui.button raises ichor.Done` | `?` is missing after the button. |
 | `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`, or the outermost view its `try` and `catch`. |
 | `type_mismatch: the operand of ? is a call that can fail` | There is a `?` after a container. Take it out. |
+| `block_expand: a block that raises an uncaught failure cannot be called inside a closure` | A component passes its block on to `ui.column` or another container. [Open the container by hand](#a-component-around-other-content). |
 | `call_aliases: this call's arguments alias one another` | A handler uses `ui`. It can only change the state. |
 | `aliased_loop_source: cannot mutate me while iterating over it` | A handler changes the `Vec` that the loop around it goes through. Loop over `0..me.all.len()`. |
 | `cannot_mutate_immutable_borrow` | The component takes its state without `mut`. |
