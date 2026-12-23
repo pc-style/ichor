@@ -1,4 +1,4 @@
-/// Finds what a new item covers. The window is cut into square cells, and each cell remembers the
+/// Finds what a new item covers. The window is cut into cells, and each cell remembers the
 /// items that touch it, so an item is compared only with its neighbors.
 namespace ichor.scene
 
@@ -50,7 +50,7 @@ priv const NONE: u32 = 0xffff_ffff
 
 /// Items a cell lists before it gives up and treats all of them as covering it. That can only raise a
 /// later item's level, so it costs draw calls and never the order.
-priv const CROWD: u32 = 48
+priv const CROWD: u32 = 192
 
 @derive(Copy)
 priv struct Cell {
@@ -74,19 +74,40 @@ priv struct Grid {
     cells: Vec<Cell> = []
     touches: Vec<Touch> = []
     columns: u64 = 0
-    shift: u16 = 6
+    /// How far to shift a pixel's x and y for its cell's column and row.
+    across: u16 = 0
+    down: u16 = 0
     width: u16 = 0
     height: u16 = 0
+    /// How many nodes of the pass the cells know. The others wait until an item has to be compared with
+    /// them, because on many screens none has to.
+    known: u64 = 0
 }
 
-/// Empties the grid for a window of `width` by `height` pixels.
-priv fn grid_reset(mut g: Grid, width: u16, height: u16) {
-    g.shift = 6
-    while (std.num.max(width, height) >> g.shift) > 63 { g.shift += 1 }
+/// Forgets every item, for a pass of `items` on a target of `width` by `height` pixels.
+priv fn grid_reset(mut g: Grid, width: u16, height: u16, items: u32) {
     g.width = width
     g.height = height
-    g.columns = (width >> g.shift).to_u64() + 1
-    let count = g.columns * ((height >> g.shift).to_u64() + 1)
+    g.known = 0
+    // Rows and lines of text cross fewer cells when those are wide. On a crowded screen the lists of
+    // wide cells get so long that searching them costs more.
+    let wide = ((width >> 8).to_u32() + 1) * ((height >> 6).to_u32() + 1)
+    g.across = if items > 4 * wide { 6 } else { 8 }
+    g.down = 6
+    while (width >> g.across) > 63 { g.across += 1 }
+    while (height >> g.down) > 63 { g.down += 1 }
+}
+
+/// Records the nodes that the grid does not know yet.
+priv fn grid_catch_up(mut g: Grid, nodes: [Node]) {
+    if g.known == 0 { grid_clear(mut g) }
+    for n in nodes[g.known..] { grid_add(mut g, n.pixels, n.key) }
+    g.known = nodes.len()
+}
+
+priv fn grid_clear(mut g: Grid) {
+    g.columns = (g.width >> g.across).to_u64() + 1
+    let count = g.columns * ((g.height >> g.down).to_u64() + 1)
     g.touches.clear()
     g.cells.clear()
     g.cells.reserve(count)
@@ -96,13 +117,12 @@ priv fn grid_reset(mut g: Grid, width: u16, height: u16) {
 /// The highest key among the items that share a pixel with `b`, or 0.
 priv fn grid_top(g: Grid, b: PixelBox) -> u64 {
     let best: u64 = 0
-    let c0 = (b.x0 >> g.shift).to_u64()
-    let c1 = ((b.x1 - 1) >> g.shift).to_u64()
-    let r1 = ((b.y1 - 1) >> g.shift).to_u64()
-    let r = (b.y0 >> g.shift).to_u64()
-    while r <= r1 {
-        for c in c0..=c1 {
-            let cell = g.cells[r * g.columns + c]
+    let c0 = (b.x0 >> g.across).to_u64()
+    let c1 = ((b.x1 - 1) >> g.across).to_u64()
+    let row = (b.y0 >> g.down).to_u64() * g.columns
+    let last = ((b.y1 - 1) >> g.down).to_u64() * g.columns
+    while row <= last {
+        for cell in g.cells[row + c0..=row + c1] {
             if cell.top <= best { continue }
             if cell.cover > best { best = cell.cover }
             let at = cell.head
@@ -112,31 +132,35 @@ priv fn grid_top(g: Grid, b: PixelBox) -> u64 {
                 at = t.next
             }
         }
-        r += 1
+        row += g.columns
     }
     best
 }
 
 /// Records an item. An empty box must not get here.
 priv fn grid_add(mut g: Grid, b: PixelBox, key: u64) {
-    let shift = g.shift
-    let c0 = b.x0 >> shift
-    let c1 = (b.x1 - 1) >> shift
-    let r = b.y0 >> shift
-    let r1 = (b.y1 - 1) >> shift
+    let c0 = (b.x0 >> g.across).to_u64()
+    let c1 = ((b.x1 - 1) >> g.across).to_u64()
+    let r = (b.y0 >> g.down).to_u64()
+    let r1 = ((b.y1 - 1) >> g.down).to_u64()
+    // It covers the cells in columns `c2..c3` of rows `r2..r3` whole. Those at the right and at the bottom
+    // reach out of the target.
+    let c2 = if c0.to_u16() << g.across == b.x0 { c0 } else { c0 + 1 }
+    let r2 = if r.to_u16() << g.down == b.y0 { r } else { r + 1 }
+    let c3 = if b.x1 >= g.width { c1 + 1 } else { (b.x1 >> g.across).to_u64() }
+    let r3 = if b.y1 >= g.height { r1 + 1 } else { (b.y1 >> g.down).to_u64() }
     while r <= r1 {
+        let whole = r >= r2 && r < r3
         let c = c0
+        let row = r * g.columns
         while c <= c1 {
-            let i = r.to_u64() * g.columns + c.to_u64()
-            let cell = g.cells[i]
-            let whole = b.x0 <= (c << shift) && b.y0 <= (r << shift)
-                && (b.x1 >= g.width || (b.x1 >> shift) > c) && (b.y1 >= g.height || (b.y1 >> shift) > r)
-            if whole {
-                if key > cell.cover { cell.cover = key }
+            let cell = g.cells[row + c]
+            if whole && c >= c2 && c < c3 {
+                if key > cell.cover { g.cells[row + c].cover = key }
                 if key >= cell.top {
-                    cell.top = key
-                    cell.head = NONE
-                    cell.count = 0
+                    g.cells[row + c].top = key
+                    g.cells[row + c].head = NONE
+                    g.cells[row + c].count = 0
                 }
             } else if key > cell.cover {
                 if key > cell.top { cell.top = key }
@@ -149,8 +173,8 @@ priv fn grid_add(mut g: Grid, b: PixelBox, key: u64) {
                     cell.head = (g.touches.len() - 1).to_u32()
                     cell.count += 1
                 }
+                g.cells[row + c] = cell
             }
-            g.cells[i] = cell
             c += 1
         }
         r += 1

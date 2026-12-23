@@ -11,7 +11,7 @@
 | Engine | Blood on every platform. HarfBuzz, FreeType and Chrome only check it |
 | Unit of layout | One text per line or paragraph, never a whole buffer |
 | Width | Shaping does not know it. A new width only breaks lines again |
-| Cache | Whole texts, kept for two frames after their last use. No cache of words |
+| Cache | Whole texts, kept until all of them together take about 5 MB. Then those that two frames did not use make room. No cache of words |
 | A changed line | From 256 bytes on, only what is near the change is shaped again |
 | Pixels | Integer area coverage, four horizontal positions to a pixel, whole-pixel baselines, no hinting |
 | Color emoji | Vector fonts (`COLR`), painted by our rasterizer into premultiplied RGBA |
@@ -191,7 +191,7 @@ The whole line is shaped again when over half of it is new, as after two changes
 
 GPUI keeps lines for one frame after their last use, by swapping two maps (read, `line_layout.rs:1176`). Rune keeps them within a budget, and breaks a cached layout again when only the width changed (read, `rune/research/28-resize-rewrap.md:57`: 2 µs instead of 30 for a paragraph).
 
-`TextCache` combines the two. It finds a text by its content, spans and direction, and holds the line breaks for each width beside it. Two widths of one text do not evict each other. Each answer also gives the range of widths for which it stays the same, so layout can skip the question.
+`TextCache` keeps texts within a budget too. Until 38e2755 it dropped them after two frames, and a window that changed its size shaped texts out of sight again and again ([12-performance.md](12-performance.md)). It finds a text by its content, spans and direction, and holds the line breaks for each width beside it. Two widths of one text do not evict each other. Each answer also gives the range of widths for which it stays the same, so layout can skip the question.
 
 One layout for a whole buffer is ruled out: it cost Rune 15.2 ms for each key pressed in a 50 KB text, against 0.10 ms with one per paragraph ([04-rune.md](04-rune.md)).
 
