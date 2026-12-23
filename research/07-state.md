@@ -234,7 +234,9 @@ What goes through every row, once for each such action in 100,000 rows: choose a
 
 I tried styles from a function, `ichor.button(ui)`, as well. There 124 calls in this repository no longer compiled, against 4 with names, and an application has to pass the look to each style that builds on another. Names cost at most 0.29% of paint in the six workloads of `bench` that I measured again at the end, against `main` at b0ad560. Light and dark added at most 0.41% to paint in all of them, against `main` at b332c83.
 
-**A switch ends every fade and makes labels of several colors again**, because both keep looked-up colors. No text is shaped, and the view runs once. `lab/state_look` compares a window after a switch with one that always had that look, in seven states and in both directions.
+**A switch ends every fade and makes labels of several colors again**, because both keep looked-up colors. No text is shaped, and the view runs once. `lab/state_look` compares a window after a switch with one that always had that look, in seven states and in both directions. On a Mac (macOS 27.3) the title bar, a modal, its menu and a second window changed in the same recorded frame, except once 17 ms apart, and a pixel of the window read f6f6f6 and 1e1e1e (`lab/platform_look`, `lab/guide_window`). Through 1,240 recorded frames of resizing, no strip had another color.
+
+**Known gap: a window opens empty.** `mac_open` shows it before the first picture is drawn, so for one or two recorded frames it has the color that macOS gives it: white in 7 of 10 light openings of `lab/guide_window`, and dark gray in all 5 of the studio. That is older than the light look.
 
 **`pkg/ichor/contrast_tests.blood` holds both tables to WCAG 2**: 127 pairs on each of three pages, 4.5 for text and 3 for marks, also for disabled text, which WCAG exempts. The old dark values failed in all disabled texts, in most colors of selected code, and in a menu for scroll bars, line numbers and what is off. Lines that only separate need no more than 1.2. A fill of half-transparent gray needs no name, because it fits both looks.
 
