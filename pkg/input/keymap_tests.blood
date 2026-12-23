@@ -89,6 +89,8 @@ priv fn wait(mut d: Desk, ms: u64) -> str {
     ""
 }
 
+priv fn released(k: ichor.event.Key) -> ichor.event.Key { ichor.event.Key { down: false, ..k.clone() } }
+
 /// A key that types a letter.
 priv fn typed(c: str) -> ichor.event.Key { ichor.event.Key { down: true, name: .Char, base: c.clone(), text: c.clone() } }
 /// The same key with Ctrl, which types nothing.
@@ -280,9 +282,25 @@ test "releases and modifiers neither join a chord nor end it" {
     bind(mut d, [held('k'), held('s')], .Some(.Save), .None)
     let control = ichor.event.Key { down: true, name: .Ctrl, mods: CTRL }
     assert hit(mut d, control) == "Ctrl" && hit(mut d, ctrl("k")) == ""
-    assert hit(mut d, ichor.event.Key { down: false, ..ctrl("k") }) == "-k"
-    assert hit(mut d, ichor.event.Key { down: false, ..control.clone() }) == "-Ctrl"
-    assert hit(mut d, control) == "Ctrl" && hit(mut d, ctrl("s")) == "Save@0"
+    assert hit(mut d, released(ctrl("k"))) == ""
+    assert hit(mut d, released(control)) == "-Ctrl"
+    assert hit(mut d, control) == "Ctrl" && hit(mut d, ctrl("s")) == "Save@0 -k"
+    assert hit(mut d, released(ctrl("s"))) == "-s"
+}
+
+test "the release of a key that waits comes after its press, and any other at once" {
+    let d = desk([.Save])
+    bind(mut d, [plain('a'), plain('b'), plain('c')], .Some(.Save), .None)
+    assert hit(mut d, typed("x")) == "x"
+    assert hit(mut d, typed("a")) == "" && hit(mut d, released(typed("x"))) == "-x"
+    assert hit(mut d, typed("b")) == "" && hit(mut d, released(typed("a"))) == ""
+    // What waits for the timeout keeps its order, and B is still down.
+    assert wait(mut d, 1000) == "a b -a"
+    assert hit(mut d, released(typed("b"))) == "-b"
+    // A chord that several strokes and a release make up is still held down at its last key.
+    for k in [typed("a"), released(typed("a")), typed("b")] { assert hit(mut d, k) == "" }
+    assert hit(mut d, typed("c")) == "Save@0 -a"
+    assert hit(mut d, ichor.event.Key { repeat: true, ..typed("c") }) == ""
 }
 
 test "holding a key down repeats what it means, and never finishes or follows a chord" {
@@ -377,7 +395,7 @@ priv fn letters(m: ichor.input.Keymap<Act>, binding: u32) -> str {
 }
 
 /// Whatever the keymap and whoever does what, the keys come out in the order they were typed, each
-/// once, and after the timeout none is left.
+/// once, every release after its press, and after the timeout none is left.
 test "no key is lost, doubled or overtaken" (seed: u64) {
     let state: u64 = seed * 0x9E37_79B9 + 1
     for _ in 0..60 {
@@ -389,20 +407,24 @@ test "no key is lost, doubled or overtaken" (seed: u64) {
             let at: Option<ichor.input.Tag> = match random(mut state, 3) { 0 => .None, 1 => .Some(PANE), _ => .Some(EDITOR) }
             bind(mut d, chord, action, at)
         }
-        let sent = ""
-        let got = ""
-        for _ in 0..12 {
-            let step = random(mut state, 5)
-            if step < 3 {
-                let c = if step == 0 { "a" } else if step == 1 { "b" } else { "c" }
-                sent.push(c)
-                d.i.start(d.now, .Key(typed(c)))
+        let sent = Said {}
+        let got = Said {}
+        for _ in 0..16 {
+            let step = random(mut state, 8)
+            if step < 6 {
+                let c = ["a", "b", "c"][step % 3]
+                let i = step % 3
+                let down = !sent.is_held(i)
+                if !down || step < 3 {
+                    d.i.start(d.now, .Key(ichor.event.Key { down, ..typed(c) }))
+                    sent.hear(c, down)
+                }
             } else {
                 d.now += random(mut state, 3) * 600_000_000
                 d.i.wake(d.now)
             }
             collect(mut d, mut got)
-            assert sent.starts_with(got)
+            assert sent.typed.starts_with(got.typed)
         }
         d.i.wake(d.now + 2_000_000_000)
         collect(mut d, mut got)
@@ -411,14 +433,33 @@ test "no key is lost, doubled or overtaken" (seed: u64) {
     }
 }
 
-priv fn collect(mut d: Desk, mut got: str) {
+/// The letters pressed so far, and how often each was pressed and released. An action counts as a press
+/// of each of its letters.
+@derive(Eq, Show)
+struct Said { typed: str = "", downs: [u32; 3] = [0, 0, 0], ups: [u32; 3] = [0, 0, 0] }
+
+priv fn Said.is_held(s: Said, i: u64) -> bool { s.downs[i] > s.ups[i] }
+
+/// Notes a press or a release. A release that comes before its press ends the test.
+priv fn Said.hear(mut s: Said, c: str, down: bool) {
+    for i in 0..3u64 {
+        if ["a", "b", "c"][i] != c { continue }
+        if down { s.downs[i] += 1 } else { s.ups[i] += 1 }
+        in_order(s.ups[i] <= s.downs[i])
+    }
+    if down { s.typed.push(c) }
+}
+
+priv fn in_order(ok: bool) requires ok {}
+
+priv fn collect(mut d: Desk, mut got: Said) {
     while d.i.next(d.t, d.m) is .Some(step) {
         match step {
-            .Key(k) => got.push(k.base)
+            .Key(k) => got.hear(k.base, k.down)
             .Action { binding, .. } => {
                 if !d.does.contains(d.m.binding(binding).action ?? Act.Open) { continue }
                 d.i.stop()
-                got.push(letters(d.m, binding))
+                for i in 0..letters(d.m, binding).len() { got.hear(letters(d.m, binding)[i..i + 1], true) }
             }
             _ => {}
         }
