@@ -108,16 +108,16 @@ test "text out of sight draws nothing, and painting allocates nothing once warm"
 }
 
 /// Labels that change one thing at a time.
-struct Signs { words: Vec<str>, size: f32 = 14.0, weight: u32 = 400, color: ichor.Color = ichor.Color.hex(0x112233), left: f32 = 0.0, top: f32 = 0.0, width: f32 = 200.0 }
+struct Signs { words: Vec<str>, size: f32 = 14.0, weight: u32 = 400, color: ichor.Color = ichor.Color.hex(0x112233), left: f32 = 0.0, top: f32 = 0.0, width: f32 = 200.0, lines: u32 = 0, look: ichor.Style = ichor.Style {} }
 
 fn signs(mut ui: ichor.Ui, mut me: Signs) {
     let pad = ichor.Edges { left: me.left, top: me.top }
     ui.column(width: .Fixed(me.left + me.width), pad: pad, text_size: me.size, weight: me.weight, color: me.color) { ui =>
-        for i in 0..me.words.len() { ui.keyed(i) { ui => ui.text(me.words[i], width: .Fill(1.0)) } }
+        for i in 0..me.words.len() { ui.keyed(i) { ui => ui.text(me.words[i], width: .Fill(1.0), height: me.look.height, align_x: me.look.align_x, align_y: me.look.align_y, max_lines: me.lines) } }
     }
 }
 
-/// The glyph pages that a renderer has, by number: how wide each is, and its texels.
+/// The glyph pages that a renderer has, by number: how many bytes a row takes, and all of them.
 priv struct Sheets { widths: Vec<u64> = [], texels: Vec<Vec<u8>> = [] }
 
 /// What a picture shows of a glyph. `ink` is a hash of its pixels.
@@ -134,13 +134,16 @@ priv fn glyphs_shown(mut ui: ichor.Ui, mut s: Sheets) -> Vec<Mark> {
                     s.widths.push(0)
                     s.texels.push([])
                 }
-                s.widths[id.number()] = width.to_u64()
-                s.texels[id.number()] = Vec.zeroed_u8(width.to_u64() * height.to_u64())
+                s.widths[id.number()] = width.to_u64() * id.kind().texel_bytes()
+                s.texels[id.number()] = Vec.zeroed_u8(s.widths[id.number()] * height.to_u64())
             }
             .Write { id, tile, first_byte } => {
-                let (w, row) = (tile.w.to_u64(), s.widths[id.number()])
+                let texel = id.kind().texel_bytes()
+                // Metal copies from nowhere else.
+                assert first_byte % texel == 0
+                let (w, row) = (tile.w.to_u64() * texel, s.widths[id.number()])
                 for y in 0..tile.h.to_u64() {
-                    for x in 0..w { s.texels[id.number()][(tile.v.to_u64() + y) * row + tile.u.to_u64() + x] = ui.textures.bytes[first_byte + y * w + x] }
+                    for x in 0..w { s.texels[id.number()][(tile.v.to_u64() + y) * row + tile.u.to_u64() * texel + x] = ui.textures.bytes[first_byte + y * w + x] }
                 }
             }
             .Remove { id } => s.texels[id.number()].clear()
@@ -150,9 +153,10 @@ priv fn glyphs_shown(mut ui: ichor.Ui, mut s: Sheets) -> Vec<Mark> {
     let out: Vec<Mark> = []
     for g in scene.glyphs {
         let ink: Vec<u8> = []
+        let texel = g.texture.kind().texel_bytes()
         for y in 0..g.tile.h.to_u64() {
-            let from = (g.tile.v.to_u64() + y) * s.widths[g.texture.number()] + g.tile.u.to_u64()
-            ink.push_bytes(s.texels[g.texture.number()][from..from + g.tile.w.to_u64()])
+            let from = (g.tile.v.to_u64() + y) * s.widths[g.texture.number()] + g.tile.u.to_u64() * texel
+            ink.push_bytes(s.texels[g.texture.number()][from..from + g.tile.w.to_u64() * texel])
         }
         out.push(Mark { x: g.x, y: g.y, w: g.tile.w, h: g.tile.h, color: g.color, ink: Hash.hash(ink) })
     }
@@ -183,7 +187,8 @@ test "labels that change look like new ones, whatever they looked like before" {
         let seed: u64 = 5
         for _ in 0..150u64 {
             let n = ichor.list_tests.next(mut seed)
-            match ichor.list_tests.next(mut seed) % 9 {
+            let aligns: [ichor.layout.Align; 3] = [.Start, .Center, .End]
+            match ichor.list_tests.next(mut seed) % 13 {
                 0 => me.words[n % me.words.len()] = ["Ada", "ada", "b", "d", "wide open", ""][ichor.list_tests.next(mut seed) % 6].clone()
                 1 => me.size = [12.0f32, 14.0, 60.0][n % 3]
                 2 => me.color = ichor.Color.hex(n.to_u32() & 0xffffff)
@@ -191,6 +196,10 @@ test "labels that change look like new ones, whatever they looked like before" {
                 4 => me.top = (n % 40).to_f32() / 8.0
                 5 => me.width = (n % 200).to_f32()
                 6 => me.words.push("new")
+                8 => me.lines = (n % 3).to_u32()
+                9 => me.look.align_x = aligns[n % 3]
+                10 => me.look.align_y = aligns[n % 3]
+                11 => me.look.height = if n % 2 == 0 { .Hug } else { .Fixed((n % 60).to_f32() / 2.0) }
                 7 => if me.words.len() > 1 { let _ = me.words.try_remove(0) }
                 _ => {
                     scale = if scale == 2.0 { 1.0 } else { 2.0 }
@@ -199,6 +208,52 @@ test "labels that change look like new ones, whatever they looked like before" {
             }
             assert looks_new(mut ui, mut seen, mut me, scale)?
         }
+    }
+}
+
+test "text takes no more lines than it may, and a tool still hears all of it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Caption {}
+    // Five blocks of 7 points fit in a line, so 13 characters take three lines of 21.
+    for (lines, high) in [(0u32, 63.0f32), (1, 21.0), (2, 42.0), (3, 63.0), (4, 63.0), (1, 21.0)] {
+        me.lines = lines
+        ui.build(mut me, caption)
+        assert sized(ui, "one two three").h == high
+        let scene = ichor.scene.Scene.new(WINDOW)
+        ui.paint(mut scene)
+        // A block for each letter that shows. Where text is cut, the last one is a dot, which is not as high.
+        assert scene.quads.len() == [11u64, 4, 8, 11, 11][lines] && (scene.quads[scene.quads.len() - 1].h < 5.0) == (lines == 1 || lines == 2)
+    }
+    // It holds for the text of the node that says so, and not for what is inside.
+    me.around = true
+    ui.build(mut me, caption)
+    assert sized(ui, "one two three").h == 63.0
+}
+
+struct Caption { text: str = "one two three", lines: u32 = 0, wide: f32 = 40.0, around: bool = false }
+
+fn caption(mut ui: ichor.Ui, mut me: Caption) {
+    ui.column(width: .Fixed(me.wide), max_lines: if me.around { me.lines } else { 0 }) { ui =>
+        ui.text(me.text, width: .Fill(1.0), max_lines: if me.around { 0 } else { me.lines })
+    }
+}
+
+test "with a font, text that is cut shows its beginning and an ellipsis" {
+    provide { std.sys.Host } {
+        let ui = signs_ui(2.0)?
+        let me = Caption { lines: 1 }
+        ui.build(mut me, caption)
+        assert sized(ui, me.text) == ichor.Size { w: 40.0, h: 21.0 }
+        let cut = glyphs_shown(mut ui, mut Sheets {})
+        // Which letters fit is up to the font, so look for the beginning that looks the same.
+        let same: u64 = 0
+        for n in 1..me.text.len() {
+            let whole = signs_ui(2.0)?
+            let you = Caption { text: "${me.text[..n]}…", wide: 200.0 }
+            whole.build(mut you, caption)
+            if glyphs_shown(mut whole, mut Sheets {}) == cut { same = n }
+        }
+        assert same > 0
     }
 }
 
@@ -213,4 +268,304 @@ test "a label that stays is drawn right after the atlas gave up the page of its 
         me.words.push("x")
         assert looks_new(mut ui, mut seen, mut me, 2.0)?
     }
+}
+
+/// The emoji font with every plain layer in the color of the text. Noto has no such layer itself.
+priv fn emoji_in_text_color() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.sys.Fs.read("pkg/text/fonts/NotoColorEmoji-Subset.ttf")?
+    let colors: u64 = 0
+    for i in 0..number(d, 4, 2) {
+        let row = 12 + i * 16
+        if number(d, row, 4) == 0x434f_4c52 { colors = number(d, row + 8, 4) }
+    }
+    let layers = colors + number(d, colors + 18, 4)
+    for i in 0..number(d, layers, 4) {
+        let layer = layers + number(d, layers + 4 + i * 4, 4)
+        // A shape, and the plain color that fills it.
+        if d[layer] != 10 { continue }
+        let fill = layer + number(d, layer + 1, 3)
+        if d[fill] != 2 { continue }
+        d[fill + 1] = 0xff
+        d[fill + 2] = 0xff
+    }
+    d
+}
+
+/// The big-endian number in `len` bytes from `at`.
+priv fn number(d: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + len { n = n << 8 | d[i].to_u64() }
+    n
+}
+
+test "a letter of a color font with parts in the color of the text follows that color" {
+    provide { std.sys.Host } {
+        let ui = signs_ui(2.0)?
+        ui.add_font(.Custom(1), 400, emoji_in_text_color()?)?
+        let seen = Sheets {}
+        let me = Signs { words: ["a\u{2705}"], color: ichor.Color.hex(0xcc2200) }
+        ui.build(mut me, signs)
+        let red = glyphs_shown(mut ui, mut seen)
+        me.color = ichor.Color.hex(0x0022cc)
+        ui.build(mut me, signs)
+        let blue = glyphs_shown(mut ui, mut seen)
+        // The plain letter keeps its pixels, because the renderer colors them. The other one has other pixels.
+        assert red.len() == 2 && blue.len() == 2 && blue[0].ink == red[0].ink && blue[1].ink != red[1].ink
+        me.color = ichor.Color.hex(0xcc2200)
+        ui.build(mut me, signs)
+        assert glyphs_shown(mut ui, mut seen) == red
+    }
+}
+
+/// A small label that stays, and a letter so large that no two fit on one page of the atlas.
+fn poster(mut ui: ichor.Ui, mut letter: str) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+        ui.text("stays")
+        ui.text(letter, text_size: 500.0, line_height: 1.0)
+    }
+}
+
+test "the atlas gives up a page that nothing shows before the one of a label that stays" {
+    provide { std.sys.Host } {
+        let ui = signs_ui(2.0)?
+        let scene = ichor.scene.Scene.new(WINDOW)
+        let small = "x"
+        ui.build(mut small, poster)
+        ui.paint(mut scene)
+        let first = scene.glyphs[0]
+        ui.textures.clear()
+        for c in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            let letter = c.clone()
+            ui.build(mut letter, poster)
+            ui.paint(mut scene)
+            assert (scene.glyphs[0].texture, scene.glyphs[0].tile) == (first.texture, first.tile)
+        }
+        let gone: u64 = 0
+        for c in ui.textures.changes { if c is .Remove { .. } { gone += 1 } }
+        assert gone > 0
+    }
+}
+
+/// A label that is wider and higher than the window, and scrolls both ways.
+fn letter_page(mut ui: ichor.Ui, mut words: str) {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_x: true, scroll_y: true) { ui => ui.text(words, width: .Fixed(300.0)) }
+}
+
+priv const WORDS: str = "Whatever part of a long label the window shows, every letter in that part is there. "
+
+/// The boxes of the letters that can be seen. Each lies in what its item says it covers, which decides
+/// what may be drawn before it.
+priv fn letters_in_sight(s: ichor.scene.Scene) -> Vec<ichor.scene.Bounds> {
+    let window = ichor.scene.Bounds { x1: s.size.w, y1: s.size.h }
+    let out: Vec<ichor.scene.Bounds> = []
+    for it in s.items {
+        if !(it.kind is .Glyphs { .. }) { continue }
+        for g in s.glyphs[it.first.to_u64()..(it.first + it.count).to_u64()] {
+            let box = ichor.scene.Bounds { x0: g.x, y0: g.y, x1: g.x + g.tile.w.to_f32() * g.texel, y1: g.y + g.tile.h.to_f32() * g.texel }
+            let seen = box.intersect(window)
+            if seen.is_empty() { continue }
+            assert it.bounds.union(seen) == it.bounds
+            out.push(box)
+        }
+    }
+    out
+}
+
+test "a label that is cut off shows every letter in the window" {
+    provide { std.sys.Host } {
+        let words = WORDS.repeat(5)
+        let ui = signs_ui(2.0)?
+        ui.build(mut words, letter_page)
+        let scene = ichor.scene.Scene.new(WINDOW)
+        // First in a window that has room for all of it.
+        ui.handle(mut words, 0, .Resized(ichor.event.Metrics { size: ichor.Size { w: 400.0, h: 400.0 }, scale: 2.0 }), letter_page)
+        ui.paint(mut scene)
+        let all = letters_in_sight(scene)
+        assert all.len() == scene.glyphs.len() && all.len() > 300
+        ui.handle(mut words, 0, .Resized(ichor.event.Metrics { size: WINDOW, scale: 2.0 }), letter_page)
+        let page = ui.tree.id_at(ui.tree.first_child(0))
+        for (x, y) in [(0.0f32, 0.0f32), (40.0, 0.0), (0.0, 30.0), (55.5, 40.5), (100.0, 1000.0)] {
+            ui.scroll_to(page, x, y)
+            ui.paint(mut scene)
+            let at = ui.scroll(page)
+            let want: Vec<ichor.scene.Bounds> = []
+            for b in all {
+                let moved = ichor.scene.Bounds { x0: b.x0 - at.x, y0: b.y0 - at.y, x1: b.x1 - at.x, y1: b.y1 - at.y }
+                if !moved.intersect(ichor.scene.Bounds { x1: WINDOW.w, y1: WINDOW.h }).is_empty() { want.push(moved) }
+            }
+            assert want.len() > 50 && want.len() < all.len() && letters_in_sight(scene) == want
+        }
+    }
+}
+
+priv fn scroll_and_paint(mut ui: ichor.Ui, mut scene: ichor.scene.Scene, x: f32) {
+    ui.scroll_to(ui.tree.id_at(ui.tree.first_child(0)), x, 0.0)
+    ui.paint(mut scene)
+}
+
+/// Takes less than half of these steps. Shaping the words again takes twice as many.
+@budget(max_steps: 1_000_000)
+priv fn move_warm(mut ui: ichor.Ui, mut scene: ichor.scene.Scene) { scroll_and_paint(mut ui, mut scene, 0.25) }
+
+test "a label that was drawn again for a while is not shaped again when it moves" {
+    provide { std.sys.Host } {
+        let words = WORDS.repeat(5)
+        let ui = signs_ui(2.0)?
+        ui.build(mut words, letter_page)
+        let scene = ichor.scene.Scene.new(WINDOW)
+        ui.paint(mut scene)
+        let first = scene.glyphs[0].tile
+        // Half a pixel to the left it has other pixels. The atlas has both from here on.
+        scroll_and_paint(mut ui, mut scene, 0.25)
+        assert scene.glyphs[0].tile != first
+        scroll_and_paint(mut ui, mut scene, 0.0)
+        for _ in 0..10 { ui.paint(mut scene) }
+        move_warm(mut ui, mut scene)
+    }
+}
+
+/// A button or a text in a box, 50 points from the corner of the window.
+struct Boxed { label: str, style: ichor.Style, button: bool = false, from: u32 = 0, to: u32 = 0 }
+
+fn boxed(mut ui: ichor.Ui, mut me: Boxed) {
+    try {
+        ui.column(pad: ichor.Edges { left: 50.0, top: 50.0 }, text_size: 10.0) { ui =>
+            if me.button { ui.button(me.label, style: me.style) {}? } else {
+                ui.text(me.label, me.style)
+                if me.from == me.to { return }
+                let node = ui.tree.id_at(ui.tree.first_child(ui.here().slot))
+                ui.mark(ichor.Marks { node, caret: ichor.text.Position { byte: me.to, side: .Before }, from: me.from, to: me.to, selection: ichor.Color.hex(0x3355ff) })
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// Where the first letter of each line is drawn without a font, from the corner of the box.
+priv fn line_starts(label: str, style: ichor.Style, button: bool) -> Vec<(f32, f32)> {
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut Boxed { label: label.clone(), style, button }, boxed)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    let out: Vec<(f32, f32)> = []
+    for q in scene.quads {
+        // A letter is 6 high, and starts half a point in and 5 down from where its line does.
+        let at = (q.x - 50.5, q.y - 55.0)
+        if q.h == 6.0 && (out.is_empty() || out[out.len() - 1].1 != at.1) { out.push(at) }
+    }
+    out
+}
+
+priv fn button_of(w: f32, h: f32) -> ichor.Style { ichor.Style { width: .Fixed(w), height: .Fixed(h), ..ichor.BUTTON } }
+
+test "a button has its label in the middle, and a text has it where the style says" {
+    // A letter is 5 wide and a line 15 high. The button has 12 to the sides and 6 above and below.
+    assert line_starts("abcd", ichor.BUTTON, true) == [(12.0, 6.0)]
+    assert line_starts("abcd", button_of(100.0, 50.0), true) == [(40.0, 17.5)]
+    // It stays in the middle of a button that is cut, and of one that is lower than its padding.
+    assert line_starts("abcd", button_of(100.0, 21.0), true) == [(40.0, 3.0)] && line_starts("abcd", button_of(100.0, 7.0), true) == [(40.0, -4.0)]
+    // Five letters fit in a line, so the second one has three.
+    assert line_starts("abcdefgh", button_of(49.0, 50.0), true) == [(12.0, 10.0), (17.0, 25.0)]
+    // A line that is too long for its box starts where the box does.
+    assert line_starts("a", button_of(26.0, 27.0), true) == [(12.0, 6.0)]
+    let box = ichor.Style { width: .Fixed(28.0), height: .Fixed(50.0) }
+    assert line_starts("abcdefgh", box, false) == [(0.0, 0.0), (0.0, 15.0)]
+    assert line_starts("abcdefgh", ichor.Style { align_x: .End, align_y: .End, ..box }, false) == [(3.0, 20.0), (13.0, 35.0)]
+    // What does not fit is cut off at the end, or at the beginning if the text goes by its end.
+    let low = ichor.Style { height: .Fixed(20.0), ..box }
+    assert line_starts("abcdefgh", low, false) == [(0.0, 0.0), (0.0, 15.0)]
+    assert line_starts("abcdefgh", ichor.Style { align_y: .End, ..low }, false) == [(0.0, -10.0), (0.0, 5.0)]
+}
+
+/// Whether a click, the caret and the selection find each letter of a label where it is drawn.
+priv fn finds_letters(mut ui: ichor.Ui, style: ichor.Style) -> bool {
+    let label = "Ada was here"
+    let me = Boxed { label: label.clone(), style }
+    let scene = ichor.scene.Scene.new(WINDOW)
+    let drawn: u64 = 0
+    for i in 0..label.len() {
+        if label[i..i + 1] == " " { continue }
+        me.from = i.to_u32()
+        me.to = me.from + 1
+        ui.build(mut me, boxed)
+        ui.paint(mut scene)
+        // The selection is behind the letters.
+        let s = scene.quads[0]
+        let (x, y) = if scene.glyphs.is_empty() { (scene.quads[1 + drawn].x + 2.0, scene.quads[1 + drawn].y + 3.0) } else {
+            let g = scene.glyphs[drawn]
+            (g.x + g.tile.w.to_f32() * g.texel * 0.5, g.y + g.tile.h.to_f32() * g.texel * 0.5)
+        }
+        drawn += 1
+        if x < s.x || x > s.x + s.w || y < s.y || y > s.y + s.h { return false }
+        let node = ui.find(.Text, label) ?? ui.tree.root()
+        let caret = ui.caret_box(node, ichor.text.Position { byte: me.from, side: .After })
+        if std.f32.abs(caret.x - s.x) > 0.01 || caret.y != s.y { return false }
+        // Only a text on one line is asked where a click goes, so this is about the first line.
+        let first = ui.caret_box(node, ichor.text.Position { byte: 0, side: .After }).y
+        if s.y == first && ui.position_at(node, s.x + 0.5).byte != me.from { return false }
+    }
+    true
+}
+
+test "a click, the caret and a selection find the letters wherever the style puts them" {
+    provide { std.sys.Host } {
+        for with_font in [false, true] {
+            let ui = ichor.Ui.new(WINDOW, 2.0)
+            if with_font { ui.add_font(.Sans, 400, font("Inter")?)? }
+            for x in [ichor.layout.Align.Start, .Center, .End] {
+                for y in [ichor.layout.Align.Start, .Center, .End] {
+                    for (w, h) in [(90.0f32, 48.0f32), (43.0, 20.0)] {
+                        assert finds_letters(mut ui, ichor.Style { width: .Fixed(w), height: .Fixed(h), pad: ichor.Edges { left: 3.0, bottom: 5.0 }, align_x: x, align_y: y })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How far the letters of a label stay away from the left and the right edge of a box, with a font.
+priv fn room_beside(mut ui: ichor.Ui, align: ichor.layout.Align) -> (f32, f32) {
+    ui.build(mut Boxed { label: "HAH", style: ichor.Style { width: .Fixed(100.0), align_x: align } }, boxed)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    let last = scene.glyphs[2]
+    (scene.glyphs[0].x - 50.0, 150.0 - last.x - last.tile.w.to_f32() * last.texel)
+}
+
+test "with a font, text goes to the side that the style says" {
+    provide { std.sys.Host } {
+        let ui = signs_ui(2.0)?
+        // An H has about a point of room of its own on each side.
+        let (left, _) = room_beside(mut ui, .Start)
+        assert left >= 0.0 && left < 2.0
+        let (_, right) = room_beside(mut ui, .End)
+        assert right >= 0.0 && right < 2.0
+        let (a, b) = room_beside(mut ui, .Center)
+        assert a > 30.0 && std.f32.abs(a - b) < 1.0
+    }
+}
+
+fn end_column(mut ui: ichor.Ui, mut _n: u64) {
+    ui.column(width: .Fixed(100.0), align_x: .End) { ui =>
+        ui.text("ab")
+        ui.text("cd", width: .Fill(1.0))
+    }
+}
+
+test "a column places its texts, and not the letters in a text that is as wide as the column" {
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut 0u64, end_column)
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene)
+    // A letter is 7 wide, and its block starts a tenth of that in.
+    assert [q.x.round() for q in scene.quads] == [87.0, 94.0, 1.0, 8.0]
+}
+
+test "text that sticks out of a box that is out of sight is drawn as far as it is in sight" {
+    let style = ichor.Style { width: .Fixed(5.0), height: .Fixed(10.0), align_y: .End }
+    // The window ends at the top of the box, and the last letters are in it.
+    let ui = ichor.Ui.new(ichor.Size { w: 200.0, h: 50.0 })
+    ui.build(mut Boxed { label: "abcdef", style }, boxed)
+    let scene = ichor.scene.Scene.new(ichor.Size { w: 200.0, h: 50.0 })
+    ui.paint(mut scene)
+    assert !scene.quads.is_empty()
 }

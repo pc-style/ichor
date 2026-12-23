@@ -108,7 +108,7 @@ fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool
         let shut = is_shut(s, mine)
         let listed = !shut && !(plain && left_out)
         out.push(Found { id, parent, frame, clip: around, layer: mine, outermost: own > 0, shut, listed })
-        let names = if e.role is .Button | .Checkbox | .Switch | .Slider { e.name != "" } else { told && plain }
+        let names = if e.role is .Button | .Checkbox | .Switch | .Slider | .Cell | .ColumnHeader { e.name != "" } else { told && plain }
         walk(s, at, if listed { id } else { parent }, mine, names, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut out)
         at = s.tree.next_sibling(at)
     }
@@ -169,9 +169,9 @@ fn agrees(s: Screen, at: ichor.Point) -> bool {
 fn any_control(group: bool, mut t: std.Tape) -> ichor.access.Entry {
     let can = ichor.access.Can { press: t.pick(3) == 0 }
     if group { return ichor.access.Entry { can } }
-    let roles = [ichor.access.Role.Button, .Checkbox, .Switch, .Slider, .Item]
+    let roles = [ichor.access.Role.Button, .Checkbox, .Switch, .Slider, .Item, .Row, .Cell, .ColumnHeader]
     let n = t.pick(4)
-    ichor.access.Entry { role: roles[t.pick(5)], name: if n == 0 { "" } else { "row $n" }, can }
+    ichor.access.Entry { role: roles[t.pick(8)], name: if n == 0 { "" } else { "row $n" }, can }
 }
 
 /// Says whether the open node starts a layer. A new one may go below others, as in a program where one
@@ -381,4 +381,96 @@ test "the name of a control stands for the text in it, and a tool hears when tha
     // Text that takes a press is a control of its own.
     assert run_tick(mut s, "Milk", "on", true) == 1
     assert s.mirror.notices == [ichor.access.Notice.Arranged]
+}
+
+/// Reports a button that is disabled or not, and returns it.
+fn run_button(mut s: Screen, disabled: bool) -> ichor.core.NodeId {
+    s.tree.begin()
+    let _ = s.open(1, ichor.access.Entry { role: .Button, name: "Add", disabled, can: ichor.access.Can { press: true } }, box(0, 0, 100, 20))
+    s.tree.close()
+    s.finish()
+    s.report()
+    s.tree.id_at(s.tree.first_child(0))
+}
+
+test "a tool hears when a control is disabled, and when it can be used again" {
+    let s = new_screen()
+    s.listen()
+    let add = run_button(mut s, false)
+    let _ = run_button(mut s, true)
+    assert s.mirror.notices == [ichor.access.Notice.Enabled(add)] && s.mirror.act(add, .Press).is_none()
+    let _ = run_button(mut s, true)
+    assert s.mirror.notices.is_empty()
+    let _ = run_button(mut s, false)
+    assert s.mirror.notices == [ichor.access.Notice.Enabled(add)] && s.mirror.act(add, .Press).is_some()
+}
+
+/// A table with a header, of which the rows from `first` on are drawn. The rows in `chosen` are selected.
+struct Sheet { rows: u64 = 50, first: u64 = 0, chosen: Vec<u64> = [], down: Option<bool> = .None }
+
+fn run_sheet(mut s: Screen, t: Sheet) {
+    s.tree.begin()
+    let _ = s.open(1, ichor.access.Entry { role: .Table, name: "Files", grid: .Size { rows: t.rows, columns: 1 } }, box(0, 0, 100, 100))
+    let sorted: Option<ichor.access.Order> = if t.down is .Some(d) { .Some(if d { .Descending } else { .Ascending }) } else { .None }
+    let _ = s.open(1, ichor.access.Entry { role: .ColumnHeader, name: "Size", grid: .Column(0), sorted, can: ichor.access.Can { press: true } }, box(0, 0, 100, 20))
+    s.tree.close()
+    for i in t.first..t.first + 4 {
+        let state = ichor.access.State { selected: .Some(t.chosen.contains(i)) }
+        let _ = s.open(ichor.tree.key_of(2, i), ichor.access.Entry { role: .Row, name: "row $i", state, grid: .Row(i), can: ichor.access.Can { select: true } }, box(0, 20 + (i - t.first).to_i32() * 20, 100, 20))
+        let _ = s.open(1, ichor.access.Entry { role: .Cell, name: "$i KB", grid: .Column(0) }, box(0, 0, 100, 20))
+        s.tree.close()
+        s.tree.close()
+    }
+    s.tree.close()
+    s.finish()
+    s.report()
+}
+
+test "a tool hears once that other rows are selected, also when none of them was drawn before" {
+    let s = new_screen()
+    s.listen()
+    run_sheet(mut s, Sheet { chosen: [0] })
+    let table = s.tree.id_at(s.tree.first_child(0))
+    run_sheet(mut s, Sheet { chosen: [1, 2, 3] })
+    assert s.mirror.notices == [ichor.access.Notice.RowsSelected(table)]
+    // Page Down goes from a row that leaves to one that is new. A wheel that brings both looks the same.
+    run_sheet(mut s, Sheet { first: 10, chosen: [12] })
+    assert s.mirror.notices == [ichor.access.Notice.Arranged]
+    s.watch.picked(table)
+    run_sheet(mut s, Sheet { first: 20, chosen: [22] })
+    assert s.mirror.notices == [ichor.access.Notice.Arranged, .RowsSelected(table)]
+    // Down on the last row picks it again.
+    s.watch.picked(table)
+    run_sheet(mut s, Sheet { first: 20, chosen: [22] })
+    assert s.mirror.notices.is_empty()
+    run_sheet(mut s, Sheet { first: 30, chosen: [32] })
+    assert s.mirror.notices == [ichor.access.Notice.Arranged]
+}
+
+test "a tool hears that a table has more rows and that a header sorts them" {
+    let s = new_screen()
+    s.listen()
+    run_sheet(mut s, Sheet {})
+    let table = s.tree.id_at(s.tree.first_child(0))
+    let head = s.tree.id_at(s.tree.first_child(table.slot))
+    run_sheet(mut s, Sheet { rows: 51 })
+    assert s.mirror.notices == [ichor.access.Notice.Counted(table)]
+    for down in [false, true] {
+        run_sheet(mut s, Sheet { rows: 51, down: .Some(down) })
+        assert s.mirror.notices == [ichor.access.Notice.Sorted(head)]
+    }
+}
+
+test "a tool can select a row, and nothing else" {
+    let s = new_screen()
+    s.listen()
+    run_sheet(mut s, Sheet {})
+    let table = s.tree.id_at(s.tree.first_child(0))
+    let head = s.tree.id_at(s.tree.first_child(table.slot))
+    let row = s.tree.id_at(s.tree.next_sibling(head.slot))
+    for how in [ichor.access.Selecting.Only, .Add, .Remove] {
+        assert s.mirror.act(row, .Select(how)) == .Some(.Act { node: row, action: .Select(how) })
+        assert s.mirror.act(table, .Select(how)).is_none() && s.mirror.act(head, .Select(how)).is_none()
+    }
+    assert s.mirror.act(row, .Press).is_none()
 }

@@ -218,6 +218,10 @@ ui.column(gap: 8.0, width: .Fill(1.0)) { ui =>
 - **Tokens:** constants for one fixed look. For themes that change, a `Theme` struct of styles in the state, passed like any other state. Changing it restyles only the nodes that use it.
 - **States:** `hover`, `pressed`, `disabled` and `ring` are fields of the style. The painter picks one, so moving the pointer does not run the view. `BUTTON` and `FIELD` bring `disabled` colors that let the background through, so they fit light and dark windows.
 
+**`align_x` and `align_y` place the text of a text or a button too**, each line of it. One pair of names does for both, because nothing has children and text of its own. `BUTTON` and `TAB` center theirs, and an `ENTRY` of a menu starts at the left. Layout decides how far down the text starts (`Layout.content_span`), so the letters, the caret, the selection, clicks and the baseline of a row all go by one rule.
+
+In a box that is too short, centered text sticks out as far above as below. Text at the top still starts at the top, because a paragraph that is cut should show its beginning. Only `End` shows the end.
+
 A `Tint` has the names `fill`, `color` and `border_color` of the style, and what it leaves out stays as it is. `pressed` goes on top of `hover`. `color` reaches the text inside the node too, so a hovered row lights up its labels.
 
 The lab also has colors as roles that the renderer looks up, so that a theme change runs no view. That was turned down: a full run costs about 1 ms for 35,000 nodes, and a theme rarely changes.
@@ -257,6 +261,19 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 - **A block that gets the new value works:** `ui.checkbox_to(tag, has) { on => me.set(tag, on) }?`. It ends the pass and borrows nothing twice. But it needs a second function for each control, so it is not built.
 
 `Ui.probe` answers `.Lost` for work that stands below the control instead of in the `catch`.
+
+## Choices are pairs of a value and its name
+
+**`ui.select("Order", mut me.order, [(.Added, "As added"), (.Title, "By title")])?`**, and the same for `radios` and `tabs`. The value has any type that is `Eq`, `Hash` and `Clone`. Blood takes that type from `me.order`, so a choice is just `.Added`, and one that the type lacks does not compile. The entries of a select are radio buttons to a test and a screen reader.
+
+## A submenu is an entry that opens a menu
+
+**`ui.submenu("Move to") { ui => .. }` stands among the entries of a menu,** and picking an entry in it closes both menus by the rule above.
+
+- **It waits 150 ms for the pointer to rest,** both to open and to close when the pointer is on another entry. The way into a submenu often leads across other entries, and a hand on its way does not rest that long.
+- **A click on its entry never closes it.** A pointer that comes to click has often rested there already, so the click would close what had just opened.
+- **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
+- **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
 
 ## Page Up and Page Down ask the list for a row
 

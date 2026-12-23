@@ -1,0 +1,146 @@
+/// A menu in a menu, and the two ways into it that other menus do not have: the arrow keys to the side, and
+/// letting the pointer rest on it.
+namespace ichor
+
+pub struct SubmenuOptions {
+    /// How the entry looks. `popover` is for the menu that it opens.
+    pub style: Style = CHOICE
+    pub popover: Style = POPOVER
+    /// The entry shows, but opens nothing and takes no focus. A submenu that is open closes.
+    pub disabled: bool = false
+}
+
+/// An entry of a menu that opens another menu to the right of it.
+///
+/// ```text
+/// ui.menu("Edit") { ui =>
+///     ui.entry("Rename") { me.rename() }?
+///     ui.submenu("Move to") { ui =>
+///         for i in 0..me.places.len() { ui.keyed(i) { ui => ui.entry(me.places[i].name) { me.move_to(i) }? } }
+///     }
+/// }
+/// ```
+///
+/// It opens with a click, with Enter or the Right arrow, and when the pointer rests on it for a moment. The
+/// Left arrow and Escape close it, and so does the pointer when it rests on another entry of the menu that it
+/// belongs to. Picking an entry closes both.
+@inline
+pub fn Ui.submenu(mut ui: Ui, label: str, options: SubmenuOptions = SubmenuOptions {}, body: (mut Ui) -> () fails E, @caller site: std.Site) fails E {
+    // The submenu goes by this box, so it is as large as the entry.
+    let box = ui.open(.Row, options.style.extent(), site)
+    defer ui.close(move box)
+    let (at, open) = ui.locals.take<bool>(ui.tree.current(), 0)
+    defer ui.locals.put<bool>(at, mut open)
+    if !ui.submenu_button(site, label, options, mut open) { return }
+    let menu = ui.open_menu(site, label, .Right, .Start, options.popover)
+    defer ui.close(move menu)
+    if ui.leaves_menu(mut open) { return }
+    body(mut ui)?
+}
+
+/// Returns whether the view goes on with the submenu. A click only opens it: the pointer that comes to click
+/// has rested here already, and the submenu would close under it.
+priv fn Ui.submenu_button(mut ui: Ui, site: std.Site, label: str, options: SubmenuOptions, mut open: bool) -> bool {
+    if options.disabled { open = false }
+    let style = options.style
+    // The way to what is open stays lit.
+    if open { style.tint(style.hover) }
+    let button = ui.open_node(site, Node { flow: .Row, disabled: options.disabled, opens: true, style })
+    defer ui.close(move button)
+    ui.say(.Button, label, ichor.access.State { expanded: .Some(open) })
+    ui.text(label, width: .Fill(1.0))
+    ui.sign(10.0, 1.5, POINT, true)
+    if ui.pass is .Build { ui.set_clickable(ui.here(), !options.disabled) }
+    if ui.hears(ui.here(), .Click) {
+        open = true
+        ui.handled = true
+    }
+    open && !ui.handled
+}
+
+priv const POINT: [(f32, f32); 3] = [(3.5, 2.0), (6.5, 5.0), (3.5, 8.0)]
+
+/// The entry that opened the layer at `menu` as its submenu, or `NONE`.
+fn Ui.opener(ui: Ui, menu: u32) -> u32 {
+    let first = ui.tree.first_child(ui.tree.parent_of(menu))
+    if first != ichor.tree.NONE && ui.nodes[first.to_u64()].opens { first } else { ichor.tree.NONE }
+}
+
+/// Whether the submenu goes to the left because the one that it opens from had to. It would cover the menus
+/// further out if it went back.
+fn Ui.goes_left(ui: Ui, menu: u32) -> bool {
+    if ui.opener(menu) == ichor.tree.NONE { return false }
+    let from = ui.layer_of(ui.tree.parent_of(menu))
+    from != 0 && ui.opener(from) != ichor.tree.NONE && ui.boxes[from.to_u64()].x < ui.boxes[ui.tree.parent_of(from).to_u64()].x
+}
+
+/// The open submenu of the entry, or of another entry of the same menu.
+priv fn Ui.submenu_of(ui: Ui, entry: ichor.core.NodeId, another: bool) -> Option<ichor.core.NodeId> {
+    for layer in ui.above.layers {
+        if layer.leaving { continue }
+        let by = ui.opener(layer.id.slot)
+        if by == ichor.tree.NONE { continue }
+        if if another { by != entry.slot && ui.layer_of(by) == ui.layer_of(entry.slot) } else { by == entry.slot } { return .Some(layer.id) }
+    }
+    .None
+}
+
+/// What the key turns: the entry with the focus, whose submenu the Right arrow opens, or the submenu with the
+/// focus, which the Left arrow closes.
+fn Ui.turns(ui: Ui, k: ichor.event.Key) -> Option<ichor.core.NodeId> {
+    if !k.down || k.mods != (ichor.event.Mods {}) { return .None }
+    if k.name is .Left { return if ui.menu_in_use() is .Some(menu) && ui.opener(menu.slot) != ichor.tree.NONE { .Some(menu) } else { .None } }
+    if k.name is .Right && ui.focused() is .Some(id) && ui.nodes[id.slot.to_u64()].opens && ui.is_clickable(id) && ui.submenu_of(id, false) is .None { .Some(id) } else { .None }
+}
+
+/// Opens or closes a submenu by a key that no handler in the menu took.
+fn Ui.turn<S: std.Storable>(mut ui: Ui, mut state: S, k: ichor.event.Key, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(id) = ui.turns(k) else { return }
+    let _ = if k.name is .Right { ui.activate(mut state, id, view) } else { ui.dismiss(mut state, id, view) }
+}
+
+/// The pointer is on an entry of a menu, and submenus open and close for it when it is still there at `due`.
+@derive(Copy)
+struct Rest { node: ichor.core.NodeId, due: u64 }
+
+/// The way into a submenu often leads over other entries. A hand that is on it does not rest there this long,
+/// in nanoseconds.
+priv const REST: u64 = 150_000_000
+
+/// Notes where the pointer is after an event of the pointer. While a button is held it is on nothing else than
+/// what was pressed.
+fn Ui.note_rest(mut ui: Ui, kind: ichor.event.PointerKind) {
+    let on: Option<ichor.core.NodeId> = if kind is .Move { ui.entry_under() } else { .None }
+    if on is .Some(id) && ui.rest is .Some(r) && r.node == id { return }
+    ui.rest = if on is .Some(id) && ui.has_turn(id) { .Some(Rest { node: id, due: ui.now + REST }) } else { .None }
+}
+
+/// The entry of a menu that the pointer is on. Between two entries it is on none.
+priv fn Ui.entry_under(ui: Ui) -> Option<ichor.core.NodeId> {
+    let n = ui.input.state.hover.len()
+    if n == 0 { return .None }
+    let id = ui.input.state.hover[n - 1]
+    let layer = ui.nodes[ui.layer_of(id.slot).to_u64()].layer
+    if layer is .Popover { .. } && !ui.nodes[id.slot.to_u64()].layer.starts() { .Some(id) } else { .None }
+}
+
+/// Whether a submenu opens or closes when the pointer rests on the entry.
+priv fn Ui.has_turn(ui: Ui, id: ichor.core.NodeId) -> bool {
+    ui.submenu_of(id, true).is_some() || ui.nodes[id.slot.to_u64()].opens && ui.is_clickable(id) && ui.submenu_of(id, false).is_none()
+}
+
+/// Opens and closes submenus once the pointer has rested long enough. `follow` has to come after it.
+fn Ui.end_rest<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let .Some(r) = ui.rest else { return }
+    if ui.now < r.due { return }
+    ui.rest = .None
+    if !ui.tree.contains(r.node) { return }
+    if ui.submenu_of(r.node, true) is .Some(menu) { let _ = ui.dismiss(mut state, menu, view) }
+    ui.settle_view(mut state, view)
+    if ui.tree.contains(r.node) && ui.nodes[r.node.slot.to_u64()].opens {
+        // As with a click, so that the focus comes back here when the submenu closes.
+        let _ = ui.input.focus(ui.targets, .Some(r.node))
+        ui.settle_view(mut state, view)
+        let _ = ui.activate(mut state, r.node, view)
+    }
+}

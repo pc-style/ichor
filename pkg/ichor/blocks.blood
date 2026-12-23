@@ -1,5 +1,6 @@
 /// Stands in for text in a `Ui` that has no font, where it shows that one is missing: each character is a block of one
-/// width, and lines break anywhere. Sizes are exact, so tests can work them out by hand.
+/// width, and lines break anywhere. Sizes are exact, so tests can work them out by hand. Where text is cut, a dot
+/// stands for the ellipsis.
 namespace ichor
 
 priv const ADVANCE: f32 = 0.5
@@ -20,21 +21,29 @@ priv fn blocks_per_line(size: f32, width: f32) -> u64 {
 
 priv fn count_lines(n: u64, fit: u64) -> u64 { if n == 0 { 1 } else { (n + fit - 1) / fit } }
 
+/// How far to the right a line of `n` blocks starts. One that is too long sticks out at its end.
+priv fn indent(look: Look, n: u64) -> f32 {
+    let free = std.f32.max(look.width - n.to_f32() * look.style.size * ADVANCE, 0.0)
+    match look.style.align_x { .Start | .Baseline | .Between => 0.0, .Center | .Around | .Evenly => free * 0.5, .End => free }
+}
+
 /// The place between two blocks that is nearest to a point.
-fn block_hit(text: view str, size: f32, width: f32, at: ichor.Point) -> ichor.text.Position {
-    let fit = blocks_per_line(size, width)
+fn block_hit(text: view str, look: Look, at: ichor.Point) -> ichor.text.Position {
+    let size = look.style.size
+    let fit = blocks_per_line(size, look.width)
     let n = count(text)
     let line = std.num.min((at.y / (size * LINE)).to_u64(), count_lines(n, fit) - 1)
     let here = std.num.min(n - line * fit, fit)
-    let column = std.num.min((at.x / (size * ADVANCE) + 0.5).to_u64(), here)
+    let column = std.num.min(((at.x - indent(look, here)) / (size * ADVANCE) + 0.5).to_u64(), here)
     let byte: u64 = 0
     for _ in 0..line * fit + column { byte += text.decode_char(byte).len }
     // At the end of a line that goes on below, the caret stays on it.
     ichor.text.Position { byte: byte.to_u32(), side: if column > 0 && column == here { .Before } else { .After } }
 }
 
-fn block_caret(text: view str, size: f32, width: f32, at: ichor.text.Position) -> ichor.text.Caret {
-    let fit = blocks_per_line(size, width)
+fn block_caret(text: view str, look: Look, at: ichor.text.Position) -> ichor.text.Caret {
+    let size = look.style.size
+    let fit = blocks_per_line(size, look.width)
     let k = count(text[..at.byte.to_u64()])
     let line = k / fit
     let column = k % fit
@@ -42,19 +51,22 @@ fn block_caret(text: view str, size: f32, width: f32, at: ichor.text.Position) -
         line -= 1
         column = fit
     }
-    ichor.text.Caret { x: column.to_f32() * size * ADVANCE, top: line.to_f32() * size * LINE, height: size * LINE, line: line.to_u32() }
+    let start = indent(look, std.num.min(count(text) - line * fit, fit))
+    ichor.text.Caret { x: start + column.to_f32() * size * ADVANCE, top: line.to_f32() * size * LINE, height: size * LINE, line: line.to_u32() }
 }
 
 /// Adds a box for each line that has some of the bytes `from..to`.
-fn block_boxes(text: view str, size: f32, width: f32, from: u32, to: u32, mut out: Vec<ichor.Rect>) {
-    let fit = blocks_per_line(size, width)
+fn block_boxes(text: view str, look: Look, from: u32, to: u32, mut out: Vec<ichor.Rect>) {
+    let size = look.style.size
+    let fit = blocks_per_line(size, look.width)
+    let n = count(text)
     let at = count(text[..from.to_u64()])
     let end = count(text[..to.to_u64()])
     while at < end {
         let line = at / fit
         let stop = std.num.min(end, (line + 1) * fit)
         out.push(ichor.Rect {
-            x: (at - line * fit).to_f32() * size * ADVANCE, y: line.to_f32() * size * LINE
+            x: indent(look, std.num.min(n - line * fit, fit)) + (at - line * fit).to_f32() * size * ADVANCE, y: line.to_f32() * size * LINE
             w: (stop - at).to_f32() * size * ADVANCE, h: size * LINE
         })
         at = stop
@@ -63,12 +75,15 @@ fn block_boxes(text: view str, size: f32, width: f32, from: u32, to: u32, mut ou
 
 fn block_baseline(size: f32) -> f32 { size * 1.1 }
 
-fn block_height(text: view str, size: f32, width: f32) -> ichor.layout.Height {
+fn block_height(text: view str, look: Look) -> ichor.layout.Height {
+    let size = look.style.size
     let n = count(text)
-    let fit = blocks_per_line(size, width)
+    let fit = blocks_per_line(size, look.width)
+    let lines = count_lines(n, fit)
+    if look.style.max_lines > 0 { lines = std.num.min(lines, look.style.max_lines.to_u64()) }
     let step = size * ADVANCE
     ichor.layout.Height {
-        height: count_lines(n, fit).to_f32() * size * LINE
+        height: lines.to_f32() * size * LINE
         baseline: .Some(block_baseline(size))
         same_from: if fit == 1 { 0.0 } else if fit >= n { n.to_f32() * step } else { fit.to_f32() * step }
         same_to: if fit >= n { std.f32.INFINITY } else { (fit + 1).to_f32() * step }
@@ -78,11 +93,20 @@ fn block_height(text: view str, size: f32, width: f32) -> ichor.layout.Height {
 fn paint_blocks(mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, box: ichor.Rect, text: view str, style: TextStyle) {
     let step = style.size * ADVANCE
     let fit = blocks_per_line(style.size, box.w)
+    let room = if style.max_lines > 0 { fit * style.max_lines.to_u64() } else { std.u64.MAX }
+    let n = count(text)
+    let cut = n > room
     let k: u64 = 0
     for c in text.chars() {
-        let x = box.x + (k % fit).to_f32() * step
+        if k == room { break }
+        let start = indent(Look { style, width: box.w }, std.num.min(n - k / fit * fit, fit))
+        let x = box.x + start + (k % fit).to_f32() * step
         let y = box.y + (k / fit).to_f32() * style.size * LINE
         k += 1
+        if cut && k == room {
+            scene.quad(scope, ichor.scene.Quad { fill: .Solid(style.color), ..ichor.scene.Quad.at(ichor.Rect { x: x + step * 0.1, y: y + style.size, w: step * 0.8, h: style.size * 0.1 }) })
+            break
+        }
         if c == 32 { continue }
         scene.quad(scope, ichor.scene.Quad {
             fill: .Solid(style.color)
