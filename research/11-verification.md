@@ -138,16 +138,6 @@ It works the same on the real `Ui`:
 
 Each has a test in `lab/testing_ui/found_tests.blood`.
 
-**Not fixed yet**, on `6eb8f1b`. The random test of submenus (`pkg/ichor`) finds these. It steps around each one, with a comment at the place. Take that out together with the fix.
-
-| What a person sees | Shortest way there |
-|---|---|
-| A click in the outer menu picks another entry | Open a submenu by key, turn the wheel until its entry is cut off, click an entry further down |
-| The pointer opens the submenu of an entry that it is no longer on, and the focus jumps back there | Point at the entry, press End, wait 150 ms. Or the program removes the entry above |
-| A submenu is open out of sight, and Escape closes that first | Turn the wheel until the entry with the focus is gone, press Right |
-| Two submenus of one menu are open | A screen reader presses one and then the other |
-| A submenu closes under the pointer | Press on the entry of the open submenu, drag into the submenu, hold still for 150 ms |
-
 **Comparing with something simpler finds more than rules do.** These ran on current `main`:
 
 - A text field against a 40-line editor: every key in every state with up to 4 letters, 17,764 states and 249,020 steps, no difference (`lab.testing_hunt.main 4 96 30000 0`). The first version of this check missed a wrong editor on purpose. It needed probes that type after each step, because a wrong caret does not show.

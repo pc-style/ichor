@@ -160,6 +160,11 @@ pub struct Ui {
     priv spans: Vec<Span>
     priv old_spans: Vec<Span>
     priv editors: Vec<Editor>
+    /// How many bytes editors may still read in this event, and whether that was not enough for one of them.
+    reads: u32
+    colors_late: bool
+    /// The colors of a line, while they are put together.
+    tones: Vec<Tone>
     priv pull: Option<Pull>
     /// What fields with a `FocusTarget` have answered.
     answered: Vec<Answered>
@@ -278,6 +283,9 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         spans: []
         old_spans: []
         editors: []
+        reads: READS
+        colors_late: false
+        tones: []
         pull: .None
         answered: []
         called: .None
@@ -345,6 +353,8 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.build(mut state, view)
     }
     if what is .Pointer(p) && p.kind is .Down { .. } && ui.bars.grab is .None {
+        // Closing a menu gives the focus back. To scroll there now would put something else under the press.
+        ui.input.state.keyboard = false
         ui.finish_composition(mut state, view)
         if ui.press_outside(mut state, p.at, view) {
             // Input still learns where the pointer is. The release that follows finds no button held.
@@ -380,6 +390,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
     let tab: Option<bool> = .None
     // What the program has scrolled out of sight before this event is not the user's doing.
     let hidden = ui.focused() is .Some(id) && ui.tree.contains(id) && ui.is_dark(id.slot)
+    let was = ui.focused()
     while ui.next_step() is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
@@ -435,6 +446,8 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
             }
         }
     }
+    // The user goes on by key, and the pointer only lies where it was. An event of the pointer notes it again.
+    if ui.focused() != was { ui.rest = .None }
     ui.fit(mut state, view)
 }
 
@@ -521,6 +534,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// Clicks `target` if a click on it does something. It leaves hover to its caller, who may be in the
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if ui.is_clickable(target) && !ui.is_blocked(target) { ui.close_beside(mut state, target, view) }
     ui.is_clickable(target) && !ui.is_blocked(target) && ui.deliver(mut state, target, .Click, view)
 }
 
@@ -564,6 +578,7 @@ fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
 /// each, but the canvas is then always in `changed`, so looking at both never misses that something
 /// changed.
 priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.close_hidden(mut state, view)
     if ui.called is .Some(id) && ui.focused() == ui.called {
         ui.fetch_row(mut state, id, view)
         ui.reveal(id)
@@ -581,6 +596,7 @@ priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
         ui.settle()
     }
     ui.fitted = ui.run
+    ui.reads = READS
 }
 
 /// Runs the view, and again while a wish to close the window has to go on.
@@ -628,6 +644,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     std.mem.swap(mut ui.spans, mut ui.old_spans)
     ui.spans.clear()
     ui.note_waiting()
+    ui.colors_late = false
     ui.begin_run()
     let was = ui.enter_phase(.Some(.View))
     view(mut ui, mut state)
