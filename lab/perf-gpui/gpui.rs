@@ -481,7 +481,7 @@ fn act(case: &str, screen: &Screen, i: usize, window: &mut Window, cx: &mut App)
                 cx.notify();
             });
         }
-        ("hover", _) => point_at((72 + 32 * (i % 20)) as f32, window, cx),
+        ("hover", _) => point_at((72 + 32 * (i % 16)) as f32, window, cx),
         ("type", _) => {
             let turn = i % 6;
             let key = if turn < 3 {

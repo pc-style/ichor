@@ -5,6 +5,8 @@ use gpui::{WindowBounds, WindowOptions};
 
 /// Steps in a window. Every case repeats itself within them.
 const FRAMES: usize = 480;
+/// Of a window that fits on the display of a Mac satellite, which has 1280 by 800 points.
+const HEIGHT: f32 = 640.;
 
 unsafe extern "C" {
     fn clock_gettime_nsec_np(clock: i32) -> u64;
@@ -112,7 +114,7 @@ fn open<V: Render>(
     make: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1200.), px(1000.)), cx);
+    let bounds = Bounds::centered(None, size(px(1200.), px(HEIGHT)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         // GPUI draws 30 times a second in a window that is not in front. Ichor has no such limit.
