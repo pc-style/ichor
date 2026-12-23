@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` shows plain text whose lines wrap. It has no syntax colors, bold text or line numbers, and one caret.
+- `ui.editor` shows plain text whose lines wrap. It has no syntax colors or bold text, and one caret.
 - These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
@@ -216,6 +216,8 @@ A **document** is the text together with the caret, the selection and what can b
 
 The editor fills the height that it is given, so the column around it needs one. Long lines wrap, and only the lines near the visible part are drawn, so a text may have a hundred thousand of them.
 
+For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
+
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
 `is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 10. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 11 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved.
@@ -301,7 +303,7 @@ fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
 }
 ```
 
-`ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
+`ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries, and typing the first letters of one jumps to it. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
 
 `ui.submenu` is an entry that opens another menu beside it: with a click, with the Right arrow, or when the pointer rests on it for a moment. The Left arrow closes it again. A test does both by name, and lets the time pass:
 
