@@ -1,0 +1,647 @@
+/// SVG as icon sets use it: the text of a path, and whole files made of simple shapes.
+namespace ichor.scene
+
+/// Why SVG text was refused.
+@derive(Eq, Show)
+pub struct SvgError {
+    /// The byte of the text at which reading stopped.
+    pub at: u64
+    pub reason: str
+}
+
+/// The outline that the `d` attribute of an SVG path describes. It knows every command, and arcs become
+/// curves. Text that breaks the grammar of SVG 2 is refused as a whole, where a browser would draw what
+/// comes before the mistake.
+///
+/// ```text
+/// let check = ichor.scene.Path.svg("M20 6 9 17l-5-5")?
+/// s.stroke(scope, pen) { p => p.add(check.steps) }
+/// ```
+pub fn Path.svg(d: str) -> Path fails { SvgError } {
+    let p = Path {}
+    let text = std.bytes.of_str(d)
+    read_path(text, mut Cursor { at: 0, end: text.len() }, mut p)?
+    p
+}
+
+/// Where reading goes on, in a text that is passed beside it, and where it has to stop.
+@derive(Copy)
+priv struct Cursor { at: u64, end: u64 }
+
+priv fn refuse(at: u64, reason: str) -> SvgError { SvgError { at, reason: reason.clone() } }
+
+@inline
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The next byte, or 0 at the end.
+@inline
+priv fn Cursor.peek(c: Cursor, text: [u8]) -> u8 { if c.at < c.end { text[c.at] } else { 0 } }
+
+priv fn Cursor.skip_space(mut c: Cursor, text: [u8]) { while c.at < c.end && is_space(text[c.at]) { c.at += 1 } }
+
+/// Skips what may stand between two numbers: space, with at most one comma in it. Returns whether there
+/// was a comma.
+priv fn Cursor.skip_comma(mut c: Cursor, text: [u8]) -> bool {
+    c.skip_space(text)
+    if c.peek(text) != ',' { return false }
+    c.at += 1
+    c.skip_space(text)
+    true
+}
+
+priv fn Cursor.skip_digits(mut c: Cursor, text: [u8]) -> bool {
+    let from = c.at
+    while c.at < c.end && is_digit(text[c.at]) { c.at += 1 }
+    c.at > from
+}
+
+/// Whether another number follows, after what may stand between two. A comma has to be followed by one.
+priv fn Cursor.has_more(mut c: Cursor, text: [u8]) -> bool fails { SvgError } {
+    let comma = c.skip_comma(text)
+    let b = c.peek(text)
+    if is_digit(b) || b == '.' || b == '-' || b == '+' { return true }
+    if comma { fail refuse(c.at, "a number has to follow the comma") }
+    false
+}
+
+priv fn Cursor.number(mut c: Cursor, text: [u8]) -> f64 fails { SvgError } {
+    let from = c.at
+    if c.peek(text) == '-' || c.peek(text) == '+' { c.at += 1 }
+    let whole = c.skip_digits(text)
+    let point = c.peek(text) == '.'
+    if point { c.at += 1 }
+    if !(if point { c.skip_digits(text) } else { whole }) { fail refuse(c.at, "a digit has to be here") }
+    if c.peek(text) == 'e' || c.peek(text) == 'E' {
+        c.at += 1
+        if c.peek(text) == '-' || c.peek(text) == '+' { c.at += 1 }
+        if !c.skip_digits(text) { fail refuse(c.at, "a digit has to be here") }
+    }
+    let value = std.num.parse_f64_bytes(text[from..c.at]) catch { std.Malformed { .. } => fail refuse(from, "this is not a number") }
+    if !(std.f64.abs(value) <= std.f32.MAX.to_f64()) { fail refuse(from, "the number is too large") }
+    value
+}
+
+/// A number that comes after another one.
+priv fn Cursor.next(mut c: Cursor, text: [u8]) -> f64 fails { SvgError } {
+    let _ = c.skip_comma(text)
+    c.number(text)?
+}
+
+/// A 0 or 1 of an arc. The next number may follow it without a space.
+priv fn Cursor.flag(mut c: Cursor, text: [u8]) -> bool fails { SvgError } {
+    let _ = c.skip_comma(text)
+    let b = c.peek(text)
+    if b != '0' && b != '1' { fail refuse(c.at, "a flag has to be 0 or 1") }
+    c.at += 1
+    b == '1'
+}
+
+/// A point with room for the sums of many relative steps.
+@derive(Copy, Eq)
+priv struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv fn Spot.point(s: Spot, at: u64) -> ichor.core.Point fails { SvgError } {
+    let p = ichor.core.Point { x: s.x.to_f32(), y: s.y.to_f32() }
+    if !(std.f32.is_finite(p.x) && std.f32.is_finite(p.y)) { fail refuse(at, "the outline reaches too far") }
+    p
+}
+
+/// Two numbers, counted from `from`.
+priv fn Cursor.spot(mut c: Cursor, text: [u8], from: Spot) -> Spot fails { SvgError } {
+    let x = c.next(text)?
+    let y = c.next(text)?
+    Spot { x: from.x + x, y: from.y + y }
+}
+
+priv fn read_path(text: [u8], mut c: Cursor, mut p: Path) fails { SvgError } {
+    let pen = Spot {}
+    let start = Spot {}
+    // The last control point, and whether it was that of a cubic, a quadratic or neither.
+    let control = Spot {}
+    let bent: u8 = 0
+    let first = true
+    c.skip_space(text)
+    while c.at < c.end {
+        let letter = text[c.at]
+        let command = letter | 32
+        if !is_command(letter) { fail refuse(c.at, "a path command has to be here") }
+        if first && command != 'm' { fail refuse(c.at, "a path has to begin with M") }
+        first = false
+        c.at += 1
+        if command == 'z' {
+            p.steps.push(.Close)
+            pen = start
+            bent = 0
+            c.skip_space(text)
+            continue
+        }
+        c.skip_space(text)
+        let more = true
+        while more {
+            let from = c.at
+            let base = if letter == command { pen } else { Spot {} }
+            let mirrored = Spot { x: 2.0 * pen.x - control.x, y: 2.0 * pen.y - control.y }
+            match command {
+                'm' => {
+                    pen = c.spot(text, base)?
+                    start = pen
+                    p.steps.push(.Move { to: pen.point(from)? })
+                    // More points after the first one are lines.
+                    command = 'l'
+                    if letter == 'm' { letter = 'l' }
+                }
+                'l' => {
+                    pen = c.spot(text, base)?
+                    p.steps.push(.Line { to: pen.point(from)? })
+                }
+                'h' => {
+                    pen.x = base.x + c.next(text)?
+                    p.steps.push(.Line { to: pen.point(from)? })
+                }
+                'v' => {
+                    pen.y = base.y + c.next(text)?
+                    p.steps.push(.Line { to: pen.point(from)? })
+                }
+                'c' | 's' => {
+                    let by = if command == 'c' { c.spot(text, base)? } else if bent == 'c' { mirrored } else { pen }
+                    control = c.spot(text, base)?
+                    pen = c.spot(text, base)?
+                    p.steps.push(.Cubic { by: by.point(from)?, then: control.point(from)?, to: pen.point(from)? })
+                }
+                'q' | 't' => {
+                    control = if command == 'q' { c.spot(text, base)? } else if bent == 'q' { mirrored } else { pen }
+                    pen = c.spot(text, base)?
+                    p.steps.push(.Quadratic { by: control.point(from)?, to: pen.point(from)? })
+                }
+                _ => {
+                    let a = Arc { rx: c.next(text)?, ry: c.next(text)?, turn: c.next(text)?, large: c.flag(text)?, clockwise: c.flag(text)? }
+                    let to = c.spot(text, base)?
+                    p.arc(pen, a, to, from)?
+                    pen = to
+                }
+            }
+            bent = match command { 'c' | 's' => 'c', 'q' | 't' => 'q', _ => 0 }
+            more = c.has_more(text)?
+        }
+    }
+}
+
+priv fn is_command(b: u8) -> bool {
+    match b | 32 {
+        'm' | 'z' | 'l' | 'h' | 'v' | 'c' | 's' | 'q' | 't' | 'a' => b >= 'A'
+        _ => false
+    }
+}
+
+/// A part of an ellipse that is turned by `turn` degrees.
+@derive(Copy)
+priv struct Arc { rx: f64, ry: f64, turn: f64, large: bool, clockwise: bool }
+
+/// Adds an arc as curves of at most a quarter turn, which stay within 0.03% of its radius. The names
+/// follow SVG 2, appendix B.2.4, but everything is measured on the unit circle that the ellipse is a
+/// squeezed picture of.
+priv fn Path.arc(mut p: Path, from: Spot, a: Arc, to: Spot, at: u64) fails { SvgError } {
+    if from == to { return }
+    let rx = std.f64.abs(a.rx)
+    let ry = std.f64.abs(a.ry)
+    let (sin, cos) = std.f64.sin_cos(a.turn * (std.f64.PI / 180.0))
+    let dx = (from.x - to.x) * 0.5
+    let dy = (from.y - to.y) * 0.5
+    let hx = (cos * dx + sin * dy) / rx
+    let hy = (cos * dy - sin * dx) / ry
+    let far = std.f64.sqrt(hx * hx + hy * hy)
+    // Without a radius the arc is a line, and with one that is far too large it looks like one.
+    if rx == 0.0 || ry == 0.0 || far == 0.0 {
+        p.steps.push(.Line { to: to.point(at)? })
+        return
+    }
+    // Radii that are too small to reach both ends grow until they do.
+    let grow = std.f64.max(far, 1.0)
+    rx *= grow
+    ry *= grow
+    hx /= grow
+    hy /= grow
+    let off = std.f64.sqrt(std.f64.max(1.0 / (hx * hx + hy * hy) - 1.0, 0.0))
+    if a.large == a.clockwise { off = -off }
+    let mx = off * hy
+    let my = -off * hx
+    let begin = std.f64.atan2(hy - my, hx - mx)
+    let whole = std.f64.atan2(-hy - my, -hx - mx) - begin
+    if a.clockwise && whole < 0.0 { whole += std.f64.TAU }
+    if !a.clockwise && whole > 0.0 { whole -= std.f64.TAU }
+    let parts = std.num.min(std.num.max(std.f64.ceil(std.f64.abs(whole) / (std.f64.PI * 0.5) - 1e-9).to_u32(), 1), 4)
+    let part = whole / parts.to_f64()
+    let k = std.f64.tan(part * 0.25) * (4.0 / 3.0)
+    let cx = (from.x + to.x) * 0.5 + cos * rx * mx - sin * ry * my
+    let cy = (from.y + to.y) * 0.5 + sin * rx * mx + cos * ry * my
+    let (s0, c0) = std.f64.sin_cos(begin)
+    for i in 1..=parts {
+        let (s1, c1) = std.f64.sin_cos(begin + part * i.to_f64())
+        let on: [[f64; 2]; 3] = [[c0 - k * s0, s0 + k * c0], [c1 + k * s1, s1 - k * c1], [c1, s1]]
+        let out: [Spot; 3] = [Spot {}; 3]
+        for j in 0..3u64 {
+            out[j] = Spot { x: cx + cos * rx * on[j][0] - sin * ry * on[j][1], y: cy + sin * rx * on[j][0] + cos * ry * on[j][1] }
+        }
+        if i == parts { out[2] = to }
+        p.steps.push(.Cubic { by: out[0].point(at)?, then: out[1].point(at)?, to: out[2].point(at)? })
+        s0 = s1
+        c0 = c1
+    }
+}
+
+/// The drawing in an SVG file, as a scene of the size of its `viewBox`. It has one color, which is that
+/// of the text around it: see `Scene.in_text_color`. That is what `Ui.icon` shows.
+///
+/// It reads what icon sets are made of, and that is:
+///
+/// - `svg` with `viewBox`, or else `width` and `height`
+/// - `path` with `d`
+/// - `circle` with `cx`, `cy` and `r`
+/// - `ellipse` with `cx`, `cy`, `rx` and `ry`
+/// - `rect` with `x`, `y`, `width`, `height`, `rx` and `ry`
+/// - `line` with `x1`, `y1`, `x2` and `y2`
+/// - `polyline` and `polygon` with `points`
+/// - on all of them `fill` and `stroke`, which are `none` or `currentColor`, and `fill-rule`,
+///   `stroke-width`, `stroke-linecap`, `stroke-linejoin` and `stroke-miterlimit`
+/// - on the shapes also `opacity`
+///
+/// Lengths are plain numbers, without a unit. A shape that says nothing of its `fill` is filled, as SVG
+/// has it, but with the color of the text and not with black.
+///
+/// Comments, `title`, `desc` and the attributes `xmlns`, `id`, `class`, `version`, `role`, `focusable`,
+/// `clip-rule`, `aria-..` and `data-..` change nothing that is seen, and are passed over. **Anything else
+/// is an error that names it**, such as `g`, `transform`, `style` or a color, so a drawing is never shown
+/// with a part missing.
+pub fn Scene.svg(file: str) -> Scene fails { SvgError } {
+    let text = std.bytes.of_str(file)
+    let c = Cursor { at: 0, end: text.len() }
+    let tag = Tag {}
+    if !read_tag(text, mut c, mut tag)? || tag.closes || !tag.is(text, "svg") { fail refuse(tag.name.at, "an SVG file has to begin with <svg>") }
+    let look = Look {}
+    read_look(text, mut tag, mut look)?
+    let view = read_view(text, mut tag)?
+    tag.refuse_rest(text)?
+    let s = Scene.new(ichor.core.Size { w: view.w, h: view.h })
+    s.in_text_color = true
+    let scope = s.translated(.window(), -view.x, -view.y)
+    // Strokes that follow each other and look the same become one outline. Where they cross, a color that
+    // lets something through then shows only once.
+    let strokes = Path {}
+    let pen = Look {}
+    let open = !tag.is_empty
+    while open {
+        if !read_tag(text, mut c, mut tag)? { fail refuse(c.at, "the file ends before </svg>") }
+        if tag.closes {
+            if !tag.is(text, "svg") { fail tag.refused(text, "</", "> closes nothing") }
+            open = false
+            continue
+        }
+        if tag.is(text, "title") || tag.is(text, "desc") {
+            if !tag.is_empty { read_words(text, mut c, mut tag)? }
+            continue
+        }
+        let shape = Path {}
+        let own = look
+        read_shape(text, mut tag, mut shape)?
+        read_look(text, mut tag, mut own)?
+        own.opacity = tag.length(text, "opacity", 1.0)?
+        tag.refuse_rest(text)?
+        read_end(text, mut c, mut tag)?
+        if own.fill || own.opacity != 1.0 || own != pen {
+            s.draw_strokes(scope, pen, mut strokes)
+            pen = own
+        }
+        if own.opacity != 1.0 { s.begin_group(own.opacity) }
+        if own.fill { s.fill(scope, Fill { paint: OPAQUE_INK, rule: own.rule }) { p => p.add(shape.steps) } }
+        if own.stroke { strokes.add(shape.steps) }
+        if own.opacity != 1.0 {
+            s.draw_strokes(scope, own, mut strokes)
+            s.end_group()
+        }
+    }
+    s.draw_strokes(scope, pen, mut strokes)
+    if read_tag(text, mut c, mut tag)? { fail refuse(tag.name.at, "the file goes on after </svg>") }
+    s
+}
+
+/// What an outline is painted with until `place` gives it the color of the text.
+priv const OPAQUE_INK: Paint = Paint.Solid(Color { rgba: 0xff00_0000 })
+
+priv fn Scene.draw_strokes(mut s: Scene, scope: ScopeId, look: Look, mut strokes: Path) {
+    if strokes.steps.is_empty() { return }
+    s.stroke(scope, Stroke { paint: OPAQUE_INK, width: look.width, cap: look.cap, join: look.join, miter: look.miter }) { p => p.add(strokes.steps) }
+    strokes.steps.clear()
+}
+
+/// How a shape is inked. A file sets it for all its shapes, and a shape for itself.
+@derive(Copy, Eq)
+priv struct Look {
+    fill: bool = true
+    stroke: bool = false
+    rule: FillRule = .NonZero
+    width: f32 = 1.0
+    cap: LineCap = .Butt
+    join: LineJoin = .Miter
+    miter: f32 = 4.0
+    opacity: f32 = 1.0
+}
+
+/// A part of the text.
+@derive(Copy)
+priv struct TextSpan { at: u64 = 0, end: u64 = 0 }
+
+@derive(Copy)
+priv struct Attribute { name: TextSpan, value: TextSpan }
+
+/// `<name attribute="value">`, or `</name>`.
+priv struct Tag {
+    name: TextSpan = TextSpan {}
+    closes: bool = false
+    /// It ended in `/>`.
+    is_empty: bool = false
+    /// Those that nothing has taken yet. No name is in here twice.
+    rest: Vec<Attribute> = []
+}
+
+priv fn TextSpan.is(s: TextSpan, text: [u8], word: str) -> bool { text[s.at..s.end] == std.bytes.of_str(word) }
+priv fn Tag.is(t: Tag, text: [u8], name: str) -> bool { t.name.is(text, name) }
+
+/// Longer names and values are cut in messages.
+priv const SHOWN_BYTES: u64 = 40
+
+priv fn TextSpan.shown(s: TextSpan, text: [u8]) -> str {
+    let end = std.num.min(s.end, s.at + SHOWN_BYTES)
+    let out = std.text.from_utf8_lossy(text[s.at..end])
+    if end < s.end { out.push("..") }
+    out
+}
+
+/// An error about this tag, with its name between two parts of a sentence.
+priv fn Tag.refused(t: Tag, text: [u8], before: str, after: str) -> SvgError {
+    SvgError { at: t.name.at, reason: "$before${t.name.shown(text)}$after" }
+}
+
+/// Fails when the tag has an attribute that nothing asked for.
+priv fn Tag.refuse_rest(t: Tag, text: [u8]) fails { SvgError } {
+    if t.rest.is_empty() { return }
+    let a = t.rest[0]
+    fail SvgError { at: a.name.at, reason: "the attribute ${a.name.shown(text)} of <${t.name.shown(text)}> is not supported" }
+}
+
+/// Takes an attribute out of the tag.
+priv fn Tag.take(mut t: Tag, text: [u8], name: str) -> Option<TextSpan> {
+    for i in 0..t.rest.len() {
+        if t.rest[i].name.is(text, name) {
+            let value = t.rest[i].value
+            let last = t.rest.len() - 1
+            t.rest[i] = t.rest[last]
+            t.rest.truncate(last)
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn Tag.number(mut t: Tag, text: [u8], name: str) -> Option<f64> fails { SvgError } {
+    let .Some(v) = t.take(text, name) else { return .None }
+    let c = Cursor { at: v.at, end: v.end }
+    c.skip_space(text)
+    let x = c.number(text)?
+    c.skip_space(text)
+    if c.at < c.end { fail SvgError { at: v.at, reason: "$name has to be a plain number and is ${v.shown(text)}" } }
+    .Some(x)
+}
+
+/// A number that may not be negative.
+priv fn Tag.length(mut t: Tag, text: [u8], name: str, usual: f32) -> f32 fails { SvgError } {
+    let x = t.number(text, name)? ?? usual.to_f64()
+    if x < 0.0 { fail SvgError { at: t.name.at, reason: "$name of <${t.name.shown(text)}> is negative" } }
+    x.to_f32()
+}
+
+/// About twice as many as there are attributes that one tag can use.
+priv const MOST_ATTRIBUTES: u64 = 32
+
+/// Reads up to the end of the next tag and passes over comments and `<?xml ..?>`. Returns false at the end
+/// of the text.
+priv fn read_tag(text: [u8], mut c: Cursor, mut tag: Tag) -> bool fails { SvgError } {
+    // Some editors put a mark in front of UTF-8.
+    if c.at == 0 && c.end >= 3 && text[0] == 0xef && text[1] == 0xbb && text[2] == 0xbf { c.at = 3 }
+    tag.rest.clear()
+    loop {
+        c.skip_space(text)
+        tag.name = TextSpan { at: c.at, end: c.at }
+        if c.at == c.end { return false }
+        if text[c.at] != '<' { fail refuse(c.at, "text has no place here") }
+        if starts(text, c, "<!--") {
+            c.at += 4
+            c.skip_past(text, "-->")?
+        } else if starts(text, c, "<?") {
+            c.at += 2
+            c.skip_past(text, "?>")?
+        } else { break }
+    }
+    c.at += 1
+    tag.closes = c.peek(text) == '/'
+    if tag.closes { c.at += 1 }
+    tag.name = c.word(text)
+    loop {
+        c.skip_space(text)
+        let b = c.peek(text)
+        tag.is_empty = b == '/'
+        if tag.is_empty { c.at += 1 }
+        if c.peek(text) == '>' {
+            c.at += 1
+            return true
+        }
+        let name = c.word(text)
+        if tag.is_empty || tag.closes || name.at == name.end { fail tag.refused(text, "the tag <", "> has no proper end") }
+        c.skip_space(text)
+        if c.peek(text) != '=' { fail refuse(c.at, "an attribute needs a value") }
+        c.at += 1
+        c.skip_space(text)
+        let quote = c.peek(text)
+        if quote != '"' && quote != '\'' { fail refuse(c.at, "a value has to be in quotes") }
+        c.at += 1
+        let value = TextSpan { at: c.at, end: c.at }
+        while c.at < c.end && text[c.at] != quote { c.at += 1 }
+        if c.at == c.end { fail refuse(value.at, "the quote is not closed") }
+        value.end = c.at
+        c.at += 1
+        if is_unseen(text, name) { continue }
+        // Each name is compared with all others, so there must not be any number of them.
+        if tag.rest.len() == MOST_ATTRIBUTES { fail tag.refused(text, "the tag <", "> has too many attributes") }
+        for a in tag.rest { if text[a.name.at..a.name.end] == text[name.at..name.end] { fail refuse(name.at, "the attribute is there twice") } }
+        tag.rest.push(Attribute { name, value })
+    }
+    false
+}
+
+/// The name of a tag or an attribute, which is empty when there is none.
+priv fn Cursor.word(mut c: Cursor, text: [u8]) -> TextSpan {
+    let from = c.at
+    while c.at < c.end {
+        let b = text[c.at]
+        if is_space(b) || b == '=' || b == '>' || b == '/' || b == '<' || b == '"' || b == '\'' { break }
+        c.at += 1
+    }
+    TextSpan { at: from, end: c.at }
+}
+
+priv fn starts(text: [u8], c: Cursor, word: str) -> bool {
+    c.end - c.at >= word.len() && text[c.at..c.at + word.len()] == std.bytes.of_str(word)
+}
+
+priv fn Cursor.skip_past(mut c: Cursor, text: [u8], word: str) fails { SvgError } {
+    let from = c.at
+    while !starts(text, c, word) {
+        c.at += 1
+        if c.at > c.end - word.len() { fail SvgError { at: from, reason: "$word is missing" } }
+    }
+    c.at += word.len()
+}
+
+/// Whether an attribute changes nothing that is seen.
+priv fn is_unseen(text: [u8], name: TextSpan) -> bool {
+    let c = Cursor { at: name.at, end: name.end }
+    if starts(text, c, "aria-") || starts(text, c, "data-") || starts(text, c, "xmlns:") { return true }
+    for word in ["xmlns", "id", "class", "version", "role", "focusable", "clip-rule"] { if name.is(text, word) { return true } }
+    false
+}
+
+/// Reads the end of a shape, which has nothing inside.
+priv fn read_end(text: [u8], mut c: Cursor, mut tag: Tag) fails { SvgError } {
+    if tag.is_empty { return }
+    let shape = tag.name
+    if !read_tag(text, mut c, mut tag)? { fail refuse(c.at, "the file ends inside a shape") }
+    if !tag.closes || text[tag.name.at..tag.name.end] != text[shape.at..shape.end] {
+        fail SvgError { at: tag.name.at, reason: "<${tag.name.shown(text)}> has no place inside <${shape.shown(text)}>" }
+    }
+}
+
+/// Passes over the words of a title.
+priv fn read_words(text: [u8], mut c: Cursor, mut tag: Tag) fails { SvgError } {
+    while c.at < c.end && text[c.at] != '<' { c.at += 1 }
+    read_end(text, mut c, mut tag)?
+}
+
+priv fn read_look(text: [u8], mut tag: Tag, mut look: Look) fails { SvgError } {
+    if tag.take(text, "fill") is .Some(v) { look.fill = has_ink(text, v)? }
+    if tag.take(text, "stroke") is .Some(v) { look.stroke = has_ink(text, v)? }
+    if tag.take(text, "fill-rule") is .Some(v) {
+        look.rule = if v.is(text, "nonzero") { .NonZero } else if v.is(text, "evenodd") { .EvenOdd } else { fail unknown(text, "fill-rule", v) }
+    }
+    if tag.take(text, "stroke-linecap") is .Some(v) {
+        look.cap = if v.is(text, "butt") { .Butt } else if v.is(text, "round") { .Round } else if v.is(text, "square") { .Square } else { fail unknown(text, "stroke-linecap", v) }
+    }
+    if tag.take(text, "stroke-linejoin") is .Some(v) {
+        look.join = if v.is(text, "miter") { .Miter } else if v.is(text, "round") { .Round } else if v.is(text, "bevel") { .Bevel } else { fail unknown(text, "stroke-linejoin", v) }
+    }
+    look.width = tag.length(text, "stroke-width", look.width)?
+    look.miter = tag.length(text, "stroke-miterlimit", look.miter)?
+}
+
+priv fn unknown(text: [u8], name: str, value: TextSpan) -> SvgError { SvgError { at: value.at, reason: "$name cannot be ${value.shown(text)}" } }
+
+priv fn has_ink(text: [u8], v: TextSpan) -> bool fails { SvgError } {
+    if v.is(text, "none") { return false }
+    if v.is(text, "currentColor") { return true }
+    fail SvgError { at: v.at, reason: "the color ${v.shown(text)} is not supported: write currentColor for the color of the text" }
+}
+
+/// The part of the plane that the file shows.
+priv fn read_view(text: [u8], mut tag: Tag) -> ichor.core.Rect fails { SvgError } {
+    let at = tag.name.at
+    let r = ichor.core.Rect {}
+    if tag.take(text, "viewBox") is .Some(v) {
+        let c = Cursor { at: v.at, end: v.end }
+        at = v.at
+        r = ichor.core.Rect { x: c.next(text)?.to_f32(), y: c.next(text)?.to_f32(), w: c.next(text)?.to_f32(), h: c.next(text)?.to_f32() }
+        c.skip_space(text)
+        if c.at < c.end { fail refuse(c.at, "viewBox has to be four numbers") }
+        // How large a page would show it does not matter here.
+        let _ = tag.take(text, "width")
+        let _ = tag.take(text, "height")
+    } else {
+        r.w = tag.length(text, "width", 0.0)?
+        r.h = tag.length(text, "height", 0.0)?
+    }
+    if !(r.w > 0.0 && r.h > 0.0) { fail refuse(at, "the drawing has no size: <svg> needs a viewBox") }
+    r
+}
+
+priv fn read_shape(text: [u8], mut tag: Tag, mut p: Path) fails { SvgError } {
+    let at = tag.name.at
+    if tag.is(text, "path") {
+        if tag.take(text, "d") is .Some(v) { read_path(text, mut Cursor { at: v.at, end: v.end }, mut p)? }
+    } else if tag.is(text, "circle") {
+        let r = tag.length(text, "r", 0.0)?.to_f64()
+        p.ellipse(Spot { x: tag.number(text, "cx")? ?? 0.0, y: tag.number(text, "cy")? ?? 0.0 }, r, r, at)?
+    } else if tag.is(text, "ellipse") {
+        let rx = tag.length(text, "rx", 0.0)?.to_f64()
+        let ry = tag.length(text, "ry", 0.0)?.to_f64()
+        p.ellipse(Spot { x: tag.number(text, "cx")? ?? 0.0, y: tag.number(text, "cy")? ?? 0.0 }, rx, ry, at)?
+    } else if tag.is(text, "rect") {
+        p.rect(text, mut tag)?
+    } else if tag.is(text, "line") {
+        let a = Spot { x: tag.number(text, "x1")? ?? 0.0, y: tag.number(text, "y1")? ?? 0.0 }
+        let b = Spot { x: tag.number(text, "x2")? ?? 0.0, y: tag.number(text, "y2")? ?? 0.0 }
+        p.steps.push(.Move { to: a.point(at)? })
+        p.steps.push(.Line { to: b.point(at)? })
+    } else if tag.is(text, "polyline") || tag.is(text, "polygon") {
+        let closed = tag.is(text, "polygon")
+        let v = tag.take(text, "points") ?? TextSpan {}
+        let c = Cursor { at: v.at, end: v.end }
+        c.skip_space(text)
+        while c.at < c.end {
+            let to = c.spot(text, Spot {})?.point(v.at)?
+            p.steps.push(if p.steps.is_empty() { .Move { to } } else { .Line { to } })
+            if !c.has_more(text)? && c.at < c.end { fail refuse(c.at, "a number has to be here") }
+        }
+        if closed && !p.steps.is_empty() { p.steps.push(.Close) }
+    } else {
+        fail tag.refused(text, "<", "> is not supported")
+    }
+}
+
+/// Adds a closed ellipse, clockwise from its right end.
+priv fn Path.ellipse(mut p: Path, center: Spot, rx: f64, ry: f64, at: u64) fails { SvgError } {
+    if rx == 0.0 || ry == 0.0 { return }
+    let quarter = Arc { rx, ry, turn: 0.0, large: false, clockwise: true }
+    let ends: [Spot; 4] = [Spot { x: center.x + rx, y: center.y }, Spot { x: center.x, y: center.y + ry }, Spot { x: center.x - rx, y: center.y }, Spot { x: center.x, y: center.y - ry }]
+    p.steps.push(.Move { to: ends[0].point(at)? })
+    for i in 0..4u64 { p.arc(ends[i], quarter, ends[(i + 1) % 4], at)? }
+    p.steps.push(.Close)
+}
+
+priv fn Path.rect(mut p: Path, text: [u8], mut tag: Tag) fails { SvgError } {
+    let at = tag.name.at
+    let x = tag.number(text, "x")? ?? 0.0
+    let y = tag.number(text, "y")? ?? 0.0
+    let w = tag.length(text, "width", 0.0)?.to_f64()
+    let h = tag.length(text, "height", 0.0)?.to_f64()
+    // Either radius stands for both when it is alone.
+    let across = tag.number(text, "rx")?
+    let down = tag.number(text, "ry")?
+    let rx = std.f64.min(across ?? down ?? 0.0, w * 0.5)
+    let ry = std.f64.min(down ?? across ?? 0.0, h * 0.5)
+    if rx < 0.0 || ry < 0.0 { fail refuse(at, "the radius of <rect> is negative") }
+    if w == 0.0 || h == 0.0 { return }
+    if rx == 0.0 || ry == 0.0 {
+        rx = 0.0
+        ry = 0.0
+    }
+    let corner = Arc { rx, ry, turn: 0.0, large: false, clockwise: true }
+    let ends: [Spot; 8] = [
+        Spot { x: x + rx, y }, Spot { x: x + w - rx, y }, Spot { x: x + w, y: y + ry }, Spot { x: x + w, y: y + h - ry }
+        Spot { x: x + w - rx, y: y + h }, Spot { x: x + rx, y: y + h }, Spot { x, y: y + h - ry }, Spot { x, y: y + ry }
+    ]
+    p.steps.push(.Move { to: ends[0].point(at)? })
+    for i in 0..4u64 {
+        p.steps.push(.Line { to: ends[2 * i + 1].point(at)? })
+        p.arc(ends[2 * i + 1], corner, ends[(2 * i + 2) % 8], at)?
+    }
+    p.steps.push(.Close)
+}
