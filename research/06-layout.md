@@ -50,6 +50,7 @@ Separating the axes also gives the cheapest incremental update. Each box has fou
 - **The baseline of a box that scrolls** is the one it shows before any scrolling, but no lower than its bottom edge. That is the rule of CSS Box Alignment 3, section 9.1, so scrolling a box never moves its neighbors.
 - **In a line that is too short**, boxes are cut to the line first and then line up at the heights they got. A box that already reaches the end of the line stays there, off the baseline. CSS keeps such boxes lined up and lets them stick out at the bottom. Rule 2 forbids that here.
 - **Padding** gives way when a box is shorter than its padding.
+- **Measured content** goes where `align_y` puts it, and its baseline with it. Unlike a child it is not cut in a box that is too short: `Center` lets it stick out on both sides and `End` above. `align_x` is up to whoever draws the content, because only that knows its lines.
 
 ## How a change stops
 
