@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` shows plain text whose lines wrap. It has no syntax colors, bold text or line numbers, and one caret.
+- `ui.editor` shows plain text whose lines wrap. It has no syntax colors or bold text, and one caret.
 - These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
@@ -215,6 +215,8 @@ fn notes(mut ui: ichor.Ui, mut me: Notes) {
 A **document** is the text together with the caret, the selection and what can be undone. It belongs to the app, like the `str` of a field. `Document.new` makes one from a text, and `read` copies the whole text out again, so call `read` to save and not in every run of the view.
 
 The editor fills the height that it is given, so the column around it needs one. Long lines wrap, and only the lines near the visible part are drawn, so a text may have a hundred thousand of them.
+
+For code, `numbers: true` shows the number of each line on its left, and `style: ichor.Style { font: .Mono, ..ichor.EDITOR }` sets the text in the app's `Mono` font. A press on a number puts the caret at the start of its line. Screen readers and tests do not find the numbers, because they are not part of the text.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
