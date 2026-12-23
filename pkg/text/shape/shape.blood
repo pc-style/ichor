@@ -11,10 +11,12 @@ pub struct Shaper {
     priv last: u64
     /// The steps that each font may still take, by its number. Below 0 it shapes without lookups from then on.
     priv credit: Vec<i64>
+    /// How many times plans lost their lookups.
+    priv drops: u64
     priv buffer: ShapeBuffer
 }
 
-pub fn Shaper.new() -> Shaper { Shaper { plans: [], held: 0, last: 0, credit: [], buffer: ShapeBuffer.new() } }
+pub fn Shaper.new() -> Shaper { Shaper { plans: [], held: 0, last: 0, credit: [], drops: 0, buffer: ShapeBuffer.new() } }
 
 /// The stretch of a paragraph to shape: characters `from..to` in one script and direction.
 @derive(Copy)
@@ -25,6 +27,8 @@ priv struct ShapeRequest {
     priv script: u8
     priv rtl: bool
     priv features: Features
+    /// The rest of the run has letters that join, whether or not this part does.
+    priv joins: bool
 }
 
 /// The most that the plans may take together. Past it they are all built again as text needs them. A plan
@@ -59,6 +63,7 @@ priv fn charge_font(mut s: Shaper, font: FontId, count: u64, steps: i64) {
     left = std.num.min(left + EARNED_STEPS * count.to_i64() - steps, MOST_STEPS)
     s.credit[font.index] = left
     if left >= 0 { return }
+    s.drops += 1
     for p in mut s.plans { if p.font == font { drop_lookups(mut p) } }
 }
 
@@ -100,7 +105,11 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
     s.buffer.slots.clear()
     s.buffer.ligatures = 0
     s.buffer.rtl = r.rtl
-    let joins = read_characters(f, mut s.buffer, scalars, r)
+    let joins = read_characters(f, mut s.buffer, scalars, r) || r.joins
+    if s.buffer.tracks {
+        // Lookups see past marks and characters without a shape, so what is before those has to stay with them.
+        for slot in mut s.buffer.slots { if (slot.info & (SLOT_MARK | SLOT_IGNORABLE)) != 0 { slot.info |= SLOT_TIED } }
+    }
     if joins { join_letters(mut s.buffer, scalars, r) }
     let count = s.buffer.slots.len()
     let share = RUN_STEPS + SLOT_STEPS * count.to_i64()
@@ -126,12 +135,15 @@ priv fn shape_glyphs(mut s: Shaper, f: Face, scalars: [u32], r: ShapeRequest) {
     }
     settle_attachments(mut s.buffer)
     charge_font(mut s, r.font, count, given - s.buffer.left)
+    if s.buffer.left < 0 { s.buffer.strained = true }
     if s.buffer.left < 0 && share <= most {
         // The lookups go round in circles, and would for every run. Without them the glyphs are plain.
+        s.drops += 1
         drop_lookups(mut s.plans[p])
         shape_glyphs(mut s, f, scalars, r)
         return
     }
+    s.buffer.joins = joins
     if r.rtl { s.buffer.slots.reverse() }
 }
 
@@ -160,7 +172,7 @@ priv fn read_characters(f: Face, mut b: ShapeBuffer, scalars: [u32], r: ShapeReq
             if split_character(f, mut b, c, i.to_u32(), info) { continue }
         }
         if (c == 0xE33 || c == 0xEB3) && split_sara_am(f, mut b, c, i.to_u32()) { continue }
-        push_character(f, mut b, if r.rtl { mirrored(c) } else { c }, i.to_u32(), info)
+        if push_character(f, mut b, if r.rtl { mirrored(c) } else { c }, i.to_u32(), info) { marks = true }
     }
     if marks { normalize_marks(f, mut b) }
     joins > 0
@@ -197,19 +209,17 @@ priv fn split_character(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32, info:
     true
 }
 
-/// Adds a character's glyph. One the face lacks is taken apart if the face has the parts.
-priv fn push_character(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32, info: u32) {
+/// Adds a character's glyph. One the face lacks is taken apart if the face has the parts, and then the result is true.
+priv fn push_character(f: Face, mut b: ShapeBuffer, c: u32, cluster: u32, info: u32) -> bool {
     let glyph = f.glyph(c)
     if glyph == 0 && (info & SLOT_IGNORABLE) == 0 {
-        if split_character(f, mut b, c, cluster, info) { return }
+        if split_character(f, mut b, c, cluster, info) { return true }
         // Faces seldom have every space and hyphen.
         let stand_in: u32 = if c == 0x2011 { 0x2010 } else if c == 0x2010 { '-' } else if c == 0x202F { ' ' } else { 0 }
-        if stand_in != 0 && f.glyph(stand_in) != 0 {
-            push_character(f, mut b, stand_in, cluster, info)
-            return
-        }
+        if stand_in != 0 && f.glyph(stand_in) != 0 { return push_character(f, mut b, stand_in, cluster, info) }
     }
     push_glyph(f, mut b, c, glyph, cluster, info)
+    false
 }
 
 priv fn push_glyph(f: Face, mut b: ShapeBuffer, c: u32, glyph: u32, cluster: u32, info: u32) {
@@ -276,6 +286,7 @@ priv fn place_meteg(mut b: ShapeBuffer, from: u64, end: u64) {
 /// Puts each letter's marks in order, then joins letter and mark where the face has a single glyph.
 priv fn normalize_marks(f: Face, mut b: ShapeBuffer) {
     let i: u64 = 0
+    let joined = false
     while i < b.slots.len() {
         if (b.slots[i].info & SLOT_UNICODE_MARK) == 0 {
             i += 1
@@ -327,16 +338,16 @@ priv fn normalize_marks(f: Face, mut b: ShapeBuffer) {
                 b.slots[kept] = b.slots[k]
                 kept += 1
             }
-            if kept < end {
-                let gap = end - kept
-                for k in end..b.slots.len() { b.slots[k - gap] = b.slots[k] }
-                b.slots.truncate(b.slots.len() - gap)
-                end = kept
+            // They all go at once in the end, or each would move the rest of the text.
+            for k in kept..end {
+                b.slots[k].info |= SLOT_DELETED
+                joined = true
             }
-            for k in i..end { b.slots[k].cluster = std.num.max(b.slots[k].cluster, from) }
+            for k in i..kept { b.slots[k].cluster = std.num.max(b.slots[k].cluster, from) }
         }
         i = end
     }
+    if joined { compact(mut b) }
 }
 
 /// Chooses the joining form of each letter (isolated, initial, medial or final) from its neighbors,

@@ -1,9 +1,9 @@
 """damage.py ORACLE COUNT SEED KEEP FONT...: damages fonts at random and puts each to every use of `oracle use`.
 
 A.ttf+B.ttf stands for a collection of both, with tables they have in common stored once. Case N of a seed is
-always the same font. It runs with 2 GB of address space and 20 seconds. A trap, a time over two seconds or more
-than 300 MB is printed, and that font is kept in the directory KEEP. The last line sums up. Needs fonttools, and
-Linux for the memory limit."""
+always the same font. It runs with 2 GB of address space and 20 seconds. It prints a trap, a time over two seconds,
+more than 300 MB, and a change to a long line that was not shaped like the whole line (DIFFERS), and keeps that font
+in the directory KEEP. The last line sums up. Needs fonttools, and Linux for the memory limit."""
 import collections, multiprocessing, os, random, resource, struct, subprocess, sys, tempfile, time
 
 def text_for(path, face):
@@ -75,10 +75,11 @@ def one(job):
     timer = __import__('threading').Timer(20, p.kill); timer.start()
     _, status, used = os.wait4(p.pid, 0); timer.cancel(); p.returncode = os.waitstatus_to_exitcode(status); took = time.time() - start
     out.seek(0); err.seek(0); said = err.read().decode('latin1')
-    if p.returncode == 0: end = 'used'; spent = [int(x) for x in out.read().split()[:4]]
+    if p.returncode == 0:
+        words, _, said = out.read().decode().partition(' DIFFERENT '); end = 'DIFFERS' if said else 'used'; spent = [int(x) for x in words.split()[:4]]
     elif said.startswith('blood failure:'): end = 'refused'; spent = [0] * 4
     else: end = 'BROKE'; spent = [0] * 4
-    if end == 'BROKE' or took > 2 or used.ru_maxrss > 300000:
+    if end in ('BROKE', 'DIFFERS') or took > 2 or used.ru_maxrss > 300000:
         kept = f'{keep}/{seed}-{n}.ttf'; os.makedirs(keep, exist_ok=True); open(kept, 'wb').write(d)
         print(end, f'{took:.2f} s {used.ru_maxrss // 1024} MB', name, 'face', face, kept, ways, spent, said[:300].replace('\n', ' '), flush=True)
     return end, took, used.ru_maxrss, spent, name, n, ways
