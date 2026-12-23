@@ -83,3 +83,288 @@ test "a tool presses, reveals and hears only what changed" {
     assert c.entries.is_empty() && c.lists.is_empty()
     for id in all.entries { if ui.tree.contains(id.id) { assert m.frame(id.id) == ui.rect(id.id) } }
 }
+
+@derive(Eq)
+struct Papers {
+    menu: bool = false
+    more: bool = false
+    asking: bool = false
+    name: str = "a.txt"
+    /// How often a control took a press.
+    presses: u64 = 0
+}
+
+/// A list 100 tall that scrolls. In it, from 50 on, is a row that takes a click, with a button that opens
+/// a menu. The menu holds a field, a second menu, and the button for a modal, which opens in the menu.
+fn papers(mut ui: ichor.Ui, mut me: Papers) {
+    let plain = ichor.Style { width: .Fixed(100.0), height: .Fixed(30.0) }
+    try {
+        ui.column(width: .Fill(1.0), height: .Fixed(100.0), scroll_y: true) { ui =>
+            ui.column(height: .Fixed(50.0)) { _ => }
+            ui.row(width: .Fill(1.0)) { ui =>
+                ui.on_click() { me.presses += 1 }?
+                ui.row() { ui =>
+                    ui.button("File", style: plain) { me.presses += 1; me.menu = !me.menu }?
+                    ui.tooltip("What to do with it", side: .Right)
+                    if me.menu {
+                        ui.popover() { ui =>
+                            ui.on_dismiss() { me.menu = false }?
+                            ui.field("Name", mut me.name)?
+                            ui.row() { ui =>
+                                ui.button("More", style: plain) { me.presses += 1; me.more = !me.more }?
+                                if me.more {
+                                    ui.popover(side: .Right) { ui =>
+                                        ui.on_dismiss() { me.more = false }?
+                                        ui.button("Copy", style: plain) { me.presses += 1 }?
+                                    }
+                                }
+                            }
+                            ui.button("Delete", style: plain) { me.presses += 1; me.asking = true }?
+                            if me.asking {
+                                ui.modal("Delete the file") { ui =>
+                                    ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                                    ui.on_dismiss() { me.asking = false }?
+                                    ui.button("Keep", style: plain) { me.presses += 1; me.asking = false }?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ui.column(height: .Fixed(500.0)) { _ => }
+        }
+        ui.button("Status", style: plain) { me.presses += 1 }?
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct PapersDesk { ui: ichor.Ui, me: Papers, tool: ichor.access.Mirror, out: ichor.access.Changes }
+
+priv fn papers_desk(move me: Papers) -> PapersDesk {
+    let d = PapersDesk { ui: ichor.Ui.new(ichor.core.Size { w: 400.0, h: 300.0 }), me: move me, tool: ichor.access.Mirror.new(), out: ichor.access.Changes {} }
+    d.ui.build(mut d.me, papers)
+    d.ui.handle(mut d.me, 0, .Access(.Listen), papers)
+    let _ = hear(mut d.ui, mut d.tool)
+    d
+}
+
+priv fn papers_pointer(mut d: PapersDesk, kind: ichor.event.PointerKind, at: ichor.core.Point) {
+    d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind, at }), papers)
+}
+
+/// Scrolls the list to `y` and tells the tool.
+priv fn papers_scroll(mut d: PapersDesk, y: f32) {
+    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, y)
+    let _ = hear(mut d.ui, mut d.tool)
+}
+
+/// What the program does when a tool that is behind with the news asks for something.
+priv fn papers_ask(mut d: PapersDesk, node: ichor.core.NodeId, action: ichor.access.Action) {
+    d.ui.handle(mut d.me, 0, .Access(.Act { node, action: action.clone() }), papers)
+}
+
+/// The names of what a tool finds, in reading order.
+priv fn names_of(d: PapersDesk) -> str {
+    let out = ""
+    for id in found_by(d) {
+        let name = d.tool.entry(id).name.clone()
+        if !name.is_empty() { out.push(if out.is_empty() { name } else { ", $name" }) }
+    }
+    out
+}
+
+priv fn found_by(d: PapersDesk) -> Vec<ichor.core.NodeId> {
+    let out: Vec<ichor.core.NodeId> = []
+    find_in(d.tool, d.tool.root(), mut out)
+    out
+}
+
+priv fn find_in(m: ichor.access.Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.core.NodeId>) {
+    let inside: Vec<ichor.core.NodeId> = []
+    m.children(id, mut inside)
+    for c in inside {
+        out.push(c)
+        find_in(m, c, mut out)
+    }
+}
+
+priv fn button(d: PapersDesk, name: str) -> ichor.core.NodeId { d.ui.find(.Button, name) ?? d.ui.tree.root() }
+
+priv fn center_of(r: ichor.core.Rect) -> ichor.core.Point { ichor.core.Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 } }
+
+test "a tool finds a tooltip only while it shows" {
+    let d = papers_desk(Papers {})
+    let file = button(d, "File")
+    assert names_of(d) == "File, Status"
+    // Neither the pointer nor a press runs the view.
+    let runs = d.ui.run
+    papers_pointer(mut d, .Move, center_of(d.ui.rect(file)))
+    let c = hear(mut d.ui, mut d.tool)
+    assert c.entries.is_empty() && c.layers.len() == 2 && d.tool.notices == [ichor.access.Notice.Arranged]
+    assert names_of(d) == "File, What to do with it, Status"
+    papers_pointer(mut d, .Down { button: LEFT, clicks: 1 }, center_of(d.ui.rect(file)))
+    let _ = hear(mut d.ui, mut d.tool)
+    assert names_of(d) == "File, Status"
+    papers_pointer(mut d, .Cancel, center_of(d.ui.rect(file)))
+    let _ = hear(mut d.ui, mut d.tool)
+    assert names_of(d) == "File, What to do with it, Status"
+    papers_pointer(mut d, .Move, ichor.core.Point { x: 300.0, y: 250.0 })
+    let _ = hear(mut d.ui, mut d.tool)
+    assert names_of(d) == "File, Status" && d.ui.run == runs
+}
+
+test "a menu that scrolled away with its row is not found and takes nothing until it is back" {
+    let d = papers_desk(Papers { menu: true, more: true })
+    let copy = button(d, "Copy")
+    let .Some(name) = d.ui.find(.TextField, "Name") else { return assert false }
+    assert names_of(d) == "File, Name, More, Copy, Delete, Status"
+    // The end of the second menu lies far outside the list, which ends at 100.
+    assert d.tool.hit(center_of(d.ui.rect(copy))) == copy && d.ui.rect(copy).bottom() > 120.0
+    papers_scroll(mut d, 90.0)
+    assert names_of(d) == "File, Status"
+    assert d.tool.act(copy, .Press).is_none() && d.tool.act(name, .Write("b.txt")).is_none()
+    for action in [ichor.access.Action.Press, .Focus, .Reveal] { papers_ask(mut d, copy, action) }
+    papers_ask(mut d, name, .Focus)
+    papers_ask(mut d, name, .Write("b.txt"))
+    assert d.me == (Papers { menu: true, more: true }) && d.ui.focused().is_none()
+    assert d.tool.hit(center_of(d.ui.rect(copy))) != copy
+    // What was told about the menu meanwhile holds once it is back.
+    d.ui.build(mut d.me, papers)
+    d.ui.handle(mut d.me, 0, .Access(.Listen), papers)
+    let _ = hear(mut d.ui, mut d.tool)
+    papers_scroll(mut d, 0.0)
+    assert names_of(d) == "File, Name, More, Copy, Delete, Status"
+    assert d.tool.act(name, .Focus).is_some()
+    papers_ask(mut d, name, .Write("b.txt"))
+    assert d.me.name == "b.txt"
+}
+
+test "a menu that opened out of sight can be used once it comes into sight" {
+    let d = PapersDesk { ui: ichor.Ui.new(ichor.core.Size { w: 400.0, h: 300.0 }), me: Papers { menu: true }, tool: ichor.access.Mirror.new(), out: ichor.access.Changes {} }
+    d.ui.build(mut d.me, papers)
+    d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, 90.0)
+    d.ui.handle(mut d.me, 0, .Access(.Listen), papers)
+    let _ = hear(mut d.ui, mut d.tool)
+    assert names_of(d) == "File, Status"
+    papers_scroll(mut d, 0.0)
+    let .Some(name) = d.ui.find(.TextField, "Name") else { return assert false }
+    assert d.tool.act(name, .Focus).is_some() && d.tool.act(name, .Write("b.txt")).is_some()
+}
+
+test "with a modal open a tool finds only what is in it, although it opened in a menu that is out of sight" {
+    let d = papers_desk(Papers { menu: true, asking: true })
+    let status = button(d, "Status")
+    for y in [0.0f32, 90.0] {
+        papers_scroll(mut d, y)
+        assert names_of(d) == "Delete the file, Keep"
+        let .Some(dialog) = d.ui.find(.Dialog, "Delete the file") else { return assert false }
+        assert d.tool.parent(dialog) == d.tool.root() && d.tool.parent(button(d, "Keep")) == dialog
+        assert d.tool.hit(center_of(d.ui.rect(button(d, "Keep")))) == button(d, "Keep")
+        // Beside the modal there is only the window.
+        for name in ["Status", "File", "Delete"] { assert d.tool.hit(center_of(d.ui.rect(button(d, name)))) == d.tool.root() }
+    }
+    let me = d.me.clone()
+    for action in [ichor.access.Action.Press, .Focus, .Reveal] {
+        assert d.tool.act(status, action).is_none()
+        papers_ask(mut d, status, action)
+    }
+    papers_scroll(mut d, 0.0)
+    let .Some(name) = d.ui.find(.TextField, "Name") else { return assert false }
+    papers_ask(mut d, name, .Write("b.txt"))
+    let _ = hear(mut d.ui, mut d.tool)
+    assert d.me == me && d.ui.focused() != .Some(status)
+    let keep = button(d, "Keep")
+    papers_ask(mut d, keep, .Press)
+    let _ = hear(mut d.ui, mut d.tool)
+    assert !d.me.asking && names_of(d) == "File, Name, More, Delete, Status" && d.tool.act(status, .Press).is_some()
+}
+
+priv fn hover_and_report(mut d: PapersDesk, at: ichor.core.Point) {
+    papers_pointer(mut d, .Move, at)
+    d.ui.report(mut d.out)
+}
+
+test "a modal on its way out keeps a tool from nothing" {
+    let d = papers_desk(Papers { menu: true, asking: true })
+    let scene = ichor.scene.Scene.new(ichor.core.Size { w: 400.0, h: 300.0 })
+    d.ui.paint(mut scene, .Some(0))
+    let keep = button(d, "Keep")
+    papers_ask(mut d, keep, .Press)
+    d.ui.paint(mut scene, .Some(1_000_000))
+    let _ = hear(mut d.ui, mut d.tool)
+    // It is still in the picture.
+    assert !d.me.asking && d.ui.above.layers.len() == 3 && !d.ui.is_hidden(d.ui.above.layers[2].id.slot)
+    assert names_of(d) == "File, Name, More, Delete, Status" && d.tool.act(keep, .Press).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_hover(mut d: PapersDesk, at: ichor.core.Point) { hover_and_report(mut d, at) }
+
+test "the pointer comes and goes over menus with a tooltip, and a warm report allocates nothing" {
+    let d = papers_desk(Papers { menu: true, more: true })
+    let file = center_of(d.ui.rect(button(d, "File")))
+    let away = ichor.core.Point { x: 390.0, y: 290.0 }
+    for _ in 0..2 {
+        hover_and_report(mut d, away)
+        hover_and_report(mut d, file)
+    }
+    warm_hover(mut d, away)
+    warm_hover(mut d, file)
+    assert d.out.layers.len() == 4 && d.out.entries.is_empty()
+    warm_hover(mut d, file)
+    assert d.out.is_empty()
+}
+
+/// Something that a person or a tool does.
+priv fn papers_step(mut d: PapersDesk, mut t: std.Tape) {
+    let at = ichor.core.Point { x: t.pick(400).to_f32(), y: t.pick(300).to_f32() }
+    let names = ["File", "More", "Copy", "Delete", "Keep", "Status"]
+    let target = button(d, names[t.pick(6)])
+    if t.pick(3) > 0 { at = center_of(d.ui.rect(target)) }
+    match t.pick(8) {
+        0 | 1 => papers_pointer(mut d, .Move, at)
+        2 => {
+            papers_pointer(mut d, .Down { button: LEFT, clicks: 1 }, at)
+            if t.pick(3) > 0 { papers_pointer(mut d, .Up { button: LEFT }, at) }
+        }
+        3 => d.ui.scroll_to(d.ui.tree.id_at(d.ui.tree.first_child(0)), 0.0, t.pick(8).to_f32() * 15.0)
+        4 => d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name: if t.pick(4) == 0 { .Escape } else { .Tab } }), papers)
+        5 => {
+            match t.pick(3) { 0 => d.me.menu = !d.me.menu, 1 => d.me.more = !d.me.more, _ => d.me.asking = !d.me.asking }
+            d.ui.build(mut d.me, papers)
+        }
+        _ => papers_ask(mut d, target, if t.pick(3) == 0 { .Focus } else { .Press })
+    }
+}
+
+/// The control in `id`, or nothing.
+priv fn pressable(d: PapersDesk, id: ichor.core.NodeId) -> Option<ichor.core.NodeId> {
+    if d.tool.entry(id).can.press { .Some(id) } else { .None }
+}
+
+test "a tool lists, points at and presses the same controls as the user, whatever is open" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let d = papers_desk(Papers {})
+        let ok = true
+        for _ in 0..16 {
+            papers_step(mut d, mut t)
+            let _ = hear(mut d.ui, mut d.tool)
+            let at = ichor.core.Point { x: t.pick(400).to_f32(), y: t.pick(300).to_f32() }
+            let found = d.tool.hit(at)
+            // The pointer passes through a tooltip, which a tool reads.
+            if !(d.tool.entry(found).role is .Text) {
+                if pressable(d, found) != pressable(d, d.ui.targets.hit(at) ?? d.ui.tree.root()) { ok = false }
+            }
+            let listed = found_by(d)
+            for slot in 1..d.ui.tree.slots() {
+                let id = d.ui.tree.id_at(slot.to_u32())
+                if !d.ui.tree.contains(id) || pressable(d, id).is_none() { continue }
+                if d.tool.act(id, .Press).is_some() != listed.contains(id) { ok = false }
+                let was = d.me.clone()
+                if !listed.contains(id) { papers_ask(mut d, id, .Press) }
+                if d.me != was { ok = false }
+            }
+            if d.ui.focused() is .Some(id) && !listed.contains(id) { ok = false }
+        }
+        ok
+    }
+}
