@@ -132,7 +132,7 @@ The CPU renderer rounds to 8 bits after every blend, because the GPU does. Not d
 
 Each of three frames in flight has one buffer per array. Before the CPU writes to a set again, it waits until the frame that used it is done. Nothing needs a completion handler, which would call into Blood from a thread of Metal's. GPUI returns buffers to a shared pool from a completion handler (read, `metal_renderer.rs:588`). Texture changes are copied by the frame's own command buffer before its draws, so an earlier frame never sees a texel change.
 
-**The memory for a large picture goes back.** A buffer for texels above 4 MB is released once a frame needs less than a quarter of it and the GPU is done with it. After a picture of 16 MB went through all three sets, Metal held 1.7 to 1.9 MB again a few frames later, and 75 MB without this (verified, `lab/render_failures`). A texture that is replaced or removed before a backend took it leaves no bytes behind, so a hidden window whose view goes on does not grow (verified, `pkg/render/cpu_tests.blood`).
+**The memory for a large picture goes back.** Room for more than 4 MB of texels is released once a frame needs less than a quarter of it, in `TextureUpdates` at once and in Metal when the GPU is done with it. So a picture that comes in strips of 4 MB allocates only at its first ones. After a picture of 16 MB went through all three sets, Metal held 1.7 to 1.9 MB again a few frames later, and 75 MB without this (verified, `lab/render_failures`). A texture that is replaced or removed before a backend took it leaves no bytes behind, so a hidden window whose view goes on does not grow (verified, `pkg/render/cpu_tests.blood`).
 
 ## When Metal or the GPU fails, a picture is lost and nothing else
 
