@@ -1,6 +1,11 @@
 namespace ichor.edit_tests
 
-priv fn at(anchor: u32, caret: u32) -> ichor.edit.Line { ichor.edit.Line { anchor, caret, ..Default.default<ichor.edit.Line>() } }
+priv fn at(anchor: u32, caret: u32) -> ichor.edit.Line {
+    let l = Default.default<ichor.edit.Line>()
+    l.anchor = anchor
+    l.caret = caret
+    l
+}
 
 /// The places that the same step visits, until it stays where it is.
 priv fn walk(text: str, from: u32, by: ichor.edit.Step) -> Vec<u32> {
@@ -269,4 +274,139 @@ test "the rules take any byte, also inside a cluster or past the end, and alloca
     assert ichor.edit.settle("a👩🏽‍💻b", 1) == 1 && ichor.edit.settle("é", 1) == 2 && ichor.edit.settle("é", 0) == 0
     assert ichor.edit.word_at("one two", 99, false) == (4, 7)
     assert step_everywhere("don't stop, café 👩🏽‍💻 ok") > 0 && step_everywhere("") == 0
+}
+
+/// Types a text one character after the other.
+priv fn type_in(mut l: ichor.edit.Line, mut text: str, new: str) {
+    for c in new.chars() {
+        let one = ""
+        one.push_char(c)
+        l.insert(mut text, one)
+    }
+}
+
+/// What the text is after each undo, until there is none left, and after each redo.
+priv fn unwind(mut l: ichor.edit.Line, mut text: str) -> (Vec<str>, Vec<str>) {
+    let back: Vec<str> = []
+    let again: Vec<str> = []
+    while l.undo(mut text) { back.push(text.clone()) }
+    while l.redo(mut text) { again.push(text.clone()) }
+    (back, again)
+}
+
+test "undo takes back a word at a time, and each way of deleting on its own" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "one two  six")
+    assert unwind(mut l, mut text) == (["one two", "one", ""], ["one", "one two", "one two  six"])
+    for _ in 0..3 { assert l.delete(mut text, .Back) }
+    l.go(text, .Start)
+    for _ in 0..2 { assert l.delete(mut text, .Forward) }
+    assert text == "e two  "
+    assert l.undo(mut text) && text == "one two  " && l.caret == 0
+    assert l.undo(mut text) && text == "one two  six" && l.caret == 12
+    assert l.undo(mut text) && text == "one two"
+    // Something new ends what could be done again.
+    type_in(mut l, mut text, "x")
+    assert !l.redo(mut text) && text == "one twox"
+}
+
+test "typing after an undo is a new step, and so is a deletion that is not beside the last one" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "ab cd")
+    assert l.undo(mut text) && text == "ab"
+    type_in(mut l, mut text, "x")
+    assert l.undo(mut text) && text == "ab"
+
+    // Without the space the two halves are one flag, and the caret goes behind it.
+    let flag = "🇯 🇵"
+    let m = at(5, 5)
+    assert m.delete(mut flag, .Back) && m.delete(mut flag, .Back) && flag.is_empty()
+    assert m.undo(mut flag) && flag == "🇯🇵" && m.undo(mut flag) && flag == "🇯 🇵"
+}
+
+test "a caret that moved, a paste and a replaced selection are steps of their own" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "ab")
+    l.go(text, .Back)
+    l.go(text, .Forward)
+    type_in(mut l, mut text, "c")
+    l.insert(mut text, "pasted")
+    type_in(mut l, mut text, "d")
+    assert unwind(mut l, mut text).0 == ["abcpasted", "abc", "ab", ""]
+    let old = "say hello now"
+    let m = at(9, 4)
+    type_in(mut m, mut old, "hi")
+    assert old == "say hi now" && m.undo(mut old) && old == "say hello now"
+    // The selection is back too, with the caret at the same end.
+    assert m.anchor == 9 && m.caret == 4
+    assert m.redo(mut old) && old == "say hi now" && m.caret == 6 && !m.has_selection()
+}
+
+test "what an input method wrote over a selection is one step" {
+    let text = "say hello now"
+    let l = at(4, 9)
+    l.compose(mut text, ichor.event.Composition { text: "に", from: 3, to: 3 })
+    // Not while the text is unfinished.
+    assert !l.undo(mut text)
+    l.compose(mut text, ichor.event.Composition { text: "にほ", from: 6, to: 6 })
+    l.insert(mut text, "日本")
+    assert text == "say 日本 now" && l.undo(mut text) && text == "say hello now" && l.selected() == (4, 9)
+    assert l.redo(mut text) && text == "say 日本 now" && l.caret == 10
+}
+
+test "undo does nothing to a text that the program changed" {
+    let text = ""
+    let l = at(0, 0)
+    type_in(mut l, mut text, "abc")
+    text = "xyz"
+    assert !l.undo(mut text) && text == "xyz"
+    type_in(mut l, mut text, "!")
+    assert unwind(mut l, mut text).0 == ["xyz"]
+}
+
+test "a long history forgets its oldest steps and keeps the others whole" {
+    let text = ""
+    let l = at(0, 0)
+    let piece = ""
+    for i in 0..100 { piece.push("${i % 10}") }
+    for _ in 0..1000 {
+        l.insert(mut text, piece)
+        l.select_all(text)
+        l.insert(mut text, "")
+    }
+    let steps: u64 = 0
+    while l.undo(mut text) {
+        assert text.is_empty() || text == piece
+        steps += 1
+    }
+    assert steps > 200 && steps < 700
+}
+
+test "undoing everything and doing it again gives the same texts for random edits" {
+    let pieces = ["a", " ", "\u{0301}", "🇯", "🇵", "👩🏽‍💻", "\u{1100}", "\u{1161}", "日本", "two words"]
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    for seed in 0..40 {
+        let start = "zero 🇯🇵 one"
+        let text = start.clone()
+        let l = at(0, 0)
+        for round in 0..60 {
+            let r = std.rand.splitmix_word(seed, round)
+            match r % 5 {
+                0 | 1 => l.insert(mut text, pieces[(r >> 24) % pieces.len()])
+                2 => l.go(text, steps[(r >> 8) % 6], (r >> 16) % 2 == 0)
+                3 => { let _ = l.delete(mut text, steps[(r >> 8) % 6]) }
+                _ => { let _ = l.undo(mut text) }
+            }
+        }
+        while l.redo(mut text) {}
+        let last = text.clone()
+        let (back, again) = unwind(mut l, mut text)
+        assert text == last
+        if back.is_empty() { assert last == start } else { assert back[back.len() - 1] == start }
+        // Each text on the way back is met again on the way forward.
+        for i in 1..back.len() { assert again[i - 1] == back[back.len() - 1 - i] }
+    }
 }
