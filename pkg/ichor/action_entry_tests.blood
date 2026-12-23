@@ -1,0 +1,265 @@
+/// Entries of a menu that do an action, for what had the focus before the menu opened.
+namespace ichor.action_entry_tests
+
+@derive(Copy, ichor.Action)
+enum Act { Save, Close }
+
+struct Office {
+    draft: str = "draft"
+    key: str = "key"
+    body: ichor.edit.Document
+    /// The menu is open. It lies beside the field, the editor and the text.
+    menu: bool = false
+    /// It takes the focus, and closes when it is asked to.
+    takes: bool = true
+    closes: bool = true
+    saves: bool = true
+    /// What is around everything answers when a copy is asked for.
+    copies: bool = false
+    locked: bool = false
+    log: str = ""
+}
+
+fn office(mut ui: ichor.Ui, mut me: Office) {
+    try {
+        ui.column(text_size: 10.0, width: .Fill(1.0)) { ui =>
+            ui.on_pointer(.Right) { p => if p.kind is .Down { me.menu = true } }?
+            if me.menu { menu(mut ui, mut me)? }
+            ui.field("Draft", mut me.draft)?
+            ui.editor("Body", mut me.body, style: ichor.Style { width: .Fill(1.0), height: .Fixed(30.0) })?
+            ui.column() { ui =>
+                ui.selectable()
+                ui.text("read me")
+            }
+            // Behind the menu, so a build comes to the entry first.
+            if me.saves { ui.on_action(Act.Save) { me.log.push("saved ") }? }
+            if me.copies { ui.on_copy() { "office" }? }
+            ui.field("Key", mut me.key, secret: true)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn menu(mut ui: ichor.Ui, mut me: Office) fails { ichor.Done } {
+    ui.popover(focus: me.takes) { ui =>
+        if me.closes { ui.on_dismiss() { me.menu = false }? }
+        for (name, edit) in [("Cut", ichor.Edit.Cut), ("Copy", .Copy), ("Paste", .Paste), ("Select All", .SelectAll), ("Undo", .Undo)] { ui.keyed(name) { ui => ui.action_entry(name, edit) } }
+        ui.action_entry("Save", Act.Save, disabled: me.locked)
+        ui.action_entry("Close", Act.Close)
+        ui.submenu("More") { ui => ui.action_entry("Copy too", ichor.Edit.Copy) }
+        ui.entry("Mine") { me.log.push("mine ") }?
+    }
+}
+
+struct Desk { ui: ichor.Ui, me: Office }
+
+priv fn desk() -> Desk {
+    let d = Desk { ui: ichor.Ui.new(ichor.Size { w: 400.0, h: 500.0 }, 1.0, false), me: Office { body: ichor.edit.Document.new("body text") } }
+    d.ui.build(mut d.me, office)
+    d
+}
+
+priv fn Desk.id(d: Desk, name: str) -> ichor.core.NodeId {
+    let slot: u32 = 0
+    while slot != ichor.tree.NONE && d.ui.label(slot) != name { slot = d.ui.after(slot) }
+    assert slot != ichor.tree.NONE
+    d.ui.tree.id_at(slot)
+}
+
+priv fn Desk.press(mut d: Desk, name: str, button: ichor.event.Button = .Left) {
+    let r = d.ui.rect(d.id(name))
+    let at = ichor.Point { x: r.x + 6.0, y: r.y + 7.0 }
+    for kind in [ichor.event.PointerKind.Move, .Down { button, clicks: 1 }, .Up { button }] { d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind, at }), office) }
+}
+
+priv fn Desk.key(mut d: Desk, name: ichor.event.KeyName, base: str = "", ctrl: bool = false) {
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name, base: base.clone(), mods: ichor.event.Mods { ctrl } }), office)
+}
+
+/// The entries that can be picked now.
+priv fn Desk.live(d: Desk) -> str {
+    let out = ""
+    for name in ["Cut", "Copy", "Paste", "Select All", "Undo", "Save", "Close"] { if !d.ui.access(d.id(name).slot).disabled { out.push("$name ") } }
+    out
+}
+
+priv fn Desk.who(d: Desk) -> str { match d.ui.focused() { .Some(id) => d.ui.label(id.slot).to_owned(), .None => "nobody" } }
+
+priv fn Desk.took(mut d: Desk) -> str { std.mem.take(mut d.ui.copied) ?? "-" }
+
+test "an entry works on the field or the editor that had the focus, although that is not around the menu" {
+    for (name, all, rest) in [("Draft", "draft", "Draft"), ("Body", "body text", "Body")] {
+        let d = desk()
+        d.press(name)
+        d.press("read me", .Middle)
+        d.press(name)
+        d.press(name, .Right)
+        // Nothing is selected, so there is nothing to copy. The menu has the focus itself until a key goes to an entry.
+        assert d.me.menu && d.live() == "Paste Select All Undo Save " && d.who() == ""
+        d.key(.Down)
+        assert d.who() == "Paste"
+        d.press("Select All")
+        assert !d.me.menu && d.who() == rest && d.took() == "-"
+        d.press(name, .Right)
+        assert d.live() == "Cut Copy Paste Select All Undo Save "
+        d.press("Copy")
+        assert !d.me.menu && d.who() == rest && d.took() == all
+        // By key, and what is selected goes.
+        d.press(name, .Right)
+        d.key(.Down)
+        assert d.who() == "Cut"
+        d.key(.Enter)
+        assert !d.me.menu && d.took() == all && (if name == "Draft" { d.me.draft.is_empty() } else { d.me.body.read().is_empty() })
+        // The program reads the clipboard after the event, and then the field has the focus again.
+        d.press(name, .Right)
+        d.press("Paste")
+        assert d.ui.wants_paste && d.who() == rest
+        d.ui.handle(mut d.me, 0, .Paste("new"), office)
+        assert (if name == "Draft" { d.me.draft.clone() } else { d.me.body.read() }) == "new"
+        d.press(name, .Right)
+        d.press("Undo")
+        assert (if name == "Draft" { d.me.draft.clone() } else { d.me.body.read() }).is_empty()
+    }
+}
+
+test "an entry works on the text that a right press was on, also with nothing selected there" {
+    let d = desk()
+    d.press("Draft")
+    d.key(.Char, "a", true)
+    d.press("read me", .Right)
+    assert d.live() == "Select All Save "
+    d.press("Select All")
+    assert !d.me.menu && d.took() == "-"
+    d.press("read me", .Right)
+    assert d.live() == "Copy Select All Save "
+    // From a submenu, which closes together with its menu.
+    d.press("More")
+    d.press("Copy too")
+    assert !d.me.menu && d.took() == "read me"
+    d.key(.Char, "c", true)
+    assert d.took() == "read me"
+}
+
+test "an entry finds a handler that comes later in the view, and a tool hears the same at once" {
+    for (saves, locked) in [(true, false), (false, false), (true, true)] {
+        let d = desk()
+        d.me.saves = saves
+        d.me.locked = locked
+        d.press("Draft")
+        let m = ichor.access.Mirror.new()
+        let out = ichor.access.Changes {}
+        d.ui.handle(mut d.me, 0, .Access(.Listen), office)
+        d.ui.report(mut out)
+        m.apply(out)
+        d.press("Draft", .Right)
+        d.ui.report(mut out)
+        m.apply(out)
+        let works = saves && !locked
+        assert m.entry(d.id("Save")).disabled == !works && m.entry(d.id("Save")).can.press
+        assert !m.entry(d.id("Paste")).disabled && m.entry(d.id("Close")).disabled
+        d.press("Save")
+        assert d.me.log == (if works { "saved " } else { "" }) && d.me.menu == !works
+        if locked { continue }
+        // It goes with the handler, while the menu is open.
+        d.me.menu = true
+        d.me.saves = !saves
+        d.ui.build(mut d.me, office)
+        d.ui.report(mut out)
+        m.apply(out)
+        assert m.entry(d.id("Save")).disabled == saves
+    }
+}
+
+test "an entry goes on to what is around the text, but not from a secret field" {
+    let d = desk()
+    d.me.copies = true
+    d.press("read me", .Right)
+    d.press("Copy")
+    assert d.took() == "office"
+    d.press("Key")
+    d.key(.Char, "a", true)
+    d.press("Key", .Right)
+    assert d.live() == "Paste Select All Undo Save "
+    d.press("Copy")
+    assert d.me.menu && d.took() == "-"
+}
+
+test "without the focus a menu leaves the field alone, and one that nobody closes stays open" {
+    let d = desk()
+    d.me.takes = false
+    d.press("Draft")
+    d.key(.Char, "a", true)
+    d.press("Draft", .Right)
+    assert d.who() == "Draft" && d.live() == "Cut Copy Paste Select All Undo Save "
+    d.press("Copy")
+    assert !d.me.menu && d.who() == "Draft" && d.took() == "draft"
+    d.me.closes = false
+    d.me.menu = true
+    d.ui.build(mut d.me, office)
+    d.press("Copy")
+    d.press("Save")
+    assert d.me.menu && d.took() == "draft" && d.me.log == "saved "
+    // The entry has the focus itself now, so it asks what is around the menu.
+    d.key(.Tab)
+    while d.who() != "Save" { d.key(.Tab) }
+    d.key(.Enter)
+    assert d.me.log == "saved saved "
+}
+
+/// Text and a button beside a menu that never closes. No field makes the view run again when the focus moves.
+fn leaflet(mut ui: ichor.Ui, mut n: u64) {
+    n += 1
+    try {
+        ui.column(text_size: 10.0) { ui =>
+            ui.column() { ui =>
+                ui.selectable()
+                ui.text("read me")
+            }
+            ui.button("Plain") {}?
+            ui.popover() { ui => ui.action_entry("Select All", ichor.Edit.SelectAll) }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "an entry follows the focus without a run of the view" {
+    let ui = ichor.Ui.new(ichor.Size { w: 400.0, h: 500.0 }, 1.0, false)
+    let runs = 0u64
+    for _ in 0..2 { ui.build(mut runs, leaflet) }
+    assert ui.entries.len() == 1
+    let entry = ui.find(.Button, "Select All") ?? ui.tree.root()
+    let was = runs
+    for _ in 0..2 {
+        assert ui.access(entry.slot).disabled
+        for kind in [ichor.event.PointerKind.Move, .Down { button: .Left, clicks: 1 }, .Up { button: .Left }] {
+            ui.handle(mut runs, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 6.0, y: 7.0 } }), leaflet)
+        }
+        assert !ui.access(entry.slot).disabled
+        ui.handle(mut runs, 0, .Key(ichor.event.Key { down: true, name: .Tab }), leaflet)
+    }
+    assert ui.focused() == ui.find(.Button, "Plain") && runs == was
+    // It can be pressed as soon as it is enabled.
+    let r = ui.rect(entry)
+    for (kind, x, y) in [(ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, 6.0f32, 7.0f32), (.Up { button: .Left }, 6.0, 7.0), (.Down { button: .Left, clicks: 1 }, r.x + 5.0, r.y + 5.0), (.Up { button: .Left }, r.x + 5.0, r.y + 5.0)] {
+        ui.handle(mut runs, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } }), leaflet)
+    }
+    assert ui.reading.spans.len() == 1
+    // Tab reaches it then as well.
+    ui.handle(mut runs, 0, .Key(ichor.event.Key { down: true, name: .Tab, mods: ichor.event.Mods { shift: true } }), leaflet)
+    assert ui.focused() == .Some(entry) && runs == was
+}
+
+test "an entry follows what is selected without a run of the view" {
+    let d = desk()
+    d.me.takes = false
+    d.me.closes = false
+    d.me.menu = true
+    d.ui.build(mut d.me, office)
+    d.press("read me")
+    assert d.live() == "Select All Save "
+    let r = d.ui.rect(d.id("read me"))
+    let y = r.y + 7.0
+    d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at: ichor.Point { x: r.x, y } }), office)
+    d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: r.x + 20.0, y } }), office)
+    assert d.live() == "Copy Select All Save "
+    d.ui.handle(mut d.me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: r.x, y } }), office)
+    assert d.live() == "Select All Save "
+}

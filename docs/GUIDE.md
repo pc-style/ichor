@@ -17,12 +17,13 @@ Ichor is an early version, so check this list first.
 - `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
-- The user can select and copy text only in a text field or an editor.
+- The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
+- A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
-- VoiceOver has read three small programs aloud, and no whole app. It takes a tree for a table, so it does not say how deep a row is. Nobody has tried full screen, several displays or 120 Hz.
+- VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -336,6 +337,8 @@ fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
 ```
 
 `ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries, and typing the first letters of one jumps to it. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
+
+Enter picks only an entry that looks chosen. Opened by key, the menu starts at its first entry. After a click none is chosen, until the user moves the pointer onto one or presses an arrow key.
 
 `ui.submenu` is an entry that opens another menu beside it: with a click, with the Right arrow, or when the pointer rests on it for a moment. The Left arrow closes it again. A test does both by name, and lets the time pass:
 
@@ -749,6 +752,29 @@ Know three things about photos:
 - **A photo takes memory in your state and on the GPU.** In the state it is a little more than 5 bytes for each pixel, or 10 MB at 1,600 by 1,200, because a picture holds smaller copies of itself. The GPU gets the copy that fits the size on the screen, so a small one costs little there. Photos that leave the screen may stay on the GPU for a while. All of those together take at most 64 MB.
 - **Decoding a large photo takes up to 480 MB**, and each worker decodes one at a time. So start two workers for photos and not eight.
 
+### Take a photo that the user drops
+
+`ui.on_drop` takes files that the user drags from Finder and drops on the container around the call. Here that is the whole window, and `open` asks for the photo as before:
+
+```blood lab/guide/photo.blood
+ui.on_drop() { d => me.open(d.paths[0]) }?
+```
+
+While the user holds files over the container, it has an outline in the `ring` color of its style. Of several containers inside each other, the innermost one with an `ui.on_drop` gets the files, and nothing behind a modal or a menu does. To take none for a while, leave the call out.
+
+**Anything can be dropped: a folder, or a file of another kind.** `load` answers with a text then, and the window shows it. A keyboard cannot drop, so offer `ui.open_files` for the same, as in [section 14](#14-fill-the-menu-bar-and-ask-for-a-file).
+
+A test drops on whatever lies in the container, and fails if nothing there takes files:
+
+```blood lab/guide/photo.blood
+s.drop_files(.Text, "On the beach", ["/photos"])
+s.finish("load /photos", .Failed("This file cannot be read."))
+```
+
+`prove` and `explore` drop what you pass in `files` on every such place.
+
+### Photos in a list
+
 A clone of a picture copies its pixels, which takes about 3 ms for each million of them. In a list, `land` should therefore look for the row whose `Fetch` is `.Waiting(ticket)`, and only then move the answer there.
 
 ## 13. Ask before unsaved work is lost
@@ -992,6 +1018,32 @@ requires_violation in ichor:ichor.paragraph_has_only_spans_and_links
 ```
 
 The lines below that message name the view. Put the button next to the paragraph, or make it a link.
+
+**Users can select and copy text once you allow it.** By itself, only the text in fields and editors can be selected. For the rest, call this in the container:
+
+```blood lab/guide/reading.blood
+ui.selectable()
+```
+
+A drag then selects across all texts, paragraphs and links in that container. Two quick clicks select a word, and three a whole text. Ctrl+C copies and Ctrl+A selects everything in the container, or Cmd+C and Cmd+A on a Mac. A link still takes a click, as long as the pointer moves by less than 4 points. Not selected are the names of buttons, and what is in fields, lists, tables and trees.
+
+A menu can offer the same. `ui.action_entry` needs no handler, and so no `?`:
+
+```blood lab/guide/reading.blood
+ui.menu("Text") { ui =>
+    ui.action_entry("Copy", ichor.Edit.Copy)
+    ui.action_entry("Select all", ichor.Edit.SelectAll)
+}
+```
+
+An action entry works on what had the keyboard before the menu opened. Here that is the text, and it can be a field or an editor as well. "Copy" is disabled while nothing is selected. Put a menu like this into the container with the text. A press on a button outside takes the keyboard there, and then nothing is selected any more.
+
+A test looks at the clipboard in the state:
+
+```blood lab/guide/reading.blood
+s.click(.Button, "Copy")
+assert s.state().clipboard == .Some("Read what you like.\nBack")
+```
 
 ## 17. Show files as a tree
 

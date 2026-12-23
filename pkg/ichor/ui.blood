@@ -46,9 +46,9 @@ pub struct Node {
 @derive(Copy, Eq)
 priv enum Pass { Idle, Build, Input }
 
-/// What an input pass delivers to its target.
+/// What an input pass delivers to its target. No pass delivers `Read`, which only marks text that can be selected.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Drop, Read }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -124,7 +124,10 @@ pub struct Ui {
     pub wants_paste: bool
     menus: MenuBar
     files: FileCalls
+    drops: Drops
     looks: Looks
+    /// What the roles are in this window. See `Ui.color`.
+    priv colors: ichor.Colors
     /// What came of the wish to close the window. See `take_leave`.
     pub leave: Leave
     /// `before_close` wrote in the state, which other windows may show. The program clears it.
@@ -182,6 +185,9 @@ pub struct Ui {
     /// The pointer on an entry of a menu.
     rest: Option<Rest>
     tables: Tables
+    reading: Reading
+    /// The entries of menus that do an action, as of the last build.
+    entries: Vec<ActionEntry>
     dividers: Dividers
     /// The letters typed in a menu.
     word: Word
@@ -273,7 +279,9 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         wants_paste: false
         menus: MenuBar {}
         files: FileCalls {}
+        drops: Drops {}
         looks: Looks {}
+        colors: DARK
         leave: .None
         wrote_leaving: false
         wants_out: false
@@ -306,6 +314,8 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         called: .None
         rest: .None
         tables: Tables {}
+        reading: Reading {}
+        entries: []
         dividers: Dividers {}
         word: Word {}
         now: 0
@@ -351,7 +361,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if holds_caret(what) { ui.light_caret() }
     ui.age_bars()
     // The caret goes with the keyboard, and nothing else may have to be drawn for that.
-    if what is .Focused(_) && ui.marks is .Some(_) { ui.dirty = true }
+    if what is .Focused(_) && (ui.marks is .Some(_) || !ui.reading.spans.is_empty()) { ui.dirty = true }
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -364,6 +374,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if what is .Access(ask) { ui.answer(mut state, ask, view) }
     if what is .Action(code) { ui.choose(mut state, code, view) }
     if what is .Files(paths) { ui.answer_files(mut state, paths, view) }
+    if what is .Drop(d) { ui.drag_files(mut state, d, view) }
     if what is .CloseRequested {
         ui.leave = .Waits
         ui.build(mut state, view)
@@ -385,6 +396,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.point_at_note(mut state, p.at, .Leave, view)
         return
     }
+    if what is .Key(k) { ui.go_on_from_lit(k) }
     ui.input.start(at, what)
     ui.follow(mut state, match what {
         .Pointer(p) => .Pointer(p)
@@ -401,6 +413,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if what is .Wheel(w) {
         ui.note_rest(.Move)
         ui.point_at_note(mut state, w.at, .Move, view)
+        ui.drag_prose(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods })
     }
     // The bar that the wheel brought up can be under the pointer.
     if what is .Wheel(w) && ui.bar_at(w.at).is_some() { ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }), view) }
@@ -528,7 +541,9 @@ priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
     ui.menus.stale = true
     ui.session += 1
     ui.focus_went(to)
-    ui.watch.focused(to ?? ui.tree.root())
+    ui.leave_prose()
+    ui.settle_entries()
+    ui.watch.focused(ui.told_focus())
 }
 
 /// Whether the node can have the focus.
@@ -559,6 +574,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     if ui.is_clickable(target) && !ui.is_blocked(target) { ui.close_beside(mut state, target, view) }
+    if ui.action_of(target) is .Some(action) { return ui.pick_action(mut state, target, action, view) }
     ui.is_clickable(target) && !ui.is_blocked(target) && ui.deliver(mut state, target, .Click, view)
 }
 
@@ -623,6 +639,7 @@ fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> 
     ui.fit_notes()
     ui.drop_unseen_notes(mut state, view)
     ui.trace_holders()
+    ui.find_drop()
     ui.fitted = ui.run
     ui.reads = READS
 }
@@ -675,6 +692,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.spans.clear()
     std.mem.swap(mut ui.unders, mut ui.old_unders)
     ui.unders.clear()
+    ui.reading.readers.clear()
+    ui.entries.clear()
     ui.note_waiting()
     ui.colors_late = false
     ui.begin_run()
@@ -700,6 +719,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     if ui.spans != ui.old_spans || ui.unders != ui.old_unders { ui.dirty = true }
     ui.chase_carets()
     ui.place_caret()
+    ui.settle_prose()
+    ui.settle_entries()
 }
 
 priv fn Ui.begin_run(mut ui: Ui) {
@@ -892,6 +913,8 @@ pub struct Done {}
 
 /// Notes whether a click on the node runs a handler. Tab stops, the regions that take the pointer and
 /// what assistive tools offer follow from it.
+// Always inlined, because `Ui.close` asks this of every node. As a call it made the view of a page of settings 2% dearer.
+@inline(always)
 fn Ui.set_clickable(mut ui: Ui, id: ichor.core.NodeId, on: bool) {
     let i = id.slot.to_u64()
     if on != (ui.clicks[i] != 0) {
@@ -931,10 +954,10 @@ pub const BUTTON: Style = Style {
     align_x: .Center
     align_y: .Center
     radius: 6.0
-    fill: ichor.Color { rgba: 0xff3a3a3a }
-    hover: Tint { fill: ichor.Color { rgba: 0xff4a4a4a } }
-    pressed: Tint { fill: ichor.Color { rgba: 0xff2e2e2e } }
-    disabled: Tint { fill: ichor.Color { rgba: 0x33808080 }, color: ichor.Color { rgba: 0xff808080 } }
+    fill: CONTROL
+    hover: Tint { fill: CONTROL_HOVER }
+    pressed: Tint { fill: CONTROL_PRESSED }
+    disabled: Tint { fill: ichor.Color { rgba: 0x33808080 }, color: TEXT_DISABLED }
 }
 
 /// The container that a view is inside of, for `scroll_to` and other calls that take a node.
@@ -948,6 +971,8 @@ pub fn Ui.label(ui: Ui, slot: u32) -> view str {
 }
 
 /// Takes back the click of a container that did not call `on_click` in this build.
+// Always inlined, because the view asks this of every container. As a call it made the view of a page of settings 1% dearer.
+@inline(always)
 priv fn Ui.settle_clicks(mut ui: Ui, node: ichor.core.NodeId) {
     if ui.clicks[node.slot.to_u64()] != ui.run { ui.set_clickable(node, false) }
 }
