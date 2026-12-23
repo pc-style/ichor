@@ -5,6 +5,10 @@ namespace ichor.scene
 /// How far a line may stray from the curve it stands for, in pixels.
 priv const FLATNESS: f32 = 0.05
 
+/// The angle between two points of a round corner is never less than this, so half a turn takes at most
+/// 1000 lines, and the small turns inside a curve take one each.
+priv const LEAST_TURN: f32 = 0.0031415927
+
 /// A pen on its way along an outline. All of it is in the outline's own points, so a stroke is widened
 /// before the scope's transform squeezes it.
 priv struct Tracer {
@@ -47,7 +51,8 @@ priv fn emit_outline(mut d: DrawList, s: Scene, index: u32, pixels: PixelBox, op
             t.cap = stroke.cap
             t.join = stroke.join
             t.miter = stroke.miter
-            t.turn = 2.0 * std.f32.acos(std.f32.max(1.0 - t.flatness / t.half, 0.0))
+            // The least turn keeps a corner of a huge width from being cut into more and more lines.
+            t.turn = std.f32.max(2.0 * std.f32.acos(std.f32.max(1.0 - t.flatness / t.half, 0.0)), LEAST_TURN)
         }
     }
     d.raster.reset((pixels.x1 - pixels.x0).to_u32(), (pixels.y1 - pixels.y0).to_u32())
@@ -173,26 +178,20 @@ priv fn Tracer.corner(mut t: Tracer, mut r: Raster, side: ichor.core.Point, leng
     let p = t.at
     let a = t.side
     let b = side
-    let none = ichor.core.Point { x: 0.0, y: 0.0 }
     let whole = t.half * t.half
-    let dot = a.x * b.x + a.y * b.y
-    // How far the sides of the two lines are apart, squared.
-    let gap = 2.0 * (whole - dot)
-    let short = std.f32.min(t.length, length)
-    // In a slight turn the gap is too narrow to see. On its inner side the lines overlap, and going
-    // straight across takes the overlap out again, as long as both lines are longer than it.
-    if gap <= 8.0 * t.flatness * t.half && dot > 0.0 && gap <= short * short {
-        t.edge(mut r, p, a, p, b)
-        t.edge(mut r, p, flipped(b), p, flipped(a))
-        return
-    }
+    let k = 1.0 + (a.x * b.x + a.y * b.y) / whole
     let left_inside = a.x * b.y - a.y * b.x > 0.0
-    // The inner side goes through the corner itself, which leaves each line a whole rectangle.
     let (u, v) = if left_inside { (flipped(b), flipped(a)) } else { (a, b) }
-    t.edge(mut r, p, flipped(v), p, none)
-    t.edge(mut r, p, none, p, flipped(u))
-    if smooth || t.join == .Round { return t.arc(mut r, p, u, v, std.f32.acos(within(dot / whole, -1.0, 1.0))) }
-    let k = 1.0 + dot / whole
+    // On the inner side both lines end where their edges meet, so that they do not overlap. The lines
+    // have to be longer than what that takes off them, at both ends if need be. The little that is allowed
+    // on top is for round corners exactly as tight as the line is wide, which icons are full of.
+    let cut = t.half * t.half * std.f32.max(2.0 - k, 0.0) / k
+    let short = std.f32.min(t.length, length) * 0.5
+    let meet = if k > 0.0 && cut <= short * short * 1.1 { ichor.core.Point { x: -(u.x + v.x) / k, y: -(u.y + v.y) / k } }
+        else { ichor.core.Point { x: 0.0, y: 0.0 } }
+    t.edge(mut r, p, flipped(v), p, meet)
+    t.edge(mut r, p, meet, p, flipped(u))
+    if smooth || t.join == .Round { return t.arc(mut r, p, u, v, std.f32.acos(within(k - 1.0, -1.0, 1.0))) }
     if t.join == .Miter && t.miter * t.miter * k >= 2.0 {
         let tip = ichor.core.Point { x: (u.x + v.x) / k, y: (u.y + v.y) / k }
         t.edge(mut r, p, u, p, tip)
