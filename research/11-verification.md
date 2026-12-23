@@ -137,7 +137,20 @@ It works the same on the real `Ui`:
 
 Each has a test in `lab/testing_ui/found_tests.blood`.
 
-**Still open**, found by the comparisons and rules below: a box that comes back while it leaves can jump (`pkg/motion/turns_tests.blood` says when), a group of radio buttons without a chosen one can hold Tab twice, and a press on a tab is lost when the tab gets another name before the button is up.
+**Not fixed yet**, on `a006e58`. The random tests of submenus, scroll bars (`pkg/ichor`) and closing windows (`pkg/app`) find these. They step around each one, with a comment at the place. Take that out together with the fix.
+
+| What a person sees | Shortest way there |
+|---|---|
+| **Unsaved work is lost** when a document that was given up gets new text in another window | Close window 1 with two unsaved documents, "Don't Save", write in the first one from window 2, "Save" for the second |
+| A click in the outer menu picks another entry | Open a submenu by key, turn the wheel until its entry is cut off, click an entry further down |
+| The pointer opens the submenu of an entry that it is no longer on, and the focus jumps back there | Point at the entry, press End, wait 150 ms. Or the program removes the entry above |
+| A submenu is open out of sight, and Escape closes that first | Turn the wheel until the entry with the focus is gone, press Right |
+| Two submenus of one menu are open | A screen reader presses one and then the other |
+| A submenu closes under the pointer | Press on the entry of the open submenu, drag into the submenu, hold still for 150 ms |
+| The thumb of a scroll bar stays where it was | Let the program add rows out of view while the bar shows |
+| A window that a button of its own closes stays open, with no question | That button, quit, "Save", then "Cancel" in the next window |
+| "Cancel" in one window takes the question away that a button opened in another | That button in window 1, close window 2, "Cancel" |
+| Quitting waits for a window that is not in front | Quit, and close another window with an unsaved document before the first one is answered |
 
 **Comparing with something simpler finds more than rules do.** These ran on current `main`:
 
@@ -147,6 +160,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - What a screen reader heard of changes against what a new one is told: 120 setups, 100 walks of 40 steps and more in each, no difference (`CASE 94 WALKS STEPS`).
 - Moves that are interrupted at any moment against springs worked out in steps of a millisecond, the glyph atlas against a list of rectangles, and an old window against a new one, pixel by pixel. These are tests in `pkg/motion`, `pkg/text` and `lab/testing_pixels`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
+- An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
 
 ## What the runtime has to guarantee
 
