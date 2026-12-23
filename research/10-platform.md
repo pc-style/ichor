@@ -111,7 +111,7 @@ Three facts about AppKit cost time:
 
 - After a sheet, AppKit gave the keyboard to no window. That hit our window after a dialog, and the open dialog after its own "Go to Folder" (Command-Shift-G). AppKit asks `isRunning` first, and that is false because `[NSApp run]` never runs here. Our application is a subclass that answers yes. In a plain Swift program that pulls events, this answer alone cured it, and calling `updateWindows` did not (verified, macOS 27.3.1).
 - Command-Q does nothing under a sheet, but a quit event from the Dock or a logout arrives.
-- The first of two windows that open at the start never becomes key, so AppKit never says that it is not. It blinked a caret behind the other one. The platform now says `Focused(false)` for a window that opens without the keyboard.
+- The first of two windows that open at the start never becomes key, so AppKit never says that it is not. It blinked a caret behind the other one. The platform now says `Focused(false)` for every window that opens, and AppKit tells when one gets the keyboard.
 
 ## VoiceOver reads a table whose rows come and go
 
@@ -161,6 +161,26 @@ The outline costs one more instruction for each node, 0.05% of all instructions 
 macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.theme` changes it while the window is open, together with the colors, and an open file dialog follows its window (verified, `lab/platform_look`).
 
 `Platform.appearance` and its event stay about the system. A view hears only when its own look changes, which a window that chose one never does, so the platform observes the application instead. With one light and one dark window open, switching the system brought one event, and opening them brought none (verified, `lab/platform_windows`).
+
+## A window shows with its first picture in it
+
+`Platform.open` makes the window, and the next `pump` shows it. If the program has asked for a frame by then, `pump` first sends it one with `live: true`, presents that in the transaction, and shows the window after it. `ichor.app` always asks. The display link gave its first frame only 20 to 50 ms after `makeKeyAndOrderFront` (verified, scratch program). We did not try whether it fires at all for a window that is not on the screen, and do not depend on it.
+
+Before, the window showed first and stood empty until that frame. Ten openings of each program, recorded with `screencapture -v` (verified, macOS 27.3.1, release builds):
+
+| Program | Opened empty before | After | On the screen before | After |
+|---|---|---|---|---|
+| `lab/guide_window`, light | 8 of 10, white | 0 of 10 | 128 ms | 141 ms |
+| `lab/studio` | 10 of 10, gray | 0 of 10 | 131 ms | 141 ms |
+| Second window of `lab/language_windows` | 0 of 9 | 0 of 10 | | |
+| `Books.app` from the guide, by `open` | 1 of 10 | 0 of 10 | | |
+
+The times run from the start of the process until the window is in the window server's list, as the median of 20. The window was empty for about 33 ms in `guide_window` and 50 ms in the studio, so the first content now comes sooner. The recorder leaves frames out, most of all for `Books.app`, so its zeros say less than the pictures of `guide_window` and the studio.
+
+- **The window shows whatever becomes of the picture.** With a `draw` that always fails it showed after 127 ms, and with one that takes 2 s after 2.1 s. The Metal renderer waits a second at most for each thing that can hang. A program that asks for no frame gets its window at once, as before.
+- **Focus and order stay.** The events of three windows came in the same order, apart from `Focused(false)`, which each window now hears first. So a window that opens in an active application has no caret in its first picture. VoiceOver said the same as before for four programs, for example "Note window Note edit text has keyboard focus".
+- **What a program shows while it loads is now seen.** The studio opens with "Loading" for two or three frames, where the gray window hid it.
+- A window that opens while AppKit runs a loop of its own, as in a menu, shows when that loop ends (read from the code).
 
 ## Live resize draws in step with the window
 
