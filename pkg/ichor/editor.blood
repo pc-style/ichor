@@ -24,8 +24,8 @@ pub const EDITOR: Style = Style { height: .Fill(1.0), ..FIELD }
 /// the lines that are drawn, and cannot write.
 priv const TOLD: u32 = 65536
 
-/// How long the pointer has to stay beyond the edge during a drag for the text to go on by itself, in
-/// nanoseconds.
+/// How long the pointer has to stay in the padding or beyond it during a drag for the text to go on by
+/// itself, in nanoseconds.
 priv const PULL: u64 = 50_000_000
 
 /// What an editor keeps besides the document.
@@ -82,9 +82,9 @@ struct Pull { pointer: ichor.event.Pointer, at: u64 }
 /// Up, Down, Page Up, Page Down and Enter are the editor's. Tab and Escape go on to the containers around it,
 /// and so does Enter with Ctrl or Command, for a program that sends what was written.
 ///
-/// What a letter costs hardly depends on how long the text is, but on how long its line is, because a line is
-/// laid out as a whole. That takes about 30 million instructions for 12 KB in one line, and ten times as many
-/// for 120 KB.
+/// What a letter costs hardly depends on how long the text is, but on how long its line is, because the whole
+/// line is broken into rows and drawn again. A letter takes about 1 million instructions in a short line,
+/// 9 million in a line of 12 KB, and 83 million in one of 120 KB.
 ///
 /// The application may change the document or put another one in its place. What is in view stays there when
 /// lines come or go above it. For another record, put the record's key around the editor with `keyed`, so
@@ -93,7 +93,8 @@ pub fn Ui.editor(mut ui: Ui, name: str, mut doc: ichor.edit.Document, options: E
     let style = options.style
     if options.disabled { style.cursor = .None } else if style.cursor is .None { style.cursor = .Some(.Text) }
     let old = ui.tree.added.len()
-    let box = ui.open_node(site, Node { flow: .Column, style, disabled: options.disabled })
+    // The list has the padding, so that its scroll bar is at the edge and text scrolls through to there.
+    let box = ui.open_node(site, Node { flow: .Column, style: Style { pad: ichor.Edges {}, ..style }, disabled: options.disabled })
     defer ui.close(move box)
     if options.focus && (ui.tree.added.len() > old || ui.is_returning(ui.here())) { ui.input.focus_new(ui.here()) }
     if options.target.calls != 0 && ui.pass is .Build { ui.answer_target(options.target) }
@@ -194,7 +195,11 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, doc: ichor.
     let text = doc.text()
     let marked = !options.disabled && ui.has_focus(ui.here())
     let hugs = options.style.height is .Hug
-    let style = Style { width: .Fill(1.0), height: if hugs { .Hug } else { .Fill(1.0) }, max_height: options.style.max_height, bar: options.style.bar }
+    // The border has no color here, and only keeps the lines off the one around them.
+    let style = Style {
+        width: .Fill(1.0), height: if hugs { .Hug } else { .Fill(1.0) }, max_height: options.style.max_height
+        pad: options.style.pad, border: options.style.border, radius: options.style.radius, bar: options.style.bar
+    }
     let list = ui.open_list(site, text.lines().to_u64(), ListOptions { style })
     defer ui.close_list(move list)
     ui.lists[ui.open_lists[ui.open_lists.len() - 1]].plain = true
@@ -303,7 +308,11 @@ fn Ui.chase_carets(mut ui: Ui) {
         let .Some((node, at)) = ui.editors[e].caret else { continue }
         let list = ui.tree.first_child(ui.editors[e].id.slot)
         if ui.editors[e].seat is .Some(y) { ui.scroll_list(ui.tree.id_at(list), ui.caret_box(node, at).y - ui.boxes[list.to_u64()].y - y) }
-        ui.reveal_part(node, ui.caret_box(node, at), if ui.editors[e].chase_far { ichor.tree.NONE } else { list })
+        // The padding stays free, as at the start and the end of the text.
+        let pad = ui.nodes[list.to_u64()].style.pad
+        let caret = ui.caret_box(node, at)
+        let part = ichor.Rect { y: caret.y - pad.top, h: caret.h + pad.top + pad.bottom, ..caret }
+        ui.reveal_part(node, part, if ui.editors[e].chase_far { ichor.tree.NONE } else { list })
         ui.editors[e].chase = false
         ui.editors[e].chase_far = false
         ui.editors[e].seat = .None
@@ -469,12 +478,18 @@ priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinishe
 priv fn Ui.turn_page(mut ui: Ui, line: f32) -> f32 {
     let e = ui.editor_at(ui.here()) ?? return line
     let k = ui.lines_list(ui.here()) ?? return line
-    let view = ui.rect(ui.lists[k].id)
+    let view = ui.text_view(k)
     if ui.editors[e].caret is .Some((node, at)) {
-        let y = ui.caret_box(node, at).y - view.y
-        if y >= 0.0 && y + line <= view.h { ui.editors[e].seat = .Some(y) }
+        let y = ui.caret_box(node, at).y
+        if y >= view.y && y + line <= view.y + view.h { ui.editors[e].seat = .Some(y - ui.rect(ui.lists[k].id).y) }
     }
     std.num.max(view.h - line, line)
+}
+
+/// The part of the window where list `k` shows whole lines, which is its box without the padding.
+priv fn Ui.text_view(ui: Ui, k: u64) -> ichor.Rect {
+    let id = ui.lists[k].id
+    inside(ui.rect(id), ui.nodes[id.slot.to_u64()].style.pad)
 }
 
 /// Puts the caret under the pointer, or selects up to it. Returns whether the press is for the editor.
@@ -510,15 +525,16 @@ priv fn Ui.place_at(mut ui: Ui, doc: ichor.edit.Document, at: ichor.Point) -> Op
     .Some((text.line_start(r.index.to_u32()) + to.byte, to.side is .Before))
 }
 
-/// Notes a drag that went over the upper or lower edge of its editor. As long as there is more text that way,
-/// `wake` goes on with it while the pointer stays.
+/// Notes a drag that went over the first or the last line in view of its editor. As long as there is more text
+/// that way, `wake` goes on with it while the pointer stays.
 fn Ui.note_pull(mut ui: Ui, id: ichor.core.NodeId, p: ichor.event.Pointer) {
     ui.pull = .None
     // One that was disabled during the drag takes no more of it.
     if !(p.kind is .Move) || ui.editor_at(id) is .None || !ui.listens(id, .Pointer) { return }
     let k = ui.lines_list(id) ?? return
     let list = ui.lists[k].id
-    let view = ui.rect(list)
+    // From the padding on, because there may be nothing beyond the editor that the pointer can reach.
+    let view = ui.text_view(k)
     let by: f32 = if p.at.y < view.y { -1.0 } else if p.at.y >= view.y + view.h { 1.0 } else { return }
     let at = ui.scrolls[list.slot.to_u64()]
     if ui.within_ends(list, ichor.Point { x: at.x, y: at.y + by }) != at { ui.pull = .Some(Pull { pointer: p, at: ui.now + PULL }) }
