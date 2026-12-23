@@ -2,7 +2,8 @@
 /// it and knows its rows by their keys, so sorting and filtering cannot choose others.
 namespace ichor
 
-/// What the user did to choose rows, in a table or by a tool. A row is named by its index.
+/// What the user did to choose rows, in a table or by a tool, or to open a branch of a tree. A row is named by its
+/// index.
 @derive(Copy, Eq, Show)
 pub enum Pick {
     /// A press on a row: alone, with Command or Ctrl, or with Shift.
@@ -20,6 +21,9 @@ pub enum Pick {
     Nothing
     /// A double click, or Enter. What was chosen stays, and `Chosen.current` is the row it was on.
     Open
+    /// Opens or closes a branch of a `ui.tree`. The triangle and a tool name its row. The Right and Left arrows mean
+    /// the current one, which is `None`. `Outline.pick` takes this in, and `Chosen.pick` leaves it out.
+    Fold { row: Option<u64>, open: bool }
 }
 
 /// Where a key goes.
@@ -66,10 +70,7 @@ pub struct Chosen {
 /// Nothing is chosen yet.
 pub fn Chosen.new() -> Chosen { Chosen { show: ListTarget.new(), keys: [], at: .None, from: .None, heard: [], on: [] } }
 
-pub fn Chosen.has(c: Chosen, key: u64) -> bool {
-    let at = c.place(key)
-    at < c.keys.len() && c.keys[at] == key
-}
+pub fn Chosen.has(c: Chosen, key: u64) -> bool { holds_key(c.keys, key) }
 
 pub fn Chosen.len(c: Chosen) -> u64 { c.keys.len() }
 
@@ -102,7 +103,7 @@ priv struct Job {
 /// many keys as there are rows.
 @inline
 pub fn Chosen.pick(mut c: Chosen, p: Pick, count: u64, key: (u64) -> u64) {
-    if p is .Open { return }
+    if p is .Open | .Fold { .. } { return }
     let job = Job { pick: p, count }
     while c.ask(mut job) is .Some(i) { c.hear(mut job, i, key(i)) }
     c.take()
@@ -126,8 +127,7 @@ pub fn Chosen.pick(mut c: Chosen, p: Pick, count: u64, key: (u64) -> u64) {
 /// application with more, or whose names take work, can look the word up in its own way and `pick` the row.
 @inline
 pub fn Chosen.find(mut c: Chosen, word: str, count: u64, name: (u64) -> view str, key: (u64) -> u64) -> bool {
-    if word.is_empty() || count == 0 { return false }
-    let hunt = Hunt { count, first: std.text.fold_char(word.decode_char(0).c), again: is_one_letter(word) }
+    let hunt = hunt_for(word, count)
     // Each block is called in one place, or Blood would not take them into the loop.
     while c.wants(mut hunt) is .Some(ask) {
         match ask {
@@ -139,11 +139,11 @@ pub fn Chosen.find(mut c: Chosen, word: str, count: u64, name: (u64) -> view str
 }
 
 @derive(Copy)
-priv enum Ask { Key(u64), Name(u64) }
+enum Ask { Key(u64), Name(u64) }
 
 /// A search for the next row whose name fits.
 @derive(Copy)
-priv struct Hunt {
+struct Hunt {
     count: u64
     /// The first letter of the word, in the form that is the same for a large and a small one.
     first: u32
@@ -158,6 +158,11 @@ priv struct Hunt {
     whole: bool = false
 }
 
+fn hunt_for(word: str, count: u64) -> Hunt {
+    if word.is_empty() || count == 0 { return Hunt { count, first: 0, again: false, stage: 3 } }
+    Hunt { count, first: std.text.fold_char(word.decode_char(0).c), again: is_one_letter(word) }
+}
+
 priv fn Hunt.go_from(mut h: Hunt, start: u64) {
     h.stage = 1
     h.step = 0
@@ -165,7 +170,7 @@ priv fn Hunt.go_from(mut h: Hunt, start: u64) {
 }
 
 /// What the search has to know next.
-priv fn Chosen.wants(c: Chosen, mut h: Hunt) -> Option<Ask> {
+fn Chosen.wants(c: Chosen, mut h: Hunt) -> Option<Ask> {
     if h.stage == 0 {
         while c.at is .Some(s) && h.step <= 2 * h.count {
             if near(s.index, h.step, h.count) is .Some(i) { return .Some(.Key(i)) }
@@ -181,7 +186,7 @@ priv fn Chosen.wants(c: Chosen, mut h: Hunt) -> Option<Ask> {
     if h.stage == 2 && h.to is .Some(i) { .Some(.Key(i)) } else { .None }
 }
 
-priv fn Chosen.hear_key(mut c: Chosen, mut h: Hunt, i: u64, key: u64) {
+fn Chosen.hear_key(mut c: Chosen, mut h: Hunt, i: u64, key: u64) {
     h.step += 1
     if h.stage == 2 {
         c.land(i, key)
@@ -189,7 +194,7 @@ priv fn Chosen.hear_key(mut c: Chosen, mut h: Hunt, i: u64, key: u64) {
     } else if c.at is .Some(s) && s.key == key { h.go_from(if h.again { i + 1 } else { i }) }
 }
 
-priv fn Hunt.hear_name(mut h: Hunt, i: u64, name: view str, word: str) {
+fn Hunt.hear_name(mut h: Hunt, i: u64, name: view str, word: str) {
     h.step += 1
     if name.is_empty() || std.text.fold_char(name.decode_char(0).c) != h.first { return }
     h.whole = begins_with(name, word)
@@ -197,12 +202,40 @@ priv fn Hunt.hear_name(mut h: Hunt, i: u64, name: view str, word: str) {
 }
 
 /// Chooses one row, whose place is known.
-priv fn Chosen.land(mut c: Chosen, index: u64, key: u64) {
+fn Chosen.land(mut c: Chosen, index: u64, key: u64) {
     c.keys.clear()
     c.keys.push(key)
     c.at = .Some(Spot { key, index })
     c.from = c.at
     c.show.row(index)
+}
+
+/// The index of the current row, if it is one of these. It looks from the old place outward, as `pick` does.
+@inline
+fn Chosen.place(c: Chosen, count: u64, key: (u64) -> u64) -> Option<u64> {
+    let s = c.at?
+    for n in 0..2 * count + 1 { if near(s.index, n, count) is .Some(i) && key(i) == s.key { return .Some(i) } }
+    .None
+}
+
+/// Lets go of `rows`, which the branch in row `index` takes along when it closes. The keys go on from the branch if
+/// they went on from one of these, and the branch is chosen if that one was. A range begins there in the same way.
+fn Chosen.shut(mut c: Chosen, index: u64, key: u64, rows: [OutlineRow]) {
+    let branch: Option<Spot> = .Some(Spot { key, index })
+    let (at, from) = (c.at, c.from)
+    for r in rows {
+        let on = c.has(r.key)
+        if on { c.heard.push(r.key) }
+        if from is .Some(s) && s.key == r.key { c.from = branch }
+        if at is .Some(s) && s.key == r.key {
+            c.at = branch
+            if on {
+                c.heard.push(key)
+                c.on.push(key)
+            }
+        }
+    }
+    c.take()
 }
 
 /// The next row whose key this pick has to know.
@@ -266,7 +299,7 @@ priv fn Chosen.settle(mut c: Chosen, mut j: Job, found: Option<u64>) {
         .Only(i) | .Toggle(i) | .Extend(i) => i
         .Go { to, .. } => to.from(j.at, last)
         .All => last
-        .Nothing | .Open | .Menu(_) => std.u64.MAX
+        .Nothing | .Open | .Menu(_) | .Fold { .. } => std.u64.MAX
     }
     if j.count == 0 || to > last {
         j.stage = 3
@@ -310,14 +343,19 @@ priv fn Goal.from(w: Goal, at: Option<u64>, last: u64) -> u64 {
 
 priv fn page(first: u64, last: u64) -> u64 { std.num.max(last.saturating_sub(first), 1) }
 
-/// Where `key` is, or belongs.
-priv fn Chosen.place(c: Chosen, key: u64) -> u64 {
-    let (low, high) = (0u64, c.keys.len())
+/// Where `key` is among keys in ascending order, or belongs.
+fn place_in(keys: [u64], key: u64) -> u64 {
+    let (low, high) = (0u64, keys.len())
     while low < high {
         let mid = (low + high) / 2
-        if c.keys[mid] < key { low = mid + 1 } else { high = mid }
+        if keys[mid] < key { low = mid + 1 } else { high = mid }
     }
     low
+}
+
+fn holds_key(keys: [u64], key: u64) -> bool {
+    let at = place_in(keys, key)
+    at < keys.len() && keys[at] == key
 }
 
 /// Lets go of the rows in `heard` and adds those in `on`, which are among them. Both are sorted first and
