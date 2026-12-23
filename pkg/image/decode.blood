@@ -1,0 +1,88 @@
+namespace ichor.image
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    /// The file is cut off, or something in it contradicts itself.
+    Damaged
+    /// It is no PNG or JPEG file, or one of a kind that is hardly ever seen, such as JPEG with 12 bits.
+    Unsupported
+    /// The file says that it has more than `Options.max_pixels`, or it takes too much memory for another reason.
+    TooLarge { w: u32, h: u32 }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// A picture with a longer side is shrunk until that side has this many pixels, and keeps its shape.
+    /// Pass about as many as you show: a small picture takes less memory, and looks better than a large one
+    /// that is drawn small. At most `ichor.scene.LONGEST_SIDE` counts.
+    pub longest: u32 = 4096
+    /// A file with more pixels is refused before anything is allocated for them. Decoding needs up to 11
+    /// bytes for each. At most 67,108,864 counts.
+    pub max_pixels: u64 = 50_000_000
+}
+
+/// The chunks of a PNG file. A large one from libpng has a chunk for every 8 KB.
+priv const MAX_CHUNKS: u64 = 65_536
+
+/// Decodes the bytes of a PNG or JPEG file. Which of them it is, the bytes say.
+///
+/// A large photo can take more than a second, so call it in a job and never in a view. See "Show a photo" in
+/// `docs/GUIDE.md`. A file from a stranger can be anything: it gives a picture or an error, in bounded time
+/// and memory.
+///
+/// ```text
+/// Job.Load(path) => .Loaded(try { .Ok(ichor.image.decode(read(path)?, longest: 1024)?) } catch { _ => .Err("...") })
+/// ```
+///
+/// A photo is turned the way the camera was held. Color profiles are ignored: every file is taken for sRGB.
+/// Of an animation, the first picture counts.
+pub fn decode(bytes: [u8], options: Options = Options {}) -> ichor.Picture fails { Error } {
+    let is_png = begins(bytes, PNG)
+    if !is_png && !begins(bytes, b"\xff\xd8") { fail Error.Unsupported }
+    try {
+        let caps = image.Caps { max_pixels: std.num.min(options.max_pixels, image.MAX_RASTER_PIXELS), max_chunks: MAX_CHUNKS }
+        let file = if is_png { bytes[0..png_end(bytes)] } else { bytes }
+        let header = image.inspect(file, caps)?
+        let longest = std.num.max(std.num.min(options.longest, ichor.scene.LONGEST_SIDE), 1)
+        let (w, h) = image.lod_size(header.w, header.h, .Edge(longest))
+        let found = if is_png { image.png_decode(file, caps, .Libpng)? } else {
+            image.jpeg_decode_with(file, caps, image.JpegOptions { scale: eighths(std.num.max(header.w, header.h), std.num.max(w, h)) })?
+        }
+        if found.w != w || found.h != h {
+            // It refuses a side of more than a million pixels, and names the size that it should have made.
+            found = image.resize_with_cap(found, w, h, image.MAX_RASTER_PIXELS) catch { _ => fail image.Error.PixelLimit { w: header.w, h: header.h } }
+        }
+        let turned = turn(move found, if is_png { 1 } else { orientation(file) })
+        ichor.Picture.from_rgba(turned.w, turned.h, move turned.pixels)?
+    } catch {
+        image.Error.Malformed => fail Error.Damaged
+        image.Error.Unsupported => fail Error.Unsupported
+        image.Error.PixelLimit { w, h } => fail Error.TooLarge { w, h }
+        ichor.PictureError { w, h } => fail Error.TooLarge { w, h }
+    }
+}
+
+/// How many eighths of its size a JPEG file is decoded at, when its longer side has `long` pixels and `wanted`
+/// are enough. The decoder makes a small picture in less time and memory than a large one. It rounds the
+/// shorter side up, so that one is long enough as well.
+priv fn eighths(long: u32, wanted: u32) -> u32 {
+    for scale in [1u32, 2, 4] { if long.to_u64() * scale.to_u64() >= wanted.to_u64() * 8 { return scale } }
+    8
+}
+
+priv const PNG: [u8; 8] = [0x89, 'P', 'N', 'G', 13, 10, 26, 10]
+
+priv fn begins(file: [u8], with: [u8]) -> bool { file.len() >= with.len() && file[0..with.len()].eq(with) }
+
+/// Where a PNG file ends: after its last chunk, because the decoder refuses a file with more behind it. Browsers
+/// read such files, and some programs put data of their own there.
+priv fn png_end(file: [u8]) -> u64 {
+    let at = PNG.len()
+    while file.len() - at >= 12 {
+        let size = std.bytes.load_u32_be(file, at).to_u64()
+        if size > file.len() - at - 12 { break }
+        at += 12 + size
+        if file[at - 8 - size..at - 4 - size].eq(b"IEND") { return at }
+    }
+    file.len()
+}
