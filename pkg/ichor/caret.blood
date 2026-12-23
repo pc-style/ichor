@@ -1,0 +1,127 @@
+/// The caret, the selection and the input method's unfinished text. Only the field that has the focus
+/// shows them, so a window has at most one set of them.
+namespace ichor
+
+/// How wide the caret is, in points. The text of a field leaves as much room at its end.
+const CARET: f32 = 1.5
+/// How thick the line under unfinished text is, and how far below the baseline it begins.
+priv const UNDERLINE: f32 = 1.0
+priv const DROP: f32 = 2.0
+
+/// What is marked in the text of a node. Places are bytes into the text as it is drawn.
+@derive(Copy, Eq)
+struct Marks {
+    node: ichor.core.NodeId
+    caret: ichor.text.Position
+    /// The selection, or the part of the unfinished text that the input method works on.
+    from: u32 = 0
+    to: u32 = 0
+    /// The unfinished text, which is underlined.
+    under_from: u32 = 0
+    under_to: u32 = 0
+    selection: ichor.scene.Color
+}
+
+/// Marks the text of a node until the next build.
+fn Ui.mark(mut ui: Ui, marks: Marks) requires ui.pass is .Build { ui.marks = .Some(marks) }
+
+/// The place in the text of a node that is nearest to `x` in the window. The text has to be on one line.
+fn Ui.position_at(mut ui: Ui, id: ichor.core.NodeId, x: f32) -> ichor.text.Position requires ui.tree.contains(id) {
+    let slot = id.slot.to_u64()
+    let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
+    if ui.letters.faces.is_empty() { return ichor.text.Position { byte: block_at(ui.labels[slot], ui.letters.styles[slot].size, x - box.x) } }
+    let lines = ui.lines_of(slot, box.w)
+    ui.letters.cache.paragraph(lines).hit_line(0, x - box.x)
+}
+
+/// Where the caret is drawn in the window.
+fn Ui.caret_box(mut ui: Ui, m: Marks) -> ichor.core.Rect requires ui.tree.contains(m.node) {
+    let slot = m.node.slot.to_u64()
+    let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
+    let style = ui.letters.styles[slot]
+    if ui.letters.faces.is_empty() {
+        return ichor.core.Rect { x: box.x + block_width(ui.labels[slot][..m.caret.byte.to_u64()], style.size), y: box.y, w: CARET, h: box.h }
+    }
+    let lines = ui.lines_of(slot, box.w)
+    let c = ui.letters.cache.paragraph(lines).caret(m.caret)
+    ichor.core.Rect { x: box.x + c.x, y: box.y + c.top, w: CARET, h: c.height }
+}
+
+/// Scrolls the row around the marked text just far enough to show the caret.
+fn Ui.follow_caret(mut ui: Ui) {
+    let .Some(m) = ui.marks else { return }
+    if !ui.tree.contains(m.node) { return }
+    let caret = ui.caret_box(m)
+    let up = ui.tree.id_at(ui.tree.parent_of(m.node.slot))
+    let frame = ui.boxes[up.slot.to_u64()]
+    let at = ui.scrolls[up.slot.to_u64()]
+    let to = ui.within_ends(up, ichor.core.Point { x: at.x + distance_into(caret.x, caret.w, frame.x, frame.w), y: at.y })
+    if to == at { return }
+    ui.scrolls[up.slot.to_u64()] = to
+    ui.watch.moved([up.slot])
+    ui.dirty = true
+    ui.place()
+}
+
+/// Tells the input method where the caret is. The text is in a row, and that is in the field.
+fn Ui.place_caret(mut ui: Ui) {
+    let .Some(m) = ui.marks else { return }
+    if !ui.tree.contains(m.node) { return }
+    let field = ui.tree.id_at(ui.tree.parent_of(ui.tree.parent_of(m.node.slot)))
+    let box = ui.boxes[field.slot.to_u64()]
+    let caret = ui.caret_box(m)
+    ui.set_caret(field, ichor.core.Rect { x: caret.x - box.x, y: caret.y - box.y, w: caret.w, h: caret.h })
+}
+
+/// Draws what lies behind the letters of a marked text.
+fn Ui.paint_selection(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32) {
+    let .Some(m) = ui.marks else { return }
+    if m.node != ui.tree.id_at(slot) || m.from == m.to { return }
+    ui.find_marked(m, m.from, m.to)
+    for r in ui.letters.marked { scene.quad(scope, ichor.scene.Quad { fill: .Solid(m.selection), ..ichor.scene.Quad.at(r) }) }
+}
+
+/// Draws what lies in front of the letters of a marked text.
+fn Ui.paint_caret(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32) {
+    let .Some(m) = ui.marks else { return }
+    if m.node != ui.tree.id_at(slot) { return }
+    // That of the field, because a placeholder has its own.
+    let color = ui.letters.styles[ui.tree.parent_of(slot).to_u64()].color
+    if m.under_from != m.under_to {
+        ui.find_marked(m, m.under_from, m.under_to)
+        let base = ui.baseline_of(slot.to_u64())
+        for r in ui.letters.marked {
+            let line = ichor.core.Rect { x: r.x, y: r.y + base + DROP, w: r.w, h: UNDERLINE }
+            scene.quad(scope, ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(line) })
+        }
+    }
+    // A selection shows where the next letter goes, as in every other text field.
+    if m.from == m.to { scene.quad(scope, ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(ui.caret_box(m)) }) }
+}
+
+/// How far below the top of its first line the letters of a text stand.
+priv fn Ui.baseline_of(mut ui: Ui, slot: u64) -> f32 {
+    if ui.letters.faces.is_empty() { return block_baseline(ui.letters.styles[slot].size) }
+    let lines = ui.lines_of(slot, inside(ui.boxes[slot], ui.nodes[slot].style.pad).w)
+    ui.letters.cache.paragraph(lines).lines.lines[0].baseline
+}
+
+/// Fills `letters.marked` with the boxes in the window that cover some bytes of the marked text.
+priv fn Ui.find_marked(mut ui: Ui, m: Marks, from: u32, to: u32) {
+    let slot = m.node.slot.to_u64()
+    let box = inside(ui.boxes[slot], ui.nodes[slot].style.pad)
+    let size = ui.letters.styles[slot].size
+    ui.letters.marked.clear()
+    if ui.letters.faces.is_empty() {
+        let left = block_width(ui.labels[slot][..from.to_u64()], size)
+        let right = block_width(ui.labels[slot][..to.to_u64()], size)
+        ui.letters.marked.push(ichor.core.Rect { x: box.x + left, y: box.y, w: right - left, h: box.h })
+        return
+    }
+    let lines = ui.lines_of(slot, box.w)
+    ui.letters.cache.paragraph(lines).selection(from, to, mut ui.letters.marked)
+    for i in 0..ui.letters.marked.len() {
+        ui.letters.marked[i].x += box.x
+        ui.letters.marked[i].y += box.y
+    }
+}
