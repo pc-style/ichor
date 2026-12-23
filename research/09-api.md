@@ -327,9 +327,9 @@ The short names, such as `ichor.Color`, need one more step. A fetched package ma
 
 With only the first change, all 821 tests passed and a build of 1,000 rows took 0.7% fewer instructions. No call in a view changed. A component that hands on its own call site has to pass it by hand, and `std.dbg_site` is public but undocumented. I did not run all tests with the four changes together, and did not try the 68 callback names that an app with a window would have to list.
 
-## Planned: panes with a divider between them
+## Panes are containers with a divider between them
 
-`lab/api_panes` has it on today's `ichor`, with seven tests. Nothing is in `pkg` yet.
+`pkg/ichor/divider.blood` has it, and `lab/guide_panes` an application with one.
 
 ```text
 ui.row(ROOM) { ui =>
@@ -354,9 +354,11 @@ ui.row(ROOM) { ui =>
 
 A wider window gives it all back. A drag goes on from what shows and not from the number. Below the sum of the minimums the last pane is cut off. A view cannot hide one then, because it does not know the size of the window and does not run for a new one. The application should set the smallest size of its window (`min_size`).
 
-**Keys:** the two arrows across the divider move it by 10 points, Home and End as far as it goes, and it is one Tab stop. A drag that is cancelled puts the size back. W3C also has Enter close and reopen the pane. I would leave that to the application, which knows how else the pane is shown.
+**Keys:** the two arrows across the divider move it by 10 points, Home and End as far as it goes, and it is one Tab stop. A press leaves the focus where it was. A drag that is cancelled puts the size back. W3C also has Enter close and reopen the pane. That stays with the application, which knows how else the pane is shown.
 
-What `pkg` has to add: a role `Splitter` with `Action.Step`, the `slides` mark in place of the empty `on_click` that gives the prototype the focus, and **a wider place to press**. A line of 1 point should be found 3 points to each side. The trial that worked adds a region after those of the panes. It needs a mark of its own on the node, because marking by the cursor broke a test of the field.
+**The pointer finds a thin line three points to each side.** `Ui.place` lists that strip after the last pane, so it lies over the panes and under popovers, menus and modals. It is cut off at the container around the panes. A scroll bar at the edge of the pane before it can be grabbed in 10 of its 13 points. The thumb is drawn from 2 to 8 points from the edge, or to 11 under the pointer, so the divider takes the nearest one of its 6 points. A line of 7 points or more has no strip.
+
+**A tool hears a `Splitter`** with the size of its pane in points, and moves it with `Action.Step`. Up always makes the pane larger, also when it is the one after the divider.
 
 One call that holds both panes does not work: a block that uses `me` beside `mut me.side` is refused with `call_aliases`, and two blocks after one call are a syntax error.
 
