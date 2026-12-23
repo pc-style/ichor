@@ -1,9 +1,10 @@
 namespace ichor.tests
 
-struct Form { name: str = "", city: str = "", wide: f32 = 100.0, locked: bool = false }
+struct Form { name: str = "", city: str = "", wide: f32 = 100.0, locked: bool = false, runs: u64 = 0 }
 
 /// Two fields with letters 5 points wide, in lines 15 points tall. There is no padding or border.
 fn form(mut ui: ichor.Ui, mut me: Form) {
+    me.runs += 1
     try {
         ui.column(text_size: 10.0) { ui =>
             ui.field("Name", mut me.name, style: ichor.Style { width: .Fixed(me.wide) }, disabled: me.locked)?
@@ -193,6 +194,111 @@ test "copying and cutting need a selection, and a paste is one line" {
     d.ask("a")
     d.ask("x")
     assert d.ui.copied == .Some("a b two") && d.me.name == ""
+}
+
+priv const HALF: u64 = 530_000_000
+
+/// Lets time pass until `now`, and returns whether the window has to be drawn again.
+fn Writer.wait(mut d: Writer, now: u64) -> bool {
+    d.ui.paint(mut d.scene)
+    d.ui.wake(mut d.me, now, form)
+    d.ui.dirty
+}
+
+test "the caret blinks without running the view, and stays while the user types" {
+    let d = writer(Form { name: "ab" })
+    assert d.ui.next_wake() is .None
+    d.click("ab", 10.0)
+    assert d.ui.next_wake() == .Some(HALF) && d.ui.deadline() is .None
+    let runs = d.me.runs
+    assert !d.wait(HALF - 1) && d.caret() is .Some(_)
+    assert d.wait(HALF) && d.caret() is .None && d.ui.next_wake() == .Some(HALF * 2)
+    assert !d.wait(HALF + 9) && d.wait(HALF * 2) && d.caret() is .Some(_)
+    // The program was busy for more than a whole blink.
+    assert d.wait(HALF * 5) && d.caret() is .None && !d.wait(HALF * 7 + 1) && d.ui.next_wake() == .Some(HALF * 8)
+    assert d.me.runs == runs
+    // A key or a click that changes nothing shows the caret all the same, and letting go does not.
+    d.press(.Right)
+    d.click("ab", 10.0)
+    let right = key(ichor.event.Key { down: true, name: .Right })
+    for (at, e) in [(HALF * 9, mouse(down(), 10.0, 5.0)), (HALF * 11, right.clone()), (HALF * 13, right)] {
+        assert d.wait(at) && d.caret() is .None
+        d.ui.handle(mut d.me, at + 5, key(ichor.event.Key { down: false, name: .Right }), form)
+        assert d.caret() is .None
+        d.ui.handle(mut d.me, at + 7, e, form)
+        assert d.ui.dirty && d.caret() is .Some(_) && d.ui.next_wake() == .Some(at + HALF + 7)
+    }
+    // So does dragging back to where the drag began.
+    d.ui.handle(mut d.me, HALF * 14 - 1, mouse(.Move, 10.0, 5.0), form)
+    d.ui.handle(mut d.me, HALF * 14, mouse(.Move, 5.0, 5.0), form)
+    d.ui.handle(mut d.me, HALF * 15, mouse(.Move, 10.0, 5.0), form)
+    assert d.caret() is .Some(_) && d.ui.next_wake() == .Some(HALF * 16)
+}
+
+test "a chord that waits and the caret wake the window at whichever time is first" {
+    let d = writer(Form { name: "ab" })
+    d.ui.bind([ichor.input.Stroke { key: .Char(' ') }, ichor.input.Stroke { key: .Char('x') }], ichor.Edit.Undo)
+    d.click("ab", 10.0)
+    d.send(key(letter(" ")))
+    let due = d.ui.deadline() ?? 0
+    assert due > HALF && due < HALF * 2 && d.ui.next_wake() == .Some(HALF)
+    assert d.wait(HALF) && d.ui.next_wake() == .Some(due) && d.me.name == "ab"
+    assert d.wait(due) && d.me.name == "ab "
+}
+
+test "nothing wakes without a caret, in the background or when the user wants less motion" {
+    let d = writer(Form { name: "one two" })
+    d.click("one two", 0.0)
+    assert d.wait(HALF) && d.caret() is .None
+    d.ui.reduce_motion(true)
+    assert d.caret() is .Some(_) && d.ui.next_wake() is .None && !d.wait(HALF * 3)
+    d.ui.reduce_motion(false)
+    d.send(.Focused(false))
+    assert d.ui.dirty && d.caret() is .None && d.ui.next_wake() is .None
+    d.ui.handle(mut d.me, HALF * 9, .Focused(true), form)
+    assert d.ui.dirty && d.caret() is .Some(_) && d.ui.next_wake() == .Some(HALF * 10)
+    // A selection has no caret, and can still be seen in the background.
+    d.click("one two", 0.0, 2)
+    assert d.ui.next_wake() is .None
+    d.send(.Focused(false))
+    assert d.drawn(MARKED, 15.0).len() == 1
+}
+
+test "the pointer is an I-beam over a field that can be used, and during a drag that began there" {
+    let d = writer(Form { name: "abc", city: "de" })
+    assert d.ui.cursor() is .Arrow
+    d.point("abc", .Move, 90.0)
+    assert d.ui.cursor() is .Text
+    d.send(mouse(.Move, 50.0, 80.0))
+    assert d.ui.cursor() is .Arrow
+    d.point("abc", down(), 5.0)
+    d.send(mouse(.Move, 50.0, 80.0))
+    assert d.ui.cursor() is .Text
+    d.send(mouse(.Up { button: .Left }, 50.0, 80.0))
+    assert d.ui.cursor() is .Arrow
+    d.me.locked = true
+    d.ui.build(mut d.me, form)
+    d.point("abc", .Move, 5.0)
+    assert d.ui.cursor() is .Arrow
+}
+
+fn handle_bar(mut ui: ichor.Ui, mut n: u64) {
+    ui.row(width: .Fixed(40.0), height: .Fixed(20.0), cursor: .Some(.ResizeX)) { ui =>
+        ui.row(width: .Fixed(20.0), height: .Fill(1.0)) { _ => }
+        ui.row(width: .Fixed(20.0), height: .Fill(1.0), cursor: .Some(.Hand)) { _ => }
+    }
+}
+
+test "a container can say how the pointer looks over it, and what is inside says otherwise" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, handle_bar)
+    let looks: Vec<ichor.event.Cursor> = []
+    for x in [5.0f32, 25.0, 45.0] {
+        ui.handle(mut n, 0, mouse(.Move, x, 5.0), handle_bar)
+        looks.push(ui.cursor())
+    }
+    assert looks == [.ResizeX, .Hand, .Arrow]
 }
 
 test "each field undoes its own edits" {
