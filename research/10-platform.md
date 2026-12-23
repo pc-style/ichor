@@ -43,6 +43,17 @@ Pulling keeps `main` an ordinary function: the program's state is a local value,
 
 The handler never runs inside itself. A `pump` deadline goes unnoticed while AppKit runs its loop, but `Waker.wake` gets through: 28 of 28 wakes arrived while a window's corner was being dragged, at most 110 ms apart (verified, `lab/platform_work`).
 
+## A logout waits until the program is done
+
+The Dock, a script, a logout and a restart send a quit event and wait for its answer. Asked through `terminate:`, we could only answer "cancelled", since our loop has to return first. macOS then says "NAME interrupted restart", and goes on once the process is gone (verified with a real logout and a real restart). `NSTerminateLater` does not help, because AppKit ends the process after a yes (Apple's documentation, not run).
+
+So the platform takes the quit event itself, keeps it with `suspendCurrentAppleEvent`, and answers when the `Platform` layer ends (`pkg/platform/mac_quit.blood`, verified with `lab/platform_quit`):
+
+- The program hears `QuitRequested` in its pump as before, `run` returns the state, and a program can save after that, inside or outside `provide`. A real restart waited for 5 s of saving inside and 10 s outside.
+- While the user holds a window's edge, the event comes once they let go.
+- macOS waits 45 s and then says that the program failed to quit. The logout goes on if it quits later.
+- A program that hears `QuitRequested` and stays open leaves the question unanswered for those 45 s. `ichor.app` always quits. One that wants to ask "Save changes?" needs a call that says no.
+
 ## Live resize draws in step with the window
 
 During a live resize each frame has `live: true` and is presented with `presentsWithTransaction`, so the picture and the window's edge change together. `pkg/ui` does the same (read, `shell_mac.m:12`), and GPUI does it for the frames AppKit asks for (read, `window.rs:3865`).
