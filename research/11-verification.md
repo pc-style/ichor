@@ -1,6 +1,6 @@
 # 11. Verification: how an Ichor app is tested
 
-**An Ichor app can be explored by itself: `ichor.testing` presses everything on screen in every order, checks rules after each step, and prints the shortest way to a failure as a test.** On the real `ichor.Ui` it checks a component with 15,000 to 25,000 different screens completely in about ten seconds. It has found seven bugs in Ichor's own fields, lists and menus, all fixed now.
+**An Ichor app can be explored by itself: `ichor.testing` presses everything on screen in every order, checks rules after each step, and prints the shortest way to a failure as a test.** On the real `ichor.Ui` it checks a component with 15,000 to 25,000 different screens completely in about ten seconds. It has found seven bugs in Ichor's own fields, lists and menus, which are fixed now, and two in radio buttons and tabs.
 
 This works because Blood keeps views pure and Ichor keeps all of its state in one value that can be copied and compared. Most of this report is about what that allows, what it costs, and where a green result says less than it seems to.
 
@@ -137,11 +137,16 @@ It works the same on the real `Ui`:
 
 Each has a test in `lab/testing_ui/found_tests.blood`.
 
-**Comparing with something simpler finds more than rules do.** Three comparisons ran on current `main`:
+**Still open**, found by the comparisons and rules below: a box that comes back while it leaves can jump (`pkg/motion/turns_tests.blood` says when), a group of radio buttons without a chosen one can hold Tab twice, and a press on a tab is lost when the tab gets another name before the button is up.
+
+**Comparing with something simpler finds more than rules do.** These ran on current `main`:
 
 - A text field against a 40-line editor: every key in every state with up to 4 letters, 17,764 states and 249,020 steps, no difference (`lab.testing_hunt.main 4 96 30000 0`). The first version of this check missed a wrong editor on purpose. It needed probes that type after each step, because a wrong caret does not show.
-- A list against the same rows in a plain column: 229,968 steps, 40,249 of them with the dragged row out of sight, no difference. Before the fixes it failed after 744 steps. (`32 95 12000 40`)
-- Two equal states against each other, to test the explorer itself: 82,569 pairs in 20 setups did the same on every next step (`60 98 1500 0`).
+- A list against the same rows in a plain column: 76,756 steps, 13,639 of them with the dragged row out of sight, no difference. Before the fixes it failed after 744 steps. (`32 95 12000 40`)
+- Two equal states against each other, to test the explorer itself: 98,414 pairs in 24 setups did the same on every next step (`60 98 1500 0`).
+- What a screen reader heard of changes against what a new one is told: 120 setups, 100 walks of 40 steps and more in each, no difference (`CASE 94 WALKS STEPS`).
+- Moves that are interrupted at any moment against springs worked out in steps of a millisecond, the glyph atlas against a list of rectangles, and an old window against a new one, pixel by pixel. These are tests in `pkg/motion`, `pkg/text` and `lab/testing_pixels`.
+- Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
 
 ## What the runtime has to guarantee
 
@@ -208,7 +213,7 @@ All in `lab/testing` and `lab/testing_toy/rename_model_tests.blood`. Things to k
 
 `rename_model_tests.blood` models a rename dialog that saves in the background, in four designs. The correct one is proved over all 13 states:
 
-- Accepting any answer while open breaks in 6 steps, the same way that exploring finds in the notes app.
+- Accepting any answer while open breaks in 6 steps, as exploring finds in the notes app.
 - **Accepting answers only while saving, which looks like a fix, still breaks**, in 8 steps: save, cancel, open, save again, and the first answer arrives.
 - Forgetting to handle an error keeps the rule but never ends, which only liveness shows.
 

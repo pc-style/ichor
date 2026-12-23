@@ -1,0 +1,166 @@
+/// Any glyphs in any frames, against a model that knows only the rectangles on each page.
+namespace ichor.text
+
+/// A page as the renderer knows it.
+priv struct Known {
+    priv live: bool
+    priv kind: TileKind
+    priv w: u32
+    priv h: u32
+    priv rects: Vec<(AtlasRect, u64)>
+}
+
+/// A glyph as it was asked for. Two that are equal need only one bitmap.
+@derive(Copy, Eq)
+priv struct Asked { priv font: u32, priv glyph: u32, priv pixels: f32, priv phase: u32, priv ink: [u8; 3] }
+
+/// A bitmap that the atlas handed out, with what the rasterizer draws for it.
+@derive(Copy)
+priv struct Given { priv asked: Asked, priv tile: Tile, priv sum: u64 }
+
+/// Tells two bitmaps apart by some 500 of their bytes.
+priv fn sum_of(bytes: [u8]) -> u64 {
+    let sum: u64 = 0xCBF2_9CE4_8422_2325
+    let i: u64 = 0
+    while i < bytes.len() {
+        sum = (sum ^ bytes[i].to_u64()).wrapping_mul(0x100_0000_01B3)
+        i += 1 + bytes.len() / 499
+    }
+    sum
+}
+
+/// Does what the updates say and returns what is wrong with them, or nothing.
+priv fn hand_over(mut pages: Vec<Known>, mut u: AtlasUpdates) -> str {
+    let wrong = ""
+    for p in u.gone { if p.page.to_u64() < pages.len() { pages[p.page].live = false } }
+    for p in u.pages {
+        while pages.len() <= p.page.to_u64() { pages.push(Known { live: false, kind: .Mask, w: 0, h: 0, rects: [] }) }
+        if pages[p.page].live { wrong = "a page is made that is still there" }
+        pages[p.page] = Known { live: true, kind: p.kind, w: p.w.to_u32(), h: p.h.to_u32(), rects: [] }
+    }
+    for r in u.rects {
+        if r.page.to_u64() >= pages.len() || !pages[r.page].live || pages[r.page].kind != r.kind { return "a glyph goes to a page that is not there" }
+        let (x, y, w, h) = (r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32())
+        if x < 1 || y < 1 || x + w + 1 > pages[r.page].w || y + h + 1 > pages[r.page].h { wrong = "a glyph has no empty texel at an edge of the page" }
+        for (o, _) in pages[r.page].rects {
+            let (ox, oy, ow, oh) = (o.x.to_u32(), o.y.to_u32(), o.w.to_u32(), o.h.to_u32())
+            if x < ox + ow + 1 && ox < x + w + 1 && y < oy + oh + 1 && oy < y + h + 1 { wrong = "two glyphs touch" }
+        }
+        let from = r.offset.to_u64()
+        let size = w.to_u64() * h.to_u64() * texel_bytes(r.kind)
+        pages[r.page].rects.push((r, sum_of(u.bytes[from..from + size])))
+    }
+    u.clear()
+    wrong
+}
+
+/// Whether the page has this glyph where its tile says.
+priv fn has(pages: Vec<Known>, g: Given) -> bool {
+    let t = g.tile
+    if t.w == 0 { return true }
+    if t.page.to_u64() >= pages.len() || !pages[t.page].live || pages[t.page].kind != t.kind { return false }
+    for (r, sum) in pages[t.page].rects { if r.x == t.x && r.y == t.y { return r.w == t.w && r.h == t.h && sum == g.sum } }
+    false
+}
+
+test "any glyphs in any frames are drawn once, stay where they are while the epoch does, and never touch" (seed: u64) {
+    provide { std.sys.Host } {
+        let fonts = test_fonts()?
+        let emoji: Vec<u32> = []
+        for c in "🚀✅".chars() { emoji.push(fonts.face(EMOJI).glyph(c)) }
+        // One of them takes the color of the text.
+        let solid_at = first_solid(fonts.faces[4], paint_of(fonts.faces[4], emoji[1]))
+        for i in 1..3 { fonts.faces[4].data[solid_at + i] = 0xFF }
+        let inked = emoji[1]
+        let draw = Rasterizer.new()
+        let want = Bitmap.new()
+        verify.property(seed: seed, trials: 14) { mut t =>
+            let limit = 1 + t.pick(2)
+            let a = Atlas.new(limit)
+            let pages: Vec<Known> = []
+            let given: Vec<Given> = []
+            let why = ""
+            // When each page was last asked for a glyph, or 0 if it is not there.
+            let used: Vec<u64> = []
+            let now: u64 = 0
+            for frame in 0..t.pick(9) + 1 {
+                // Now and then many frames go by that paint nothing.
+                for _ in 0..if t.pick(4) == 3 { 130u64 } else { 1 } {
+                    let epoch = a.epoch()
+                    let gone = a.updates.gone.len()
+                    now += 1
+                    a.begin_frame()
+                    if (a.epoch() == epoch) != (a.updates.gone.len() == gone) { why = "a page went without a new epoch" }
+                    // Later it may keep more, if that is what the screen needs.
+                    if epoch == 0 && a.epoch() == 1 && a.page_count() != limit { why = "the first trim leaves ${a.page_count()} pages" }
+                    let last: u64 = 0
+                    for p in a.updates.gone[gone..] {
+                        given.retain { g => g.tile.w == 0 || g.tile.page != p.page }
+                        last = std.num.max(last, used[p.page])
+                        used[p.page] = 0
+                    }
+                    for u in used { if u > 0 && u < last { why = "a page went that was used after one that stays" } }
+                }
+                let epoch = a.epoch()
+                // What draws a glyph again without asking for it says so for its page.
+                if given.len() > 0 && t.pick(3) == 2 {
+                    let g = given[t.pick(given.len())]
+                    if g.tile.w > 0 {
+                        a.keep(g.tile.page.to_u32())
+                        used[g.tile.page] = now
+                    }
+                }
+                // Now and then a frame is full of text, whose shelves go all the way to the edge of a page.
+                let full = t.pick(9) == 8
+                for k in 0..if full { 90u32 } else { t.pick(12).to_u32() } {
+                    let emoji_next = t.pick(4) == 3
+                    let asked = if full { Asked { font: 0, glyph: 30 + k, pixels: 62.0, phase: t.pick(4).to_u32(), ink: BLACK } } else if given.len() > 0 && t.pick(3) == 2 { given[t.pick(given.len())].asked } else { Asked {
+                        font: if emoji_next { 4 } else { t.pick(3).to_u32() }
+                        glyph: if emoji_next { emoji[t.pick(2)] } else { 30 + t.pick(40).to_u32() }
+                        pixels: [14.0f32, 14.5, 31.0, 130.0, 420.0, 700.0, 700.0, 700.0, 1600.0][t.pick(if emoji_next { 4 } else { 9 })]
+                        phase: t.pick(4).to_u32()
+                        ink: [BLACK, [200, 30, 10], [30, 200, 10]][t.pick(3)]
+                    } }
+                    let color = asked.font == 4
+                    let rects = a.updates.rects.len()
+                    let tile = a.glyph(fonts, FontId { index: asked.font }, asked.glyph, asked.pixels, asked.phase, asked.ink)
+                    if tile.w > 0 {
+                        while used.len() <= tile.page.to_u64() { used.push(0) }
+                        used[tile.page] = now
+                    }
+                    // A color glyph goes to the nearest pixel, and only text color parts depend on the ink.
+                    if color {
+                        if asked.phase >= 2 { tile.left -= 1 }
+                        asked.phase = 0
+                    }
+                    if !color || asked.glyph != inked { asked.ink = BLACK }
+                    let known: Option<Given> = .None
+                    for g in given { if g.asked == asked { known = .Some(g) } }
+                    if known is .Some(g) {
+                        if tile != g.tile { why = "a glyph moved" }
+                        if a.updates.rects.len() != rects { why = "a glyph was drawn again" }
+                        continue
+                    }
+                    draw.glyph(fonts.face(FontId { index: asked.font }), asked.glyph, asked.pixels, asked.phase, asked.ink, mut want)
+                    if tile.kind != want.kind || tile.w.to_u32() != want.w || tile.h.to_u32() != want.h || tile.left.to_i32() != want.left || tile.top.to_i32() != want.top {
+                        why = "a glyph has the wrong size or place"
+                    }
+                    given.push(Given { asked, tile, sum: sum_of(want.bytes) })
+                }
+                if a.epoch() != epoch { why = "the epoch changed in a frame" }
+                // Now and then a frame is never drawn.
+                if t.pick(4) < 3 {
+                    let wrong = hand_over(mut pages, mut a.updates)
+                    if wrong != "" { why = wrong }
+                    for g in given { if !has(pages, g) { why = "a tile shows something else" } }
+                }
+                t.show("frame $frame", "${a.page_count()} pages, epoch ${a.epoch()}, ${given.len()} glyphs")
+                if why != "" {
+                    t.show("wrong", why)
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
