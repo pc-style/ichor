@@ -1,0 +1,242 @@
+/// Shapes of any form: the steps of an outline, and the two ways to ink it.
+namespace ichor.scene
+
+/// One step of an outline, in points of the scope it is drawn under. The pen starts at (0, 0).
+@derive(Copy, Eq, Show)
+pub enum PathStep {
+    /// Starts another part of the outline at `to`.
+    Move { to: ichor.core.Point }
+    Line { to: ichor.core.Point }
+    /// A curve with one control point.
+    Quadratic { by: ichor.core.Point, to: ichor.core.Point }
+    /// A curve with two control points.
+    Cubic { by: ichor.core.Point, then: ichor.core.Point, to: ichor.core.Point }
+    /// Back to the last `Move`.
+    Close
+}
+
+/// An outline: what `Scene.fill` and `Scene.stroke` lend to their block, and what a program keeps for
+/// itself to `add` later.
+pub struct Path { pub steps: Vec<PathStep> = [] }
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.steps.push(.Move { to: ichor.core.Point { x, y } }) }
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.steps.push(.Line { to: ichor.core.Point { x, y } }) }
+pub fn Path.curve_to(mut p: Path, by: ichor.core.Point, then: ichor.core.Point, to: ichor.core.Point) { p.steps.push(.Cubic { by, then, to }) }
+pub fn Path.close(mut p: Path) { p.steps.push(.Close) }
+/// Adds an outline that was made before.
+pub fn Path.add(mut p: Path, steps: [PathStep]) { for step in steps { p.steps.push(step) } }
+
+/// Which parts of an outline that crosses itself are inside.
+@repr(u32) @derive(abi.Metal, Copy, Eq, Show)
+pub enum FillRule {
+    /// Whatever the outline goes around, unless it goes around it as often one way as the other.
+    NonZero
+    /// Whatever the outline goes around an odd number of times.
+    EvenOdd
+}
+
+/// How the ends of a stroke look.
+@repr(u32) @derive(abi.Metal, Copy, Eq, Show)
+pub enum LineCap { Butt, Round, Square }
+
+/// How the corners of a stroke look.
+@repr(u32) @derive(abi.Metal, Copy, Eq, Show)
+pub enum LineJoin { Miter, Round, Bevel }
+
+/// Paints what an outline goes around. Parts that are not closed count as closed.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Fill {
+    pub paint: Paint
+    pub rule: FillRule = .NonZero
+}
+
+/// Paints a line along an outline, half of its width on each side.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Stroke {
+    pub paint: Paint
+    pub width: f32 = 1.0
+    pub cap: LineCap = .Butt
+    pub join: LineJoin = .Miter
+    /// A miter longer than this many widths becomes a bevel.
+    pub miter: f32 = 4.0
+}
+
+@repr(C, u32) @derive(abi.Metal, Copy, Eq, Show)
+pub enum Ink {
+    Fill { fill: Fill }
+    Stroke { stroke: Stroke }
+}
+
+pub fn Ink.paint(i: Ink) -> Paint { match i { .Fill { fill } => fill.paint, .Stroke { stroke } => stroke.paint } }
+
+/// An outline as the scene keeps it.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Outline {
+    /// The box around the lines and curves, before a stroke widens them. A gradient's points are
+    /// fractions of it.
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub ink: Ink
+    pub scope: ScopeId
+    /// Its steps in `Scene.steps`.
+    pub first_step: u32
+    pub step_count: u32
+}
+
+/// How far the ink can reach past the outline's box.
+pub fn Outline.reach(o: Outline) -> f32 {
+    match o.ink {
+        .Fill { fill: _ } => 0.0
+        .Stroke { stroke } => {
+            // The corner of a square cap is this far from the end of the line.
+            let cap: f32 = if stroke.cap == .Square { 1.4142136 } else { 1.0 }
+            stroke.width * 0.5 * (if stroke.join == .Miter { std.f32.max(stroke.miter, cap) } else { cap })
+        }
+    }
+}
+
+/// Fills the outline that `outline` draws.
+///
+/// ```text
+/// s.fill(scope, ichor.scene.Fill { paint: .Solid(RED) }) { p =>
+///     p.move_to(10.0, 0.0)
+///     p.line_to(20.0, 20.0)
+///     p.line_to(0.0, 20.0)
+/// }
+/// ```
+///
+/// The block writes into the scene's own array, so an outline that is drawn anew in every frame
+/// allocates nothing once the array has grown. An outline with a number that is not finite is not drawn.
+@inline
+pub fn Scene.fill(mut s: Scene, scope: ScopeId, fill: Fill, outline: (mut Path) -> ()) {
+    let first = s.steps.len()
+    let p = Path { steps: std.mem.take(mut s.steps) }
+    outline(mut p)
+    s.keep_outline(move p, first, .Fill { fill }, scope)
+}
+
+/// Draws a line along the outline that `outline` draws.
+@inline
+pub fn Scene.stroke(mut s: Scene, scope: ScopeId, stroke: Stroke, outline: (mut Path) -> ()) {
+    let first = s.steps.len()
+    let p = Path { steps: std.mem.take(mut s.steps) }
+    outline(mut p)
+    s.keep_outline(move p, first, .Stroke { stroke }, scope)
+}
+
+/// Takes the steps back and records those from `first` on, if any of their ink shows.
+fn Scene.keep_outline(mut s: Scene, move p: Path, first: u64, ink: Ink, scope: ScopeId) {
+    let Path { steps } = move p
+    s.steps = move steps
+    let bounds = Bounds {}
+    let it = Outline { x: 0.0, y: 0.0, w: 0.0, h: 0.0, ink, scope, first_step: first.to_u32(), step_count: (s.steps.len() - first).to_u32() }
+    if box_around(s.steps[first..s.steps.len()]) is .Some(b) {
+        it.x = b.x0
+        it.y = b.y0
+        it.w = b.x1 - b.x0
+        it.h = b.y1 - b.y0
+        let r = it.reach()
+        let inked = match ink { .Fill { fill: _ } => true, .Stroke { stroke } => stroke.width > 0.0 && std.f32.is_finite(r) }
+        if inked { bounds = s.visible(scope, it.x - r, it.y - r, it.w + 2.0 * r, it.h + 2.0 * r) }
+    }
+    if bounds.is_empty() {
+        s.steps.truncate(first)
+        return
+    }
+    s.record(.Outline, s.outlines.len(), bounds)
+    s.outlines.push(it)
+}
+
+/// The box around everything a pen draws on its way through `steps`. Nothing when it draws nothing, or
+/// when a number is not finite.
+priv fn box_around(steps: [PathStep]) -> Option<Bounds> {
+    let b = Bounds { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: -std.f32.INFINITY, y1: -std.f32.INFINITY }
+    let at = ichor.core.Point { x: 0.0, y: 0.0 }
+    let start = at
+    // Stays zero as long as every number is finite.
+    let odd: f32 = 0.0
+    for step in steps {
+        match step {
+            .Move { to } => {
+                odd += (to.x + to.y) * 0.0
+                start = to
+                at = to
+            }
+            .Line { to } => {
+                b.reach_to(at)
+                b.reach_to(to)
+                odd += (to.x + to.y) * 0.0
+                at = to
+            }
+            .Quadratic { by, to } => {
+                b.reach_to(at)
+                b.reach_to(to)
+                odd += (by.x + by.y + to.x + to.y) * 0.0
+                if by.x < b.x0 || by.x > b.x1 || by.y < b.y0 || by.y > b.y1 {
+                    let c = cubic_of(at, by, to)
+                    b.reach_curve(at, c.0, c.1, to)
+                }
+                at = to
+            }
+            .Cubic { by, then, to } => {
+                b.reach_to(at)
+                b.reach_to(to)
+                odd += (by.x + by.y + then.x + then.y + to.x + to.y) * 0.0
+                if std.f32.min(by.x, then.x) < b.x0 || std.f32.max(by.x, then.x) > b.x1 || std.f32.min(by.y, then.y) < b.y0 || std.f32.max(by.y, then.y) > b.y1 {
+                    b.reach_curve(at, by, then, to)
+                }
+                at = to
+            }
+            .Close => {
+                b.reach_to(at)
+                at = start
+            }
+        }
+    }
+    if odd == 0.0 && b.x1 >= b.x0 && b.y1 >= b.y0 { .Some(b) } else { .None }
+}
+
+@inline
+priv fn Bounds.reach_to(mut b: Bounds, p: ichor.core.Point) {
+    if p.x < b.x0 { b.x0 = p.x }
+    if p.x > b.x1 { b.x1 = p.x }
+    if p.y < b.y0 { b.y0 = p.y }
+    if p.y > b.y1 { b.y1 = p.y }
+}
+
+/// Reaches to where a curve turns back, on each axis.
+priv fn Bounds.reach_curve(mut b: Bounds, p0: ichor.core.Point, p1: ichor.core.Point, p2: ichor.core.Point, p3: ichor.core.Point) {
+    for t in turning_points(p0.x, p1.x, p2.x, p3.x) { b.reach_to(ichor.core.Point { x: cubic_at(p0.x, p1.x, p2.x, p3.x, t), y: p0.y }) }
+    for t in turning_points(p0.y, p1.y, p2.y, p3.y) { b.reach_to(ichor.core.Point { x: p0.x, y: cubic_at(p0.y, p1.y, p2.y, p3.y, t) }) }
+}
+
+/// Where the slope of a cubic is zero, or 0 for a turn outside the curve.
+priv fn turning_points(p0: f32, p1: f32, p2: f32, p3: f32) -> [f32; 2] {
+    let a = p3 - p0 + 3.0 * (p1 - p2)
+    let b = p0 - 2.0 * p1 + p2
+    let c = p1 - p0
+    let root = std.f32.sqrt(std.f32.max(b * b - a * c, 0.0))
+    // The form of the solution that does not subtract two numbers of almost the same size.
+    let q = if b < 0.0 { root - b } else { -root - b }
+    [inside_curve(q / a), inside_curve(c / q)]
+}
+
+priv fn inside_curve(t: f32) -> f32 { if t > 0.0 && t < 1.0 { t } else { 0.0 } }
+
+@inline
+priv fn cubic_at(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// The control points of the cubic that runs like a quadratic curve.
+@inline
+priv fn cubic_of(from: ichor.core.Point, by: ichor.core.Point, to: ichor.core.Point) -> (ichor.core.Point, ichor.core.Point) {
+    let k: f32 = 2.0 / 3.0
+    (
+        ichor.core.Point { x: from.x + (by.x - from.x) * k, y: from.y + (by.y - from.y) * k },
+        ichor.core.Point { x: to.x + (by.x - to.x) * k, y: to.y + (by.y - to.y) * k },
+    )
+}

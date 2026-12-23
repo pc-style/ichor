@@ -1,0 +1,242 @@
+/// How much of each pixel an outline covers. Bytes are kept only along its edge: the box of an outline is
+/// cut into tiles, and a tile that no edge crosses is covered evenly, so it needs a number and no bytes.
+namespace ichor.scene
+
+/// Pixels along the side of a tile, as a shift.
+priv const TILE: u32 = 3
+priv const SIDE: u32 = 8
+/// Numbers in a row of a tile. The last one is for the pixel to the right of the tile.
+priv const PITCH: u32 = 9
+priv const AREA: u32 = 72
+
+/// Adds up the signed area next to the edges of one outline. A running sum along a row then tells how
+/// often the outline goes around a pixel.
+struct Raster {
+    /// The size of the outline's box in pixels.
+    w: u32 = 0
+    h: u32 = 0
+    columns: u32 = 0
+    /// Per tile, where its numbers start in `cells`, or `NONE` when no edge crosses it.
+    tiles: Vec<u32> = []
+    cells: Vec<f32> = []
+    /// Per row, what the edges to the left of the box add.
+    left: Vec<f32> = []
+}
+
+fn Raster.reset(mut r: Raster, w: u32, h: u32) {
+    r.w = w
+    r.h = h
+    r.columns = (w + SIDE - 1) >> TILE
+    let count = r.columns.to_u64() * ((h + SIDE - 1) >> TILE).to_u64()
+    r.cells.clear()
+    r.tiles.clear()
+    r.tiles.reserve(count)
+    for _ in 0..count { r.tiles.push(NONE) }
+    r.left.clear()
+    r.left.reserve(h.to_u64())
+    for _ in 0..h { r.left.push(0.0) }
+}
+
+/// Adds a directed edge, in pixels from the corner of the box. Edges must form closed loops.
+fn Raster.edge(mut r: Raster, a: ichor.core.Point, b: ichor.core.Point) {
+    if a.y == b.y { return }
+    let down = a.y < b.y
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let from = if down { a } else { b }
+    let to = if down { b } else { a }
+    let h = r.h.to_f32()
+    let w = r.w.to_f32()
+    if !(to.y > 0.0 && from.y < h) || (from.x >= w && to.x >= w) { return }
+    let slope = (to.x - from.x) / (to.y - from.y)
+    let x0 = from.x
+    let y0 = from.y
+    if y0 < 0.0 {
+        x0 -= y0 * slope
+        y0 = 0.0
+    }
+    let x1 = to.x
+    let y1 = to.y
+    if y1 > h {
+        x1 = from.x + (h - from.y) * slope
+        y1 = h
+    }
+    // Where the edge crosses the left and the right side of the box. What lies to the right of it
+    // changes no pixel in it.
+    let from_left = if x0 < 0.0 { if x1 <= 0.0 { y1 } else { within(y0 - x0 / slope, y0, y1) } } else { y0 }
+    let to_left = if x1 < 0.0 && x0 >= 0.0 { within(y0 - x0 / slope, y0, y1) } else { y1 }
+    let from_right = if x0 > w { if x1 >= w { y1 } else { within(y0 + (w - x0) / slope, y0, y1) } } else { y0 }
+    let to_right = if x1 > w && x0 <= w { within(y0 + (w - x0) / slope, y0, y1) } else { y1 }
+    r.pass_left(y0, from_left, sign)
+    r.pass_left(to_left, y1, sign)
+    let ya = std.f32.max(from_left, from_right)
+    let yb = std.f32.min(to_left, to_right)
+    if !(ya < yb) { return }
+    let xa = if ya > y0 { if from_left > y0 { 0.0 } else { w } } else { x0 }
+    let xb = if yb < y1 { if to_left < y1 { 0.0 } else { w } } else { x1 }
+    let row = ya.to_u32()
+    let y = ya
+    let x = xa
+    while y < yb && row < r.h {
+        let next = std.f32.min((row + 1).to_f32(), yb)
+        let to_x = if next == yb { xb } else { std.f32.min(std.f32.max(xa + (next - ya) * slope, 0.0), w) }
+        r.spread(row, x, to_x, (next - y) * sign)
+        y = next
+        x = to_x
+        row += 1
+    }
+}
+
+@inline
+priv fn within(x: f32, lo: f32, hi: f32) -> f32 { std.f32.min(std.f32.max(x, lo), hi) }
+
+/// Adds an edge that passes to the left of the box between two heights.
+priv fn Raster.pass_left(mut r: Raster, y0: f32, y1: f32, sign: f32) {
+    let y = y0
+    let row = y0.to_u32()
+    while y < y1 && row < r.h {
+        let next = std.f32.min((row + 1).to_f32(), y1)
+        r.left[row] += (next - y) * sign
+        y = next
+        row += 1
+    }
+}
+
+/// Adds the part of an edge that lies in one row and goes from `xa` to `xb` over a height of `dy`.
+@overflow(wrap)
+priv fn Raster.spread(mut r: Raster, row: u32, xa: f32, xb: f32, dy: f32) {
+    let lo = std.f32.min(xa, xb)
+    let hi = std.f32.max(xa, xb)
+    let x = std.num.min(lo.to_u32(), r.w - 1)
+    let start = x.to_f32()
+    if hi <= start + 1.0 {
+        let c = r.cell(row, x)
+        let right = dy * ((lo + hi) * 0.5 - start)
+        r.cells[c] += dy - right
+        r.cells[c + 1] += right
+        return
+    }
+    let per = dy / (hi - lo)
+    let at = lo
+    while at < hi && x < r.w {
+        let start = x.to_f32()
+        let next = std.f32.min(start + 1.0, hi)
+        let part = (next - at) * per
+        let right = part * ((at + next) * 0.5 - start)
+        let c = r.cell(row, x)
+        r.cells[c] += part - right
+        r.cells[c + 1] += right
+        at = next
+        x += 1
+    }
+}
+
+/// The place of a pixel in `cells`. Its tile gets one if it has none.
+@inline @overflow(wrap)
+priv fn Raster.cell(mut r: Raster, row: u32, x: u32) -> u64 {
+    let i = (row >> TILE) * r.columns + (x >> TILE)
+    let at = r.tiles[i]
+    if at == NONE {
+        at = r.cells.len().to_u32()
+        r.tiles[i] = at
+        for _ in 0..AREA { r.cells.push(0.0) }
+    }
+    (at + (row & (SIDE - 1)) * PITCH + (x & (SIDE - 1))).to_u64()
+}
+
+/// The coverage of a pixel that an outline goes around `sum` times, from 0 to 255.
+@inline
+priv fn covered(sum: f32, rule: FillRule) -> u8 {
+    let v = std.f32.abs(sum)
+    if rule == .EvenOdd {
+        v -= 2.0 * std.f32.floor(v * 0.5)
+        if v > 1.0 { v = 2.0 - v }
+    }
+    (std.f32.min(v, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// A part of an outline that one slot paints.
+@repr(C, nopad) @derive(abi.Metal, Copy, Eq, Show)
+pub struct Patch {
+    /// Its row in `Scene.outlines`.
+    pub outline: u32
+    /// The coverage of its first pixel in `DrawList.coverage`, or `EVEN` when the slot's opacity
+    /// says it all.
+    pub first: u32
+    /// The pixels it covers, one row after another, as wide as this box.
+    pub pixels: PixelBox
+}
+
+/// `Patch.first` of a part that is covered evenly.
+pub const EVEN: u32 = 0xffff_ffff
+
+/// Turns the sums into patches, in the box whose corner is at (`box.x0`, `box.y0`).
+priv fn sweep(mut d: DrawList, outline: u32, box: PixelBox, rule: FillRule, opacity: f32) {
+    let row: u32 = 0
+    while row < d.raster.h {
+        sweep_row(mut d, outline, box, rule, opacity, row)
+        row += SIDE
+    }
+}
+
+/// One row of tiles, from the row of pixels `top` on.
+priv fn sweep_row(mut d: DrawList, outline: u32, box: PixelBox, rule: FillRule, opacity: f32, top: u32) {
+    let rows = std.num.min(SIDE, d.raster.h - top)
+    let columns = d.raster.columns
+    let line = (top >> TILE) * columns
+    let sums: [f32; 8] = [0.0; 8]
+    for i in 0..rows { sums[i] = d.raster.left[top + i] }
+    let c: u32 = 0
+    while c < columns {
+        let from = c
+        let crossed = d.raster.tiles[line + c] != NONE
+        while c < columns && (d.raster.tiles[line + c] != NONE) == crossed { c += 1 }
+        let x0 = from << TILE
+        let x1 = std.num.min(c << TILE, d.raster.w)
+        if crossed {
+            let first = d.coverage.len().to_u32()
+            for i in 0..rows { sums[i] = cover_row(mut d, line + from, x1 - x0, i, sums[i], rule) }
+            add_patch(mut d, outline, first, part_of(box, x0, top, x1, top + rows), opacity)
+            continue
+        }
+        // No edge crosses these tiles, so each of their rows is covered evenly, and most often all are alike.
+        let i: u32 = 0
+        while i < rows {
+            let v = covered(sums[i], rule)
+            let start = i
+            while i < rows && covered(sums[i], rule) == v { i += 1 }
+            if v > 0 { add_patch(mut d, outline, EVEN, part_of(box, x0, top + start, x1, top + i), opacity * (v.to_f32() / 255.0)) }
+        }
+    }
+}
+
+/// Writes the coverage of `w` pixels in row `i` of the tiles from `tile` on, and returns the sum after
+/// them.
+@overflow(wrap)
+priv fn cover_row(mut d: DrawList, tile: u32, w: u32, i: u32, before: f32, rule: FillRule) -> f32 {
+    let sum = before
+    let x: u32 = 0
+    let t = tile
+    while x < w {
+        let at = d.raster.tiles[t] + i * PITCH
+        let n = std.num.min(SIDE, w - x)
+        for k in 0..n {
+            sum += d.raster.cells[at + k]
+            d.coverage.push(covered(sum, rule))
+        }
+        // What a tile has for the pixel after it belongs to the next tile's first pixel.
+        for k in n..PITCH { sum += d.raster.cells[at + k] }
+        x += n
+        t += 1
+    }
+    sum
+}
+
+@inline
+priv fn part_of(box: PixelBox, x0: u32, y0: u32, x1: u32, y1: u32) -> PixelBox {
+    PixelBox { x0: box.x0 + x0.to_u16(), y0: box.y0 + y0.to_u16(), x1: box.x0 + x1.to_u16(), y1: box.y0 + y1.to_u16() }
+}
+
+priv fn add_patch(mut d: DrawList, outline: u32, first: u32, pixels: PixelBox, opacity: f32) {
+    d.slots.push(Slot { index: d.patches.len().to_u32(), opacity, pixels })
+    d.patches.push(Patch { outline, first, pixels })
+}
