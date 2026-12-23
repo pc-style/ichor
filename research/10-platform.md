@@ -170,6 +170,16 @@ The cost shows with two windows: if opening the second one can fail, the first h
 
 `Surface.native` gives the renderer a `CAMetalLayer`. The renderer sets its device, pixel format and `drawableSize`, and the platform sets the rest.
 
+## A `.app` starts in `/` and is stopped at the door
+
+Verified on macOS 27.3 with `blood run ichor.bundle.main -- lab/guide`, which took 10 seconds:
+
+- Opened from Finder, a program runs in the folder `/`, so no path of the repository works. `ichor.app.resource` starts at `std.sys.Process.self_path()` instead, which also names the `.app` of a program that is started by hand.
+- Name and icon come up in Finder, in the Dock and in the menu ("Quit Books"), also with `&` and `'` in the name.
+- Blood builds for macOS 15.0 or newer unless `MACOSX_DEPLOYMENT_TARGET` says otherwise, so `Info.plist` asks for 15.0.
+- `exchange` swaps the new app for the old one in one step on APFS. A wrong entry or a broken icon leaves the old one whole and signed.
+- A zip with the mark of a download passes the mark on to the app. A double click then shows "Apple could not verify", with Move to Trash and Done. System Settings offers Open Anyway, asks once more, and then wants the password of an administrator. The satellite has no password we know, so we have not seen the app open after that.
+
 ## A session can be replayed
 
 `Platform.Record` writes down every answer and event of a session as JSON, and `Platform.Replay` gives them back. A headless session replays exactly (verified, `pkg/platform/session_tests.blood`).
