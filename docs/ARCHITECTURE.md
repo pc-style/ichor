@@ -56,6 +56,19 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **A container says what it is** with `ui.role(.Checkbox, task.title, value: .Checked(task.done))`. Screen readers and tests read the same entry, so a test finds a control by the name a user hears. `ichor.access.Role` is the only list of roles.
 
+**A text field edits text that the application owns.** `ui.field("Email", mut me.email)?` takes typing, input methods, the mouse, the clipboard and undo. The field itself keeps the caret, the selection, what an input method has not finished, and up to 64 KB of steps to undo. Those steps are dropped when the program changes the text. Up, Down, Enter and Escape go on to the containers around the field, so a search field can move through its results. A field holds one line and shapes all of it again for each letter: 44 us with 20 characters, 2 ms with 5,000. A text editor needs something else, which `ichor.buffer` will hold.
+
+**A list draws only the rows near the viewport.** `ui.list(mut me, count, { me, i => key }) { ui, me, i => .. }` keeps no table of heights. It remembers one row in view and where that row sits, and lays out the others from there, so nothing that happens further up moves what the user reads. With 100,000 rows a wheel step takes 0.3 ms and a jump to rows that were never shown takes 3 ms, mostly to shape their text (`lab/perf-controls`).
+
+- Two rows never share a key, and a key stays with its row when rows move.
+- `ui.local` state in a row is dropped when the row is out of view, unless the row has the focus. What has to last belongs in the application's state.
+- `ListTarget.row` brings a row into view by its index. `ListTarget.key` may ask for the key of every row.
+- When the row that the list holds is gone, the list asks for every key once. That takes 13 ms with 1,000,000 rows.
+
+**Menus, popovers, tooltips and modals are layers above the rest.** `ui.popover`, `ui.tooltip` and `ui.modal` are called inside the container they belong to, and one is open for as long as the view calls it (`lab/layout_above`). `ui.on_dismiss() { me.menu = false }?` runs on Escape or a press outside, and a layer without it stays. Clicks, hover and the wheel stop at a layer. Keys and actions go on from a menu to the container that opened it, but never past a modal. `focus: true` moves the focus into a popover and keeps it there, which a menu wants and a list of completions does not. A modal needs a name, because a screen reader says it.
+
+**Several windows show one state.** `ichor.desktop.run_windows` asks the state which windows are open (`ichor.app.Windows`), so a handler opens or closes one by changing the state. Name a window by something that stays, such as the id of its document.
+
 Input is routed by `NodeId`, along the ancestors of the topmost region under the pointer. `ichor.input` returns who receives an event, one step at a time, and calls nothing itself.
 
 `Ui` is one concrete, owned struct. An earlier plan (H1, in `lab/h1` and `lab/api_h1`) made it a service. Passing it explicitly won on every point we measured, in `lab/explicit` and `lab/language_cost`:
