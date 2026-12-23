@@ -2,9 +2,13 @@
 /// and drop documents anywhere.
 namespace ichor.app
 
-/// A document in the window `at`. `gave` is the text that the user said can go.
+/// No sheet has this text.
+const NO_TEXT: u64 = std.u64.MAX
+
+/// A document in the window `at`. `gave` is the text that the user said can go, and `sent` is the one that a job
+/// saves while `state` is `.Running`.
 @derive(Copy)
-struct Sheet { id: u64, at: u64, text: u64 = 1, saved: u64 = 0, leaving: ichor.Leaving = .No, gave: u64 = 0, naming: bool = false }
+struct Sheet { id: u64, at: u64, text: u64 = 1, saved: u64 = 0, leaving: ichor.Leaving = .No, gave: u64 = NO_TEXT, naming: bool = false, state: ichor.Saving = .Idle, sent: u64 = 0 }
 
 struct Desk {
     windows: Vec<u64>
@@ -33,7 +37,11 @@ fn Sheet.line(s: Sheet) -> str {
     "sheet ${s.id} is ${s.text}, saved ${s.saved}, $leaving"
 }
 
-fn Sheet.is_safe(s: Sheet) -> bool { s.text == s.saved || s.text == s.gave }
+/// Nothing is lost if its window closes.
+fn Sheet.is_safe(s: Sheet) -> bool { !(s.state is .Running) && (s.text == s.saved || s.text == s.gave) }
+
+/// Whether a job saves a sheet of this window, so that it stays open.
+fn Desk.saves(me: Desk, window: u64) -> bool { me.sheets.any({ s => s.at == window && s.state is .Running }) }
 
 impl Windows<u64> for Desk {
     fn list_windows(me: Desk, mut out: Vec<OpenWindow<u64>>) {
@@ -58,7 +66,7 @@ fn desk_view(mut ui: ichor.Ui, mut me: Desk, at: u64) {
                 if s.at != at { continue }
                 ui.keyed(s.id) { ui =>
                     if s.naming && !(me.deep && s.leaving is .Asks) { ui.column() { ui => ui.save_file("sheet ${s.id}") { path => me.named(i, path) }? } }
-                    if !me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved, me.sheets[i].text) }
+                    if !me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved, me.sheets[i].text, me.sheets[i].state) }
                     if me.sheets[i].leaving is .Asks {
                         ui.modal("Keep ${s.id}?") { ui =>
                             if s.naming && me.deep { ui.save_file("sheet ${s.id}") { path => me.named(i, path) }? }
@@ -68,13 +76,17 @@ fn desk_view(mut ui: ichor.Ui, mut me: Desk, at: u64) {
                             ui.button("Cancel") { me.sheets[i].leaving = .No }?
                         }
                     }
-                    if me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved, me.sheets[i].text) }
+                    if me.early { ui.before_close(mut me.sheets[i].leaving, me.sheets[i].text != me.sheets[i].saved, me.sheets[i].text, me.sheets[i].state) }
                     ui.row() { ui =>
                         ui.button("Write ${s.id}") { me.sheets[i].text += 1 }?
                         ui.button("Store ${s.id}") { me.sheets[i].saved = me.sheets[i].text }?
                         ui.button("Shut ${s.id}") { me.sheets[i].leaving = .Asks }?
                         ui.button("Go ${s.id}") { me.sheets[i].leaving = .Yes; me.sheets[i].gave = me.sheets[i].text }?
                         ui.button("Bin ${s.id}") { let _ = try me.sheets.remove(i) }?
+                        if me.menus {
+                            ui.button("Send ${s.id}") { me.sheets[i].state = .Running; me.sheets[i].sent = me.sheets[i].text }?
+                            ui.button("Back ${s.id}") { me.sheets[i].text = me.sheets[i].saved; me.sheets[i].gave = NO_TEXT }?
+                        }
                     }
                 }
             }
@@ -111,6 +123,7 @@ fn chances(all: Shells, w: Windowed<Desk, u64>, x: Wishes) -> Vec<(u64, str)> {
             for s in w.app.sheets {
                 if s.at == w.names[i] {
                     for what in ["Write", "Store", "Shut", "Go", "Bin"] { names.push("$what ${s.id}") }
+                    if w.app.menus { for what in ["Send", "Back"] { names.push("$what ${s.id}") } }
                     continue
                 }
                 for what in ["Write", "Store"] { names.push("$what ${s.id} from here") }
@@ -205,7 +218,7 @@ fn Wishes.take(mut x: Wishes, mut d: Desk, window: u64, name: str, asked: Option
     // What was given up counts no more, except where a window closes for itself.
     for s in mut d.sheets {
         if x.closing.contains(s.at) || x.own.contains(s.at) { continue }
-        s.gave = 0
+        s.gave = NO_TEXT
         let gone = s.id
         x.given.retain { g => g != gone }
     }
@@ -240,7 +253,7 @@ fn wrong(all: Shells, w: Windowed<Desk, u64>, mut x: Wishes) -> str needs { icho
         }
         if found is .None {
             x.early.retain { c => c != name }
-            if wished && !w.app.stubborn { return "window $name neither closes nor asks" }
+            if wished && !w.app.stubborn && !w.app.saves(name) { return "window $name neither closes nor asks" }
             continue
         }
         asking += 1
@@ -248,8 +261,8 @@ fn wrong(all: Shells, w: Windowed<Desk, u64>, mut x: Wishes) -> str needs { icho
         if w.app.sheets.any({ s => s.at == name && s.leaving is .Yes }) { x.early.push(name) }
         if !wished && !x.early.contains(name) { extra += 1 }
     }
-    if x.quits > 0 && asking == 0 { return "quitting neither goes on nor asks" }
-    if x.quits > 0 && !in_front { return "quitting waits for a window that did not come to the front" }
+    if x.quits > 0 && asking == 0 && !w.names.any({ n => w.app.saves(n) }) { return "quitting neither goes on nor asks" }
+    if asking > 0 && x.quits > 0 && !in_front { return "quitting waits for a window that did not come to the front" }
     if x.quits == 0 && extra > 0 { return "a question that nobody wants" }
     if extra > 1 { return "quitting asks in two windows" }
     if ichor.platform.HeadlessControl.refusals() != x.refusals { return "${ichor.platform.HeadlessControl.refusals()} requests to quit heard a no, not ${x.refusals}" }
@@ -257,7 +270,7 @@ fn wrong(all: Shells, w: Windowed<Desk, u64>, mut x: Wishes) -> str needs { icho
     if w.app.stubborn {
         for i in 0..all.shown.len() {
             let name = w.names[i]
-            if !(x.closing.contains(name) || x.own.contains(name)) || asks(all, w, i) is .Some(_) { continue }
+            if !(x.closing.contains(name) || x.own.contains(name)) || asks(all, w, i) is .Some(_) || w.app.saves(name) { continue }
             x.closing.retain { c => c != name }
             x.own.retain { c => c != name }
             for s in w.app.sheets { if s.at == name { let gone = s.id; x.given.retain { g => g != gone } } }
