@@ -71,14 +71,6 @@ priv const NO_INK: u32 = 0xFFFF_FFFF
 
 priv fn packed(ink: [u8; 3]) -> u32 { (ink[0].to_u32() << 16) | (ink[1].to_u32() << 8) | ink[2].to_u32() }
 
-/// What the atlas knows about a key.
-@derive(Copy)
-priv struct Drawn {
-    priv tile: Tile
-    /// The glyph uses the color of the text, so its tiles are under keys with an `ink`.
-    priv inked: bool
-}
-
 /// A row of glyphs of about one height.
 @derive(Copy)
 priv struct Shelf {
@@ -112,14 +104,16 @@ priv struct PageRoom {
 /// An atlas belongs to one collection of fonts, because it knows a glyph by its `FontId`. Adding faces to that
 /// collection is fine.
 pub struct Atlas {
-    priv slots: Map<GlyphKey, Drawn>
+    priv slots: Map<GlyphKey, Tile>
+    /// The keys in `slots` of glyphs with nothing to draw, which are on no page.
+    priv blank: Vec<GlyphKey>
+    /// Glyphs that use the color of the text, so that their tiles are under keys with an `ink`.
+    priv inked: Set<(u32, u32)>
     priv pages: Vec<PageRoom>
     priv frame: u64
     priv epoch: u32
-    /// How many pages to keep between frames.
+    /// How many pages to keep between frames, also if nobody looks at them.
     priv budget: u64
-    /// The frame that last gave up a page, or 0.
-    priv trimmed: u64
     priv raster: Rasterizer
     priv bitmap: Bitmap
     /// What the renderer has to do before it draws this frame. Clear it once the frame is handed over.
@@ -128,14 +122,20 @@ pub struct Atlas {
 
 /// The side of a page in texels. A larger glyph gets a page of its own size.
 pub const ATLAS_SIDE: u32 = 1024
-/// An atlas that is over its budget again this many frames after a trim needs the room.
-priv const SETTLED_FRAMES: u64 = 120
+/// A page over the budget goes once this many frames have not used it. What was on screen a second ago often
+/// comes back, and drawing it again costs time.
+priv const PATIENCE: u64 = 120
+/// With more pages than this many times the budget, only what the last two frames used is safe. Text that grows
+/// letter by letter to the size of the window can fill a page in every frame.
+priv const FAR_OVER: u64 = 4
+/// How many glyphs with nothing to draw it knows at most when a frame begins.
+priv const BLANKS: u64 = 1024
 
 /// An atlas that keeps `budget` pages between frames, of one megabyte each for coverage and four for
-/// color.
+/// color. It has more only while the last frames need them.
 pub fn Atlas.new(budget: u64) -> Atlas requires budget > 0 {
     Atlas {
-        slots: Map.new(), pages: [], frame: 0, epoch: 0, budget, trimmed: 0, raster: Rasterizer.new(), bitmap: Bitmap.new(),
+        slots: Map.new(), blank: [], inked: Set.new(), pages: [], frame: 0, epoch: 0, budget, raster: Rasterizer.new(), bitmap: Bitmap.new(),
         updates: AtlasUpdates { gone: [], pages: [], rects: [], bytes: [], epoch: 0 },
     }
 }
@@ -149,19 +149,15 @@ pub fn Atlas.page_count(a: Atlas) -> u64 {
     n
 }
 
-/// Starts a frame, and gives up the pages that went unused longest if there are too many.
+/// Starts a frame. If there are too many pages, those go that no frame has used for a while, the longest unused first.
 pub fn Atlas.begin_frame(mut a: Atlas) {
     a.frame += 1
-    let count = a.page_count()
-    if count <= a.budget { return }
-    if a.trimmed > 0 && a.frame - a.trimmed < SETTLED_FRAMES {
-        // What is on screen does not fit the budget. Trimming again would draw it all over again.
-        a.budget = count
-        return
+    if a.blank.len() > BLANKS {
+        for k in 0..a.blank.len() { let _ = a.slots.remove(a.blank[k]) }
+        a.blank.clear()
     }
-    a.trimmed = a.frame
-    a.epoch += 1
-    a.updates.epoch = a.epoch
+    let count = a.page_count()
+    let trims = false
     while count > a.budget {
         let oldest: u64 = 0
         let used = std.u64.MAX
@@ -171,8 +167,14 @@ pub fn Atlas.begin_frame(mut a: Atlas) {
                 used = a.pages[i].used
             }
         }
+        if used + (if count > a.budget * FAR_OVER { 2 } else { PATIENCE }) >= a.frame { break }
         drop_page(mut a, oldest)
         count -= 1
+        trims = true
+    }
+    if trims {
+        a.epoch += 1
+        a.updates.epoch = a.epoch
     }
 }
 
@@ -210,13 +212,13 @@ pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels:
     }
     let key = GlyphKey { font: font.index, glyph, pixels: pixels.to_bits(), phase, ink: NO_INK }
     let found = a.slots.lookup(key)
-    if found is .Some(first) && first.inked {
+    if found.is_none() && a.inked.contains((font.index, glyph)) {
         key.ink = packed(ink)
         found = a.slots.lookup(key)
     }
-    if found is .Some(drawn) {
-        if drawn.tile.w > 0 { a.pages[drawn.tile.page].used = a.frame }
-        return drawn.tile
+    if found is .Some(tile) {
+        if tile.w > 0 { a.pages[tile.page].used = a.frame }
+        return tile
     }
     a.raster.glyph(fonts.face(font), glyph, pixels, phase, ink, mut a.bitmap)
     let w = a.bitmap.w
@@ -226,7 +228,7 @@ pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels:
         top: a.bitmap.top.to_i16(),
     }
     if a.raster.canvas.inked && key.ink == NO_INK {
-        a.slots.insert(key, Drawn { tile: made, inked: true })
+        a.inked.insert((font.index, glyph))
         key.ink = packed(ink)
     }
     if w > 0 {
@@ -240,8 +242,8 @@ pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels:
         a.updates.bytes.push_bytes(a.bitmap.bytes)
         a.pages[page].keys.push(key)
         a.pages[page].used = a.frame
-    }
-    a.slots.insert(key, Drawn { tile: made, inked: false })
+    } else { a.blank.push(key) }
+    a.slots.insert(key, made)
     made
 }
 

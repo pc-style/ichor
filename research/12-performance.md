@@ -65,6 +65,7 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 | Push one by one | `for x in xs { out.push(x) }` | `out.append_copy(xs)` | 8.0 → 0.5 | 0.37 → 0.04 |
 | Find a node by key | `Map.lookup` | index a `Vec` by slot | 34 → 6.6 | 2.0 → 0.40 |
 | Sort, in a frame | `sort`, `sort_by` and `sort_u64` allocate | `std.slice.sort_unstable`, which did not at the sizes tried (`lab/perf-budget`) | | |
+| A small function that a walk calls for every node | `Ui.shows`, for paint, and `offset`, for layout | `@inline(always)` on it | 10% to 14% of paint, and 5% of layout, in the settings screens | |
 | A call repeated in each branch | `if a.right() < b.right() { a.right() } else { b.right() }` | bind both to locals first (`Rect.intersect`) | 17.0 → 12.3 per call of `Ui.shows` | |
 | A rare path that is inlined into a hot loop | `Ui.over_layers`, for open menus | `@inline(never)` on it | 3% to 4% of paint and place | |
 | Format a label | `"row $i ..."` | push into a reused `std.bytes.Bytes` | 660 → 141 | 36 → 7.9 |
@@ -89,9 +90,9 @@ Instruction counts miss cache misses, mispredicted branches and dependency chain
 
 ## 2. Ichor against GPUI
 
-**On the CPU, Ichor needs 14% to 51% of the instructions of GPUI, and as many in the one case where the GPUI program caches its views. On the GPU it needs 1.5 to 2 times more in all eight cases, and all of that is pixels of boxes.** In a window its picture is ready before the one of GPUI in every case, unless it falls into a state in which every frame arrives 16 ms late. GPUI has no such state.
+**On the CPU, Ichor needs 10% to 47% of the instructions of GPUI, and 92% in the one case where the GPUI program caches its views. On the GPU it needs 11% to 16% less than GPUI for the three screens of boxes, and still 7% to 8% more for the five of lists.** In a window its picture is ready first in every case.
 
-`lab/perf-gpui` holds the same screens for both: Ichor at 3a7a19b with `--lto full`, GPUI at 3a887c8 with its release profile, which has thin LTO. `run.sh` repeats the Linux part and `mac.sh` the other. All text is Inter at 14 points, at scale 2.
+`lab/perf-gpui` holds the same screens for both: Ichor at e01fb02 with `--lto full`, GPUI at 3a887c8 with its release profile, which has thin LTO. All numbers are from Dec 23, with one build of each program per machine. `run.sh` repeats the Linux part and `mac.sh` the other. All text is Inter at 14 points, at scale 2.
 
 | Case | What happens in a step |
 |---|---|
@@ -110,37 +111,35 @@ In all tables the two numbers for GPUI are its plain way and another one. In the
 
 | Case | Linux, thousand instructions: Ichor | GPUI | Linux, median µs: Ichor | GPUI | Mac, median µs: Ichor | GPUI |
 |---|---:|---:|---:|---:|---:|---:|
-| wheel | 901 | 3,743 / 4,278 | 53 | 466–574 / 547–555 | 30 | 178 / 206 |
-| back | 829 | 3,780 / 3,772 | 53 | 497–534 / 480–488 | 28 | 178 / 178 |
-| jump | 5,628 | 11,020 / 13,387 | 412–415 | 1,428–1,560 / 1,723–1,732 | 180 | 519 / 623 |
-| type | 4,534 | 10,576 / 12,104 | 484–528 | 1,686–1,701 / 1,890–2,060 | 164 | 576 / 659 |
-| hover | 459 | 3,235 / 3,206 | 33–36 | 349–354 / 351–361 | 20 | 144 / 144 |
-| cells | 13,918 | 44,311 / 42,897 | 999–1,096 | 5,057–5,124 / 4,982–5,026 | 427 | 1,983 / 1,993 |
-| tints | 2,834 | 9,963 / 10,272 | 181–198 | 1,117–1,128 / 1,249–1,269 | 90 | 422 / 426 |
-| **one** | 2,728 | 10,164 / **2,694** | 176–192 | 1,187–1,272 / 340–359 | 90 | 434 / **96** |
+| wheel | 712 | 3,743 / 4,278 | 34–35 | 484–504 / 576–597 | 22 | 183–184 / 212–213 |
+| back | 526 | 3,780 / 3,773 | 34–37 | 476–533 / 498–504 | 21 | 184–187 / 184 |
+| jump | 5,144 | 11,020 / 13,391 | 399–406 | 1,398–1,576 / 1,755–1,916 | 177–178 | 522–525 / 629–632 |
+| type | 3,138 | 10,574 / 12,103 | 299–325 | 1,645–1,787 / 1,925–2,084 | 93–95 | 570–578 / 662–665 |
+| hover | 335 | 3,235 / 3,207 | 25–28 | 356–386 / 360–407 | 16–17 | 148–150 / 148–149 |
+| cells | 13,549 | 44,312 / 42,897 | 989–1,088 | 5,182–5,441 / 5,080–5,283 | 415–416 | 1,974–1,996 / 1,972–1,996 |
+| tints | 2,618 | 9,963 / 10,272 | 160–182 | 1,153–1,316 / 1,243–1,270 | 78 | 425–427 / 431–433 |
+| one | 2,491 | 10,164 / **2,694** | 154–168 | 1,237–1,338 / 348–381 | 77–78 | 435–438 / 99 |
 
-Each step counts with the fastest of 9 runs. The Linux ranges cover three rounds, and two rounds on the Mac agree within 4%. The Mac (macOS 27.3.1 on a virtual Apple M6 with 6 cores) includes upload and recording. `type` contains the filter of the application, 1,776 in Blood and 1,227 in Rust.
-
-In `one`, Ichor runs the view for all 500 boxes and plans all draw calls again, and GPUI keeps 24 of 25 lines. Of the 2,728, the plan takes 1,171, the view and its layout 873 and paint 684. A cheaper plan would gain the most, also in `scroll-code`.
+Each step counts with the fastest of 9 runs, and the ranges cover three rounds. The Mac (macOS 27.3.1 on a virtual Apple M6 with 6 cores) includes upload and recording.
 
 ### The GPU, for one picture
 
-Median µs on the Mac, with each picture drawn 64 times in one command buffer (`mac.sh gpu` and `split`). The parts come from copies that draw nothing, or draw everything outside of the picture. GPUI is its plain way, and the other differs by at most 2.4 µs.
+Median µs on the Mac, with each picture drawn 64 times in one command buffer (`mac.sh gpu`). "All" is the range over three rounds, in which both programs took turns within 20 minutes. An earlier session on another Mac gave the same times for GPUI, 61 for the lists and 70 to 74 for the boxes. The parts come from one run of copies that draw nothing, draw everything outside of the picture, or leave out glyphs or boxes (`mac.sh split`), and vary by about 2. They are for GPUI's plain way.
 
-| Case | All: Ichor | GPUI | Pass alone | Vertices | Pixels |
-|---|---:|---:|---:|---:|---:|
-| wheel | 122 | 61 | 50 / 50 | 3 / 9 | 70 / 2 |
-| back | 122 | 61 | 50 / 50 | 3 / 9 | 70 / 2 |
-| jump | 122 | 61 | 50 / 51 | 3 / 9 | 69 / 2 |
-| type | 123 | 61 | 49 / 50 | 2 / 10 | 72 / 2 |
-| hover | 123 | 61 | 50 / 50 | 3 / 9 | 70 / 2 |
-| cells | 114 | 74 | 51 / 52 | 3 / 11 | 61 / 11 |
-| tints | 114 | 72 | 49 / 51 | 3 / 9 | 62 / 13 |
-| one | 114 | 70 | 51 / 50 | 1 / 9 | 62 / 11 |
+| Case | All: Ichor | GPUI | Pass alone | Vertices | Pixels | Boxes alone | Glyphs alone |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| wheel | 65.1–65.2 | 60.7–60.8 / 60.8–60.9 | 53 / 52 | 1 / 7 | 12 / 2 | 63 / 59 | 52 / 59 |
+| back | 65.2 | 60.8–60.9 / 60.8–60.9 | 50 / 50 | 3 / 9 | 12 / 2 | 63 / 59 | 52 / 59 |
+| jump | 65.7–65.8 | 61.2–61.3 / 61.2 | 51 / 52 | 3 / 7 | 13 / 2 | 64 / 60 | 58 / 60 |
+| type | 65.9 | 61.2 / 61.1–61.5 | 51 / 52 | 3 / 7 | 13 / 2 | 64 / 59 | 52 / 60 |
+| hover | 65.7–65.9 | 60.9–61.0 / 60.9–61.2 | 50 / 50 | 3 / 9 | 12 / 2 | 64 / 59 | 52 / 59 |
+| cells | 62.4–62.5 | 73.8–73.9 / 73.8–74.0 | 51 / 52 | 5 / 10 | 6 / 11 | 59 / 63 | 55 / 66 |
+| tints | 62.2–62.3 | 70.0 / 70.0–70.1 | 50 / 50 | 2 / 9 | 10 / 11 | 59 / 60 | 54 / 62 |
+| one | 62.4–62.5 | 70.2–70.3 / 70.0–70.2 | 51 / 48 | 2 / 11 | 10 / 11 | 59 / 60 | 54 / 62 |
 
-**A single picture gives a wrong answer here.** Drawn once, `cells` took 319 µs in Ichor and 518 in GPUI. Drawn 8 times they were equal, and at 64 GPUI needs a third less. The likely reason is that a GPU with little to do lowers its clock, which we cannot read. At 64 three rounds of `back`, `cells` and `one` agreed within 0.7 µs.
+**A single picture gives a wrong answer here.** `cells` takes 268 µs in Ichor and 517 in GPUI then, and `wheel` 242 and 259. The likely reason is that a GPU with little to do lowers its clock, which we cannot read.
 
-**Three changes to the shaders took the time from 551 to 122 µs** in the lists and from 714 to 114 in the boxes:
+**Five changes took the time from 551 to 65 µs** in the lists and from 714 to 62 in the boxes. The first four rows come from an earlier session on another Mac:
 
 | Change | Lists | Boxes |
 |---|---:|---:|
@@ -148,48 +147,43 @@ Median µs on the Mac, with each picture drawn 64 times in one command buffer (`
 | The vertex shader decides whether a box is plain, and then every pixel is one color | 177 | 181 |
 | The same for a glyph: read one texel, times one color | 147 | 146 |
 | The general code moves into functions that are not inlined | 122 | 114 |
+| Plain, opaque boxes get batches and a pipeline of their own, without blending (c1621ae) | 102 | 62 |
+| A large box with a border or round corners is drawn in parts, with a plain middle (892f7c3) | 65 | 62 |
 
-The pictures of `lab/render_metal` differ from the CPU renderer by as much as before, at most 1 of 255, in 14 scenes. A clip that ends between pixels, a rounded clip around plain boxes and a group with opacity are among them.
-
-**What is left has two causes, each found by leaving it out.** A pixel pays for the general code in its shader even when that code does not run. And all boxes are blended, so the GPU also shades what a later box covers. GPUI draws opaque boxes first, front to back with a depth buffer.
-
-| | Lists | cells | tints | one |
-|---|---:|---:|---:|---:|
-| Now | 122 | 114 | 114 | 114 |
-| No general code in the shader of boxes | 68 | 98 | 98 | 98 |
-| Boxes not blended | 81 | 65 | 66 | 66 |
-| Both | 60 | 62 | 63 | 64 |
-| GPUI | 61 | 74 | 72 | 70 |
-
-"Both" is a lower bound, because it draws the 30 rounded icons of the lists wrongly. The plan is to give plain, opaque boxes batches and a pipeline of their own.
+The last two follow from what leaving things out showed. A pixel pays for the general code in its shader even when that code does not run: without it, the lists took 68 µs instead of 122. And while boxes are blended, the GPU also shades what a later box covers: without blending, the boxes took 65 instead of 114. `research/05-rendering.md` describes both and compares the pictures.
 
 ### In a window on the Mac
 
-1200 by 640 points, one step for each of 480 refreshes at 60 Hz. "Ready" is the time from the start of a step until the GPU has finished its picture. Four rounds, three of them at efd3dbd with the shaders of 3a7a19b. For Ichor only runs without the wait described below count.
+1200 by 640 points, one step for each of 480 refreshes at 60 Hz, three rounds. "Ready" is the time from the start of a step until the GPU has finished its picture. For Ichor only frames that did not wait as described below count.
 
 | Case | CPU ms: Ichor | GPUI | Ready ms: Ichor | best GPUI |
 |---|---:|---:|---:|---:|
-| wheel | 0.4 | 1.5 / 1.8 | 2.1–2.5 | 3.8–3.9 |
-| back | 0.4 | 1.5 / 1.5 | 2.3–2.5 | 3.9 |
-| jump | 1.2 | 3.3 / 3.9 | 2.9–3.0 | 4.4–4.5 |
-| type | 1.5–1.7 | 3.9 / 4.5 | 3.9–4.0 | 5.4–5.5 |
-| hover | 0.2 | 1.1 / 1.1 | 1.9–2.6 | 2.7 |
-| cells | 3.7–3.9 | 7.0 / 7.0 | 5.4–6.1 | 8.1–8.3 |
-| tints | 0.9 | 3.9 / 4.3 | 2.6–2.9 | 5.6 |
-| one | 0.9 | 4.0 / 1.3 | 2.6–2.7 | 3.0 |
+| wheel | 0.3 | 1.5 / 1.7 | 1.9–2.3 | 3.8–3.9 |
+| back | 0.3 | 1.5 / 1.5 | 1.9–2.3 | 3.8 |
+| jump | 1.2 | 3.2–3.3 / 3.8–3.9 | 2.9–3.0 | 4.3–4.6 |
+| type | 0.8–1.0 | 3.8 / 4.3–4.4 | 2.4–2.7 | 5.4–5.5 |
+| hover | 0.2 | 1.1 / 1.1 | 1.9–2.3 | 2.7 |
+| cells | 3.8–3.9 | 7.0 / 7.0–7.2 | 5.4 | 8.2–8.3 |
+| tints | 0.5–0.9 | 1.7–3.9 / 4.1–4.3 | 2.0–2.5 | 3.4–5.5 |
+| one | 0.9 | 4.0 / 1.3 | 2.5 | 3.0 |
 
-The GPU takes 1.4 to 1.7 ms for Ichor and 1.0 to 2.3 for GPUI. That is the clock again, and says little about the work.
+**In 15 of 24 runs Ichor fell into a lasting wait for a drawable, and GPUI in none.** `nextDrawable` then blocks the main thread for 12 to 16 ms in nearly every frame, and "ready" rises to 15 to 18 ms. The queue of drawables is full and never drains, because each refresh asks for a new frame. That is the frame loop of `lab/perf-gpui`. `ichor.app` leaves out one refresh after such a wait, and there it does not last (`research/05-rendering.md`).
 
-**In 7 of 32 runs Ichor fell into a lasting wait for a drawable.** From some frame on, `nextDrawable` blocks the main thread for 12 to 16 ms in nearly every frame, and "ready" rises to 17 to 18 ms. The queue of drawables is full and never drains, because a new frame is asked for as soon as one is sent. In a test, leaving out one refresh after a wait of more than half a period ended it. `lab/perf-gpui` has a frame loop of its own, so this says nothing about `ichor.app`. GPUI acquires on another thread and puts the frame off when none is ready.
+### What Ichor does worse
+
+- **Lists on the GPU, by 4 to 5 µs a picture.** Pixels take 12 to 13 µs and in GPUI 2, and vertices save only 4 to 6 of that. The pixels are those of boxes: without any glyphs Ichor still takes 63 to 64. What runs the general shader there is the edge of the search field and 30 rounded icons. Which of the two costs more was not measured.
+- **One change costs as much as a full view.** In `one`, Ichor runs the view for all 500 boxes and plans all draw calls again: 879 thousand instructions for the view and layout, 664 for paint and 948 for the plan. GPUI keeps 24 of 25 lines, so on a larger screen with one change it probably wins (unverified). Its author has to give each line a size and notify it, and Ichor has no such means.
+- **The draw plan.** Ichor spends 192 to 948 thousand instructions on it and GPUI 68 to 81. Part of that is not a real difference: on Linux Ichor also writes what the GPU reads, and GPUI does not.
+- **Steps are less even.** The slowest twentieth of the steps of `wheel` takes 4 times the median, because the view runs in one step of five, to add rows. The slowest step still takes a third of GPUI's median.
+- **The filter in `type`** is the application's own code: 1,776 thousand instructions in Blood and 1,227 in Rust.
 
 ### What the numbers do not prove
 
 - **When a frame reaches the glass.** The virtual display reports no time for any frame. It has no 120 Hz either, and the GPU is shared through a virtual machine, so compare the two programs and do not quote the times for a real Mac.
-- **Why a step costs 4 to 14 times more CPU time in a window than offscreen,** in both programs, although the window is smaller. The cores may slow down or lose their caches between refreshes. That is a guess.
-- **Equal pictures.** Rows in view, boxes on the screen and glyphs are the same, and glyphs lie within two device pixels of each other. Colors were not compared. On the Mac GPUI also emits a glyph for each space, 1,271 where Ichor has 1,113. In the list it has 155 primitives to Ichor's 35 boxes, because it cuts a rounded box into five (traced on Linux only). `cells` has 501 boxes and 3,000 glyphs in both.
+- **Why a step costs 4 to 15 times more CPU time in a window than offscreen,** in both programs, although the window is smaller. The cores may slow down or lose their caches between refreshes. That is a guess.
+- **Equal pictures.** Rows in view, boxes on the screen and glyphs are the same, and glyphs lie within two device pixels of each other. Colors were not compared. On the Mac GPUI also emits a glyph for each space, 1,271 where Ichor has 1,113. In the list it has 155 primitives to Ichor's 35 boxes, because it cuts a rounded box into five (traced on Linux only).
 - **Equal features.** The field in GPUI is the one from its `examples/input.rs`. `ui.field` can also undo and tells assistive tools its text. After a key press GPUI takes nothing to be under the pointer, so the lit row is missing in `type`.
-- **Equal effort.** Cached lines are work for the author of a GPUI program, who gives each a size and notifies it. Ichor has no such means.
-- **Small differences in setup.** On Linux Ichor writes what the GPU reads and GPUI does not, which favors GPUI. Offscreen on the Mac Ichor runs with `ichor.patch`, which skips reading the picture back. In the window `jump` lands 11 rows apart. GPUI runs with its `test-support` feature, and without its lower frame rate for windows in the background.
+- **Small differences in setup.** Offscreen on the Mac Ichor runs with `ichor.patch`, which skips reading the picture back. In the window `jump` lands 11 rows apart. GPUI runs with its `test-support` feature, and without its lower frame rate for windows in the background.
 
 Not measured: the first frame, memory, and whole applications.
 
@@ -225,25 +219,28 @@ Input and place are fixed in `pkg/ichor`. Against fe3ed2f, input of `scroll-code
 
 A frame has 8.3 ms, and a picture that should appear at the next refresh needs the CPU and the GPU one after the other. **The framework gets 4.1 ms of CPU time, the application 1.2, the GPU 2.0, and 1.0 stays free** for the spread between frames.
 
-The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.21 to 0.34 ms in the cases with more than two million, so 12 million fit into 4.1 ms. Offscreen the same steps took 7 to 13 times less. If a real Mac does not slow down in a window, there is far more room.
+The budgets are in instructions, because those can be checked in an orb. In a window on the Mac a million of them, counted on Linux, took 0.24 to 0.36 ms in the cases with more than two million, and 0.17 in one of 14 runs. So the 11.7 million of all budgets together take 2.8 to 4.2 ms, at worst 0.1 more than the framework's share. Offscreen the same steps took 7 to 12 times less. If a real Mac does not slow down in a window, there is far more room.
 
-| Phase | Budget, thousands | Highest at 38e2755 | Where |
+| Phase | Budget, thousands | Highest at aef733d | Where |
 |---|---:|---:|---|
-| Input | 500 | 183 | `scroll-code` |
-| View | 3,500 | 3,236 | `settings-flip`, 5,283 nodes |
-| Layout | 1,000 | 992, and **1,204** | `settings-narrow`, and `resize` |
-| Place | 1,200 | 1,010 | `settings-scroll` |
-| Paint | 2,500 | 1,696 | `scroll-code`, 100 lines of 20 spans |
-| Encode | 3,000 | 2,456 | `scroll-code` |
+| Input | 500 | 179 | `scroll-code` |
+| View | 3,500 | 3,158 | `settings-flip`, 5,283 nodes |
+| Layout | 1,000 | **1,350**, then 972 | `drag-divider`, then `settings-narrow` |
+| Place | 1,200 | 1,015 | `settings-scroll` |
+| Paint | 2,500 | 1,609 | `scroll-code`, 100 lines of 20 spans |
+| Encode | 3,000 | 1,297 | `scroll-code` |
 
-- The shares follow what the 5,283-node screen and the code editor need now. Paint had 4,000 and encode 1,800 before a label kept its glyphs from one picture to the next.
-- `scroll-code` takes 6.2 million in all. `resize` has 200 wrapped paragraphs and is 20% over for layout, 0.89 million of it for breaking lines. It took 17.2 million before 38e2755, and 92% of that was shaping, of 37 paragraphs a frame that had all been shaped before. Layout asks for a paragraph only when its lines break elsewhere, and `TextCache` dropped a text two frames after its last use. Now texts stay until all of them weigh too much, at about 5 MB. A page with more wrapped text than that, about 110,000 letters, is as dear as before: 800 such cards take 66 million. GPUI keeps the shapes, because it asks for every text in every frame (read in `text_system/line_layout.rs`, not measured).
-- The GPU takes 1.4 to 1.7 ms in a window, at a clock that is probably low.
+- The shares follow what the 5,283-node screen and the code editor needed. Encode has more than twice what it uses since boxes got batches of their own, and layout too little.
+- **`drag-divider` is 35% over the budget for layout,** and that is the work the case asks for: each step gives 200 wrapped paragraphs a new width, and breaking their lines takes 0.94 of the 1.35 million.
+- **Inlining alone moved `settings-narrow` across that budget.** Its layout calls `offset`, a small function, 2,550 times a frame, and took 992 or 1,019 depending on changes elsewhere. With `@inline(always)` on `offset` it takes 972 (aef733d).
+- `resize`, 200 wrapped paragraphs in a window that changes its width, takes 0.93 million for layout. It took 17.2 million before 38e2755, and 92% of that was shaping, of 37 paragraphs a frame that had all been shaped before. Layout asks for a paragraph only when its lines break elsewhere, and `TextCache` dropped a text two frames after its last use. Now texts stay until all of them weigh too much, at about 5 MB. A page with more wrapped text than that, about 110,000 letters, is as dear as before: 800 such cards take 66 million. GPUI keeps the shapes, because it asks for every text in every frame (read in `text_system/line_layout.rs`, not measured).
+- **Breaking lines went from 1.20 to 0.93 million** with a short loop that steps over the letters inside a word (e5594ef). 864,000 wraps came out as with the old code. Keeping the lines above the first one that changes would gain little: all 51 wraps a frame move a break, and only 20 of their 143 lines come before the first moved one.
+- The GPU takes 1.3 to 1.5 ms in a window, at a clock that is probably low.
 - Nothing enforces these budgets. `bench/` compares with its baseline only.
 
 ## 5. How the others measure
 
-**None of the three counts the time of the GPU, the one place where Ichor needs more than GPUI.** So their numbers cannot show that a frame is fast.
+**None of the three counts the time of the GPU, where Ichor was up to ten times slower than GPUI without any of our own numbers showing it.** So their numbers cannot show that a frame is fast.
 
 - **GPUI** builds both revisions once and runs them in turns (`gpui/script/gpui-bench-compare`). It judges by retired instructions and refuses to run without hardware counters, so not in an orb. Encoding and submission count, the work of the GPU does not. Its `dashboard_table` with 30 refreshes takes 5.15 ms here, and only 0.63 of that is the draw. The rest is the GPU in software.
 - **Rune** reports the CPU time of the main thread from the wheel event to the draw list (`rune/research/29-scroll-frame-cpu.md`). Report 33 measures real applications, which nobody else does, but on a Mac with a load of 6 to 20. Its 3.25 ms and 20,594 allocations for a tree of 5,283 nodes come from Apple hardware and must not be set beside our times from an orb.

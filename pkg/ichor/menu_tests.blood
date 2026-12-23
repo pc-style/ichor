@@ -82,12 +82,20 @@ fn Garden.tap_at(mut g: Garden, at: ichor.Point) {
     }
 }
 
+fn Garden.hover(mut g: Garden, name: str) {
+    let r = g.box_of(name)
+    g.ui.handle(mut g.me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: r.x + 3.0, y: r.y + 3.0 } }), garden)
+}
+
 fn Garden.press(mut g: Garden, name: ichor.event.KeyName) { g.ui.handle(mut g.me, 0, .Key(named_key(name)), garden) }
 
 fn Garden.shows(g: Garden, name: str) -> bool { g.ui.find(.Button, name).is_some() }
 
 /// The name of the button that has the focus.
 fn Garden.holder(g: Garden) -> str { match g.ui.focused() { .Some(id) => g.ui.label(id.slot).to_owned(), .None => "" } }
+
+/// Whether the menu itself has the focus, and no entry in it.
+fn Garden.menu_holds(g: Garden) -> bool { g.ui.focused() is .Some(id) && g.ui.node(id.slot).layer is .Popover { .. } }
 
 fn Garden.expanded(g: Garden, name: str) -> Option<bool> {
     let .Some(id) = g.ui.find(.Button, name) else { return .None }
@@ -98,7 +106,9 @@ test "a menu takes the focus, closes when an entry is picked, and gives the focu
     let g = planted(Trees {})
     assert g.expanded("More ash") == .Some(false)
     g.tap("More ash")
-    assert g.expanded("More ash") == .Some(true) && g.expanded("More birch") == .Some(false) && g.holder() == "Water"
+    assert g.expanded("More ash") == .Some(true) && g.expanded("More birch") == .Some(false) && g.menu_holds()
+    g.press(.Down)
+    assert g.holder() == "Water"
     g.press(.Enter)
     assert g.me.log == "water ash " && !g.shows("Water") && g.holder() == "More ash" && g.expanded("More ash") == .Some(false)
     // A button leaves it open, and Escape, a press outside and the button of the menu close it.
@@ -115,11 +125,91 @@ test "a menu takes the focus, closes when an entry is picked, and gives the focu
     assert !g.shows("Water") && g.me.log == "water ash count "
 }
 
+/// With a menu open after a click: on its button, or elsewhere and the program opened it.
+priv fn with_menu(asked: bool) -> Garden {
+    let g = planted(Trees {})
+    if !asked { g.tap("More ash"); return g }
+    g.tap_at(ichor.Point { x: 5.0, y: 290.0 })
+    g.me.asked = .Some("ash")
+    g.ui.build(mut g.me, garden)
+    g
+}
+
+test "after a click no entry has the focus, and Enter picks only one that looks chosen" {
+    // Opened with the pointer, and by the program for a pointer that did something else.
+    for asked in [false, true] {
+        let first = if asked { "Prune" } else { "Water" }
+        let last = if asked { "Remove ash" } else { "Fell" }
+        let g = with_menu(asked)
+        assert g.menu_holds()
+        for key in [ichor.event.KeyName.Enter, .Right] { g.press(key) }
+        g.ui.handle(mut g.me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: " ", text: " " }), garden)
+        assert g.me.log == "" && g.shows(first) && g.menu_holds()
+        for (key, name) in [(ichor.event.KeyName.Down, first.clone()), (.Up, last.clone()), (.Home, first.clone()), (.End, last), (.Tab, first)] {
+            let g = with_menu(asked)
+            g.press(key)
+            assert "$key ${g.holder()}" == "$key $name"
+        }
+    }
+    // The one under the pointer is lit, so the keys start there.
+    for (key, name) in [(ichor.event.KeyName.Down, "Count"), (.Up, "Fell"), (.Enter, "More ash")] {
+        let g = planted(Trees {})
+        g.tap("More ash")
+        g.hover("Water")
+        // The key may have been down since before the click.
+        g.ui.handle(mut g.me, 0, .Key(ichor.event.Key { down: false, ..named_key(key) }), garden)
+        assert g.menu_holds()
+        g.press(key)
+        assert "$key ${g.holder()}" == "$key $name" && g.me.log == (if key is .Enter { "water ash " } else { "" })
+    }
+    // Once an entry has the focus, that is the one that Enter picks.
+    let g = planted(Trees {})
+    g.tap("More ash")
+    g.press(.Down)
+    g.hover("Fell")
+    g.press(.Enter)
+    assert g.me.log == "water ash " && g.me.names.len() == 2
+    // By key, the menu opens at its first entry.
+    g.press(.Enter)
+    assert g.holder() == "Water"
+}
+
+/// A menu with a field at the top, or below its entry.
+struct Finding { query: str = "", below: bool = false }
+
+fn finding(mut ui: ichor.Ui, mut me: Finding) {
+    try {
+        ui.popover(focus: true, style: ichor.Style { pad: ichor.Edges.all(10.0), ..ichor.POPOVER }) { ui =>
+            if !me.below { ui.field("Find", mut me.query)? }
+            ui.entry("Clear") { me.query.clear() }?
+            if me.below { ui.field("Find", mut me.query)? }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a field at the top of a menu has the focus at once, and a press beside it does not take it away" {
+    let ui = ichor.Ui.new(SPACE)
+    let me = Finding {}
+    ui.build(mut me, finding)
+    assert ui.focused().is_some() && ui.focused() == ui.find(.TextField, "Find")
+    let ui = ichor.Ui.new(SPACE)
+    let me = Finding { below: true }
+    ui.build(mut me, finding)
+    let menu = ui.menu_in_use() ?? ui.tree.root()
+    let field = ui.find(.TextField, "Find") ?? ui.tree.root()
+    assert ui.focused() == .Some(menu)
+    let (box, r) = (ui.rect(menu), ui.rect(field))
+    for at in [ichor.Point { x: r.x + 5.0, y: r.y + 5.0 }, ichor.Point { x: box.x + 3.0, y: box.y + 3.0 }] {
+        for kind in [ichor.event.PointerKind.Down { button: LEFT, clicks: 1 }, .Up { button: LEFT }] { ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at }), finding) }
+        assert ui.focused() == .Some(field)
+    }
+}
+
 test "an entry closes the menus that its own was opened from, and no other popover" {
     let g = planted(Trees {})
     g.tap("More birch")
     g.tap("Move birch")
-    assert g.shows("Water") && g.holder() == "First"
+    assert g.shows("Water") && g.menu_holds()
     let (button, entry) = (g.box_of("Move birch"), g.box_of("First"))
     assert entry.right() < button.x || entry.x > button.right()
     g.tap("Never")

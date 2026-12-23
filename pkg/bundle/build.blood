@@ -1,0 +1,117 @@
+namespace ichor.bundle
+
+/// The smallest macOS that Blood 0.0.19 builds for. An older one would refuse the program itself, with a worse message.
+priv const SMALLEST: str = "15.0"
+
+/// Tells an app of ours from one that somebody else put there.
+priv const OURS: str = "<key>IchorBundle</key>"
+
+/// Builds the app and returns its path. It grows beside the place where it will be, so that one that is there
+/// already stays whole until the new one is ready.
+pub fn build(a: About) -> str needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
+    for p in a.files { check_file(p)? }
+    if a.icon is .Some(p) { check_file(p)? }
+    let app = "./${a.name}.app"
+    let new = "./.${a.name}.app.new"
+    for at in [app.clone(), new.clone()] {
+        if is_there(at) && !is_ours(at) { fail Stopped { why: "$at is there and this command did not make it. Move it away first" } }
+    }
+    try {
+        // What a run that was interrupted left behind.
+        if is_there(new) { std.sys.Fs.remove_tree(new)? }
+        let stopped: Option<str> = try {
+            fill(a, new)?
+            .None
+        } catch {
+            Stopped { why } => .Some(why)
+            std.sys.IoError { kind, path, .. } => .Some("$path: $kind")
+        }
+        if stopped is .Some(why) {
+            std.sys.Fs.remove_tree(new)?
+            fail Stopped { why }
+        }
+        if is_there(app) {
+            std.sys.Fs.exchange(new, app)?
+            std.sys.Fs.remove_tree(new)?
+        } else { std.sys.Fs.rename(new, app)? }
+    } catch {
+        std.sys.IoError { kind, path, .. } => fail Stopped { why: "$path: $kind" }
+        Stopped { why } => fail Stopped { why }
+    }
+    app
+}
+
+priv fn fill(a: About, new: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let resources = "$new/Contents/Resources"
+    std.sys.Fs.make_dir_all("$new/Contents/MacOS")?
+    // First, so that the folder counts as ours even if nothing else gets there.
+    std.sys.Fs.write("$new/Contents/Info.plist", std.bytes.of_str(info_plist(a)))?
+    std.sys.Fs.make_dir_all(resources)?
+    for p in a.files {
+        std.sys.Fs.make_dir_all(folder_of("$resources/$p"))?
+        let _ = std.sys.Fs.copy_file_with(p, "$resources/$p", std.sys.CopyOptions {})?
+    }
+    if a.icon is .Some(p) { icon("./$p", new)? }
+    // After the icon, because this takes the longest and a bad picture should not wait for it.
+    run("blood", ["build", "--release", "--lto", "full", a.entry.clone(), "-o", "$new/Contents/MacOS/${a.name}"], .Inherit)?
+    // With "-" for a name, it signs without any key. macOS calls a downloaded app without a signature damaged.
+    run("codesign", ["--force", "--sign", "-", new.clone()], .Capture)?
+}
+
+/// Has macOS make its icon file, which holds the picture at ten sizes.
+priv fn icon(png: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let set = "$new/Icon.iconset"
+    std.sys.Fs.make_dir_all(set)?
+    for side in [16u32, 32, 128, 256, 512] {
+        for scale in [1u32, 2] {
+            let pixels = "${side * scale}"
+            run("sips", ["-z", pixels.clone(), pixels.clone(), png.clone(), "--out", "$set/icon_${side}x$side${if scale == 2 { "@2x" } else { "" }}.png"], .Capture)?
+        }
+    }
+    run("iconutil", ["--convert", "icns", set.clone(), "--output", "$new/Contents/Resources/Icon.icns"], .Capture)?
+    std.sys.Fs.remove_tree(set)?
+}
+
+/// Runs a tool, and stops with what it said if it fails. Its arguments go to it one by one, never through a shell.
+priv fn run(tool: str, args: [str], says: std.sys.Stream) needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let c = std.sys.command(tool)
+    for a in args { c.args.push(a.clone()) }
+    c.stdout = says.clone()
+    c.stderr = says.clone()
+    let out = std.sys.Process.run_status(c)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { fail Stopped { why: "$tool failed${if out.stderr == "" { "" } else { ": ${out.stderr.trim()}" }}" } }
+}
+
+priv fn check_file(p: str) needs { std.sys.Fs } fails { Stopped } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => fail Stopped { why: "bundle.json names $p, and there is no such file" } }
+    if st.kind is .Dir { fail Stopped { why: "bundle.json names the folder $p. Name each file in it instead" } }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true } }
+
+priv fn is_ours(app: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("$app/Contents/Info.plist")?.contains(OURS) } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn folder_of(path: str) -> str { path[..std.text.rfind(path, "/") catch { std.NotFound { .. } => 0 }].clone() }
+
+/// What macOS wants to know of the app before it starts it.
+fn info_plist(a: About) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    let texts: Vec<(str, str)> = [
+        ("CFBundleInfoDictionaryVersion", "6.0"), ("CFBundlePackageType", "APPL"), ("CFBundleDevelopmentRegion", "en")
+        ("CFBundleName", a.name.clone()), ("CFBundleDisplayName", a.name.clone()), ("CFBundleExecutable", a.name.clone())
+        ("CFBundleIdentifier", a.id.clone()), ("CFBundleShortVersionString", a.version.clone()), ("CFBundleVersion", a.version.clone())
+        ("LSMinimumSystemVersion", SMALLEST)
+    ]
+    if a.icon.is_some() { texts.push(("CFBundleIconFile", "Icon")) }
+    for (key, text) in texts { out.push("    <key>$key</key><string>${escape(text)}</string>\n") }
+    // Without this, macOS draws the app at half the sharpness of a Retina display.
+    out.push("    <key>NSHighResolutionCapable</key><true/>\n    $OURS<true/>\n</dict>\n</plist>\n")
+    out
+}
+
+priv fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
