@@ -82,6 +82,18 @@ Three rules came from failures:
 - In a composition, a key stays with the input method if that says it handled it and no command came back.
 - With the input method off, as in a password field, AppKit reports Option-E and then E as "e". The platform asks the keyboard layout through `UCKeyTranslate` and gets "é" (verified). Backspace takes back a dead key that waits and leaves the text alone (verified).
 
+macOS can ask to replace a part of the text. A range inside the composition is honoured as `NSTextView` does it: the new text takes its place, only that part stays marked, and the rest is kept (verified, `lab/platform_ranges`). Ranges into other text depend on whether the input method can read it. The same input was given to our field, which shows it none, and to a plain `NSTextInputClient` that shows all of it (verified on macOS 27.3.1):
+
+| Input | Our field | A view that shows its text |
+|---|---|---|
+| Dead keys, emoji picker, Pinyin, Zhuyin | no range | no range |
+| Japanese | no range | a committed word, when Kana is pressed twice to convert it again |
+| Korean, Vietnamese Simple Telex | a composition, no range | no composition: each key replaces the committed syllable or word |
+| Held key, accent popup | the key repeats, no popup | the letter before the caret |
+| Two spaces for a full stop, corrections | none | none; `NSTextView` does these itself |
+
+So in none of these did a range into committed text reach us. If one did, the platform would insert the text at the caret. Showing the text would bring converting again and the accent popup, and Korean and Vietnamese would then need those ranges to work at all.
+
 `set_secret_input` hides the keys from other programs while a password field has the focus. macOS counts these claims per program, so the platform holds at most one, and only while the window that asked has the keyboard (verified, `lab/platform_field`, `lab/platform_windows` and `lab/window_login`):
 
 - An event tap in another program saw no key typed in the password field, and saw those typed in the field beside it.
@@ -124,4 +136,4 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 ## Open
 
 - A window follows the system's light or dark look. A program cannot choose one, so a dark window has a white title bar in light mode.
-- Not tried on a Mac: 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
+- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, VoiceOver, and a person at the keyboard and trackpad.
