@@ -63,6 +63,20 @@ priv struct GlyphKey {
     /// The bits of the em size in device pixels.
     priv pixels: u32
     priv phase: u32
+    /// The color of the text for a glyph that uses it, else `NO_INK`.
+    priv ink: u32
+}
+
+priv const NO_INK: u32 = 0xFFFF_FFFF
+
+priv fn packed(ink: [u8; 3]) -> u32 { (ink[0].to_u32() << 16) | (ink[1].to_u32() << 8) | ink[2].to_u32() }
+
+/// What the atlas knows about a key.
+@derive(Copy)
+priv struct Drawn {
+    priv tile: Tile
+    /// The glyph uses the color of the text, so its tiles are under keys with an `ink`.
+    priv inked: bool
 }
 
 /// A row of glyphs of about one height.
@@ -95,7 +109,7 @@ priv struct PageRoom {
 /// `epoch` change, so a scene piece that finds its epoch current keeps its tiles for the whole frame.
 /// A frame that runs out of room adds a page.
 pub struct Atlas {
-    priv slots: Map<GlyphKey, Tile>
+    priv slots: Map<GlyphKey, Drawn>
     priv pages: Vec<PageRoom>
     priv frame: u64
     priv epoch: u32
@@ -180,24 +194,34 @@ pub fn AtlasUpdates.clear(mut u: AtlasUpdates) {
 }
 
 /// The bitmap of a glyph at `pixels` device pixels to the em, `phase` quarters of a pixel to the
-/// right. The first call draws it. A color glyph has one bitmap, which goes to the nearest pixel.
-pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels: f32, phase: u32) -> Tile {
+/// right. The first call draws it. A color glyph has one bitmap, which goes to the nearest pixel, or one
+/// for each `ink` if it has parts in the color of the text. `ink` is that color, in sRGB.
+pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels: f32, phase: u32, ink: [u8; 3]) -> Tile {
     if phase > 0 && has_color(fonts.face(font), glyph) {
-        let tile = a.glyph(fonts, font, glyph, pixels, 0)
+        let tile = a.glyph(fonts, font, glyph, pixels, 0, ink)
         if phase * 2 >= PHASES { tile.left += 1 }
         return tile
     }
-    let key = GlyphKey { font: font.index, glyph, pixels: pixels.to_bits(), phase }
-    if a.slots.lookup(key) is .Some(found) {
-        if found.w > 0 { a.pages[found.page].used = a.frame }
-        return found
+    let key = GlyphKey { font: font.index, glyph, pixels: pixels.to_bits(), phase, ink: NO_INK }
+    let found = a.slots.lookup(key)
+    if found is .Some(first) && first.inked {
+        key.ink = packed(ink)
+        found = a.slots.lookup(key)
     }
-    a.raster.glyph(fonts.face(font), glyph, pixels, phase, mut a.bitmap)
+    if found is .Some(drawn) {
+        if drawn.tile.w > 0 { a.pages[drawn.tile.page].used = a.frame }
+        return drawn.tile
+    }
+    a.raster.glyph(fonts.face(font), glyph, pixels, phase, ink, mut a.bitmap)
     let w = a.bitmap.w
     let h = a.bitmap.h
     let made = Tile {
         kind: a.bitmap.kind, page: 0, x: 0, y: 0, w: w.to_u16(), h: h.to_u16(), left: a.bitmap.left.to_i16(),
         top: a.bitmap.top.to_i16(),
+    }
+    if a.raster.canvas.inked && key.ink == NO_INK {
+        a.slots.insert(key, Drawn { tile: made, inked: true })
+        key.ink = packed(ink)
     }
     if w > 0 {
         let (page, x, y) = find_room(mut a, a.bitmap.kind, w, h)
@@ -211,7 +235,7 @@ pub fn Atlas.glyph(mut a: Atlas, fonts: Fonts, font: FontId, glyph: u32, pixels:
         a.pages[page].keys.push(key)
         a.pages[page].used = a.frame
     }
-    a.slots.insert(key, made)
+    a.slots.insert(key, Drawn { tile: made, inked: false })
     made
 }
 
