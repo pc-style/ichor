@@ -228,7 +228,7 @@ To mark what a compiler has found, call `me.text.put_notes(found, revision)`. Ea
 
 `is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
+To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
 A test types and presses keys as before. `Main` stands for Cmd on a Mac and for Ctrl elsewhere:
 
@@ -263,6 +263,8 @@ ui.list(mut me, me.all.len(), { me, i => me.all[i].id }) { ui, me, i => book(mut
 ```
 
 `ui.list` takes the state, the number of rows, and the key of row `i`. Its block draws row `i`. Only the rows near the visible part are drawn, so a list may have a hundred thousand of them. **The key says which book a row shows.** When rows move, the focus and everything else that belongs to a row follows its key. Use an id that a book keeps, never its place in the list. To show only some of the books, count and draw only those: a row that draws nothing still counts, and hundreds of them hide what comes after.
+
+**A list that is scrolled holds the first row in view**, so nothing jumps when books come or go above it. At its very top it stays at the top instead, and shows what comes in there, also after you sort the books. `follow: true` is for a chat or a log: such a list starts at its end and stays there while rows are added. It holds its row at the top as well, because that is where older messages come in.
 
 The block gets the state back as `me`, so a handler in a row can change the list itself:
 
