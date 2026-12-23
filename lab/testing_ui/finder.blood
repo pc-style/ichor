@@ -1,0 +1,96 @@
+/// A search box on `ichor.work` that asks once nobody typed for 300 ms, and a button that saves the
+/// search. Two flaws show only when something happens while a job is out.
+namespace lab.testing_ui
+
+@derive(Eq, Hash)
+pub enum Job { Find(str), Save(str) }
+
+pub enum Answer { Found(Hits), Saved(Hits) }
+
+@derive(Eq, Hash)
+pub enum Hits { For(str), Failed(str) }
+
+@derive(Copy, Eq, Hash)
+pub enum Slip {
+    None
+    /// Deleting the last letter leaves the question open.
+    KeepsAsking
+    /// Takes what is typed when the answer comes for what was saved.
+    SavesTheWrongOne
+}
+
+@derive(Eq, Hash)
+pub struct Finder {
+    pub asks: ichor.work.Asks<Job>
+    pub query: str = ""
+    pub hits: ichor.work.Fetch<Hits> = .Idle
+    pub saving: ichor.work.Fetch<Hits> = .Idle
+    pub saved: str = ""
+    pub slip: Slip = .None
+}
+
+pub fn finder_with(slip: Slip) -> Finder { Finder { asks: ichor.work.Asks.new(), slip } }
+
+impl ichor.work.Program<Job, Answer> for Finder {
+    fn take_asks(mut me: Finder) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: Finder, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Answer) {
+        match move answer {
+            .Found(hits) => { let _ = me.hits.land(ticket, move hits) }
+            .Saved(what) => {
+                if what is .For(text) { me.saved = if me.slip is .SavesTheWrongOne { me.query.clone() } else { text.clone() } }
+                let _ = me.saving.land(ticket, move what)
+            }
+        }
+    }
+}
+
+priv fn Finder.search(mut me: Finder) {
+    if !me.query.is_empty() { return me.hits.ask(mut me.asks, .Find(me.query.clone()), after: 300) }
+    if me.slip is .KeepsAsking { return }
+    me.hits.cancel(mut me.asks)
+    me.hits = .Idle
+}
+
+/// The box takes two letters, so that there are few screens.
+pub fn finder(mut ui: ichor.Ui, mut me: Finder) {
+    try {
+        ui.row(width: .Fill(1.0), height: .Fixed(30.0)) { ui =>
+            ui.on_key() { k =>
+                let used = k.down && k.name is .Backspace && !me.query.is_empty()
+                if used {
+                    me.query = me.query[..me.query.len() - 1].clone()
+                    me.search()
+                }
+                used
+            }?
+            ui.on_text(ichor.core.Rect {}) { t =>
+                if t is .Insert(text) && me.query.len() < 2 {
+                    me.query.push(text)
+                    me.search()
+                }
+            }?
+            ui.text("Find: ${me.query}")
+        }
+        match me.hits {
+            .Idle => {}
+            .Waiting(_) => ui.text("Searching")
+            .Ready(.For(text)) => ui.text("Results for $text")
+            .Ready(.Failed(why)) => {
+                ui.text(why)
+                ui.button("Try again") { me.search() }?
+            }
+        }
+        ui.button("Save", disabled: me.query.is_empty() || me.saving.waiting()) { me.saving.ask(mut me.asks, .Save(me.query.clone())) }?
+        if !me.query.is_empty() && me.saved == me.query { ui.text("Saved") }
+    } catch { ichor.Done {} => {} }
+}
+
+/// What tests call a job.
+pub fn job_name(job: Job) -> str { match job { .Find(text) => "find $text", .Save(text) => "save $text" } }
+
+/// What a worker answers. A real one asks a server.
+pub fn answer(move job: Job, move reply: ichor.testing.Reply) -> Answer {
+    let (text, find) = match move job { .Find(t) => (move t, true), .Save(t) => (move t, false) }
+    let hits: Hits = if reply is .Failed(why) { .Failed(why.clone()) } else { .For(move text) }
+    if find { .Found(move hits) } else { .Saved(move hits) }
+}

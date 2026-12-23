@@ -35,7 +35,8 @@ pub fn echo_or_error(what: str) -> Vec<Reply> { [.Done(what.clone()), .Failed("f
 pub enum Outcome {
     /// Every reachable screen was visited and no step broke a rule.
     Proved { states: u32, steps: u64, depth: u32 }
-    /// No step broke a rule, but there are more screens than were visited.
+    /// No step broke a rule, but there are more screens than were visited, or some that look the same go
+    /// on in different ways (`Stage.has_double`).
     Passed { states: u32, steps: u64, depth: u32, walked: u64 }
     Broken(Broken)
 }
@@ -262,6 +263,8 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
     let _ = visited.add(start.clone(), 0, .Wait(0), 0)
     let steps: u64 = 0
     let next: u32 = 0
+    // Equal states go on the same way, so one of them stands for all.
+    let sure = !p.has_double(start)
     let choices: Vec<Step> = []
     while next < visited.len() && visited.len() <= o.states {
         let at: S = visited.states[next].clone()
@@ -276,19 +279,22 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             if step_fault(p, at, rules, seen, step, shown) is .Some((rule, why)) {
                 let path = visited.path(next)
                 path.push(step.clone())
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: true, screen: shown.text(.Layout) })
+                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: sure, screen: shown.text(.Layout) })
             }
-            // This depends on nothing but the state, so once for each is enough.
-            if visited.add(after, next, step, depth + 1) && state_fault(p, visited.states[visited.len() - 1], shown) is .Some((rule, why)) {
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(visited.len() - 1), shortest: true, screen: shown.text(.Layout) })
+            // The rest depends on nothing but the state, so once for each is enough.
+            if !visited.add(after, next, step, depth + 1) { continue }
+            let new = visited.len() - 1
+            if p.has_double(visited.states[new]) { sure = false }
+            if state_fault(p, visited.states[new], shown) is .Some((rule, why)) {
+                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(new), shortest: sure, screen: shown.text(.Layout) })
             }
         }
         next += 1
     }
     let depth = visited.links[visited.len() - 1].depth
-    if next == visited.len() { return .Proved { states: next, steps, depth } }
+    if next == visited.len() && sure { return .Proved { states: next, steps, depth } }
     // Every state at a smaller depth than the next one was expanded, so no shorter failure exists.
-    let searched = visited.links[next].depth
+    let searched = if next < visited.len() { visited.links[next].depth } else { depth }
     let walked: u64 = 0
     let rng = std.rand.seeded(o.seed)
     for _ in 0..o.walks {
@@ -308,7 +314,7 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             if wrong(p, at, after, rules, seen, step, shown) is .Some((rule, why)) {
                 let found = Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: false, screen: "" }
                 let small = shrink(p, start, found, rules, o)
-                small.shortest = small.steps.len() <= searched.to_u64() + 1
+                small.shortest = sure && small.steps.len() <= searched.to_u64() + 1
                 return .Broken(small)
             }
             at = after
@@ -353,6 +359,8 @@ pub fn explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rul
 /// Like `explore`, and also fails when there were too many screens to visit all of them.
 pub fn prove<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore = Explore {}) needs { std.test.Asserts } {
     if explore(p, start, rules, o) is .Passed { states, .. } {
-        report("not proved: more than $states screens; raise `states:` or make the app under test smaller\n")
+        report(if states > o.states { "not proved: more than $states screens; raise `states:` or make the app under test smaller\n" } else {
+            "not proved: two jobs ask for the same thing and one of them has not begun, so equal screens can go on in different ways\n"
+        })
     }
 }
