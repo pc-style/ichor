@@ -7,7 +7,8 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 - Blood is pinned to `0.0.19`. `.agents/setup` installs it with Clang 19 and puts `blood` on `PATH`.
 - Reference sources are in `~/ref/{blood,gpui,rune}` at pinned commits. Cite them as `gpui/crates/gpui/src/window.rs:120`.
 - Read `~/ref/blood/skills/blood/SKILL.md` before writing Blood, and `references/{language,errors,traps}.md` beside it when the compiler refuses something. `blood guide TOPIC` works offline.
-- Inner loop: `blood test pkg/NAME`. Before each push: `blood check && blood test && blood lint`.
+- Inner loop: `blood test pkg/NAME`. Before each push: `blood check && blood test`, which must both pass.
+- `blood lint` exits 1 on `main` because of about 120 known pieces of advice. Run it too, and leave none in the code you changed.
 
 ## Rules
 

@@ -60,6 +60,10 @@ priv struct MacState {
     /// Objects of closed windows, released once no AppKit call can still be using them.
     dead: Vec<Obj>
     appearance: ichor.event.Appearance
+    /// Where the next window opens: its top left corner, in the coordinates of AppKit.
+    corner: objc.CgPoint = objc.CgPoint { x: 0.0, y: 0.0 }
+    /// Not read from the system yet.
+    reduce_motion: bool = false
     cursor_hidden: bool = false
     typing: Typing = Typing {}
     /// Keys whose press the program saw, by macOS key code.
@@ -232,10 +236,34 @@ priv fn mac_start() -> u64 needs { Cocoa } {
     let _ = Cocoa.set_policy(app, 0)
     Cocoa.set_delegate(app, .Some(delegate))
     Cocoa.allow_tabs(Cocoa.ns_window(), false)
+    mac_menu_bar(app)
     Cocoa.finish_launching(app)
     Cocoa.activate(app, true)
     Cocoa.pool_pop(pool)
     slot
+}
+
+/// The commands macOS expects of every program: Command-H hides it, and Command-Q asks it to quit, which
+/// arrives as `QuitRequested`.
+priv fn mac_menu_bar(app: Obj) needs { Cocoa } {
+    let name = read_text(.Some(Cocoa.process_name(Cocoa.process_info(Cocoa.ns_process_info()))))
+    let bar = Cocoa.new(Cocoa.ns_menu())
+    let item = Cocoa.new(Cocoa.ns_menu_item())
+    let menu = Cocoa.new(Cocoa.ns_menu())
+    mac_command_item(menu, "Hide $name", c"hide:", "h")
+    mac_command_item(menu, "Quit $name", c"terminate:", "q")
+    Cocoa.set_submenu(item, menu)
+    Cocoa.add_item(bar, item)
+    Cocoa.set_main_menu(app, bar)
+    for o in [menu, item, bar] { Cocoa.release(o) }
+}
+
+priv fn mac_command_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) needs { Cocoa } {
+    let label = ns_text(title)
+    let letter = ns_text(key)
+    let _ = Cocoa.add_command(menu, label, Cocoa.selector(action), letter)
+    Cocoa.release(label)
+    Cocoa.release(letter)
 }
 
 priv fn mac_stop(slot: u64) needs { Cocoa } {
@@ -259,7 +287,7 @@ priv fn mac_measure(window: Obj, view: Obj) -> ichor.event.Metrics needs { Cocoa
 priv const STYLE_FIXED: u64 = 1 | 2 | 4
 priv const STYLE_RESIZABLE: u64 = 8
 
-priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.WindowId, u64)> needs { Cocoa, objc.Runtime } {
+priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.WindowId, u64)> needs { Cocoa } {
     let pool = Cocoa.pool_push()
     defer Cocoa.pool_pop(pool)
     let rect = objc.CgRect.new(0.0, 0.0, options.size.w.to_f64(), options.size.h.to_f64())
@@ -272,7 +300,7 @@ priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.Windo
     Cocoa.release(title)
 
     let (delegate, common): (Obj, Obj) = mac_with(slot) { mut s => (s.delegate, s.common_modes) }
-    let .Some(view_class) = objc.Runtime.get_class(c"IchorView") else { return .None }
+    let .Some(view_class) = Cocoa.class_named(c"IchorView") else { return .None }
     let view = Cocoa.view_init(Cocoa.alloc(view_class), move rect)
     // The program draws each size itself, so old content stays at the top left and is never stretched.
     Cocoa.set_redraw_policy(view, 0)
@@ -300,7 +328,11 @@ priv fn mac_open(slot: u64, options: WindowOptions) -> Option<(ichor.event.Windo
     let _ = Cocoa.set_word(view, c"ichor", slot)
     mac_access_open(view)
     Cocoa.set_delegate(window, .Some(delegate))
-    Cocoa.center(window)
+    // The first window opens in the middle, and each later one below and right of the one before it.
+    let corner = mac_with(slot) { mut s => s.corner }
+    if corner == objc.CgPoint.zero() { Cocoa.center(window) }
+    let next = Cocoa.cascade(window, move corner)
+    mac_with(slot) { mut s => s.corner = next }
     Cocoa.show(window, .None)
     .Some((id, layer.raw))
 }
@@ -312,8 +344,8 @@ priv fn mac_keep(mut s: MacState, w: MacWindow) -> ichor.event.WindowId {
 }
 
 /// A paused display link for the view, which follows it to whichever display it is on.
-priv fn mac_link(view: Obj, delegate: Obj, modes: Obj) -> Obj needs { Cocoa, objc.Runtime } {
-    let link = Cocoa.retain(Cocoa.display_link(view, delegate, objc.Runtime.sel_register(c"ichorTick:")))
+priv fn mac_link(view: Obj, delegate: Obj, modes: Obj) -> Obj needs { Cocoa } {
+    let link = Cocoa.retain(Cocoa.display_link(view, delegate, Cocoa.selector(c"ichorTick:")))
     Cocoa.link_pause(link, true)
     Cocoa.link_add(link, Cocoa.main_run_loop(Cocoa.ns_run_loop()), modes)
     link

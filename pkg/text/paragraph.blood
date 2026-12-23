@@ -189,8 +189,9 @@ priv fn choose_fonts(mut e: TextEngine, fonts: Fonts, spans: [Span]) {
         }
         if choose_font(fonts, own, e.scalars[from..to]) is .Some(id) {
             e.fonts.push(id)
-            // The space of an emoji font is as wide as an emoji, so the text's own font keeps those.
-            last = if id == own || fonts.faces[id.index].color { .None } else { .Some(id) }
+            // The text's own font keeps the spaces next to emoji, whose font has them as wide as an emoji,
+            // and those of a coding font, which have to be one cell.
+            last = if id == own || fonts.faces[id.index].color || fonts.faces[own.index].cell > 0 { .None } else { .Some(id) }
         } else {
             e.fonts.push(own)
             last = .None
@@ -216,6 +217,7 @@ priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shap
         let c = e.scalars[first]
         let level = e.levels[first]
         let font = e.fonts[k]
+        let cells = cells_of(fonts, style, font, c)
         if c == '\t' || is_newline(c) {
             push_control(e, fonts, k, style, if c == '\t' { .Tab } else { .Newline }, mut out)
             k += 1
@@ -226,6 +228,7 @@ priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shap
             let at = e.clusters[end].to_u64()
             let next = e.scalars[at]
             if e.fonts[end] != font || e.scripts[end] != e.scripts[k] || e.levels[at] != level { break }
+            if cells_of(fonts, style, font, next) != cells { break }
             if next < 32 || (next >= 0x80 && is_newline(next)) {
                 if next == '\t' || is_newline(next) { break }
             }
@@ -236,7 +239,7 @@ priv fn shape_runs(mut e: TextEngine, fonts: Fonts, spans: [Span], mut out: Shap
             }
             end += 1
         }
-        shape_run(mut e, fonts, k, end, style, font, level, mut out)
+        shape_run(mut e, fonts, k, end, style, font, level, cells, mut out)
         k = end
     }
 }
@@ -270,27 +273,46 @@ priv fn widest_cluster(b: ShapeBuffer) -> i64 {
     widest
 }
 
-/// Shapes clusters `from..to` as one run and adds its glyphs and clusters.
-priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, mut out: Shaped) {
+/// Whether a character is wide in Unicode's sense (UAX 11, classes W and F). `PROP_WIDE` counts the
+/// halfwidth forms too, because line breaking does.
+priv fn is_wide(c: u32) -> bool {
+    if c < 0x1100 || (properties(c) & PROP_WIDE) == 0 { return false }
+    !(c == 0x20A9 || (c >= 0xFF61 && c <= 0xFFDC) || (c >= 0xFFE8 && c <= 0xFFEE))
+}
+
+/// How many cells of the style's coding font a cluster that starts with `c` has to take, or 0 when it
+/// keeps its own width.
+priv fn cells_of(fonts: Fonts, style: Style, font: FontId, c: u32) -> u32 {
+    let foreign = font != style.font
+    if (!foreign && !style.grid) || fonts.faces[style.font.index].cell == 0 { return 0 }
+    if foreign && fonts.faces[font.index].color { return 2 }
+    if !style.grid { return 0 }
+    if is_wide(c) { return 2 }
+    let joining = joining_type(properties(c))
+    if !foreign || (joining != JOIN_U && joining != JOIN_T) { 0 } else { 1 }
+}
+
+/// Shapes clusters `from..to` as one run and adds its glyphs and clusters. Each takes `cells` cells of
+/// the style's font, or its own width when that is 0.
+priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: Style, font: FontId, level: u8, cells: u32, mut out: Shaped) {
     let rtl = (level & 1) == 1
-    let features = if style.letter_spacing != 0.0 {
-        style.features.without(Features.LIGATURES.with(Features.CONTEXTUAL))
-    } else {
-        style.features
-    }
     let face = fonts.face(font)
+    let features = style.features
+    if style.letter_spacing != 0.0 { features = features.without(Features.LIGATURES.with(Features.CONTEXTUAL)) }
+    // Characters with cells of their own neither merge nor kern. The parts of an emoji still have to.
+    if cells > 0 && !face.color { features = features.without(Features.LIGATURES.with(Features.CONTEXTUAL).with(Features.KERN)) }
     shape_glyphs(mut e.shaper, face, e.scalars, ShapeRequest {
         font, from: e.clusters[from].to_u64(), to: e.clusters[to].to_u64(), script: e.scripts[from], rtl, features,
     })
     let k = style.size / face.units_per_em
-    // Emoji among the letters of a coding font take two cells each, so that columns stay in line.
+    // The room for one cluster, and the way to the next.
     let own = fonts.face(style.font)
-    let two_cells: f32 = if face.color && own.cell > 0 { 2.0 * own.cell.to_f32() * style.size / own.units_per_em } else { 0.0 }
-    if two_cells > 0.0 {
+    let room = cells.to_f32() * own.cell.to_f32() * style.size / own.units_per_em
+    if cells > 0 {
         let widest = widest_cluster(e.shaper.buffer)
-        if widest > 0 { k = std.f32.min(k, two_cells / widest.to_f32()) }
+        if widest > 0 { k = std.f32.min(k, room / widest.to_f32()) }
     }
-    let step = two_cells + 2.0 * style.letter_spacing
+    let step = room + cells.to_f32() * style.letter_spacing
     let steps: u32 = 0
     let space = face.glyph(' ')
     let glyph_start = out.glyphs.len()
@@ -324,7 +346,7 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         joined = count == 1 && own_glyph != face.glyph(scalar) && is_blank(face, own_glyph)
         let width = advance.to_f32() * k + (if (flags & Cluster.LIGATED) == 0 { style.letter_spacing } else { 0.0 })
         let x = pen.to_f32() * k + spaced
-        if two_cells > 0.0 {
+        if cells > 0 {
             width = if advance > 0 { step } else { 0.0 }
             x = steps.to_f32() * step
             if advance > 0 { steps += 1 }
@@ -335,9 +357,9 @@ priv fn shape_run(mut e: TextEngine, fonts: Fonts, from: u64, to: u64, style: St
         pen += advance
         i += count
     }
-    let width = if two_cells > 0.0 { steps.to_f32() * step } else { pen.to_f32() * k + spaced }
+    let width = if cells > 0 { steps.to_f32() * step } else { pen.to_f32() * k + spaced }
     share_ligatures(mut out, cluster_start)
-    place_glyphs(e.shaper.buffer, e.offsets, k, rtl, space, cluster_start, width, two_cells, mut out)
+    place_glyphs(e.shaper.buffer, e.offsets, k, rtl, space, cluster_start, width, room, mut out)
     let size = k * face.units_per_em
     let m = face.metrics(size)
     out.runs.push(Run {
@@ -376,7 +398,8 @@ priv fn share_ligatures(mut out: Shaped, from: u64) {
     }
 }
 
-/// Adds the buffer's glyphs in visual order and points each cluster at its first one.
+/// Adds the buffer's glyphs in visual order and points each cluster at its first one. A cluster's glyphs
+/// go to the middle of `room`, unless that is 0.
 priv fn place_glyphs(b: ShapeBuffer, offsets: [u32], k: f32, rtl: bool, space: u32, from: u64, width: f32, room: f32, mut out: Shaped) {
     let n = b.slots.len()
     let count = out.clusters.len()
