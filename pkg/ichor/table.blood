@@ -6,6 +6,7 @@
 /// ui.table("Files") { ui =>
 ///     ui.heads(mut me.columns, COLUMNS, cells)?
 ///     ui.on_pick() { p => me.pick(p) }?
+///     ui.on_letters() { word => me.find(word) }?
 ///     ui.list(mut me, me.found.len(), { me, i => me.all[me.found[i]].id }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
 ///         let k = me.found[i]
 ///         let on = me.chosen.has(me.all[k].id)
@@ -83,7 +84,7 @@ struct Tables {
     /// The lanes of every table in run `run` of the view.
     priv lanes: Vec<Lane> = []
     priv run: u32 = 0
-    /// The pick that a tool asked for, for the `on_pick` that gets it.
+    /// The pick that a tool or the right button asks for, for the `on_pick` that gets it.
     priv wish: Option<Pick> = .None
     /// A list that a key scrolls once the handler has returned.
     priv leap: Option<Leap> = .None
@@ -324,29 +325,52 @@ fn Ui.close_table(mut ui: Ui, move box: Open) {
     ui.close(move box)
 }
 
-/// Runs `act` for each press and key that chooses rows, and ends the pass. Call it in a `ui.table`, in front of
-/// the list. The table can have the focus then.
+@derive(Copy)
+pub struct PickOptions {
+    /// The user can choose no more than one row. "Select All" is disabled then, and Command or Shift changes
+    /// nothing about a press or a key.
+    pub one: bool = false
+}
+
+/// Runs `act` for each press, key and action that chooses rows, and ends the pass. Call it in a `ui.table`, in
+/// front of the list. The table can have the focus then.
 ///
 /// A press on a control in a row goes to that control. On macOS the keys Home, End, Page Up and Page Down only
-/// scroll, and elsewhere they choose a row.
+/// scroll, and elsewhere they choose a row. `Edit.SelectAll` chooses all rows, from its key and from the menu bar.
+/// The right button chooses the row under it before a handler for that button hears of the press.
 @inline
-pub fn Ui.on_pick(mut ui: Ui, act: (Pick) -> ()) fails { Done } {
-    let (heard, pick) = ui.pick_heard()
+pub fn Ui.on_pick(mut ui: Ui, options: PickOptions = PickOptions {}, act: (Pick) -> ()) fails { Done } {
+    let (heard, pick) = ui.pick_heard(options.one)
     if pick is .Some(p) { act(p) }
     if heard { ui.end_pick(pick)? }
 }
 
 /// What this pass picks, and whether it is for the container around this call.
-fn Ui.pick_heard(mut ui: Ui) -> (bool, Option<Pick>) {
+fn Ui.pick_heard(mut ui: Ui, one: bool) -> (bool, Option<Pick>) {
     let id = ui.here()
-    if ui.takes(id, .Pick) { return (true, ui.tables.wish) }
-    if ui.takes(id, .Pointer) && ui.press.button == .Left { return (true, ui.pick_of_press(id)) }
-    if ui.takes(id, .Key) { return (true, ui.pick_of_key(id)) }
-    (false, .None)
+    if one { ui.hold_action(Edit.SelectAll) } else if ui.asks_for(code_of(Edit.SelectAll)) { return (true, .Some(.All)) }
+    let pick: Option<Pick> = if ui.takes(id, .Pick) { ui.tables.wish }
+        else if ui.takes(id, .Pointer) && ui.press.button == .Left { ui.pick_of_press(id) }
+        else if ui.takes(id, .Key) { ui.pick_of_key(id) }
+        else { return (false, .None) }
+    (true, if one && pick is .Some(p) { .Some(p.alone()) } else { pick })
+}
+
+/// The same where only one row can be chosen.
+priv fn Pick.alone(p: Pick) -> Pick {
+    match p {
+        .Toggle(i) | .Extend(i) => .Only(i)
+        .Go { to, .. } => .Go { to }
+        _ => p
+    }
 }
 
 fn Ui.end_pick(mut ui: Ui, pick: Option<Pick>) fails { Done } {
-    if pick is .Some(p) && !(p is .Open) { ui.watch.picked(ui.here()) }
+    if pick is .Some(p) {
+        // The next letter begins a new word.
+        ui.word.text.clear()
+        if !(p is .Open) { ui.watch.picked(ui.here()) }
+    }
     if ui.delivers is .Key { ui.answer_key(pick.is_some() || ui.tables.leap.is_some())? }
     ui.done()?
 }
@@ -356,28 +380,43 @@ priv fn Ui.is_command(ui: Ui, m: ichor.event.Mods) -> bool { m == ichor.event.Mo
 
 priv fn Ui.pick_of_press(ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
     if !(ui.press.kind is .Down) { return .None }
-    let k = ui.list_inside(id)?
-    let y = ui.boxes[id.slot.to_u64()].y + ui.press.at.y
+    let row = ui.row_under(id, ui.boxes[id.slot.to_u64()].y + ui.press.at.y)?
+    let .Some(i) = row else { return .Some(.Nothing) }
+    let m = ui.press.mods
+    .Some(if m.shift { .Extend(i) } else if ui.is_command(m) { .Toggle(i) } else if ui.press.clicks == 2 { .Open } else { .Only(i) })
+}
+
+/// Which row of the table is at `y` in the window: `.Some(.None)` for the room below the last one, and `.None`
+/// outside of the list.
+priv fn Ui.row_under(ui: Ui, table: ichor.core.NodeId, y: f32) -> Option<Option<u64>> {
+    let k = ui.list_inside(table)?
     let view = ui.boxes[ui.lists[k].id.slot.to_u64()]
     // Rows are also drawn beyond its edges, and one can lie under the header.
     if y < view.y || y >= view.y + view.h { return .None }
     for r in ui.lists[k].rows {
         let box = ui.boxes[r.id.slot.to_u64()]
-        if r.apart || y < box.y || y >= box.y + box.h { continue }
-        let m = ui.press.mods
-        return .Some(if m.shift { .Extend(r.index) } else if ui.is_command(m) { .Toggle(r.index) } else if ui.press.clicks == 2 { .Open } else { .Only(r.index) })
+        if !r.apart && y >= box.y && y < box.y + box.h { return .Some(.Some(r.index)) }
     }
-    .Some(.Nothing)
+    .Some(.None)
+}
+
+/// Lets the table in `node` choose the row under a press of the right button. This comes before anything in the
+/// row hears of the press, because the menu that opens there is about the chosen rows.
+fn Ui.pick_for_menu<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, y: f32, view: fn(mut Ui, mut S) -> ()) {
+    if !ui.listens(node, .Pick) { return }
+    // What was opened from a row lies on top of the rows.
+    let route = ui.input.aimed()
+    if ui.layer_of(route[route.len() - 1].slot) != ui.layer_of(node.slot) { return }
+    let .Some(row) = ui.row_under(node, y) else { return }
+    ui.tables.wish = .Some(if row is .Some(i) { .Menu(i) } else { .Nothing })
+    let _ = ui.deliver(mut state, node, .Pick, view)
 }
 
 priv fn Ui.pick_of_key(mut ui: Ui, id: ichor.core.NodeId) -> Option<Pick> {
     if !ui.key.down { return .None }
     let name = ui.key.name
     let m = ui.key.mods
-    if ui.is_command(m) {
-        if ui.key.base == "a" { return .Some(.All) }
-        return if name is .Down && ui.mac_keys && !ui.key.repeat { .Some(.Open) } else { .None }
-    }
+    if ui.is_command(m) { return if name is .Down && ui.mac_keys && !ui.key.repeat { .Some(.Open) } else { .None } }
     if m != (ichor.event.Mods { shift: m.shift }) { return .None }
     if name is .Enter { return if ui.key.repeat || m.shift { .None } else { .Some(.Open) } }
     let k = ui.list_inside(id)?

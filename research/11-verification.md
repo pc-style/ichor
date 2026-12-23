@@ -148,6 +148,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - Radio buttons and tabs whose choices change, turn around and lock follow four rules in 14 setups, 11 of them explored completely (`CASE 99 20000 150`, cases 70 to 83).
 - Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
+- Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 6,000 to 8,000 walks for each of several seeds. It found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
 
 ## What the runtime has to guarantee
 
