@@ -10,6 +10,7 @@
 |---|---|
 | Instance format | One struct per kind, plus a 16-byte slot that every kind shares |
 | Order and batching | Overlap grid and levels, with no limit on either |
+| Plain, opaque boxes | Batches and a pipeline of their own, without blending |
 | Rounded clips | A chain of clips evaluated in the fragment shader |
 | Antialiasing | Analytic coverage without screen derivatives |
 | Shadows | Closed form between the corners, six-point quadrature at the corners |
@@ -35,9 +36,9 @@ An item must be drawn after everything it covers. Items that share no pixel may 
 | GPUI (read, `gpui/src/scene/bounds_tree.rs`) | A paged R-tree in three size tiers | None |
 | `pkg/ui` (read, `ui/gpu/encode.blood:489-560`) | 16 boxes per layer | 255 bands, after which overlapping draws can swap |
 | Rune (read, `draw/runs/hoist.rs:23`) | Disjoint runs among the next 8 | Misses anything further away |
-| Ichor | A grid of at most 64 by 64 cells | None |
+| Ichor | A grid of cells of 256 by 64 pixels, or of 64 by 64 on a crowded screen | None |
 
-GPUI's rule for sharing a level is the same as ours. The difference is the search: a grid cell lists what touches it, needs no balancing, and is emptied by clearing two arrays. A cell with more than 48 items stops listing them and treats all of them as covering it, which can cost a draw call and never the order.
+GPUI's rule for sharing a level is the same as ours. The difference is the search: a grid cell lists what touches it, needs no balancing, and is emptied by clearing two arrays. A cell with more than 192 items stops listing them and treats all of them as covering it, which can cost a draw call and never the order. As long as items come in the order of kinds, as on a page of text, nothing is compared at all. Wide cells suit rows and lines of text. With more than four items for each, searching their lists costs more than it saves, and the grid takes narrow ones (verified, instruction counts for widths of 64, 128 and 256).
 
 Verified in `pkg/scene/draw_list_tests.blood`: on 59 random scenes, no two items that share a pixel change places. The test fails for each of three bugs planted in the planner. In `pkg/render/cpu_tests.blood`, 25 random scenes drawn sorted and unsorted differ by at most 1 of 255, and only through groups that are faded item by item.
 
@@ -45,13 +46,28 @@ Costs of a warm frame, verified with `lab/render_cost` (best of 60, 2.6 GHz Xeon
 
 | Scene | Fill | Plan | Draw calls | In painter's order | Allocations |
 |---|---|---|---|---|---|
-| 10,000 quads in a grid | 0.13 ms | 0.45 ms | 1 | 1 | 0 |
-| 10,000 quads in a pile | 0.17 ms | 0.88 ms | 1 | 1 | 0 |
-| Grid and 20,000 glyphs | 0.46 ms | 0.80 ms | 2 | 2 | 0 |
-| Pile and 20,000 glyphs | 0.51 ms | 1.92 ms | 2 | 2 | 0 |
-| Cards with shadow, icon, text and menus | 0.46 ms | 0.96 ms | **14** | **3,300** | 0 |
+| 10,000 quads in a grid | 0.11 ms | 0.45 ms | 1 | 1 | 0 |
+| 10,000 quads in a pile | 0.14 ms | 0.24 ms | 1 | 1 | 0 |
+| Grid and 20,000 glyphs | 0.36 ms | 0.64 ms | 2 | 2 | 0 |
+| Cards with shadow, icon, text and menus | 0.38 ms | 0.92 ms | **14** | **3,300** | 0 |
 
-The last row is the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about half a millisecond, so a frame can be rebuilt and nothing has to be replayed.
+The last row is the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
+
+## Plain boxes: no blending, and a shader that only returns a color
+
+A GPU spends time on the code of a shader also where that code does not run, and while boxes are blended it also shades what a later box covers (measured by 12, `research/12-performance.md`). So `DrawList` puts a box into a batch of kind `Plain` if every pixel it shows has one opaque color: solid fill, square corners, no border, no fading, not turned, and its visible edges and clips between pixels. Plain boxes come first in their level. One that lies on a shadow or a rounded box stays with the other quads, so no box needs a level of its own.
+
+GPU time for one picture of `lab/perf-gpui`, each drawn 64 times on the virtual M6, twice, within 0.2 us (verified; GPUI's numbers are 12's, from another Mac of that kind):
+
+| Case | Before | Now | GPUI | Draw calls |
+|---|---:|---:|---:|---|
+| `cells`, 500 opaque cells with numbers | 114 us | **62 us** | 74 us | 2, as before |
+| `one`, the same with one change a step | 114 us | **62 us** | 70 us | 2, as before |
+| `back`, a list with a search field | 122 us | 102 us | **61 us** | 4 instead of 3 |
+
+**The search field costs 39 of the 102 us.** Without it `back` takes 63 us (verified). It is as wide as the window, with a border and round corners, so all of its pixels run the general shader. Drawing the middle of such a box as a plain one, with a slot of its own, should save most of that (unverified). A box whose edges lie between pixels is not plain either, such as rows of 23.8 points.
+
+The pictures do not change: 200 random scenes are equal with and without plain batches on the CPU (verified, `cpu_tests.blood`), and Metal stays within its tolerance.
 
 ## Clips: a chain in the shader
 
@@ -85,18 +101,10 @@ The tolerance is **1 of 255 in every channel of every pixel**, and every compare
 | A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
 | `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
 | Nine icon files, twice each, in four frames that keep coverage | 540 x 120 | 0 | 0 |
-| An empty scene | 128 x 64 | 0 | 0 |
 
-Mistakes planted in the shader show that the tolerance is tight. Moving the edge of an arc by 0.02 pixels gives a difference of 5 to 7, and one shadow weight that is 1% off gives 2. Ignoring clips, borders, the opacity of groups or Oklab gives 129 to 255. Two plants stayed within 1: texel weights rounded to 1/256, as a sampler does it, and glyphs rounded to pixels at exactly one half. So the pictures do not prove those two choices necessary.
+Mistakes planted in the shader show that the tolerance is tight. Moving the edge of an arc by 0.02 pixels gives a difference of 5 to 7, and one shadow weight that is 1% off gives 2. Ignoring clips, borders, the opacity of groups or Oklab gives 129 to 255. A plain color that is 2% off shows in 7 of 14 pictures. Two plants stayed within 1: texel weights rounded to 1/256, as a sampler does it, and glyphs rounded to pixels at exactly one half. So the pictures do not prove those two choices necessary.
 
-Warm frames at 3200 x 2000, best of 60, with no allocation in planning or encoding:
-
-| Scene | Plan | Encode | GPU | Draw calls |
-|---|---|---|---|---|
-| 10,000 quads in a grid | 0.13 ms | 0.02 ms | 5.2 ms | 1 |
-| 10,000 quads in a pile | 0.23 ms | 0.02 ms | 6.2 ms | 1 |
-| Grid and 20,000 glyphs | 0.26 ms | 0.05 ms | 5.3 ms | 2 |
-| Cards with shadow, icon, text and menus | 0.34 ms | 0.03 ms | 5.0 ms | 14 |
+A warm frame of the cards above takes 0.34 ms to plan, 0.03 ms to encode and 4.7 ms on the GPU at 3200 x 2000, and 10,000 quads in a grid take 0.18, 0.03 and 5.7 ms (best of 60). Planning and encoding allocate nothing.
 
 The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer.
 
@@ -146,7 +154,7 @@ Verified with `lab/render_failures`, which replaces Objective-C methods at run t
 | An image has a side of 0 or of more than 16,384 texels | That image is missing. Handed to Metal, it **ends the program** (seen, exit code 134), so `TextureUpdates.create` leaves it out (verified, `cpu_tests.blood`) |
 | The GPU fails a frame after `present` returned true | That picture is missing, or lacks new letters and images, **until the next frame is drawn** |
 
-- **Every call that may answer nil was refused once**: 21 in `new`, 23 in `present`, 25 in `render`. Each time the old scene still looked right, so nothing of the texture changes was applied, and the next frame drew the gallery as the CPU does.
+- **Every call that may answer nil was refused once**: 24 in `new`, 23 in `present`, 25 in `render`. Each time the old scene still looked right, so nothing of the texture changes was applied, and the next frame drew the gallery as the CPU does.
 - **A frame that fails does not always set its event.** A command buffer that ran out of memory did, and one that Metal ended after 5.5 s of waiting did not (`lab.render_failures gpu`). So the renderer waits for the event in steps of 100 ms, asks the command buffer for its status after each, and gives up after a second. Until then it changes no buffer and commits nothing.
 - **After two or three failures Metal ignores everything the same queue is given**, and a new queue works. So the renderer makes a new one after any failure.
 - The texture changes of a failed frame are made again by the next, together with those that came after it. A GPU that fails 400 frames in a row does not make that list longer.
@@ -180,14 +188,7 @@ Blood's `svg` package draws whole tiles, with one allocation each. A stroked gea
 
 `Scene.fill` and `Scene.stroke` take the last way, and icons do too. `DrawList.build` cuts curves into lines at most 0.05 pixels off, widens strokes in the outline's own points, and adds up signed areas in tiles of 8 by 8 pixels. Tiles that an edge crosses get a byte for each pixel. The others need one slot for a whole run of them. Both renderers read the same bytes, so they cannot disagree about a shape.
 
-A chart at 2400 by 800 pixels, 0 allocations once warm (verified, `lab/render_paths`, best of 100 or 200):
-
-| Shape | CPU | Coverage for the GPU |
-|---|---|---|
-| Line of 1,000 points as a whole tile from `svg` | 1.5 ms | 1.9 MB |
-| Line of 1,000 points | 1.1 ms | 0.13 MB |
-| Line of 10,000 points | 8.6 ms | 1.0 MB |
-| Area below 1,000 points | 0.7 ms | 0.10 MB |
+A line of 1,000 points in a chart of 2400 by 800 pixels takes 1.1 ms and 0.13 MB of coverage, against 1.5 ms and 1.9 MB as a whole tile from `svg`. One of 10,000 points takes 8.6 ms and 1.0 MB, and the area below 1,000 points 0.7 ms and 0.10 MB. Nothing is allocated once warm (verified, `lab/render_paths`, best of 100 or 200).
 
 So the gain is in bytes more than in time. Half of the instructions turn sums into bytes, at about 50 for each pixel, and that loop works on one pixel at a time. Doing eight rows at once should help most (unverified). A frame with many long curves is too slow until then.
 
@@ -216,8 +217,7 @@ The pixels that we get wrong are those where strokes or parts of one icon lie on
 
 Damaged files, all verified with `lab/render_icons`:
 
-- 1,000,000 files with damaged text or numbers did not trap. 231,129 of them were still valid and were drawn. Reading took at most 0.7 ms and drawing 26 ms.
-- Reading a hostile file of 1 MB (`big.py`) takes at most 50 ms and 28 MB.
+- 1,000,000 files with damaged text or numbers did not trap. 231,129 of them were still valid and were drawn. Reading took at most 0.7 ms and drawing 26 ms. Reading a hostile file of 1 MB (`big.py`) takes at most 50 ms and 28 MB.
 - **Drawing has no such limit.** The time grows with each curve and shape. One valid file of 1 MB took up to 7 seconds to plan and draw with the CPU renderer, and 20 KB of curves took 0.14 s. That is paid when the file first shows and whenever it changes size, so an app that shows files from strangers has to limit their length.
 
 ## Coverage is kept from one frame to the next
