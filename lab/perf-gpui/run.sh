@@ -1,7 +1,8 @@
 #!/bin/sh
 # Measures the screens of main.blood in Ichor and in GPUI, for research/12-performance.md. From the repository:
 #
-#   lab/perf-gpui/run.sh build    builds both into /tmp/ichor-gpui, from empty caches
+#   lab/perf-gpui/run.sh build    builds both into /tmp/ichor-gpui, from empty caches. LTO=full in front
+#                                 builds Ichor with full link-time optimization
 #   lab/perf-gpui/run.sh time     times every case, one program after the other
 #   lab/perf-gpui/run.sh count    counts instructions with callgrind and prints a table
 #   lab/perf-gpui/run.sh pack     puts GPUI with our screens into /tmp/ichor-gpui/gpui.tgz, for mac.sh
@@ -34,7 +35,7 @@ copy_gpui() {
 
 build() {
     copy_gpui
-    blood --db "$out/db" build --release --symbols lab.perf_gpui.main -o "$out/ichor"
+    blood --db "$out/db" build --release ${LTO+--lto "$LTO"} --symbols lab.perf_gpui.main -o "$out/ichor"
     # The release profile of GPUI: optimized, thin LTO, one codegen unit. Blood also compiles for x86-64-v3.
     (cd "$out/gpui" && RUSTFLAGS="${RUSTFLAGS--C target-cpu=x86-64-v3}" cargo bench -p gpui_platform --features test-support --bench ichor_compare --no-run)
     find "$out/gpui/target/release" -name 'ichor_compare-*' -type f -perm -u+x -exec cp {} "$out/gpui-bench" \;
@@ -86,5 +87,5 @@ pack)
     tar czf "$out/gpui.tgz" -C "$out" --exclude=.git --exclude=target gpui
     ls -l "$out/gpui.tgz"
     ;;
-*) sed -n '2,10p' "$0" ;;
+*) sed -n '2,11p' "$0" ;;
 esac
