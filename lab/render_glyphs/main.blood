@@ -1,0 +1,299 @@
+namespace lab.render_glyphs
+
+/// Pictures in one command buffer. A GPU with little to do lowers its clock.
+priv const COPIES: u64 = 64
+priv const VERTICES: u64 = 1024
+priv const STEPS: u64 = 40
+priv const TRIES: u64 = 5
+priv const ROUNDS: u64 = 3
+/// In pixels per point, for the checks.
+priv const SCALES: [f32; 3] = [1.0, 1.5, 2.0]
+
+/// Gives each glyph that has no slot one, as all of them had before, or takes all text away.
+priv fn give_slots(mut d: ichor.scene.DrawList, s: ichor.scene.Scene, text: bool = true) {
+    for k in 0..d.batches.len() {
+        let b = d.batches[k]
+        if !b.direct { continue }
+        let first = d.slots.len().to_u32()
+        for i in 0..if text { b.count } else { 0 } {
+            let it = d.slot(s, b, i)
+            if !it.pixels.is_empty() { d.slots.push(it) }
+        }
+        // Metal takes no draw call for nothing.
+        if d.slots.len().to_u32() == first { d.slots.push(ichor.scene.Slot { index: b.first, opacity: 1.0, pixels: ichor.scene.PixelBox {} }) }
+        d.batches[k] = ichor.scene.Batch { kind: b.kind, first, count: d.slots.len().to_u32() - first }
+    }
+}
+
+/// Draws the next step of a screen, and adds the textures that are new since the step before.
+priv fn files_step(mut r: lab.perf_gpui.Rig, i: u64, mut s: ichor.scene.Scene, mut u: ichor.scene.TextureUpdates) {
+    lab.perf_gpui.phase_input(mut r, i)
+    r.ui.paint(mut s, .Some(0))
+    u = std.mem.replace(mut r.ui.textures, ichor.scene.TextureUpdates.new())
+}
+
+priv fn bench_step(mut r: ichor.bench.Rig, i: u64, mut s: ichor.scene.Scene, mut u: ichor.scene.TextureUpdates) {
+    let e = r.workload.event(i)
+    let stale = r.model.apply(e)
+    if e is .Window { what, .. } && !(what is .Frame(_)) { r.ui.handle(mut r.model, r.model.now, what, ichor.bench.view) }
+    if stale { r.ui.build(mut r.model, ichor.bench.view) }
+    r.ui.paint(mut s, .Some(r.model.now))
+    u = std.mem.replace(mut r.ui.textures, ichor.scene.TextureUpdates.new())
+}
+
+/// 60 rows of 25 cells, each with a clip of its own around eight letters.
+priv fn table(mut s: ichor.scene.Scene, by: f32) {
+    s.begin(ichor.Size { w: 1200.0, h: 1000.0 })
+    for i in 0..1500u32 {
+        let r = ichor.Rect { x: (i % 25).to_f32() * 48.0, y: (i / 25).to_f32() * 16.0 + by, w: 47.0, h: 15.0 }
+        s.quad(.window(), ichor.scene.Quad { fill: .Solid(ichor.Color.hex(0xe4e8ee)), ..ichor.scene.Quad.at(r) })
+        let cell = s.clipped(.window(), r, ichor.scene.Corners {})
+        lab.render_gallery.spell(mut s, cell, ichor.Point { x: r.x + 2.0, y: r.y + 2.0 }, "ICHORHER", ichor.Color.hex(0x1d2733))
+    }
+}
+
+/// The least GPU time of one of the `copies` in `d`, in picoseconds.
+priv fn drawn(mut gpu: ichor.render.MetalRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, mut out: ichor.render.Picture, copies: u64, best: u64) -> u64
+    needs { ichor.render.MetalCalls } fails { ichor.render.MetalError }
+{
+    std.num.min(best, gpu.render(s, d, ichor.scene.TextureUpdates.new(), mut out)?.gpu_ns * 1000 / copies)
+}
+
+/// Makes the list draw its picture `COPIES` times.
+priv fn repeat(mut d: ichor.scene.DrawList) {
+    let n = d.passes.len()
+    for _ in 1..COPIES { for k in 0..n { d.passes.push(d.passes[k]) } }
+}
+
+/// Makes the list draw everything `VERTICES` times in one pass, outside of a small target. Otherwise the GPU finds
+/// the places for one picture while it fills the pixels of another, and starting a pass takes it 48 us.
+priv fn only_vertices(mut d: ichor.scene.DrawList) {
+    d.width = 64
+    d.height = 64
+    let n = d.batches.len()
+    for _ in 1..VERTICES { for k in 0..n { d.batches.push(d.batches[k]) } }
+    d.passes.truncate(1)
+    d.passes[0].pixels.x0 = 20000
+    d.passes[0].batch_count = d.batches.len().to_u32()
+}
+
+/// Measures the screen of this name, after it ran once.
+priv fn screen(mut gpu: ichor.render.MetalRenderer, name: str, vertices: bool, font: Vec<u8>) -> str
+    needs { ichor.render.MetalCalls } fails { ichor.render.MetalError, ichor.text.FontError }
+{
+    if name == "table" {
+        return compare(mut gpu, name, 1, vertices) { i, mut s, mut u =>
+            u.clear()
+            if i == 0 { lab.render_gallery.add_pages(mut u) }
+            table(mut s, (i % 40).to_f32() * 0.5)
+        }?
+    }
+    for w in ichor.bench.workloads() {
+        if w.name != name { continue }
+        let rig = ichor.bench.Rig.new(w, font.clone())?
+        rig.ui.build(mut rig.model, ichor.bench.view)
+        return compare(mut gpu, name, w.period, vertices) { i, mut s, mut u => bench_step(mut rig, i, mut s, mut u) }?
+    }
+    let rig = lab.perf_gpui.Rig.new(name, font)?
+    let warm = lab.perf_gpui.warm_steps(name)
+    compare(mut gpu, name, warm.len(), vertices) { i, mut s, mut u => files_step(mut rig, if i < warm.len() { warm[i] } else { i - warm.len() }, mut s, mut u) }?
+}
+
+/// The mean over the steps of a screen of the least time for one picture: without slots, with them, and without any
+/// text, which shows how much of the time could change at all. The first `warm` steps do not count.
+priv fn compare(mut gpu: ichor.render.MetalRenderer, name: str, warm: u64, vertices: bool, step: (u64, mut ichor.scene.Scene, mut ichor.scene.TextureUpdates) -> ()) -> str
+    needs { ichor.render.MetalCalls } fails { ichor.render.MetalError }
+{
+    let s = ichor.scene.Scene.new(ichor.Size {})
+    let u = ichor.scene.TextureUpdates.new()
+    let lists: [ichor.scene.DrawList; 3] = [ichor.scene.DrawList.new(), ichor.scene.DrawList.new(), ichor.scene.DrawList.new()]
+    let out = ichor.render.Picture {}
+    let sums: [u64; 3] = [0; 3]
+    let shows = ""
+    for i in 0..warm + STEPS {
+        step(i, mut s, mut u)
+        load(mut gpu, u)?
+        if i < warm { continue }
+        for k in 0..3u64 { lists[k].build(s, 2.0) }
+        give_slots(mut lists[1], s)
+        give_slots(mut lists[2], s, false)
+        shows = "${s.glyphs.len()} glyphs, ${lists[0].slots.len()} and ${lists[1].slots.len()} slots, ${lists[0].batches.len()} draws"
+        for k in 0..3u64 { if vertices { only_vertices(mut lists[k]) } else { repeat(mut lists[k]) } }
+        let least: [u64; 3] = [std.u64.MAX; 3]
+        // Each is the first as often as the others.
+        for t in 0..TRIES * 3 {
+            let k = (t + t / 3 + i) % 3
+            least[k] = drawn(mut gpu, s, lists[k], mut out, if vertices { VERTICES } else { COPIES }, least[k])?
+        }
+        for k in 0..3u64 { sums[k] += least[k] }
+    }
+    "$name: ${hundredths(sums[0] / STEPS)} us without slots, ${hundredths(sums[1] / STEPS)} with them, ${hundredths(sums[2] / STEPS)} without text. $shows"
+}
+
+priv fn hundredths(ps: u64) -> str { "${(ps + 5000) / 1_000_000}.${(ps + 5000) / 100_000 % 10}${(ps + 5000) / 10_000 % 10}" }
+
+priv fn load(mut gpu: ichor.render.MetalRenderer, u: ichor.scene.TextureUpdates) needs { ichor.render.MetalCalls } fails { ichor.render.MetalError } {
+    if u.changes.is_empty() { return }
+    let s = ichor.scene.Scene.new(ichor.Size { w: 1.0, h: 1.0 })
+    let d = ichor.scene.DrawList.new()
+    d.build(s, 1.0)
+    let _ = gpu.render(s, d, u, mut ichor.render.Picture {})?
+}
+
+@derive(Copy)
+priv struct Dice { state: u32 }
+priv fn Dice.roll(mut d: Dice, sides: u32) -> u32 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 17)
+    d.state = d.state ^ (d.state << 5)
+    d.state % sides
+}
+priv fn Dice.part(mut d: Dice, most: u32) -> f32 { d.roll(most * 16).to_f32() / 16.0 }
+
+/// Letters or a face in color, mostly with texels that are as large as the pixels at `scale`.
+priv fn write(mut s: ichor.scene.Scene, mut dice: Dice, scope: ichor.scene.ScopeId, scale: f32, letters: bool) {
+    let at = ichor.Point { x: dice.part(260) - 30.0, y: dice.part(170) - 20.0 }
+    let texel = if dice.roll(5) == 0 { 0.7 } else { 1.0 / scale }
+    let color = ichor.Color.hex(dice.roll(0xffffff)).with_alpha(if dice.roll(3) == 0 { 0.6 } else { 1.0 })
+    if !letters && dice.roll(8) == 0 { return s.glyph_run(scope, at, [ichor.scene.Glyph { texel, ..lab.render_gallery.face(0.0, 0.0, if dice.roll(2) == 0 { 1.0 } else { 0.5 }) }]) }
+    let run: Vec<ichor.scene.Glyph> = []
+    for i in 0..1 + dice.roll(7) {
+        run.push(ichor.scene.Glyph {
+            x: i.to_f32() * 16.6 * texel, y: 0.0, tile: ichor.scene.Tile { u: (dice.roll(8) * 18 + 1).to_u16(), v: 1, w: 16, h: 22 }
+            texel, texture: ichor.scene.TextureId.mask_page(0), color
+        })
+    }
+    s.glyph_run(scope, at, run)
+}
+
+/// Text of every kind at `scale`, also outside of the window, in clips that end between pixels, round and turned
+/// clips and clips in clips, moved by parts of a pixel, scaled and mirrored, in drawings that a clip cuts, and in
+/// groups that fade. Half of the scenes are only letters, which then take few draw calls.
+priv fn scatter(mut s: ichor.scene.Scene, mut dice: Dice, scale: f32) {
+    s.begin(ichor.Size { w: 220.0, h: 140.0 })
+    let scope = ichor.scene.ScopeId.window()
+    let open: u32 = 0
+    let letters = dice.roll(2) == 0
+    for _ in 0..40 + dice.roll(60) {
+        let at = ichor.Point { x: dice.part(200) - 20.0, y: dice.part(120) - 10.0 }
+        match dice.roll(20) {
+            0 | 1 if letters => write(mut s, mut dice, scope, scale, true)
+            0 => s.quad(scope, ichor.scene.Quad { fill: .Solid(ichor.Color.hex(dice.roll(0xffffff))), ..ichor.scene.Quad.at(ichor.Rect { x: at.x, y: at.y, w: dice.part(60), h: dice.part(30) }) })
+            1 => if open > 0 { s.end_group(); open -= 1 } else { s.begin_group(if dice.roll(4) == 0 { 1.0 } else { 0.4 }); open += 1 }
+            2 | 3 => {
+                let r = ichor.Rect { x: at.x, y: at.y, w: 60.0 + dice.part(140), h: 40.0 + dice.part(100) }
+                if dice.roll(2) == 0 { r = ichor.Rect { x: std.f32.floor(r.x), y: std.f32.floor(r.y), w: std.f32.floor(r.w), h: std.f32.floor(r.h) } }
+                scope = s.clipped(scope, r, if dice.roll(3) == 0 { ichor.scene.Corners.all(dice.part(40)) } else { ichor.scene.Corners {} })
+            }
+            4 => scope = s.translated(scope, dice.part(30) - 15.0, dice.part(30) - 15.0)
+            5 => scope = s.transformed(scope, ichor.scene.Transform.scale(0.5 + dice.part(2)))
+            6 => scope = s.transformed(scope, ichor.scene.Transform { a: -1.0, d: 1.0, tx: 200.0 })
+            7 => {
+                // A turned clip around text that is upright again.
+                let turn = ichor.scene.Transform.translate(at.x, at.y).concat(ichor.scene.Transform.rotate(dice.part(1) - 0.5))
+                let pane = s.clipped(s.transformed(scope, turn), ichor.Rect { x: 0.0, y: 0.0, w: 60.0 + dice.part(80), h: 40.0 + dice.part(60) }, ichor.scene.Corners {})
+                scope = s.transformed(pane, turn.inverse() ?? ichor.scene.Transform.identity())
+            }
+            8 => {
+                let piece = ichor.scene.Scene.new(ichor.Size { w: 200.0, h: 120.0 })
+                write(mut piece, mut dice, .window(), scale, letters)
+                // On whole points, and in a clip that hides some letters of a run that it otherwise shows.
+                let (x, y) = (std.f32.floor(at.x), std.f32.floor(at.y))
+                let pane = s.clipped(.window(), ichor.Rect { x: x + 10.0, y, w: 40.0 + dice.roll(60).to_f32(), h: 100.0 }, ichor.scene.Corners {})
+                s.place(s.translated(pane, x, y), piece)
+            }
+            9 | 10 | 11 => scope = .window()
+            _ => write(mut s, mut dice, scope, scale, letters)
+        }
+    }
+    while open > 0 { s.end_group(); open -= 1 }
+}
+
+/// How far the pictures of all scenes are apart at most, in how many pixels, and in how many scenes.
+@derive(Copy)
+priv struct Apart { largest: u32 = 0, pixels: u64 = 0, scenes: u64 = 0 }
+priv fn Apart.add(mut a: Apart, x: ichor.render.Picture, y: ichor.render.Picture) {
+    let it = x.difference(y, 0)
+    a.largest = std.num.max(a.largest, it.largest.to_u32())
+    a.pixels += it.beyond
+    if it.beyond > 0 { a.scenes += 1 }
+}
+priv fn Apart.text(a: Apart) -> str { "at most ${a.largest} of 255, ${a.pixels} pixels in ${a.scenes} scenes" }
+
+/// Draws random scenes with and without slots for glyphs, on the CPU.
+priv fn check(scenes: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let u = ichor.scene.TextureUpdates.new()
+    lab.render_gallery.add_pages(mut u)
+    let cpu = ichor.render.CpuRenderer.new()
+    cpu.update(u)
+    let s = ichor.scene.Scene.new(ichor.Size {})
+    let d = ichor.scene.DrawList.new()
+    let (direct, slots, ordered) = (ichor.render.Picture {}, ichor.render.Picture {}, ichor.render.Picture {})
+    let (apart, moved) = (Apart {}, Apart {})
+    let (calls, glyphs) = (0u64, 0u64)
+    for seed in 1..scenes + 1 {
+        for scale in SCALES {
+            scatter(mut s, mut Dice { state: seed * 7919 }, scale)
+            d.build(s, scale)
+            for b in d.batches { if b.direct { calls += 1; glyphs += b.count.to_u64() } }
+            cpu.render(s, d, mut direct)
+            give_slots(mut d, s)
+            cpu.render(s, d, mut slots)
+            d.build_in_order(s, scale)
+            cpu.render(s, d, mut ordered)
+            apart.add(direct, slots)
+            moved.add(direct, ordered)
+        }
+    }
+    std.sys.Stdio.write_out("CPU, $scenes scenes at 3 scales, $glyphs glyphs without slots in $calls draw calls\n  against slots: ${apart.text()}\n  against painter's order: ${moved.text()}\n")?
+}
+
+/// Draws the same scenes with Metal, both ways, and compares both with the CPU too.
+priv fn check_metal(mut gpu: ichor.render.MetalRenderer, scenes: u32) needs { std.sys.Stdio, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError } {
+    let u = ichor.scene.TextureUpdates.new()
+    lab.render_gallery.add_pages(mut u)
+    let cpu = ichor.render.CpuRenderer.new()
+    cpu.update(u)
+    load(mut gpu, u)?
+    let s = ichor.scene.Scene.new(ichor.Size {})
+    let d = ichor.scene.DrawList.new()
+    let nothing = ichor.scene.TextureUpdates.new()
+    let (direct, slots, judge) = (ichor.render.Picture {}, ichor.render.Picture {}, ichor.render.Picture {})
+    for scale in SCALES {
+        let (apart, off, was) = (Apart {}, Apart {}, Apart {})
+        for seed in 1..scenes + 1 {
+            scatter(mut s, mut Dice { state: seed * 7919 }, scale)
+            d.build(s, scale)
+            let _ = gpu.render(s, d, nothing, mut direct)?
+            cpu.render(s, d, mut judge)
+            give_slots(mut d, s)
+            let _ = gpu.render(s, d, nothing, mut slots)?
+            apart.add(direct, slots)
+            off.add(direct, judge)
+            was.add(slots, judge)
+        }
+        std.sys.Stdio.write_out("Metal at ${scale}x, $scenes scenes\n  without against with slots: ${apart.text()}\n  without slots against the CPU: ${off.text()}\n  with slots against the CPU: ${was.text()}\n")?
+    }
+}
+
+priv fn metal(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, ichor.text.FontError } {
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    if args[0] == "check" { return check_metal(mut gpu, 300)? }
+    let font = std.sys.Fs.read(lab.perf_gpui.FONT)?
+    for round in 1..ROUNDS + 1 {
+        std.sys.Stdio.write_out("round $round\n")?
+        for name in args[1..] { std.sys.Stdio.write_out("${screen(mut gpu, name, args[0] == "vertices", font)?}\n")? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ichor.render.MetalError, ichor.text.FontError } {
+    let args = std.os.args()
+    if args.is_empty() || !(args[0] is "check" | "time" | "vertices") {
+        std.sys.Stdio.eprintln("usage: check | time SCREEN... | vertices SCREEN...")
+        return 2
+    }
+    if args[0] == "check" { check(300)? }
+    if std.os.target() is .MacOs { provide { ichor.render.MetalCalls } { metal(args)? } }
+    0
+}
