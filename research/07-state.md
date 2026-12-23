@@ -177,6 +177,8 @@ A table is a header above a `ui.list`, both in a container that scrolls sideways
 
 **The right button chooses the row before anything in the row hears of the press.** The table does that in the capture phase, so a menu that a row opens is about the chosen rows. A chosen row keeps the others, another one is chosen alone, and a press below the rows lets go of all. A press in a popover that was opened from a row does not count. `ui.menu` opens beside the button that it draws, so a menu at the pointer is `ui.popover(at: ..)` with `ui.entry`, as in `lab/state_table/search.blood`.
 
+**In another order the list keeps its place, not its rows.** A list holds the first row in view by its key, so a table at the top that was turned around used to follow file 1 to the other end. Thread 10 saw that on a Mac. Now `ui.heads` tells the list when the order it shows is another one, whoever changed it. That is what Apple's example for a sorted `NSTableView` does: it sorts, reloads and scrolls nowhere. The rows have to be in the new order in the same run, so a table that a job sorts still follows the row. So does a plain `ui.list` that the application sorts, for example by a select.
+
 What Blood refuses, and so shaped this:
 
 - A call that takes `mut me.columns` and a block that uses `me` is refused with `call_aliases`, also when it is `@inline`. So the header is a call of its own and not an argument of the table.
@@ -225,6 +227,7 @@ What goes through every row, once for each such action in 100,000 rows: choose a
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
 - What VoiceOver says about a table of which only some rows exist. The roles and notices are tested through `Mirror`, not on a Mac.
+- Where Finder scrolls to after a click on the name of a column.
 - Whether a range in Finder begins the same way after a click. Thread 10 chose the first row by typing its name.
 - A click with Ctrl on macOS, which other applications take for the right button. By its code, `pkg/platform/mac_view.blood` reports it as the left button with `ctrl`, so it chooses the row and opens no menu.
 - Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
