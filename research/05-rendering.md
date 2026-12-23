@@ -14,7 +14,7 @@
 | Antialiasing | Analytic coverage without screen derivatives |
 | Shadows | Closed form between the corners, six-point quadrature at the corners |
 | Color | Blend in encoded sRGB, mix gradients in sRGB or Oklab |
-| Frame buffers | Three sets, reused when a shared event says the GPU is done |
+| Frame buffers | Three sets, reused when the frame that used them is done or has failed |
 | Shaders | Structs generated from Blood, functions by hand |
 | Paths and icons | Outlines as coverage along their edge, worked out on the CPU and kept while it stays the same |
 
@@ -84,6 +84,7 @@ The tolerance is **1 of 255 in every channel of every pixel**, and every compare
 | Gallery at 1.5x | 1080 x 990 | 1 | 1.2% |
 | A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
 | `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
+| Nine icon files, twice each, in four frames that keep coverage | 540 x 120 | 0 | 0 |
 | An empty scene | 128 x 64 | 0 | 0 |
 
 Mistakes planted in the shader show that the tolerance is tight. Moving the edge of an arc by 0.02 pixels gives a difference of 5 to 7, and one shadow weight that is 1% off gives 2. Ignoring clips, borders, the opacity of groups or Oklab gives 129 to 255. Two plants stayed within 1: texel weights rounded to 1/256, as a sampler does it, and glyphs rounded to pixels at exactly one half. So the pictures do not prove those two choices necessary.
@@ -99,7 +100,7 @@ Warm frames at 3200 x 2000, best of 60, with no allocation in planning or encodi
 
 The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer.
 
-`MetalRenderer.present`, which draws into a window, worked in `lab.window`, as the platform thread reports. Outlines have not been drawn in a window yet (unverified).
+`MetalRenderer.present`, which draws into a window, works in `lab.window` (seen on that Mac). Outlines have not been drawn in a window yet (unverified).
 
 ## Shadows: exact except at the corners
 
@@ -133,9 +134,26 @@ Not done: Display P3, dithering of long gradients, and contrast adjustment for t
 
 ## Frame buffers
 
-Each of three frames in flight has one buffer per array. A frame signals an `MTLSharedEvent` with its number, and the CPU waits for that number before it writes to the same set again. Nothing needs a completion handler, which would call into Blood from a thread of Metal's.
+Each of three frames in flight has one buffer per array. Before the CPU writes to a set again, it waits until the frame that used it is done. Nothing needs a completion handler, which would call into Blood from a thread of Metal's. GPUI returns buffers to a shared pool from a completion handler (read, `metal_renderer.rs:588`). Texture changes are copied by the frame's own command buffer before its draws, so an earlier frame never sees a texel change.
 
-GPUI returns buffers to a shared pool from a completion handler (read, `metal_renderer.rs:588`). Texture changes are copied by the frame's own command buffer before its draws, so an earlier frame never sees a texel change.
+## When Metal or the GPU fails, a picture is lost and nothing else
+
+Verified with `lab/render_failures`, which replaces Objective-C methods at run time and so tests the renderer that programs use, on macOS 27.3 and the virtual GPU of a Mac satellite:
+
+| What goes wrong | What the user sees |
+|---|---|
+| Metal refuses something while the renderer is made | The program gets a `MetalError`, before a window opens |
+| Metal refuses a buffer, texture, encoder or drawable for a frame | The window keeps its picture, and `present` returns false |
+| The GPU does not finish earlier frames | The same. The first `present` takes 1 s to say so, and the next ones up to 20 ms |
+| The GPU fails a frame after `present` returned true | That picture is missing, or lacks new letters and images, **until the next frame is drawn** |
+
+- **Every call that may answer nil was refused once**: 21 in `new`, 23 in `present`, 25 in `render`. Each time the old scene still looked right, so nothing of the texture changes was applied, and the next frame drew the gallery as the CPU does.
+- **A frame that fails does not always set its event.** A command buffer that ran out of memory did, and one that Metal ended after 5.5 s of waiting did not (`lab.render_failures gpu`). So the renderer waits for the event in steps of 100 ms, asks the command buffer for its status after each, and gives up after a second. The code before this would have waited forever after three such frames in a row (from reading it).
+- **After two or three failures Metal ignores everything the same queue is given**, and a new queue works. So the renderer makes a new one after any failure.
+- While frames wait, no byte in any buffer changes and nothing is committed. The first frame after the wait works.
+- The texture changes of a failed frame are made again by the next, together with those that came after it. A GPU that fails 400 frames in a row does not make that list longer.
+- `waitUntilCompleted` did not return within two minutes from a shader that never ends, and then no program could use that GPU. Do not try this again: only a new machine helped.
+- **Not verified:** whether `waitUntilScheduled`, which `present` calls while a window is being resized, returns when the GPU hangs. A real GPU was not tested at all.
 
 ## Groups
 
@@ -221,8 +239,6 @@ Damaged files, all verified with `lab/render_icons`:
 - Positions are rounded to 1/256 of a pixel, because an outline that moves by whole pixels lands on almost the same part of one, but seldom on exactly the same. No pixel of the 200 icons changed at seven sizes.
 
 A list draws the same whatever it drew before: 300 random histories gave the same slots, patches and bytes as a new list (verified, `kept_tests.blood`).
-
-Metal has not drawn icons (unverified). No shader changed for them, and both renderers read the same coverage.
 
 ## Shapes that a view paints
 

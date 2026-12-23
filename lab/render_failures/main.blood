@@ -1,0 +1,340 @@
+namespace lab.render_failures
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn must(ok: bool, what: str) fails { Broken } { if !ok { fail Broken { what: what.clone() } } }
+
+/// A scene with its textures, and what the CPU renderer makes of it.
+priv struct Shot { scene: ichor.scene.Scene, list: ichor.scene.DrawList, updates: ichor.scene.TextureUpdates, want: ichor.render.Picture }
+
+priv fn shot(move scene: ichor.scene.Scene, move updates: ichor.scene.TextureUpdates, mut cpu: ichor.render.CpuRenderer) -> Shot {
+    let list = ichor.scene.DrawList.new()
+    list.build(scene, 2.0)
+    cpu.update(updates)
+    let want = ichor.render.Picture {}
+    cpu.render(scene, list, mut want)
+    Shot { scene, list, updates, want }
+}
+
+/// A small picture made of textures whose names the gallery uses for others, and one that it removes.
+priv fn small() -> (ichor.scene.Scene, ichor.scene.TextureUpdates) {
+    let u = ichor.scene.TextureUpdates.new()
+    let s = ichor.scene.Scene.new(ichor.core.Size { w: 90.0, h: 40.0 })
+    let page = ichor.scene.TextureId.mask_page(0)
+    let tile = ichor.scene.Tile { u: 2, v: 2, w: 16, h: 16 }
+    u.create(page, 20, 20)
+    let texels: Vec<u8> = []
+    for i in 0..256u32 { texels.push(i.to_u8()) }
+    u.write(page, tile, texels)
+    s.glyph_run(ichor.scene.ScopeId.window(), ichor.core.Point { x: 4.0, y: 4.0 }, [ichor.scene.Glyph { x: 0.0, y: 0.0, tile, texel: 0.5, texture: page, color: ichor.scene.Color.hex(0xffffff) }])
+    for n in [0u32, 7] {
+        let id = ichor.scene.TextureId.image(n)
+        u.create(id, 4, 4)
+        let pixels: Vec<u8> = []
+        for i in 0..64u32 { pixels.push(if i % 4 == 3 { 255 } else { (i * 3 + n * 9).to_u8() }) }
+        u.write(id, ichor.scene.Tile { u: 0, v: 0, w: 4, h: 4 }, pixels)
+        s.image(ichor.scene.ScopeId.window(), ichor.scene.Image.at(ichor.core.Rect { x: 20.0 + 4.0 * n.to_f32(), y: 4.0, w: 20.0, h: 20.0 }, id))
+    }
+    // The groups of the gallery are larger, so they need larger textures.
+    for _ in 0..3 {
+        s.begin_group(0.5)
+        for x in [70.0f32, 74.0] { s.quad(ichor.scene.ScopeId.window(), ichor.scene.Quad { fill: .Solid(ichor.scene.Color.hex(0xcc5533)), ..ichor.scene.Quad.at(ichor.core.Rect { x, y: 4.0, w: 8.0, h: 8.0 }) }) }
+        s.end_group()
+    }
+    (s, u)
+}
+
+priv fn close(gpu: ichor.render.Picture, cpu: ichor.render.Picture) -> bool { gpu.difference(cpu, 1).beyond == 0 }
+
+/// Refuses one call after the other while a renderer is made.
+priv fn make() needs { std.sys.Stdio, Rt, ichor.render.MetalCalls } fails { std.sys.IoError, Broken } {
+    let last = ""
+    for n in 1..1000u64 {
+        refuse_call(n)
+        let made = move (try ichor.render.MetalRenderer.new())
+        let left = calls_left()
+        refuse_call(0)
+        match move made {
+            .Ok(r) => {
+                ichor.render.MetalRenderer.release(move r)
+                must(left > 0, "new works without call $n")?
+                say("new: each of ${n - 1} calls refused, each time an error")?
+                return
+            }
+            .Err(ichor.render.MetalError { reason }) => {
+                must(left == 0, "new failed by itself: $reason")?
+                if reason != last { say("  call $n: $reason")? }
+                last = reason
+            }
+        }
+    }
+}
+
+/// Refuses one call after the other while the gallery is drawn after the small scene.
+priv fn draw(window: bool, layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let name = if window { "present" } else { "render" }
+    let nothing = ichor.scene.TextureUpdates.new()
+    let got = ichor.render.Picture {}
+    // Calls after whose refusal the textures of the gallery are there already.
+    let applied: Vec<u64> = []
+    for n in 1..1000u64 {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let gpu = ichor.render.MetalRenderer.new()?
+        defer ichor.render.MetalRenderer.release(move gpu)
+        gpu.attach(layer.raw)
+        // One frame for each set of buffers, so that the gallery has to replace every one of them.
+        for i in 0..3u32 { let _ = gpu.render(before.scene, before.list, if i == 0 { before.updates } else { nothing }, mut got)? }
+        must(close(got, before.want), "the small scene is wrong")?
+        refuse_call(n)
+        let worked = if window { gpu.present(layer.raw, after.scene, after.list, after.updates, n % 2 == 0) } else {
+            (try gpu.render(after.scene, after.list, after.updates, mut got)).is_ok()
+        }
+        let left = calls_left()
+        refuse_call(0)
+        if left > 0 {
+            must(worked, "$name failed by itself")?
+            // Only `render` has one: reading the pixels back comes after the frame is recorded.
+            must(if window { applied.is_empty() } else { applied == [n - 1] }, "$name applied textures and failed, at calls $applied")?
+            say("$name: each of ${n - 1} calls refused, each time a refusal and then the right pictures")?
+            return
+        }
+        must(!worked, "$name says it worked without call $n")?
+        let _ = gpu.render(before.scene, before.list, nothing, mut got)?
+        if !close(got, before.want) { applied.push(n) }
+        let _ = gpu.render(after.scene, after.list, after.updates, mut got)?
+        must(close(got, after.want), "$name without call $n does not draw the gallery later")?
+        must(gpu.present(layer.raw, after.scene, after.list, nothing, false), "$name without call $n ends all presents")?
+    }
+}
+
+/// Loses frames on the GPU and expects the right picture from the next one that works.
+priv fn lose(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let nothing = ichor.scene.TextureUpdates.new()
+    let got = ichor.render.Picture {}
+    for silent in [false, true] { for lost in 1..5u32 {
+        for later in 0..4u32 {
+            let pool = Rt.pool_push()
+            defer Rt.pool_pop(pool)
+            let gpu = ichor.render.MetalRenderer.new()?
+            defer ichor.render.MetalRenderer.release(move gpu)
+            gpu.attach(layer.raw)
+            let swaps = lose_frames(c, silent)?
+            // The textures of the small scene, then those of the gallery under the same names.
+            let first = gpu.present(layer.raw, before.scene, before.list, before.updates, false)
+            for n in 1..lost { first = first && gpu.present(layer.raw, after.scene, after.list, if n == 1 { after.updates } else { nothing }, n % 2 == 0) }
+            swap_back(swaps)
+            must(first, "a frame that the GPU will lose is refused")?
+            for _ in 0..later { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "a frame after a lost one is refused")? }
+            let want = if lost == 1 { before } else { after }
+            // It says so if a lost frame was among those it needed, and the next one is right.
+            if !(try gpu.render(want.scene, want.list, nothing, mut got)).is_ok() { let _ = gpu.render(want.scene, want.list, nothing, mut got)? }
+            must(close(got, want.want), "the picture is wrong after $lost lost frames and $later more")?
+        }
+    } }
+    say("lost frames: 1 to 4 in a row, then 0 to 3 good ones, with and without a signal: every texture is there again")?
+}
+
+/// Draws an endless film on a GPU that fails every frame.
+priv fn dead(c: Classes, layer: Obj, before: Shot, silent: bool) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    gpu.attach(layer.raw)
+    let film = ichor.scene.TextureUpdates.new()
+    film.create(ichor.scene.TextureId.image(1), 256, 256)
+    let picture = Vec.zeroed_u8(256 * 256 * 4)
+    let swaps = lose_frames(c, silent)?
+    let asked: [u64; 5] = [0; 5]
+    let slowest: u64 = 0
+    let frames: u64 = if silent { 40 } else { 400 }
+    for n in 0..frames + 1 {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        film.write(ichor.scene.TextureId.image(1), ichor.scene.Tile { u: 0, v: 0, w: 256, h: 256 }, picture)
+        let start = std.perf.now_ns()
+        must(gpu.present(layer.raw, before.scene, before.list, film, false), "a lost frame is refused")?
+        slowest = std.num.max(slowest, std.perf.now_ns() - start)
+        film.clear()
+        if n % (frames / 4) == 0 { asked[n / (frames / 4)] = std.perf.heap_bytes() }
+    }
+    swap_back(swaps)
+    say("a GPU that fails each of $frames frames ${if silent { "without" } else { "with" }} a signal: slowest present ${slowest / 1000} us, the second quarter asked the heap for ${(asked[2] - asked[1]) / 1000} KB and the last for ${(asked[4] - asked[3]) / 1000} KB")?
+}
+
+/// Shows many frames that work, which fails when finished frames keep their drawables.
+priv fn endure(layer: Obj, before: Shot) needs { std.sys.Stdio, Rt, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError } {
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    gpu.attach(layer.raw)
+    let slowest: u64 = 0
+    let refused: u64 = 0
+    let start = std.perf.now_ns()
+    let nothing = ichor.scene.TextureUpdates.new()
+    for n in 0..600u64 {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let from = std.perf.now_ns()
+        if !gpu.present(layer.raw, before.scene, before.list, if n == 0 { before.updates } else { nothing }, n % 7 == 0) { refused += 1 }
+        slowest = std.num.max(slowest, std.perf.now_ns() - from)
+    }
+    say("600 good frames: ${(std.perf.now_ns() - start) / 600_000} us each, slowest ${slowest / 1000} us, $refused refused")?
+}
+
+priv fn pause(device: Obj, ms: u64) needs { Rt } {
+    let never = Rt.event(device)
+    let _ = Rt.wait_for(never, 1, ms)
+    Rt.release(never)
+}
+
+/// Every byte in every buffer that the renderer made.
+priv fn memory(buffers: Obj) -> Vec<Vec<u8>> needs { Rt } {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..Rt.count(buffers) {
+        let b = Rt.at(buffers, i)
+        let bytes = Vec.zeroed_u8(Rt.length(b))
+        let n = std.ffi.CSize.from_u64(bytes.len())
+        Rt.take_bytes(mut bytes, Rt.contents(b), n)
+        all.push(move bytes)
+    }
+    all
+}
+
+/// Draws on a GPU that starts no work until `gate` opens. The renderer has to give up, leave alone what
+/// the waiting frames use, and go on once the GPU does. If the window is `closed`, that happens before.
+priv fn slow_frames(c: Classes, layer: Obj, before: Shot, after: Shot, buffers: Obj, gate: Obj, closed: bool) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let nothing = ichor.scene.TextureUpdates.new()
+    let got = ichor.render.Picture {}
+    let gpu = ichor.render.MetalRenderer.new()?
+    defer ichor.render.MetalRenderer.release(move gpu)
+    gpu.attach(layer.raw)
+    let _ = gpu.render(before.scene, before.list, before.updates, mut got)?
+    must(close(got, before.want), "the small scene is wrong")?
+
+    let gates = swap(c.queue, c"commandBuffer", c"ichorLabCommands", Bodies.gated().raw())?
+    for n in 0..3u64 { must(gpu.present(layer.raw, before.scene, before.list, nothing, false), "waiting frame $n is refused")? }
+    let bytes = memory(buffers)
+    let commits = swap(c.commands, c"commit", c"ichorLabCommit", Bodies.counted().raw())?
+    Rt.note(place(), Rt.selector(COMMITS), 0, 0)
+    // All of it in less than the five seconds after which Metal ends what waits.
+    for again in 0..20u32 {
+        let start = std.perf.now_ns()
+        let shown = gpu.present(layer.raw, after.scene, after.list, after.updates, closed)
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        must(!shown, "a frame is shown although the GPU waits")?
+        must(ms < (if again == 0 { 1500 } else { 20 }), "present takes $ms ms to say no")?
+    }
+    let from = std.perf.now_ns()
+    let reason = try { let _ = gpu.render(after.scene, after.list, after.updates, mut got)?; "it worked" } catch { ichor.render.MetalError { reason } => reason }
+    say("  the GPU waits: present says no 20 times, render says \"$reason\" after ${(std.perf.now_ns() - from) / 1_000_000} ms")?
+    must(Rt.noted(place(), Rt.selector(COMMITS)) == 0, "a refused frame reached the GPU")?
+    let now = memory(buffers)
+    for i in 0..bytes.len() { must(now[i] == bytes[i], "a refused frame wrote to a buffer that is in use")? }
+    swap_back([commits, gates])
+    if closed { return }
+
+    Rt.set_signaled(gate, 1)
+    // The GPU needs a moment for the three frames.
+    let _ = Rt.wait_for(gate, 2, 50)
+    must(gpu.present(layer.raw, after.scene, after.list, after.updates, false), "the first frame after the wait is refused")?
+    let _ = gpu.render(after.scene, after.list, nothing, mut got)?
+    must(close(got, after.want), "the gallery is wrong after the wait")?
+}
+
+priv fn slow(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let .Some(device) = Rt.device() else { fail Broken { what: "this machine has no Metal device" } }
+    for closed in [false, true] {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let buffers = Rt.new(Rt.array_class())
+        Rt.note(place(), Rt.selector(BUFFERS), buffers.raw, 0)
+        let gate = Rt.event(device)
+        Rt.note(place(), Rt.selector(GATE), gate.raw, 0)
+        let lists = swap(c.device, c"newBufferWithLength:options:", c"ichorLabBuffer:options:", Bodies.listed().raw())?
+        slow_frames(c, layer, before, after, buffers, gate, closed)?
+        Rt.set_signaled(gate, 1)
+        let _ = Rt.wait_for(gate, 2, 300)
+        swap_back([lists])
+        Rt.release(buffers)
+        Rt.release(gate)
+    }
+    say("a slow GPU: nothing that a waiting frame uses was written to, and the first frame after it works")?
+}
+
+/// Lets Metal end one to three frames for real: each waits for something that never comes. The first
+/// brings the textures of the gallery.
+priv fn time_out(c: Classes, layer: Obj, before: Shot, after: Shot) needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let .Some(device) = Rt.device() else { fail Broken { what: "this machine has no Metal device" } }
+    let nothing = ichor.scene.TextureUpdates.new()
+    let got = ichor.render.Picture {}
+    for lost in 1..4u32 {
+        let pool = Rt.pool_push()
+        defer Rt.pool_pop(pool)
+        let gpu = ichor.render.MetalRenderer.new()?
+        defer ichor.render.MetalRenderer.release(move gpu)
+        gpu.attach(layer.raw)
+        let _ = gpu.render(before.scene, before.list, before.updates, mut got)?
+        let gate = Rt.event(device)
+        defer Rt.release(gate)
+        Rt.note(place(), Rt.selector(GATE), gate.raw, 0)
+        let gates = swap(c.queue, c"commandBuffer", c"ichorLabCommands", Bodies.gated().raw())?
+        for n in 0..lost { must(gpu.present(layer.raw, after.scene, after.list, if n == 0 { after.updates } else { nothing }, false), "a frame that will fail is refused")? }
+        swap_back([gates])
+        // The next frames are recorded before Metal ends the ones before them, so they may lack textures.
+        let start = std.perf.now_ns()
+        let refused: u64 = 0
+        while refused < 200 && !gpu.present(layer.raw, after.scene, after.list, nothing, false) {
+            refused += 1
+            pause(device, 100)
+        }
+        let shown = (std.perf.now_ns() - start) / 1_000_000
+        let tries: u64 = 0
+        let right = false
+        while tries < 200 && !right {
+            tries += 1
+            let reason = try { let _ = gpu.render(after.scene, after.list, nothing, mut got)?; "worked" } catch { ichor.render.MetalError { reason } => reason }
+            right = reason == "worked"
+            must(!right || close(got, after.want), "a wrong picture counts as drawn")?
+            if !right { pause(device, 100) }
+        }
+        say("  $lost frames that Metal ends: present works after $refused refusals and $shown ms, render at try $tries and ${(std.perf.now_ns() - start) / 1_000_000} ms")?
+        must(right, "the GPU does not come back after a real failure")?
+        for _ in 0..6 { must(gpu.present(layer.raw, after.scene, after.list, nothing, false), "a present after a real failure is refused")? }
+    }
+    say("real failures: the picture and its textures come back")?
+}
+
+priv fn failures() needs { std.sys.Stdio, Rt, Bodies, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    let cpu = ichor.render.CpuRenderer.new()
+    let (scene, updates) = small()
+    let before = shot(move scene, move updates, mut cpu)
+    let gallery = ichor.scene.Scene.new(ichor.core.Size {})
+    lab.render_gallery.paint(mut gallery)
+    let changes = lab.render_gallery.textures()
+    changes.remove(ichor.scene.TextureId.image(7))
+    let after = shot(move gallery, move changes, mut cpu)
+    let c = classes()?
+    let layer = Rt.new(Rt.layer_class())
+    endure(layer, before)?
+    slow(c, layer, before, after)?
+    time_out(c, layer, before, after)?
+    let swaps = refusals(c)?
+    make()?
+    draw(true, layer, before, after)?
+    draw(false, layer, before, after)?
+    swap_back(swaps)
+    let status = swap(c.commands, c"status", c"ichorLabStatus", Bodies.failed().raw())?
+    lose(c, layer, before, after)?
+    dead(c, layer, before, false)?
+    dead(c, layer, before, true)?
+    swap_back([status])
+    say("nothing is wrong")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, ichor.render.MetalError, Broken } {
+    if !(std.os.target() is .MacOs) { return say("Metal needs a Mac.")? }
+    provide { Rt, Bodies, ichor.render.MetalCalls } {
+        let args = std.os.args()
+        if args.len() == 0 { failures()? } else { broken_gpu()? }
+    }
+}
