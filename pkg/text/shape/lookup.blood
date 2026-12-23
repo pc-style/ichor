@@ -215,7 +215,7 @@ priv fn same_row(a: [u64], b: [u64]) -> bool {
 priv fn gather_live(set: LookupSet, mut b: ShapeBuffer) {
     let rows = set.rows.view_of()
     let starts = set.starts.view_of()
-    b.left -= (b.slots.len() * (3 + set.words)).to_i64()
+    spend_steps(mut b, b.slots.len() * (3 + set.words))
     b.active.clear()
     for i in 0..b.slots.len() {
         let g = b.slots[i].glyph.to_u64()
@@ -258,7 +258,7 @@ priv fn run_lookups(f: Face, set: LookupSet, mut b: ShapeBuffer, gpos: bool) {
         let l = set.lookups[t.lookup]
         // This lookup and all before it are behind us, whatever they bring in.
         from = l.end
-        b.left -= b.active.len().to_i64() * 2 + TRY_STEPS
+        spend_steps(mut b, (b.active.len() + 1) * TRY_STEPS)
         // A substitution can bring in glyphs that later lookups start on.
         if apply_lookup(f, mut b, set, l, gpos) && !gpos { gather_live(set, mut b) }
     }
@@ -384,7 +384,7 @@ priv fn next_match(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64, by: Test, bas
     while k < b.slots.len() {
         let s = b.slots[k]
         if skips(l, d, s) {
-            b.left -= 1
+            spend_steps(mut b, 1)
             k += 1
             continue
         }
@@ -402,7 +402,7 @@ priv fn previous_match(d: [u8], mut b: ShapeBuffer, l: Lookup, i: u64, by: Test,
         k -= 1
         let s = b.slots[k]
         if skips(l, d, s) {
-            b.left -= 1
+            spend_steps(mut b, 1)
             continue
         }
         if passes(d, by, base, want, s.glyph) { return k }
@@ -498,8 +498,9 @@ priv fn apply_context(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, c
     if set_offset == 0 { return false }
     let rules = at + set_offset
     let count = u16_at(d, rules).to_u64()
-    b.left -= count.to_i64() * TRY_STEPS
+    spend_steps(mut b, count * TRY_STEPS)
     for r in 0..count {
+        if b.left < 0 { return false }
         let p = rules + u16_at(d, rules + 2 + r * 2).to_u64()
         let rule = ContextRule {
             by: if format == 1 { .Glyph } else { .Class },
@@ -533,7 +534,7 @@ priv fn apply_context(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, c
 /// Matches one rule and, when it fits, runs the lookups it names.
 priv fn apply_rule(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, r: ContextRule, gpos: bool, depth: u32) -> bool {
     let d: [u8] = f.data
-    if r.input_count > MAX_CONTEXT || b.left < 0 { return false }
+    if r.input_count > MAX_CONTEXT { return false }
     let m = Matched { at: [0; 64], count: r.input_count }
     m.at[0] = i.to_u32()
     let k = i
@@ -545,19 +546,19 @@ priv fn apply_rule(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, r: ContextRul
     let last = k
     k = i
     for n in 0..r.back_count {
-        b.left -= TRY_STEPS
         k = previous_match(d, mut b, l, k, r.by, r.back_base, u16_at(d, r.back + n * 2))
         if k == NO_SLOT { return false }
+        spend_steps(mut b, TRY_STEPS)
     }
     k = last
     for n in 0..r.ahead_count {
-        b.left -= TRY_STEPS
         k = next_match(d, mut b, l, k, r.by, r.ahead_base, u16_at(d, r.ahead + n * 2), std.u32.MAX, false)
         if k == NO_SLOT { return false }
+        spend_steps(mut b, TRY_STEPS)
     }
     let end = last + 1
     if depth < MAX_LOOKUP_DEPTH {
-        b.left -= r.record_count.to_i64() * TRY_STEPS
+        spend_steps(mut b, r.record_count * TRY_STEPS)
         for n in 0..r.record_count {
             // Lookups that call one another could go on for ever.
             if b.left <= 0 { break }
@@ -613,16 +614,21 @@ priv fn read_subtable(f: Face, l: Lookup, i: u64, gpos: bool) -> Subtable {
 /// Runs a lookup that a context calls at one slot: the first subtable that applies wins.
 priv fn apply_lookup_at(f: Face, mut b: ShapeBuffer, l: Lookup, i: u64, gpos: bool, depth: u32) -> bool {
     for s in 0..u16_at(f.data, l.at + 4).to_u64() {
-        if b.left <= 0 { return false }
+        if !spend_try(mut b) { return false }
         if apply_subtable(f, mut b, l, read_subtable(f, l, s, gpos), i, gpos, depth) { return true }
     }
     false
 }
 
+/// Takes one try from what the run may still cost. False when nothing is left.
+@inline
+priv fn spend_try(mut b: ShapeBuffer) -> bool {
+    spend_steps(mut b, TRY_STEPS)
+    b.left >= 0
+}
+
 @inline
 priv fn apply_subtable(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64, gpos: bool, depth: u32) -> bool {
-    b.left -= TRY_STEPS
-    if b.left < 0 { return false }
     b.next = i + 1
     if gpos { position(f, mut b, l, t, i, depth) } else { substitute(f, mut b, l, t.at, i, depth) }
 }
@@ -636,6 +642,8 @@ priv fn apply_planned(f: Face, mut b: ShapeBuffer, set: LookupSet, l: Lookup, i:
     let k = next_column(set.starts, row, l.first, l.end)
     while k < l.end {
         if apply_subtable(f, mut b, l, set.subtables[k], i, gpos, 0) { return true }
+        // One that applies moves the scan on, which `run_lookups` has counted.
+        if !spend_try(mut b) { return false }
         k = next_column(set.starts, row, k + 1, l.end)
     }
     false
@@ -660,6 +668,7 @@ priv fn apply_lookup(f: Face, mut b: ShapeBuffer, set: LookupSet, l: Lookup, gpo
     let applied = false
     if !gpos && l.kind == 8 {
         let i = b.slots.len()
+        spend_steps(mut b, i)
         while i > 0 {
             i -= 1
             if can_start(set, l, b.slots[i].glyph) && apply_planned(f, mut b, set, l, i, gpos) { applied = true }
