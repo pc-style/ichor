@@ -18,6 +18,16 @@ pub struct Explore {
     pub answers: fn(str) -> Vec<Reply> = usual_answers()
     /// How far to drag sliders, to the left and to the right.
     pub drag: i32 = 20
+    /// Presses controls with these roles and goes on while the button is down, and lets go over any of them.
+    pub holds: Vec<ichor.access.Role> = []
+    /// How far to turn the wheel over whatever scrolls.
+    pub wheel: Vec<i32> = []
+    /// What the input method shows before it is done, and may give in the end.
+    pub compose: Vec<str> = []
+    /// Sizes to give the window.
+    pub sizes: Vec<(u32, u32)> = []
+    /// Goes to another window and back.
+    pub leaves: bool = false
     /// Prints the way to each step before doing it. A trap in the app, such as an index out of range,
     /// ends the test at once, and the last line printed is then the shortest way to it.
     pub trace: bool = false
@@ -35,7 +45,8 @@ pub fn echo_or_error(what: str) -> Vec<Reply> { [.Done(what.clone()), .Failed("f
 pub enum Outcome {
     /// Every reachable screen was visited and no step broke a rule.
     Proved { states: u32, steps: u64, depth: u32 }
-    /// No step broke a rule, but there are more screens than were visited.
+    /// No step broke a rule, but there are more screens than were visited, or some that look the same go
+    /// on in different ways (`Stage.has_double`).
     Passed { states: u32, steps: u64, depth: u32, walked: u64 }
     Broken(Broken)
 }
@@ -54,9 +65,22 @@ pub struct Broken {
 /// Everything worth trying on the screen `s`, in reading order.
 pub fn Snapshot.choices(s: Snapshot, o: Explore, mut out: Vec<Step>) {
     let top = s.top_modal()
+    let held = s.hands.held
+    for (w, h) in o.sizes { if s.nodes[0].rect.w != w.to_f32() || s.nodes[0].rect.h != h.to_f32() { out.push(.Resize { w, h }) } }
+    if o.leaves { out.push(if s.hands.away { .Return } else { .Leave }) }
     for i in 0..s.nodes.len().to_u32() {
         let n = s.nodes[i]
+        if n.scrolls && s.hidden_by(i) is .None { for dy in o.wheel { out.push(.Wheel { target: s.target(i), dy }) } }
         if n.disabled { continue }
+        let holds = o.holds.contains(n.role) && s.reach(s.target(i)) is .Ok(_)
+        if held {
+            if holds {
+                out.push(.MoveTo(s.target(i)))
+                out.push(.Drop(s.target(i)))
+            }
+            continue
+        }
+        if holds { out.push(.Hold(s.target(i))) }
         if (n.focusable || n.role.acts()) && s.hidden_by(i) is .Some(a) {
             if a != 0 { out.push(.ScrollTo(s.target(i))) }
             continue
@@ -71,12 +95,21 @@ pub fn Snapshot.choices(s: Snapshot, o: Explore, mut out: Vec<Step>) {
             out.push(.Drag { target: s.target(i), dx: -o.drag, dy: 0 })
             out.push(.Drag { target: s.target(i), dx: o.drag, dy: 0 })
         }
-        if n.role == .TextField && n.focused {
+        if n.role == .TextField && n.focused && s.hands.composing.is_empty() {
             if n.value.len() < o.longest { out.push(.Type(o.text.clone())) }
             if n.value != "" { out.push(.Press("Backspace")) }
         }
     }
-    for key in o.keys { out.push(.Press(key.clone())) }
+    let room = match s.focus() { .Some(i) => s.nodes[i].value.len() < o.longest || !s.hands.composing.is_empty(), .None => false }
+    if s.hands.caret is .Some(_) && room {
+        for text in o.compose {
+            if text != s.hands.composing { out.push(.Compose(text.clone())) }
+            if !s.hands.composing.is_empty() { out.push(.Commit(text.clone())) }
+        }
+        if !s.hands.composing.is_empty() { out.push(.Compose("")) }
+    }
+    // The input method takes the keys while it has something unfinished.
+    if s.hands.composing.is_empty() { for key in o.keys { out.push(.Press(key.clone())) } }
     for i in 0..s.pending.len() {
         let nth: u32 = 0
         let all: u32 = 0
@@ -196,7 +229,9 @@ pub fn replay_steps<P: Stage<S>, S: Eq + Clone + Storable>(p: P, start: S, steps
 priv fn fit(step: Step, seen: Snapshot) -> Step {
     if step is .Finish { what, reply, .. } && !seen.pending.is_empty() {
         for r in seen.pending { if r.what == what { return step.clone() } }
-        return .Finish { what: seen.pending[0].what.clone(), nth: 0, reply: reply.clone() }
+        let oldest = seen.pending[0].what.clone()
+        // An answer that repeats the name of its request goes on doing that.
+        return .Finish { what: oldest.clone(), nth: 0, reply: if reply == .Done(what.clone()) { .Done(oldest) } else { reply.clone() } }
     }
     step.clone()
 }
@@ -262,6 +297,8 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
     let _ = visited.add(start.clone(), 0, .Wait(0), 0)
     let steps: u64 = 0
     let next: u32 = 0
+    // Equal states go on the same way, so one of them stands for all.
+    let sure = !p.has_double(start)
     let choices: Vec<Step> = []
     while next < visited.len() && visited.len() <= o.states {
         let at: S = visited.states[next].clone()
@@ -276,19 +313,22 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             if step_fault(p, at, rules, seen, step, shown) is .Some((rule, why)) {
                 let path = visited.path(next)
                 path.push(step.clone())
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: true, screen: shown.text(.Layout) })
+                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: sure, screen: shown.text(.Layout) })
             }
-            // This depends on nothing but the state, so once for each is enough.
-            if visited.add(after, next, step, depth + 1) && state_fault(p, visited.states[visited.len() - 1], shown) is .Some((rule, why)) {
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(visited.len() - 1), shortest: true, screen: shown.text(.Layout) })
+            // The rest depends on nothing but the state, so once for each is enough.
+            if !visited.add(after, next, step, depth + 1) { continue }
+            let new = visited.len() - 1
+            if p.has_double(visited.states[new]) { sure = false }
+            if state_fault(p, visited.states[new], shown) is .Some((rule, why)) {
+                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(new), shortest: sure, screen: shown.text(.Layout) })
             }
         }
         next += 1
     }
     let depth = visited.links[visited.len() - 1].depth
-    if next == visited.len() { return .Proved { states: next, steps, depth } }
+    if next == visited.len() && sure { return .Proved { states: next, steps, depth } }
     // Every state at a smaller depth than the next one was expanded, so no shorter failure exists.
-    let searched = visited.links[next].depth
+    let searched = if next < visited.len() { visited.links[next].depth } else { depth }
     let walked: u64 = 0
     let rng = std.rand.seeded(o.seed)
     for _ in 0..o.walks {
@@ -308,7 +348,7 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             if wrong(p, at, after, rules, seen, step, shown) is .Some((rule, why)) {
                 let found = Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: false, screen: "" }
                 let small = shrink(p, start, found, rules, o)
-                small.shortest = small.steps.len() <= searched.to_u64() + 1
+                small.shortest = sure && small.steps.len() <= searched.to_u64() + 1
                 return .Broken(small)
             }
             at = after
@@ -353,6 +393,8 @@ pub fn explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rul
 /// Like `explore`, and also fails when there were too many screens to visit all of them.
 pub fn prove<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore = Explore {}) needs { std.test.Asserts } {
     if explore(p, start, rules, o) is .Passed { states, .. } {
-        report("not proved: more than $states screens; raise `states:` or make the app under test smaller\n")
+        report(if states > o.states { "not proved: more than $states screens; raise `states:` or make the app under test smaller\n" } else {
+            "not proved: two jobs ask for the same thing and one of them has not begun, so equal screens can go on in different ways\n"
+        })
     }
 }
