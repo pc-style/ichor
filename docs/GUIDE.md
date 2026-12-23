@@ -228,7 +228,7 @@ Code gets colors when the document knows its language: `ichor.edit.Document.new(
 
 To mark what a compiler has found, call `me.text.put_notes(found, stamp)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.stamp()` when you ask for it. That number names what the text says. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since or the user has opened another file, and you check again. A note moves with its text and goes when its first or its last character does.
 
-The editor shows what a note says in a box beside its letter, while the pointer is there. `me.text.go_to_note()` takes the caret to the next note and shows that box too, and `go_to_note(true)` goes back to the one before. Bind a key to it. Here that is Cmd and ', as in Xcode, and Shift goes back:
+The editor shows what a note says in a box beside its letter, once the pointer has rested there for half a second. `me.text.go_to_note()` takes the caret to the next note and shows that box too, and `go_to_note(true)` goes back to the one before. Bind a key to it. Here that is Cmd and ', as in Xcode, and Shift goes back:
 
 ```blood lab/guide/writing.blood
 fn source(mut ui: ichor.Ui, mut me: Source) {

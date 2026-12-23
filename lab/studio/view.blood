@@ -1,0 +1,151 @@
+/// The window.
+namespace studio
+
+const PAPER: ichor.Color = ichor.Color.hex(0x0d1117)
+const PANEL: ichor.Color = ichor.Color.hex(0x161b22)
+const LIT: ichor.Color = ichor.Color.hex(0x21262d)
+const ACCENT: ichor.Color = ichor.Color.hex(0x1f4f9e)
+const QUIET: ichor.Color = ichor.Color.hex(0x8b949e)
+const WRONG: ichor.Color = ichor.Color.hex(0x5c1f24)
+
+const WINDOW: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), fill: PAPER, text_size: 13.0 }
+const CODE: ichor.Style = ichor.Style { font: .Mono, fill: PAPER, radius: 0.0, border: 0.0, ring: ichor.Color {}, ..ichor.EDITOR }
+
+pub fn studio(mut ui: ichor.Ui, mut me: Studio) {
+    menus(mut ui)
+    try {
+        for c in COMMANDS { if me.can(c.act) { ui.on_action(c.act) { me.run(c.act) }? } }
+        ui.column(WINDOW) { ui =>
+            palette(mut ui, mut me)?
+            ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+                if me.side_open {
+                    ui.column(width: .Fixed(me.side), min_width: 120.0, height: .Fill(1.0), fill: PANEL) { ui => tree(mut ui, mut me)? }
+                    ui.divider("Files", mut me.side)?
+                }
+                ui.column(width: .Fill(1.0), min_width: 240.0, height: .Fill(1.0)) { ui =>
+                    if !me.tabs.is_empty() || me.saves() { tabs(mut ui, mut me)? }
+                    file(mut ui, mut me)?
+                }
+            }
+        }
+        if me.choosing {
+            ui.open_files(folders: true) { paths =>
+                me.choosing = false
+                if !paths.is_empty() { me.list(paths[0]) }
+            }?
+        }
+        for i in 0..me.tabs.len() {
+            let (unsaved, stamp, saving) = (!me.tabs[i].is_safe(), me.tabs[i].text.stamp(), me.tabs[i].save_state())
+            ui.keyed(me.tabs[i].id) { ui => ui.before_close(mut me.tabs[i].leaving, unsaved, stamp, saving) }
+        }
+        // The window waits for these too. When a save fails, its tab is back and asks.
+        for i in 0..me.closed.len() { ui.keyed(me.closed[i].id) { ui => ui.before_close(mut me.closed[i].leaving, false, 0u64, .Running) } }
+        if std.slice.find_index(me.tabs, { t => t.leaving is .Asks || me.closing == .Some(t.id) }) is .Some(i) { question(mut ui, mut me, i)? }
+    } catch { ichor.Done {} => {} }
+}
+
+/// Asks what to do with a tab that has unsaved work, before it or the window closes.
+fn question(mut ui: ichor.Ui, mut me: Studio, i: u64) fails { ichor.Done } {
+    let name = name_of(me.tabs[i].path).to_owned()
+    ui.modal("Save changes to $name?") { ui =>
+        ui.on_dismiss() { me.stay(i) }?
+        ui.text("Save changes to $name?", text_size: 15.0)
+        problem(mut ui, mut me, i)?
+        ui.row(gap: 8.0) { ui =>
+            ui.button("Save") { me.save(i) }?
+            ui.button("Don't Save") { if me.closing.is_some() { me.drop_tab(i) } else { me.tabs[i].leaving = .Yes } }?
+            ui.button("Cancel") { me.stay(i) }?
+        }
+    }
+}
+
+/// Neither the tab nor the window closes.
+fn Studio.stay(mut me: Studio, i: u64) {
+    me.closing = .None
+    me.tabs[i].leaving = .No
+}
+
+/// Why a file was not saved, and what can be done about it.
+fn problem(mut ui: ichor.Ui, mut me: Studio, i: u64) fails { ichor.Done } {
+    let .Ready(why) = me.tabs[i].saving else { return }
+    let changed = why is .Changed
+    let text = match why { .Failed(text) => text.clone(), .Changed => "${name_of(me.tabs[i].path)} has changed on the disk since it was read." }
+    ui.row(width: .Fill(1.0), pad: ichor.Edges.xy(12.0, 6.0), gap: 8.0, align_y: .Center, fill: WRONG) { ui =>
+        ui.role(.Alert, text)
+        ui.text(text, width: .Fill(1.0))
+        if changed {
+            ui.button("Save Anyway") { me.save(i, true) }?
+            ui.button("Read Again") { me.read(i) }?
+        }
+    }
+}
+
+/// The name of a file, and then in gray the folder that it is in.
+fn file_name(mut ui: ichor.Ui, path: str) {
+    let name = name_of(path).to_owned()
+    ui.row(width: .Fill(1.0), gap: 8.0) { ui =>
+        ui.text(name, max_lines: 1)
+        if name.len() < path.len() { ui.text(path[..path.len() - name.len() - 1].clone(), color: QUIET, max_lines: 1, width: .Fill(1.0)) }
+    }
+}
+
+const TAB: ichor.Style = ichor.Style { pad: ichor.Edges { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }, gap: 8.0, align_y: .Center, color: QUIET, hover: ichor.Tint { fill: LIT } }
+const FRONT_TAB: ichor.Style = ichor.Style { fill: PAPER, color: ichor.Color.hex(0xe6edf3), hover: ichor.Tint { fill: PAPER }, ..TAB }
+const CROSS: ichor.Style = ichor.Style { pad: ichor.Edges.xy(5.0, 1.0), radius: 4.0, hover: ichor.Tint { fill: ichor.Color.hex(0x30363d) } }
+
+/// The open files. "Saving" also says why a window that somebody closes is still there.
+fn tabs(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), fill: PANEL, align_y: .Center) { ui =>
+        ui.row(width: .Fill(1.0), scroll_x: true) { ui =>
+            ui.role(.TabList, "Open files")
+            for i in 0..me.tabs.len() {
+                let on = me.tabs[i].id == me.front
+                ui.keyed(me.tabs[i].id) { ui =>
+                    ui.row(if on { FRONT_TAB } else { TAB }) { ui => tab(mut ui, mut me, i, on)? }
+                }
+            }
+        }
+        if me.saves() { ui.text("Saving", pad: ichor.Edges.xy(12.0, 6.0), color: QUIET) }
+    }
+}
+
+/// Whether a save is on its way.
+fn Studio.saves(me: Studio) -> bool { !me.closed.is_empty() || me.tabs.any({ t => t.saving.waiting() }) }
+
+fn tab(mut ui: ichor.Ui, mut me: Studio, i: u64, on: bool) fails { ichor.Done } {
+    let (name, saved) = (name_of(me.tabs[i].path).to_owned(), me.tabs[i].text.is_saved())
+    ui.role(.Tab, if saved { name } else { "$name, not saved" }, selected: .Some(on))
+    // Tab stops at the bar once, as in `ui.tabs`.
+    ui.on_click(focus_on_click: false, focus_on_tab: on) { me.write_in(i) }?
+    ui.text(name)
+    if !saved { ui.text("●", text_size: 9.0) }
+    ui.row(CROSS) { ui =>
+        ui.role(.Button, "Close $name")
+        ui.on_click(focus_on_click: false, focus_on_tab: false) { me.close(i) }?
+        ui.text("×")
+    }
+}
+
+/// The file in front.
+fn file(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    let .Some(i) = me.place(me.front) else { return }
+    problem(mut ui, mut me, i)?
+    ui.keyed(me.front) { ui =>
+        match me.tabs[i].reading {
+            .Ready(.None) => ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+                ui.on_key() { k => me.indent(k) }?
+                ui.editor(name_of(me.tabs[i].path), mut me.tabs[i].text, style: CODE, numbers: true, target: me.tabs[i].to_text)?
+            }
+            .Ready(.Some(why)) => ui.text(why, pad: ichor.Edges.all(16.0))
+            .Idle | .Waiting(_) => ui.text("Loading", pad: ichor.Edges.all(16.0), color: QUIET)
+        }
+    }
+}
+
+/// The Tab key writes spaces, and does not go to the next control as it does in a form.
+fn Studio.indent(mut me: Studio, k: ichor.event.Key) -> bool {
+    if !k.down || !(k.name is .Tab) || k.mods != (ichor.event.Mods {}) { return false }
+    let i = me.place(me.front) ?? return false
+    me.tabs[i].text.insert("    ")
+    true
+}

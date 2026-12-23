@@ -1,0 +1,109 @@
+/// When the pointer opens a tooltip, or the box with what an editor says about a letter: once it has rested there for a
+/// while. A hand on its way to something else opens nothing, and neither does the wheel.
+namespace ichor
+
+/// Something that has an explanation: a container with a tooltip, or a letter in an editor.
+@derive(Copy, Eq)
+struct Subject { node: ichor.core.NodeId, letter: Option<u32> }
+
+@derive(Copy)
+struct Tips {
+    /// What the pointer is on.
+    on: Option<Subject> = .None
+    /// When its explanation opens if the pointer stays, or none once it has.
+    due: Option<u64> = .None
+    /// One has just closed, and until then the next one opens at once.
+    warm: u64 = 0
+}
+
+/// How long the pointer has to rest, in nanoseconds.
+priv const WAIT: u64 = 500_000_000
+/// How long somebody who reads one explanation after the other may take from one to the next.
+priv const GRACE: u64 = 300_000_000
+
+/// Whether the pointer has opened an explanation and no key has closed it.
+priv fn Ui.has_tip(ui: Ui) -> bool { ui.tips.on is .Some(s) && ui.tips.due is .None && (s.letter is .None || ui.tip is .Some(_)) }
+
+/// Whether the pointer has opened the tooltip of the container.
+fn Ui.explains(ui: Ui, of: ichor.core.NodeId) -> bool {
+    // The program can bring something further in under a pointer that rests, and that has to wait.
+    ui.tips.on is .Some(s) && ui.tips.due is .None && ui.is_pointed(of) && !ui.input.presses(of) && ui.holds(of.slot, s.node.slot)
+}
+
+/// When a tooltip or the box of a note opens because the pointer rests where it is, or none.
+pub fn Ui.explains_at(ui: Ui) -> Option<u64> { ui.tips.due }
+
+/// What the pointer is on at a point of the window. Of containers inside each other it is the innermost.
+priv fn Ui.subject_at(mut ui: Ui, at: ichor.Point) -> Option<Subject> {
+    if !ui.unders.is_empty() && ui.tip_at(at) is .Some(t) { return .Some(Subject { node: t.editor, letter: .Some(t.at) }) }
+    let found: Option<ichor.core.NodeId> = .None
+    for l in ui.above.layers {
+        if !(ui.nodes[l.id.slot.to_u64()].layer is .Tooltip(_)) { continue }
+        let of = ui.tree.id_at(ui.tree.parent_of(l.id.slot))
+        if ui.is_pointed(of) && (found is .None || found is .Some(f) && ui.holds(f.slot, of.slot)) { found = .Some(of) }
+    }
+    if found is .Some(node) { .Some(Subject { node, letter: .None }) } else { .None }
+}
+
+/// Notes what the pointer is on after an event of the pointer. While one explanation is open, and for a moment after it
+/// has closed, the next one opens at once. Nothing opens while a button is held.
+fn Ui.point_at_tip<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.Point, kind: ichor.event.PointerKind, view: fn(mut Ui, mut S) -> ()) {
+    if kind is .Leave {
+        ui.tips = Tips {}
+        return ui.show_tip(mut state, .None, view)
+    }
+    if !(kind is .Move) || ui.input.state.held != 0 { return }
+    let on = ui.subject_at(at)
+    if on == ui.tips.on { return }
+    let had = ui.has_tip()
+    let opens = on is .Some(_) && (had || ui.now < ui.tips.warm)
+    ui.tips.on = on
+    ui.tips.due = if on is .Some(_) && !opens { .Some(ui.now + WAIT) } else { .None }
+    ui.show_tip(mut state, if opens { on } else { .None }, view)
+    // Nothing may be said about a letter although it has a line.
+    if had && !ui.has_tip() { ui.tips.warm = ui.now + GRACE }
+}
+
+/// Does the same after a turn of the wheel. What that brings under the pointer does not open, also not after a while: the
+/// pointer has to move first.
+fn Ui.scroll_tip<S: std.Storable>(mut ui: Ui, mut state: S, at: ichor.Point, view: fn(mut Ui, mut S) -> ()) {
+    ui.tips.warm = 0
+    if ui.tips.on is .None || ui.has_tip() && ui.subject_at(at) == ui.tips.on { return }
+    ui.tips = Tips {}
+    ui.dirty = true
+    ui.show_tip(mut state, .None, view)
+}
+
+/// Forgets what the pointer is on if nothing has opened yet, for somebody who goes on by key or presses.
+fn Ui.end_wait(mut ui: Ui) { if ui.tips.due is .Some(_) { ui.tips = Tips {} } }
+
+/// Opens what the pointer has rested on for long enough. `follow` has to come after it.
+fn Ui.open_tip<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let due = ui.tips.due ?? return
+    if ui.now < due { return }
+    // The program may have moved something else under the pointer since.
+    let on: Option<Subject> = if ui.input.state.pointer is .Some(p) { ui.subject_at(p) } else { .None }
+    if on != ui.tips.on { return ui.end_wait() }
+    ui.tips.due = .None
+    ui.show_tip(mut state, on, view)
+}
+
+/// Notes at the end of an event that a container with a tooltip is no longer under the pointer, or that an editor is
+/// gone. The box of a note has its own rules for when it closes.
+fn Ui.leave_tip(mut ui: Ui) {
+    let s = ui.tips.on ?? return
+    if if s.letter is .Some(_) { ui.tree.contains(s.node) } else { ui.is_pointed(s.node) } { return }
+    // After a drag to somewhere else nobody is reading.
+    ui.tips = Tips { warm: if ui.tips.due is .None && ui.input.state.held == 0 { ui.now + GRACE } else { 0 } }
+}
+
+/// Opens the box for a letter, and closes the one that was open. A tooltip is always there, and only shows from now on.
+priv fn Ui.show_tip<S: std.Storable>(mut ui: Ui, mut state: S, on: Option<Subject>, view: fn(mut Ui, mut S) -> ()) {
+    if on is .Some(_) { ui.dirty = true }
+    let tip: Option<Tip> = if on is .Some(s) && s.letter is .Some(at) { .Some(Tip { editor: s.node, at }) } else { .None }
+    if tip is .None && ui.tip is .None { return }
+    ui.tip = tip
+    ui.describe(mut state, view)
+    ui.settle_view(mut state, view)
+    ui.fit(mut state, view)
+}
