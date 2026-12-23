@@ -1,0 +1,177 @@
+/// Controls for a number between two others: the slider, which the user moves, and the progress bar.
+namespace ichor
+
+pub struct SliderOptions {
+    /// The values at the left and at the right end.
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+    /// The slider takes only values that are a whole number of steps away from `from`, and an arrow key moves
+    /// it by one. With 0 it takes every value, and an arrow key moves it by a twentieth of the way.
+    pub step: f32 = 0.0
+    pub style: Style = SLIDER
+    pub colors: Palette = Palette {}
+    /// Shown, but takes no presses and no focus.
+    pub disabled: bool = false
+}
+
+pub const SLIDER: Style = Style {
+    width: .Fill(1.0)
+    pad: ichor.Edges { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 }
+    gap: 2.0
+    align_y: .Center
+    radius: 6.0
+}
+
+/// The knob of a slider is this wide, and the track this high.
+priv const KNOB: f32 = 16.0
+priv const TRACK: f32 = 4.0
+
+/// What a slider keeps while the pointer holds its knob.
+@derive(Copy, Default, ichor.state.Local)
+struct Held {
+    /// How far to the right of the middle of the knob it was taken.
+    by: f32 = 0.0
+    /// The value before that.
+    was: f32 = 0.0
+}
+
+/// Lets the user choose a number, with the pointer or with the arrow keys, Home and End. It ends the pass
+/// each time `value` changes, also while the knob is on its way. `name` says what the number is for. Only a
+/// screen reader says it, so write it beside the slider too if it does not go without saying.
+///
+/// ```text
+/// ui.slider("Text size", mut me.size, from: 9.0, to: 32.0, step: 1.0)?
+/// ui.text("${me.size}")
+/// ```
+///
+/// A value outside of `from..to` shows at that end, and stays as it is until the user moves the slider.
+/// To let something else follow from a change, see `checkbox`.
+pub fn Ui.slider(mut ui: Ui, name: str, mut value: f32, options: SliderOptions = SliderOptions {}, @caller site: std.Site) fails { Done } {
+    let o = options
+    let at = o.part_of(value)
+    let box = ui.open_node(site, Node { flow: .Row, style: o.style, disabled: o.disabled, slides: true })
+    defer ui.close(move box)
+    ui.say(.Slider, name, ichor.access.State { value: .Number { at: o.within(value), from: o.from, to: o.to } })
+    if !o.disabled {
+        let bar = if ui.hears(ui.here(), .Pointer) { ui.bar_of(ui.here().slot) } else { Bar { start: 0.0, room: 0.0 } }
+        let (place, held) = ui.locals.take<Held>(ui.here(), 0)
+        defer ui.locals.put<Held>(place, mut held)
+        ui.on_pointer() { p => match p.kind {
+            .Down => {
+                let off = p.at.x - bar.knob(at)
+                let on_knob = std.f32.abs(off) <= KNOB * 0.5
+                held = Held { by: if on_knob { off } else { 0.0 }, was: value }
+                if !on_knob { value = o.value_at(bar.part_at(p.at.x)) }
+            }
+            .Drag => value = o.value_at(bar.part_at(p.at.x - held.by))
+            .Up => held = Held {}
+            .Cancel => { value = held.was; held = Held {} }
+        } }?
+        ui.on_key() { k =>
+            let to = o.after_key(value, k)
+            if to is .Some(v) { value = v }
+            to.is_some()
+        }?
+    }
+    let colors = o.colors.faded(o.disabled)
+    ui.strip(.Fill(at), TRACK, colors.on)
+    ui.strip(.Fixed(KNOB), KNOB, colors.on)
+    ui.strip(.Fill(1.0 - at), TRACK, colors.off)
+}
+
+/// A piece of a bar, round at both ends.
+priv fn Ui.strip(mut ui: Ui, width: ichor.layout.Length, height: f32, fill: ichor.Color, @caller site: std.Site) {
+    let style = Style { width, height: .Fixed(height), radius: height * 0.5, fill, hover: Tint { fill: lit(fill) } }
+    let _ = ui.leaf(site, Node { style, part: true }, "")
+}
+
+/// Where the knob of a slider can be, from the left edge of the slider.
+@derive(Copy)
+priv struct Bar {
+    /// The middle of the knob at `from`.
+    start: f32
+    /// From there to the middle of the knob at `to`.
+    room: f32
+}
+
+/// The bar as of the last build. Its pieces are the track up to the knob, the knob and the rest.
+priv fn Ui.bar_of(ui: Ui, slot: u32) -> Bar {
+    let before = ui.tree.first_child(slot)
+    let knob = ui.tree.next_sibling(before)
+    let (gone, left) = (ui.boxes[before.to_u64()].w, ui.boxes[ui.tree.next_sibling(knob).to_u64()].w)
+    Bar { start: ui.boxes[knob.to_u64()].x - ui.boxes[slot.to_u64()].x + KNOB * 0.5 - gone, room: gone + left }
+}
+
+priv fn Bar.knob(b: Bar, part: f32) -> f32 { b.start + part * b.room }
+
+/// How much of the way the knob has gone when its middle is at `x`.
+priv fn Bar.part_at(b: Bar, x: f32) -> f32 { std.f32.clamp((x - b.start) / b.room, 0.0, 1.0) }
+
+/// The value, or the end that it is beyond.
+priv fn SliderOptions.within(o: SliderOptions, value: f32) -> f32 {
+    if value > o.from { std.f32.min(value, o.to) } else { o.from }
+}
+
+/// How much of the way from `from` to `to` the value is.
+priv fn SliderOptions.part_of(o: SliderOptions, value: f32) -> f32 {
+    if o.to > o.from { (o.within(value) - o.from) / (o.to - o.from) } else { 0.0 }
+}
+
+/// The value after `n` steps, and not after more than there are.
+priv fn SliderOptions.after_steps(o: SliderOptions, n: f32) -> f32 {
+    let last = std.f32.floor((o.to - o.from) / o.step + SLACK)
+    o.within(o.from + std.f32.clamp(n, 0.0, last) * o.step)
+}
+
+/// Fifteen steps of 0.01 come out as a little less than 15, and the slider would never get past them.
+priv const SLACK: f32 = 0.001
+
+/// The value that the slider takes nearest to this part of the way.
+priv fn SliderOptions.value_at(o: SliderOptions, part: f32) -> f32 {
+    let at = o.from + part * (o.to - o.from)
+    if o.step > 0.0 { o.after_steps(std.f32.floor((at - o.from) / o.step + 0.5)) } else { o.within(at) }
+}
+
+/// Where the key takes the slider, if it is one for sliders.
+priv fn SliderOptions.after_key(o: SliderOptions, value: f32, k: ichor.event.Key) -> Option<f32> {
+    if !k.down || k.mods != (ichor.event.Mods {}) { return .None }
+    match k.name {
+        .Right | .Up => .Some(o.beside(value, 1.0))
+        .Left | .Down => .Some(o.beside(value, -1.0))
+        .Home => .Some(o.value_at(0.0))
+        .End => .Some(o.value_at(1.0))
+        _ => .None
+    }
+}
+
+/// The value one step up or down, for `by` 1 or -1. From between two steps it is the next one there.
+priv fn SliderOptions.beside(o: SliderOptions, value: f32, by: f32) -> f32 {
+    let at = o.within(value)
+    if !(o.step > 0.0) { return o.within(at + by * (o.to - o.from) * 0.05) }
+    let n = (at - o.from) / o.step
+    o.after_steps(if by > 0.0 { std.f32.floor(n + SLACK) + 1.0 } else { std.f32.ceil(n - SLACK) - 1.0 })
+}
+
+pub struct ProgressOptions {
+    /// What `at` is when all is done.
+    pub to: f32 = 1.0
+    pub style: Style = PROGRESS
+    pub colors: Palette = Palette {}
+}
+
+pub const PROGRESS: Style = Style { width: .Fill(1.0), height: .Fixed(6.0), radius: 3.0 }
+
+/// Shows how far something is. `name` says what, for a screen reader.
+///
+/// ```text
+/// ui.progress("Copying", me.copied.to_f32(), to: me.files.len().to_f32())
+/// ```
+pub fn Ui.progress(mut ui: Ui, name: str, at: f32, options: ProgressOptions = ProgressOptions {}, @caller site: std.Site) {
+    let o = SliderOptions { to: options.to }
+    let part = o.part_of(at)
+    let box = ui.open_node(site, Node { flow: .Row, style: Style { fill: options.colors.off, ..options.style } })
+    defer ui.close(move box)
+    ui.say(.Progress, name, ichor.access.State { value: .Number { at: o.within(at), to: options.to } })
+    let _ = ui.leaf(site, Node { style: Style { width: .Fill(part), height: .Fill(1.0), radius: options.style.radius, fill: options.colors.on } }, "")
+    ui.row(width: .Fill(1.0 - part)) { _ => }
+}
