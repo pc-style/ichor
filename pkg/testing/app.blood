@@ -12,13 +12,19 @@ pub struct App<S> {
     pub view: fn(mut ichor.Ui, mut S) -> ()
     pub title: str = "App"
     pub size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }
+    /// Runs once before the first build, like `ichor.app.Setup.start`. This is the place for `ui.bind`.
+    pub setup: fn(mut ichor.Ui) -> () = no_setup()
     /// Finds a click whose work is lost.
     pub probe: fn(Live<S>, ichor.core.NodeId, fn(mut ichor.Ui, mut S) -> ()) -> bool
 }
 
+/// A default must be a value or a call, so the function itself cannot stand there.
+priv fn no_setup() -> fn(mut ichor.Ui) -> () { nothing }
+priv fn nothing(mut _ui: ichor.Ui) {}
+
 /// An app whose clicks are checked. Its state needs `@derive(Eq)`, and also `Hash` to be explored.
-pub fn app<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }, title: str = "App") -> App<S> {
-    App<S> { view, title: title.clone(), size, probe: { s, id, view => loses(s, id, view) } }
+pub fn app<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }, title: str = "App", setup: fn(mut ichor.Ui) -> () = no_setup()) -> App<S> {
+    App<S> { view, title: title.clone(), size, setup, probe: { s, id, view => loses(s, id, view) } }
 }
 
 /// Clicks a copy, so that the real click still goes through hit testing, press and focus.
@@ -29,38 +35,19 @@ priv fn loses<S: Eq + Clone + Storable>(s: Live<S>, id: ichor.core.NodeId, view:
 }
 
 /// The application's state and the interface that shows it. Two are equal when the application's
-/// states are and the same is on screen: a view draws the same for the same state, so what else the
-/// interface keeps is the size of the window, how far each part is scrolled and where the focus is.
+/// states are and the interface kept the same: a view draws the same for the same state, so the rest of
+/// the interface follows from these two.
 pub struct Live<S> {
     pub app: S
     pub ui: ichor.Ui
 }
 
 impl<S: Eq> Eq for Live<S> {
-    fn eq(a: Self, b: Self) -> bool { a.app == b.app && kept(a.ui) == kept(b.ui) }
+    fn eq(a: Self, b: Self) -> bool { a.app == b.app && a.ui.kept() == b.ui.kept() }
 }
 
 impl<S: Hash> Hash for Live<S> {
-    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(kept(a.ui).hash())) }
-}
-
-/// What the interface keeps that the application's state does not decide, bit for bit.
-priv fn kept(ui: ichor.Ui) -> Vec<u32> {
-    let window = ui.rect(ui.tree.root())
-    let out: Vec<u32> = [window.w.to_bits(), window.h.to_bits()]
-    let slot: u32 = 0
-    let place: u32 = 0
-    while slot != ichor.tree.NONE {
-        if scrolls(ui.node(slot)) {
-            let at = ui.scroll(ui.tree.id_at(slot))
-            out.push(at.x.to_bits())
-            out.push(at.y.to_bits())
-        }
-        if ui.focused() == .Some(ui.tree.id_at(slot)) { out.push(place) }
-        place += 1
-        slot = ui.after(slot)
-    }
-    out
+    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(a.ui.kept().hash())) }
 }
 
 priv fn scrolls(n: ichor.Node) -> bool { n.style.scroll_x || n.style.scroll_y }
@@ -68,13 +55,16 @@ priv fn scrolls(n: ichor.Node) -> bool { n.style.scroll_x || n.style.scroll_y }
 /// The state of `app` when it opens.
 pub fn App.start<S: Storable>(app: App<S>, move state: S) -> Live<S> {
     let live = Live<S> { app: state, ui: ichor.Ui.new(app.size) }
+    let setup = app.setup
+    setup(mut live.ui)
+    live.ui.check_keys()
     live.ui.build(mut live.app, app.view)
     live
 }
 
 /// Opens a view of `state` for a test.
-pub fn show<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), move state: S, size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }) -> Screen<App<S>, Live<S>> needs { std.test.Asserts } {
-    let shown = app(view, size)
+pub fn show<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), move state: S, size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }, setup: fn(mut ichor.Ui) -> () = no_setup()) -> Screen<App<S>, Live<S>> needs { std.test.Asserts } {
+    let shown = app(view, size, "App", setup)
     let live = shown.start(move state)
     open(move shown, move live)
 }
@@ -91,6 +81,7 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
     fn tree(p: Self, s: Live<S>, mut out: Vec<Node>) {
         // The place in `out` of each slot on the way from the root to the current node.
         let path: Vec<(u32, u32)> = []
+        let place_of: Vec<u32> = Vec.filled(s.ui.tree.slots(), 0)
         let slot: u32 = 0
         while slot != ichor.tree.NONE {
             let n = s.ui.node(slot)
@@ -106,11 +97,18 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
                 focusable: s.ui.is_clickable(s.ui.tree.id_at(slot))
                 focused: s.ui.focused() == .Some(s.ui.tree.id_at(slot))
                 scrolls: scrolls(n)
-                // The same choice as `ichor.Node.can_be_hit`, which is private.
-                solid: s.ui.is_clickable(s.ui.tree.id_at(slot)) || n.role is .Button || !n.style.fill.is_clear() || n.style.hover.is_some() || scrolls(n)
             })
             path.push((slot, (out.len() - 1).to_u32()))
+            place_of[slot] = (out.len() - 1).to_u32()
             slot = s.ui.after(slot)
+        }
+        for i in 0..out.len().to_u32() {
+            let .Some(id) = s.ui.hit(middle(out[i].rect)) else { continue }
+            // Parents come first, so a node drawn over this one has a higher place and is not inside it.
+            let top = place_of[id.slot]
+            let at = top
+            while at > i { at = out[at].parent }
+            if top > i && at != i { out[i].front = .Some(top) }
         }
     }
     fn pending(_p: Self, _s: Live<S>, mut _out: Vec<Request>) {}
@@ -130,6 +128,10 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
         s.ui.build(mut s.app, p.view)
         let t = s.ui.tree
         !(s.ui.changed.is_empty() && t.added.is_empty() && t.removed.is_empty() && t.reshaped.is_empty())
+    }
+    fn shared_key(_p: Self, s: Live<S>) -> Option<str> {
+        let .Some(twin) = s.ui.twin else { return .None }
+        .Some("two rows of one loop have the key ${twin.key}")
     }
     fn wants_paint(_p: Self, s: Live<S>) -> bool { s.ui.dirty }
     fn paint(_p: Self, mut s: Live<S>, mut out: ichor.scene.Scene) { s.ui.paint(mut out) }
