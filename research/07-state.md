@@ -161,6 +161,44 @@ Instructions per frame, callgrind, `--release --lto full`. For `ui.list`, "witho
 
 **To show the bars all the time**, as a setting of macOS does, three things are missing. `ichor.platform` has to report the setting, as it does for less motion. `Ui.place` has to list every node that has something to scroll to, since nothing lists those now, and those bars must not go. Such a bar takes room from the content on a Mac, so layout has to add its width to the padding of the node, and a node whose content only just fits must not switch back and forth. Where the thumb is, how it is drawn, and how the pointer moves it stay as they are.
 
+## A table on `ui.list`: findings for the plan
+
+`lab/state_table` has a table on top of `ui.list`: `search.blood` is `lab/api_examples/files.blood` with three columns, `files.blood` has eight and is what the benchmark runs. `pkg/ichor/table.blood` is a trial of the container and of the handler that chooses rows. Nothing here is a finished control.
+
+**`ui.list` carries it.** The header is a row above the list, and both are in a container that scrolls sideways. So it stays while rows scroll and goes along sideways. It lines up with the cells at 600 and 1,400 points of width.
+
+**Four things were missing in `pkg/ichor`:**
+
+- The vertical bar of the list was at the right edge of the columns, out of view in a narrow window. It is now at the edge in view (`bars.blood`).
+- A column that fills grew from 184 to 191 points while longer names scrolled into view, because a text claims its width there. A text with `max_lines: 1`, a `min_width` and a `Fill` width now claims only that `min_width` (`text.blood`). Without the condition on `min_width` the rule would also hold for the button of `ui.select`, and no test covers that.
+- Nothing told which row is under a press on the container (`Ui.row_under`).
+- A container that only has `on_key` cannot have the focus. The trial borrows the `slides` mark of the slider, so a tool hears that it can be moved by steps. A table needs a mark of its own.
+
+**The application owns two plain values.** `Columns<By>` has the widths that the user changed, the column to sort by and the direction. It derives `std.Json`, so it can be saved. A drag on an edge first fixes the width of every column to its left, or the edge would not stay under the pointer. `Chosen` has the **keys** of the chosen rows, so another order or a filter cannot choose others. After a sort the arrow keys go on from the new place of the row.
+
+**One handler takes presses and keys.** `ui.on_pick() { p => me.pick(p) }?` gets a `Pick`: `Only`, `Toggle`, `Extend`, `Step`, `All`, `Nothing` or `Open`. Tests cover a press alone, with Shift and with Command or Ctrl, a double click, Up and Down with and without Shift, Command-A or Ctrl-A, and a press below the last row.
+
+What Blood refuses, and so shaped this:
+
+- A call that takes `mut me.columns` and a block that uses `me` is refused with `call_aliases`, also when it is `@inline`. So the header is a call of its own and not an argument of the table.
+- `me.chosen.pick(p, count) { i => me.all[me.found[i]].id }` is refused with `call_aliases` unless `pick` is `@inline`.
+- `columns: Columns<By> = Columns {}` is refused as a default of a field. A function that makes one works.
+
+**Eight columns cost about five times a plain `ui.list`.** One wheel notch of 60 points in 100,000 rows, always into rows not seen before, in a window of 1,200 × 1,000 points at scale 2 with a picture each step. Built with `--release --lto full`; the times are from our machines and only good for a rough order:
+
+| | Median | 95th percentile | Event alone | Instructions |
+|---|---:|---:|---:|---:|
+| `ui.list`, a row is one text | 31 µs | 83 µs | 2.8 µs | 0.43 M |
+| 2 columns | 54 µs | 152 µs | 4.8 µs | 0.81 M |
+| 8 columns, a cell is a text | 157 µs | 454 µs | 9.9 µs | 2.27 M |
+| 8 columns, a cell is a box with a text | 193 µs | 578 µs | 17.8 µs | 2.69 M |
+
+About one notch in five runs the view, and those are the slow ones. With 1,000 rows, 8 columns take 154 and 433 µs, so the number of rows hardly matters. A step of a dragged edge takes 190 µs and an arrow key 172 µs. A cell should therefore be the text itself, and a box only where it holds more than that.
+
+What goes through every row, once for each such action in 100,000 rows: choose all 3.4 ms, half of them with Shift 1.6 ms, sort by size 19 ms, choose all in that order 16 ms. The first arrow key after the order turned around takes 3.3 ms, because it has to find the row again.
+
+**It is not yet free of allocations.** A notch makes 2 with eight columns and none with a plain list, and Shift with an arrow makes 18. The second comes from the lists that `Chosen` builds for each pick. I have not traced the first.
+
 ## Known gap: a modal whose list has no control in view
 
 **A modal opens with nothing focused when the rows that its list draws have no control.** In a column the first control gets the focus, because the column draws every row. The list does not look further when the modal opens. The first Tab does look, and goes to the first control of the list. It needs a modal with a list of more rows than fit, whose first ones are plain text. Give such a modal a control outside the list.
@@ -169,5 +207,7 @@ Instructions per frame, callgrind, `--release --lto full`. For `ui.list`, "witho
 
 - `part` in the real `Ui` ran only in my copy, with tests I did not commit. It needs its own tests when it is added.
 - A full Markdown parser or highlighter in a view was not timed.
+- What VoiceOver says about a table of which only some rows exist. `pkg/access` has no roles for one yet.
+- A table with Home, End, Page Up, Page Down, Enter, or letters typed to find a row. No code for those exists.
 - Scroll bars ran in tests and in pictures of the CPU renderer, not in a window on a Mac.
 - Whether reading `rev.value` from an application in another workspace keeps working. Blood plans to make private fields private to read as well.

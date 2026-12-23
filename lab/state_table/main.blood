@@ -1,0 +1,166 @@
+namespace lab.state_table
+
+priv const FONT: str = "pkg/text/fonts/Inter-Regular.ttf"
+priv const VIEW: ichor.Size = ichor.Size { w: 1200.0, h: 1000.0 }
+priv const REPS: u64 = 9
+priv const STEPS: u64 = 120
+
+struct Stage { ui: ichor.Ui, me: Files, scene: ichor.scene.Scene, plan: ichor.scene.DrawList }
+
+struct Case { name: str, look: Look, about: str }
+
+const CASES: [Case; 11] = [
+    Case { name: "wheel-plain", look: .Plain, about: "ui.list, a row is one text: a notch of 60 points, always into new rows" }
+    Case { name: "wheel-two", look: .Two, about: "a table with 2 columns: the same" }
+    Case { name: "wheel-eight", look: .Eight, about: "8 columns, a cell is a text" }
+    Case { name: "wheel-boxed", look: .Boxed, about: "8 columns, a cell is a box with a text" }
+    Case { name: "pad-plain", look: .Plain, about: "ui.list: 8 points on a trackpad, into new rows" }
+    Case { name: "pad-eight", look: .Eight, about: "8 columns: the same" }
+    Case { name: "back-eight", look: .Eight, about: "8 columns: a notch, back and forth over rows seen before" }
+    Case { name: "widen", look: .Eight, about: "8 columns: an edge moves by a point" }
+    Case { name: "down", look: .Eight, about: "8 columns: an arrow key" }
+    Case { name: "extend", look: .Eight, about: "8 columns: Shift with an arrow key" }
+    Case { name: "rest", look: .Eight, about: "8 columns: a build that changes nothing" }
+]
+
+fn stage(c: Case, font: Vec<u8>, n: u64) -> Stage fails { ichor.text.FontError } {
+    let ui = ichor.Ui.new(VIEW, 2.0)
+    ui.add_font(.Sans, 400, font.clone())?
+    let s = Stage { ui: move ui, me: sample(n), scene: ichor.scene.Scene.new(VIEW), plan: ichor.scene.DrawList.new() }
+    s.me.look = c.look
+    s.ui.build(mut s.me, files)
+    s.picture()
+    if c.name == "widen" {
+        s.point(.Move)
+        s.point(.Down { button: .Left, clicks: 1 })
+    }
+    for i in 0..80u64 { s.step(c, i + 1_000_000) }
+    s
+}
+
+priv fn Stage.picture(mut s: Stage) {
+    s.ui.paint(mut s.scene, .Some(0))
+    s.plan.build(s.scene, 2.0)
+    s.ui.textures.clear()
+}
+
+priv fn Stage.wheel(mut s: Stage, dy: f32) {
+    let at = ichor.Point { x: 600.0, y: 500.0 }
+    s.ui.handle(mut s.me, 0, .Wheel(ichor.event.Wheel { at, dx: 0.0, dy, unit: .Points, phase: .Notch }), files)
+}
+
+/// On the right edge of "Created", which is where the four columns after it begin.
+priv fn Stage.point(mut s: Stage, kind: ichor.event.PointerKind, by: f32 = 0.0) {
+    let at = ichor.Point { x: VIEW.w - 460.0 - 12.0 + by, y: 12.0 }
+    s.ui.handle(mut s.me, 0, .Pointer(ichor.event.Pointer { kind, at }), files)
+}
+
+priv fn Stage.act(mut s: Stage, c: Case, i: u64) {
+    match c.name {
+        "pad-plain" | "pad-eight" => s.wheel(-8.0)
+        "back-eight" => s.wheel(if i % 40 >= 20 { 60.0 } else { -60.0 })
+        "widen" => s.point(.Move, (i % 60).to_f32())
+        "down" | "extend" => {
+            s.me.pick(.Step { down: true, extend: c.name == "extend" })
+            s.ui.build(mut s.me, files)
+        }
+        "rest" => s.ui.build(mut s.me, files)
+        _ => s.wheel(-60.0)
+    }
+}
+
+priv fn Stage.step(mut s: Stage, c: Case, i: u64) {
+    s.act(c, i)
+    if c.name != "rest" { s.picture() }
+}
+
+@inline(never)
+fn measured(mut s: Stage, c: Case) { for i in 0..STEPS { s.step(c, i) } }
+
+priv fn micros(sorted: Vec<u64>, percent: u64) -> str {
+    let tenths = (sorted[(sorted.len() - 1) * percent / 100] + 50) / 100
+    pad("${tenths / 10}.${tenths % 10}", 9)
+}
+
+priv fn pad(s: str, w: u64) -> str { "${" ".repeat(w - std.num.min(w, s.len()))}$s" }
+
+fn timed(c: Case, font: Vec<u8>, n: u64) -> str fails { ichor.text.FontError } {
+    let acts = [std.u64.MAX for _ in 0..STEPS]
+    let all = [std.u64.MAX for _ in 0..STEPS]
+    let (allocs, views, nodes): (u64, u64, u64) = (0, 0, 0)
+    for r in 0..REPS {
+        let s = stage(c, font, n)?
+        let (made, ran) = (std.perf.heap_allocs(), s.me.views)
+        for i in 0..STEPS {
+            let t0 = std.perf.now_ns()
+            s.act(c, i)
+            let t1 = std.perf.now_ns()
+            if c.name != "rest" { s.picture() }
+            let t2 = std.perf.now_ns()
+            acts[i] = std.num.min(acts[i], t1 - t0)
+            all[i] = std.num.min(all[i], t2 - t0)
+        }
+        if r == 0 {
+            allocs = std.perf.heap_allocs() - made
+            views = s.me.views - ran
+            nodes = s.ui.tree.len().to_u64()
+        }
+    }
+    acts.sort()
+    all.sort()
+    "${pad(c.name, 12)}${micros(all, 50)}${micros(all, 95)}${micros(acts, 50)}${pad("${views * 10 / STEPS / 10}.${views * 10 / STEPS % 10}", 7)}${pad("${allocs / STEPS}", 8)}${pad("$nodes", 7)}  ${c.about}"
+}
+
+/// What the parts of a table that touch every row take, once each.
+fn whole(n: u64) -> str {
+    let me = sample(n)
+    let at = std.perf.now_ns()
+    let last = at
+    let times: Vec<u64> = []
+    me.pick(.Only(0))
+    me.pick(.All)
+    last = std.perf.now_ns()
+    times.push(last - at)
+    at = last
+    me.pick(.Only(n / 2))
+    me.pick(.Extend(n - 1))
+    last = std.perf.now_ns()
+    times.push(last - at)
+    at = last
+    me.columns.sort = .Some(.Size)
+    me.sort()
+    last = std.perf.now_ns()
+    times.push(last - at)
+    // The chosen row goes from one end to the other, which is the longest way to look for it.
+    me.pick(.Only(0))
+    me.found.reverse()
+    at = std.perf.now_ns()
+    me.pick(.Step { down: true })
+    last = std.perf.now_ns()
+    times.push(last - at)
+    at = last
+    me.pick(.All)
+    last = std.perf.now_ns()
+    times.push(last - at)
+    "$n rows, microseconds: choose all ${times[0] / 1000}, half of them with Shift ${times[1] / 1000}, sort by size ${times[2] / 1000}, an arrow key after the order turned around ${times[3] / 1000}, choose all in that order ${times[4] / 1000}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ichor.text.FontError } {
+    let args = std.os.args()
+    let counting = args.len() == 2 && args[0] == "count"
+    // A thousandth of the rows, to see what their number costs.
+    let rows: u64 = if args.len() == 2 && args[0] == "few" { 1_000 } else { 100_000 }
+    let only = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    let font = std.sys.Fs.read(FONT)?
+    if !counting { std.sys.Stdio.write_out("        case   median      p95    event  views  allocs  nodes   microseconds a step\n")? }
+    for c in CASES {
+        if only != "" && c.name != only { continue }
+        if counting {
+            let s = stage(c, font, 100_000)?
+            measured(mut s, c)
+            std.sys.Stdio.write_out("$STEPS steps, ${s.ui.tree.len()} nodes\n")?
+        } else { std.sys.Stdio.write_out("${timed(c, font, rows)?}\n")? }
+    }
+    if only == "" { std.sys.Stdio.write_out("${whole(100_000)}\n")? }
+    0
+}
