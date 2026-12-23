@@ -60,7 +60,7 @@ The model is good: bindings with context predicates, the deepest context wins, l
 2. **Negation has no clear meaning.** `!X` looks at the whole path while every other predicate looks at one node, and the comments in the evaluator ask "should match?" (`keymap/context.rs:301`). [code]
 3. **Withheld keys vanish.** If focus moves while a chord waits, the typed keys are dropped (`window/focus.rs:196`). [code]
 
-Every key press scans all bindings and clones the contexts and matches (`keymap.rs:179`). [code]
+Every key press scans all bindings and clones the contexts and matches (`keymap.rs:179`). [code] Ichor scans them all too, without allocating. Against 500 bindings a press takes about 8 us, or 50 us when 19 of them fit and nobody does any (`lab/gpui_keys`). [ran]
 
 **Ichor:** a binding has an anchor, the tag of the node it belongs to, and that alone sets its depth. Its condition is a separate boolean expression over tags. A chord waits only if the longer binding outranks the complete one. No key is ever lost: it ends in an action or is delivered as a key.
 

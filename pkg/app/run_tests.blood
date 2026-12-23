@@ -202,3 +202,71 @@ test "a window draws frame after frame while something moves, each for the time 
         for i in 2..at.len() { assert at[i] < at[i - 1] || at[i] == 0.0 }
     }
 }
+
+/// A field that shows its caret behind the text, five points for each byte.
+fn line(mut ui: ichor.Ui, mut text: str) {
+    try {
+        ui.column(pad: ichor.layout.Edges.all(10.0)) { ui =>
+            ui.row(width: .Fixed(100.0), height: .Fixed(20.0)) { ui =>
+                ui.on_text(ichor.core.Rect { x: text.len().to_f32() * 5.0, w: 1.0, h: 20.0 }) { t => if t is .Insert(s) { text.push(s) } }?
+                ui.on_copy() { text.clone() }?
+                ui.text(text)
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the platform hears where text goes, and carries the clipboard between two presses" {
+    provide { ichor.platform.Platform.Headless(10) } {
+        let options = ichor.platform.WindowOptions { title: "Line", size: ichor.core.Size { w: 200.0, h: 100.0 } }
+        let carets: Vec<Option<f32>> = []
+        let text = ichor.app.run(options, "", line, ichor.app.Setup {}) { _, _, _, _, _ =>
+            let seen: Option<f32> = .None
+            if ichor.platform.HeadlessControl.window(FIRST) is .Some(w) && w.text_input is .Some(t) { seen = .Some(t.caret.x) }
+            carets.push(seen)
+            if carets.len() == 1 { key(.Tab, "") }
+            if carets.len() == 2 {
+                key(.Char, "a")
+                key(.Char, "b")
+                for c in ["c", "v", "v"] {
+                    ichor.platform.HeadlessControl.send(.Window { id: FIRST, at: 0, what: .Key(ichor.event.Key { down: true, name: .Char, base: c.clone(), mods: ichor.event.Mods { ctrl: true } }) })
+                }
+            }
+            true
+        }?
+        assert text == "ababab"
+        // No input before the field has the focus, then at its corner, then behind the six letters.
+        assert carets == [.None, .Some(10.0), .Some(40.0)]
+        assert ichor.platform.Platform.clipboard() == .Some("ab")
+    }
+}
+
+/// Opens the drawer and returns how far from its place each picture shows it. After `turn` pictures the
+/// user asks the system for less motion.
+priv fn slide(turn: u64) -> Vec<f32> needs { ichor.platform.Platform, ichor.platform.HeadlessControl } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let at: Vec<f32> = []
+    let _ = ichor.app.run(ichor.platform.WindowOptions { title: "Drawer", size: ichor.core.Size { w: 200.0, h: 100.0 } }, Drawer {}, drawer, ichor.app.Setup {}) { _, scene, _, _, _ =>
+        if at.is_empty() {
+            pointer(.Down { button: .Left, clicks: 1 }, 10.0, 10.0)
+            pointer(.Up { button: .Left }, 10.0, 10.0)
+        }
+        let last = scene.quads[scene.quads.len() - 1]
+        at.push(scene.scopes[last.scope.raw].transform.tx)
+        if at.len() == turn { ichor.platform.HeadlessControl.set_reduce_motion(true) }
+        true
+    }?
+    at.clone()
+}
+
+test "less motion in the system stops what travels, and holds from the first picture of a later program" {
+    provide { ichor.platform.Platform.Headless(10_000_000) } {
+        let at = slide(6)?
+        assert at.len() == 7 && at[5] > 0.0 && at[6] == 0.0
+        assert ichor.platform.Platform.reduce_motion()
+    }
+    provide { ichor.platform.Platform.Headless(10_000_000) } {
+        ichor.platform.HeadlessControl.set_reduce_motion(true)
+        ichor.platform.Platform.pump(0, { _ => {} })
+        assert slide(0)? == [0.0, 0.0]
+    }
+}

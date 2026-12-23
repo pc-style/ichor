@@ -60,6 +60,8 @@ linear struct Shell {
     asked: bool
     /// Nobody asked the window to close.
     open: bool
+    /// Where typed text goes, as the platform was last told.
+    typing: Option<ichor.TextPlace>
 }
 
 fn open<S: std.Storable>(
@@ -75,12 +77,13 @@ fn open<S: std.Storable>(
         let FontFile { font, weight, data } = move f
         ui.add_font(font, weight, move data)?
     }
+    ui.reduce_motion(ichor.platform.Platform.reduce_motion())
     start(mut ui)
     let (window, surface) = ichor.platform.Platform.open(options)?
     let metrics = ichor.platform.Platform.metrics(window)
     ui.handle(mut state, ichor.platform.Platform.now(), .Resized(metrics), view)
     ui.build(mut state, view)
-    Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, open: true }
+    Shell { window: move window, surface: move surface, metrics, ui: move ui, scene: ichor.scene.Scene.new(metrics.size), news: ichor.access.Changes {}, asked: false, open: true, typing: .None }
 }
 
 /// Waits for events until `until` at the latest, and brings the interface up to date with them.
@@ -102,9 +105,11 @@ fn Shell.turn<S: std.Storable>(
         match e {
             .App { what, at } => {
                 if what is .QuitRequested { sh.open = false }
+                if what is .ReduceMotion(on) { sh.ui.reduce_motion(on) }
                 if what is .Wake {
                     sh.ui.wake(mut state, at, view)
                     woken(mut sh, mut state)
+                    sh.serve(mut state, at, view)
                     sh.publish()
                 }
             }
@@ -142,8 +147,27 @@ fn Shell.take<S: std.Storable>(
         if draw(sh.surface, sh.scene, sh.ui.textures, sh.metrics, frame) { sh.ui.textures.clear() } else { sh.ui.dirty = true }
     } else {
         sh.ui.handle(mut state, at, what, view)
+        sh.serve(mut state, at, view)
         sh.publish()
     }
+}
+
+/// Carries out what handlers asked of the system, because a view cannot call it.
+fn Shell.serve<S: std.Storable>(mut sh: Shell, mut state: S, at: u64, view: fn(mut ichor.Ui, mut S) -> ()) needs { ichor.platform.Platform } {
+    let copied = std.mem.take(mut sh.ui.copied)
+    if copied is .Some(text) { ichor.platform.Platform.set_clipboard(text) }
+    if sh.ui.wants_paste {
+        sh.ui.wants_paste = false
+        let held = ichor.platform.Platform.clipboard()
+        if held is .Some(text) { sh.ui.handle(mut state, at, .Paste(text.clone()), view) }
+    }
+    let place = sh.ui.text_input()
+    if place == sh.typing { return }
+    // Turning it off drops a composition that must not go on in another place.
+    if place is .Some(new) && sh.typing is .Some(old) && new.session != old.session { ichor.platform.Platform.set_text_input(sh.window, .None) }
+    let input: Option<ichor.platform.TextInput> = match place { .Some(p) => .Some(ichor.platform.TextInput { caret: p.caret }), .None => .None }
+    ichor.platform.Platform.set_text_input(sh.window, input)
+    sh.typing = place
 }
 
 /// Tells the platform what assistive tools should hear about.
