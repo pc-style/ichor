@@ -1,15 +1,16 @@
 """damage.py ORACLE COUNT SEED KEEP FONT...: damages fonts at random and puts each to every use of `oracle use`.
 
-Case N of a seed is always the same font. It runs with 2 GB of address space and 20 seconds. A trap, a time over two
-seconds or more than 300 MB is printed, and that font is kept in the directory KEEP. The last line sums up. Needs
-fonttools, and Linux for the memory limit."""
+A.ttf+B.ttf stands for a collection of both, with tables they have in common stored once. Case N of a seed is
+always the same font. It runs with 2 GB of address space and 20 seconds. A trap, a time over two seconds or more
+than 300 MB is printed, and that font is kept in the directory KEEP. The last line sums up. Needs fonttools, and
+Linux for the memory limit."""
 import collections, multiprocessing, os, random, resource, struct, subprocess, sys, tempfile, time
 
-def text_for(path):
+def text_for(path, face):
     """Four lines with characters of the font: common ones, marks and a random pick."""
     from fontTools.ttLib import TTFont
     import unicodedata
-    known = sorted(c for c in TTFont(path, fontNumber=0).getBestCmap() if c > 32 and unicodedata.category(chr(c)) not in ('Cc', 'Cs')) or [65]
+    known = sorted(c for c in TTFont(path, fontNumber=face).getBestCmap() if c > 32 and unicodedata.category(chr(c)) not in ('Cc', 'Cs')) or [65]
     marks = [c for c in known if unicodedata.category(chr(c))[0] == 'M'] or known
     letters = [c for c in known if unicodedata.category(chr(c)) in ('Lo', 'Ll')] or known
     r = random.Random(1)
@@ -17,21 +18,28 @@ def text_for(path):
     marked = ''.join(chr(r.choice(letters)) + chr(r.choice(marks)) for _ in range(20))
     return '\n'.join(['AVA fi office -> != 1/2 10', pick(letters, 40), marked, pick(known, 40)]) + '\n'
 
-def tables(d):
-    return [(bytes(d[12+i*16:16+i*16]), 12+i*16, *struct.unpack_from('>II', d, 20+i*16)) for i in range(struct.unpack_from('>H', d, 4)[0])]
+def faces(d):
+    """Where the table directory of each face starts."""
+    return struct.unpack_from('>%dI' % struct.unpack_from('>I', d, 8)[0], d, 12) if d[:4] == b'ttcf' else (0,)
 
-def damage(d, r):
-    """Damages a font in place, one to four times, and names the ways."""
+def tables(d, at):
+    return [(bytes(d[at+12+i*16:at+16+i*16]), at+12+i*16, *struct.unpack_from('>II', d, at+20+i*16)) for i in range(struct.unpack_from('>H', d, at+4)[0])]
+
+def damage(d, face, r):
+    """Damages a face of a font in place, one to four times, and names the ways."""
     ways = []
-    all_tables = [t for t in tables(d) if t[3] > 8 and t[2] + t[3] <= len(d)]
+    start = faces(d)[face]; found = tables(d, start)
+    all_tables = [t for t in found if t[3] > 8 and t[2] + t[3] <= len(d)]
     # Most bytes are outlines, so pick the table before the place in it. Tables the engine never reads teach nothing.
     deep = [t for t in all_tables if t[0] in (b'GSUB', b'GPOS', b'GDEF', b'glyf', b'loca', b'CFF ', b'COLR', b'cmap', b'kern')]
     read = deep * 4 + [t for t in all_tables if t[0] in (b'head', b'hhea', b'hmtx', b'maxp', b'OS/2', b'post', b'CPAL')]
+    # The directory, and the header of a collection, have no row of their own.
+    read += [(b'directory', None, start, 12 + 16 * len(found))] + [(b'ttcf', None, 0, 12 + 4 * len(faces(d)))] * 4 * (d[:4] == b'ttcf')
     for _ in range(r.choice([1, 1, 1, 2, 4])):
         tag, row, at, size = r.choice(read)
         head = min(size, r.choice([64, 400, size]))
         word = at + (r.randrange(head - 4) & ~1)
-        way = r.choice(['bytes', 'bytes', 'count', 'count', 'count', 'offset', 'offset', 'wide', 'cut', 'place', 'length', 'copy', 'fill', 'swap'])
+        way = r.choice(['bytes', 'bytes', 'count', 'count', 'count', 'offset', 'offset', 'wide', 'cut', 'copy', 'fill'] + ['place', 'length', 'swap'] * (row is not None))
         if way == 'bytes':
             for _ in range(r.choice([1, 3, 10, 40, 200])): d[at + r.randrange(head)] = r.choice([0, 255, 1, r.randrange(256)])
         elif way == 'count':
@@ -49,7 +57,7 @@ def damage(d, r):
         elif way == 'fill':
             n = r.randrange(1, min(size, 4096)); a = at + r.randrange(size - n + 1); d[a:a+n] = bytes([r.choice([0, 1, 255])]) * n
         elif way == 'swap':
-            other = r.choice(read); d[row:row+4], d[other[1]:other[1]+4] = other[0], tag
+            other = r.choice([t for t in read if t[1] is not None]); d[row:row+4], d[other[1]:other[1]+4] = other[0], tag
         ways.append(way + ' ' + tag.decode('latin1'))
         if way == 'cut': break
     return ways
@@ -57,11 +65,13 @@ def damage(d, r):
 def limit(): resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
 
 def one(job):
-    exe, seed, n, path, text, keep, work = job
-    r = random.Random(f'{seed}/{n}'); d = bytearray(open(path, 'rb').read()); ways = damage(d, r)
+    exe, seed, n, name, path, texts, keep, work = job
+    r = random.Random(f'{seed}/{n}'); d = bytearray(open(path, 'rb').read()); face = r.randrange(len(texts)); text = texts[face]
+    ways = damage(d, face, r)
+    if len(texts) > 1 and r.random() < 0.05: face = r.choice([len(texts), 0xFFFFFFFF])
     font = f'{work}/{os.getpid()}.ttf'; open(font, 'wb').write(d)
     out, err = open(font + '.out', 'w+b'), open(font + '.err', 'w+b')
-    start = time.time(); p = subprocess.Popen([exe, 'use', font, text], stdout=out, stderr=err, preexec_fn=limit)
+    start = time.time(); p = subprocess.Popen([exe, 'use', font, str(face), text], stdout=out, stderr=err, preexec_fn=limit)
     timer = __import__('threading').Timer(20, p.kill); timer.start()
     _, status, used = os.wait4(p.pid, 0); timer.cancel(); p.returncode = os.waitstatus_to_exitcode(status); took = time.time() - start
     out.seek(0); err.seek(0); said = err.read().decode('latin1')
@@ -70,15 +80,29 @@ def one(job):
     else: end = 'BROKE'; spent = [0] * 4
     if end == 'BROKE' or took > 2 or used.ru_maxrss > 300000:
         kept = f'{keep}/{seed}-{n}.ttf'; os.makedirs(keep, exist_ok=True); open(kept, 'wb').write(d)
-        print(end, f'{took:.2f} s {used.ru_maxrss // 1024} MB', os.path.basename(path), kept, ways, spent, said[:300].replace('\n', ' '), flush=True)
-    return end, took, used.ru_maxrss, spent, os.path.basename(path), n, ways
+        print(end, f'{took:.2f} s {used.ru_maxrss // 1024} MB', name, 'face', face, kept, ways, spent, said[:300].replace('\n', ' '), flush=True)
+    return end, took, used.ru_maxrss, spent, name, n, ways
+
+def prepare(work, fonts):
+    """Writes the collections and a text for each face: names, paths and texts."""
+    given = []
+    for i, f in enumerate(fonts):
+        path = f
+        if '+' in f:
+            from fontTools.ttLib import TTCollection, TTFont
+            both = TTCollection(); both.fonts = [TTFont(p) for p in f.split('+')]; path = f'{work}/{i}.ttc'; both.save(path)
+        texts = []
+        for face in range(len(faces(open(path, 'rb').read()))):
+            texts.append(f'{work}/{i}-{face}.txt'); open(texts[-1], 'w', encoding='utf-8').write(text_for(path, face))
+        given.append(('+'.join(os.path.basename(p) for p in f.split('+')), path, texts))
+    return given
 
 if __name__ == '__main__':
     exe, count, seed, keep, fonts = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
-    work = tempfile.mkdtemp(prefix='damage'); texts = {}
-    for f in fonts:
-        texts[f] = f'{work}/{len(texts)}.txt'; open(texts[f], 'w', encoding='utf-8').write(text_for(f))
-    jobs = ((exe, seed, n, fonts[n % len(fonts)], texts[fonts[n % len(fonts)]], keep, work) for n in range(count))
+    work = tempfile.mkdtemp(prefix='damage')
+    # Linux counts the size of the process that starts a program as memory of the program, so this one stays small.
+    with multiprocessing.Pool(1) as pool: given = pool.apply(prepare, (work, fonts))
+    jobs = ((exe, seed, n, *given[n % len(given)], keep, work) for n in range(count))
     start = time.time(); ends = collections.Counter(); hit = collections.Counter(); worst = {}; peak = (0,)
     with multiprocessing.Pool() as pool:
         for end, took, memory, spent, font, n, ways in pool.imap_unordered(one, jobs, 16):
