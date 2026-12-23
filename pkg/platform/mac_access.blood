@@ -57,6 +57,8 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTableRole") fn table() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityOutlineRole") fn outline() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityOutlineRowSubrole") fn branch_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityRowRole") fn row() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityCellRole") fn cell() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityScrollAreaRole") fn scroll_area() -> std.ffi.Ptr<Obj>;
@@ -138,10 +140,13 @@ pub fn mac_access_say(window: Obj, text: Obj, priority: i64) {
 priv struct MacAccess {
     view: Obj
     element: objc.ObjcClass
+    cell: objc.ObjcClass
     mirror: ichor.access.Mirror
     /// By slot: the element of a node, of which we own one count, and the node it was made for.
     objects: Vec<Option<Obj>>
     nodes: Vec<ichor.core.NodeId>
+    /// By row: the cells of `access_only_cell`, of which we own one count each.
+    cells: Vec<(ichor.core.NodeId, Obj)> = []
     asked: bool = false
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
@@ -163,8 +168,8 @@ priv fn access_handle(o: Obj) -> u64 needs { Cocoa } {
 
 /// Starts answering for `view`.
 priv fn mac_access_open(view: Obj) needs { Cocoa } {
-    let .Some(element) = Cocoa.class_named(c"IchorElement") else { return platform_check(false) }
-    let h = std.hot.box_new<MacAccess>(MacAccess { view, element, mirror: ichor.access.Mirror.new(), objects: [], nodes: [] })
+    let (.Some(element), .Some(cell)) = (Cocoa.class_named(c"IchorElement"), Cocoa.class_named(c"IchorCell")) else { return platform_check(false) }
+    let h = std.hot.box_new<MacAccess>(MacAccess { view, element, cell, mirror: ichor.access.Mirror.new(), objects: [], nodes: [] })
     let _ = Cocoa.set_word(view, c"access", h)
 }
 
@@ -175,6 +180,7 @@ priv fn mac_access_close(slot: u64, view: Obj) needs { Cocoa } {
     let _ = Cocoa.set_word(view, c"access", 0)
     let a = std.hot.box_into_inner<MacAccess>(h)
     for o in a.objects { if o is .Some(o) { access_drop(slot, o) } }
+    for (_, o) in a.cells { access_drop(slot, o) }
 }
 
 /// Takes in what changed and tells the tools about it.
@@ -186,6 +192,10 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
     let gone: Vec<Obj> = access_with(h) { mut a => access_take_gone(mut a, changes) }
     let notices: Vec<ichor.access.Notice> = access_with(h) { mut a =>
         a.mirror.apply(changes)
+        let i: u64 = 0
+        while i < a.cells.len() {
+            if a.mirror.contains(a.cells[i].0) { i += 1 } else if a.cells.try_remove(i) is .Some(old) { gone.push(old.1) }
+        }
         a.mirror.notices.clone()
     }
     for o in gone {
@@ -303,9 +313,7 @@ priv fn access_known(h: u64, id: ichor.core.NodeId) -> Option<Obj> {
 /// The object that stands for the node, made if there is none yet.
 priv fn access_object(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa } {
     if access_known(h, id) is .Some(o) { return o }
-    let o = Cocoa.new(access_with(h) { mut a => a.element })
-    let _ = Cocoa.set_word(o, c"access", h)
-    let _ = Cocoa.set_word(o, c"node", id.gen.to_u64() << 32 | id.slot.to_u64())
+    let o = access_new(h, access_with(h) { mut a => a.element }, id)
     access_with(h) { mut a =>
         while a.objects.len() <= id.slot.to_u64() {
             a.objects.push(.None)
@@ -334,7 +342,39 @@ priv fn access_entry(o: Obj) -> Option<ichor.access.Entry> needs { Cocoa } {
 }
 
 /// The objects in a node, as an autoreleased `NSArray`.
-priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } { access_array(h, access_inside(h, id)) }
+priv fn access_children_of(h: u64, id: ichor.core.NodeId) -> Obj needs { Cocoa, CocoaAccess } {
+    if access_lacks_cells(h, id) { CocoaAccess.array_of(Cocoa.ns_array(), [access_only_cell(h, id)], 1) } else { access_array(h, access_inside(h, id)) }
+}
+
+/// Whether this is a row without cells.
+priv fn access_lacks_cells(h: u64, id: ichor.core.NodeId) -> bool {
+    if !access_with(h, { mut a => a.mirror.contains(id) && a.mirror.entry(id).role is .Row }) { return false }
+    for c in access_inside(h, id) { if access_role_of(h, c) is .Cell { return false } }
+    true
+}
+
+priv fn access_find_cell(a: MacAccess, row: ichor.core.NodeId) -> Option<Obj> {
+    for (r, o) in a.cells { if r == row { return .Some(o) } }
+    .None
+}
+
+/// Stands for a cell in a row without cells. VoiceOver goes from cell to cell, and finds nothing in a table or a tree
+/// that has none. The cell says the words of the row and holds the rest. With the texts in it, VoiceOver would go into the
+/// first of them and stay there.
+priv fn access_only_cell(h: u64, row: ichor.core.NodeId) -> Obj needs { Cocoa } {
+    if access_with(h, { mut a => access_find_cell(a, row) }) is .Some(o) { return o }
+    let o = access_new(h, access_with(h) { mut a => a.cell }, row)
+    access_with(h) { mut a => a.cells.push((row, o)) }
+    o
+}
+
+/// A new object that stands for the node, or for something in it.
+priv fn access_new(h: u64, class: objc.ObjcClass, id: ichor.core.NodeId) -> Obj needs { Cocoa } {
+    let o = Cocoa.new(class)
+    let _ = Cocoa.set_word(o, c"access", h)
+    let _ = Cocoa.set_word(o, c"node", id.gen.to_u64() << 32 | id.slot.to_u64())
+    o
+}
 
 /// What a tool finds in a node.
 priv fn access_inside(h: u64, id: ichor.core.NodeId) -> Vec<ichor.core.NodeId> {
@@ -416,7 +456,8 @@ pub fn mac_access_view_hit(this: Obj, cmd: objc.ObjcSel, move at: objc.CgPoint) 
             let root = a.mirror.root()
             if a.mirror.contains(root) { a.mirror.hit(ichor.Point { x: p.x.to_f32(), y: p.y.to_f32() }) } else { root }
         }
-        .Some(access_object(h, found))
+        let row = access_with(h) { mut a => if a.mirror.contains(found) && a.mirror.entry(found).role is .Text { a.mirror.parent(found) } else { found } }
+        .Some(if access_lacks_cells(h, row) { access_only_cell(h, row) } else { access_object(h, found) })
     }
 }
 
@@ -447,8 +488,8 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
         .Progress => AccessNames.progress()
         .TextField => AccessNames.field()
         .List => AccessNames.list()
-        // As a table a tool finds the rows of a tree, but not which is in which.
-        .Table | .Tree => AccessNames.table()
+        .Table => AccessNames.table()
+        .Tree => AccessNames.outline()
         .Row => AccessNames.row()
         .Cell => AccessNames.cell()
         .ColumnHeader => if e.can.press { AccessNames.button() } else { AccessNames.text() }
@@ -468,7 +509,7 @@ priv fn access_subrole(this: Obj) -> Option<Obj> needs { Cocoa, CocoaAccess, Acc
         .Switch => .Some(AccessNames.switch_subrole().read())
         .Tab => .Some(AccessNames.tab_subrole().read())
         .TextField if e.secret => .Some(AccessNames.secure_subrole().read())
-        .Row => .Some(AccessNames.row_subrole().read())
+        .Row => .Some(if e.branch.is_some() { AccessNames.branch_subrole().read() } else { AccessNames.row_subrole().read() })
         .ColumnHeader if e.can.press => .Some(AccessNames.sort_subrole().read())
         .Dialog => .Some(access_text("AXApplicationDialog"))
         .Alert => .Some(access_text("AXApplicationAlert"))
@@ -680,6 +721,7 @@ pub fn mac_access_set_focused(this: Obj, cmd: objc.ObjcSel, on: bool) {
 pub fn mac_access_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
         let .Some((h, id)) = access_node(this) else { return .None }
+        if access_lacks_cells(h, access_parent(h, id)) { return .Some(access_only_cell(h, access_parent(h, id))) }
         let up = access_object(h, access_parent(h, id))
         // A tool finds the window around the view, and not the view. With the view as the parent, VoiceOver takes what
         // is in the window for the content of something that it cannot leave.
@@ -827,9 +869,82 @@ pub fn mac_access_cell(this: Obj, cmd: objc.ObjcSel, column: i64, row: i64) -> O
         let .Some((h, rows)) = access_of_table(this, .Row) else { return .None }
         for r in rows {
             if access_grid(h, r) != ichor.access.Grid.Row(row.to_u64()) { continue }
+            if column == 0 && access_lacks_cells(h, r) { return .Some(access_only_cell(h, r)) }
             for c in access_inside(h, r) { if access_grid(h, c) == ichor.access.Grid.Column(column.to_u64()) { return .Some(access_object(h, c)) } }
         }
         .None
+    }
+}
+
+// What AppKit asks a cell of `access_only_cell`. Its node is the row.
+
+@c_fn("ichor_mac_access_cell_role")
+pub fn mac_access_cell_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> { provide { std.Unsafe } { provide { AccessNames } { .Some(AccessNames.cell().read()) } } }
+
+@c_fn("ichor_mac_access_cell_parent")
+pub fn mac_access_cell_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa } {
+        let .Some((h, row)) = access_node(this) else { return .None }
+        .Some(access_object(h, row))
+    }
+}
+
+@c_fn("ichor_mac_access_cell_children")
+pub fn mac_access_cell_children(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, row)) = access_node(this) else { return .None }
+        let inside: Vec<ichor.core.NodeId> = []
+        for c in access_inside(h, row) { if !(access_role_of(h, c) is .Text) { inside.push(c) } }
+        .Some(access_array(h, inside))
+    }
+}
+
+@c_fn("ichor_mac_access_cell_label")
+pub fn mac_access_cell_label(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, row)) = access_node(this) else { return .None }
+        access_name(access_with(h) { mut a => a.mirror.words(row) })
+    }
+}
+
+@c_fn("ichor_mac_access_cell_row")
+pub fn mac_access_cell_row(this: Obj, cmd: objc.ObjcSel) -> TextRange {
+    provide { Cocoa } { if access_node(this) is .Some((h, row)) && access_grid(h, row) is .Row(i) { TextRange { at: i, len: 1 } } else { TextRange { at: 0, len: 0 } } }
+}
+
+@c_fn("ichor_mac_access_cell_column")
+pub fn mac_access_cell_column(this: Obj, cmd: objc.ObjcSel) -> TextRange { TextRange { at: 0, len: 1 } }
+
+// What AppKit asks about a row of a tree on top of what it asks about any row.
+
+@c_fn("ichor_mac_access_level")
+pub fn mac_access_level(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) && e.branch is .Some(b) { b.level.to_i64() } else { 0 } }
+}
+
+@c_fn("ichor_mac_access_set_open")
+pub fn mac_access_set_open(this: Obj, cmd: objc.ObjcSel, on: bool) { provide { Cocoa } { let _ = access_act(this, .Expand(on)) } }
+
+/// The rows in a branch. VoiceOver counts them.
+@c_fn("ichor_mac_access_branch_rows")
+pub fn mac_access_branch_rows(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa, CocoaAccess } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        let rows: Vec<ichor.core.NodeId> = access_with(h) { mut a =>
+            let out: Vec<ichor.core.NodeId> = []
+            a.mirror.branch_rows(id, mut out)
+            out
+        }
+        .Some(access_array(h, rows))
+    }
+}
+
+@c_fn("ichor_mac_access_branch_around")
+pub fn mac_access_branch_around(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
+    provide { Cocoa } {
+        let .Some((h, id)) = access_node(this) else { return .None }
+        let .Some(up) = access_with(h, { mut a => a.mirror.branch_around(id) }) else { return .None }
+        .Some(access_object(h, up))
     }
 }
 
@@ -913,7 +1028,11 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         if name == "accessibilitySortDirection" { return e.role is .ColumnHeader && e.can.press }
         if name == "accessibilityOrientation" || name == "accessibilityPreviousContents" || name == "accessibilityNextContents" { return e.role is .Splitter }
         if access_is_table_only(name) { return e.role is .Table | .Tree }
-        if name == "isAccessibilityExpanded" { return e.state.expanded.is_some() }
+        // Of a row that is said with the words for a tree.
+        if name == "isAccessibilityExpanded" { return e.state.expanded.is_some() && e.branch.is_none() }
+        if name == "isAccessibilityDisclosed" { return e.state.expanded.is_some() && e.branch.is_some() }
+        if name == "setAccessibilityDisclosed:" { return e.can.expand }
+        if name == "accessibilityDisclosureLevel" || name == "accessibilityDisclosedRows" || name == "accessibilityDisclosedByRow" { return e.branch.is_some() }
         CocoaAccess.super_allows(this, access_with(access_handle(this)) { mut a => a.element }, sel)
     }
 }
@@ -980,6 +1099,16 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_row_count") fn row_count() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
     @c_symbol("ichor_mac_access_column_count") fn column_count() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
     @c_symbol("ichor_mac_access_cell") fn cell() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, i64, i64) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_cell_role") fn cell_role() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_cell_parent") fn cell_parent() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_cell_children") fn cell_children() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_cell_label") fn cell_label() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_cell_row") fn cell_row() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
+    @c_symbol("ichor_mac_access_cell_column") fn cell_column() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
+    @c_symbol("ichor_mac_access_level") fn level() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_set_open") fn set_open() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, bool) -> ()>;
+    @c_symbol("ichor_mac_access_branch_rows") fn branch_rows() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_branch_around") fn branch_around() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_index") fn index() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
     @c_symbol("ichor_mac_access_row_range") fn row_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
     @c_symbol("ichor_mac_access_column_range") fn column_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
@@ -1048,6 +1177,11 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityColumnCount", AccessMethods.column_count(), "q@:")
     mac_method(mut b, c"accessibilityColumnHeaderUIElements", AccessMethods.headers(), "@@:")
     mac_method(mut b, c"accessibilityCellForColumn:row:", AccessMethods.cell(), "@@:qq")
+    mac_method(mut b, c"accessibilityDisclosureLevel", AccessMethods.level(), "q@:")
+    mac_method(mut b, c"isAccessibilityDisclosed", AccessMethods.expanded(), "B@:")
+    mac_method(mut b, c"setAccessibilityDisclosed:", AccessMethods.set_open(), "v@:B")
+    mac_method(mut b, c"accessibilityDisclosedRows", AccessMethods.branch_rows(), "@@:")
+    mac_method(mut b, c"accessibilityDisclosedByRow", AccessMethods.branch_around(), "@@:")
     mac_method(mut b, c"accessibilityIndex", AccessMethods.index(), "q@:")
     mac_method(mut b, c"accessibilityRowIndexRange", AccessMethods.row_range(), "$RANGE@:")
     mac_method(mut b, c"accessibilityColumnIndexRange", AccessMethods.column_range(), "$RANGE@:")
@@ -1057,4 +1191,21 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"accessibilityPerformAction:", AccessMethods.perform(), "v@:@")
     mac_method(mut b, c"isAccessibilitySelectorAllowed:", AccessMethods.allows(), "B@::")
     mac_method(mut b, c"accessibilityIsAttributeSettable:", AccessMethods.settable(), "B@:@")
+}
+
+/// `IchorCell`, under `NSAccessibilityElement`.
+priv fn mac_access_cell_methods(mut b: objc.ClassBuilder) needs { Methods, AccessMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    access_word(mut b, "access")
+    access_word(mut b, "node")
+    mac_method(mut b, c"isAccessibilityElement", Methods.yes(), "B@:")
+    mac_method(mut b, c"accessibilityRole", AccessMethods.cell_role(), "@@:")
+    mac_method(mut b, c"isAccessibilityEnabled", AccessMethods.enabled(), "B@:")
+    mac_method(mut b, c"accessibilityParent", AccessMethods.cell_parent(), "@@:")
+    mac_method(mut b, c"accessibilityChildren", AccessMethods.cell_children(), "@@:")
+    mac_method(mut b, c"accessibilityWindow", AccessMethods.window(), "@@:")
+    mac_method(mut b, c"accessibilityTopLevelUIElement", AccessMethods.window(), "@@:")
+    mac_method(mut b, c"accessibilityFrame", AccessMethods.frame(), "{CGRect={CGPoint=dd}{CGSize=dd}}@:")
+    mac_method(mut b, c"accessibilityLabel", AccessMethods.cell_label(), "@@:")
+    mac_method(mut b, c"accessibilityRowIndexRange", AccessMethods.cell_row(), "$RANGE@:")
+    mac_method(mut b, c"accessibilityColumnIndexRange", AccessMethods.cell_column(), "$RANGE@:")
 }
