@@ -1,0 +1,170 @@
+/// Finds out what outlines cover, and keeps it for as long as every frame draws them. Rasterizing is by
+/// far the dearest part of a plan, and most outlines, such as icons, look the same in frame after frame.
+namespace ichor.scene
+
+/// An outline that was rasterized. Everything up to `size` decides what it covers. Its color, how far it
+/// is faded and the whole pixel it starts at do not.
+priv struct Inked {
+    /// Of the steps, `to_box`, `ink` and `size`.
+    hash: u64
+    /// Its steps, in the scene that it was drawn in.
+    first_step: u32
+    step_count: u32
+    /// Maps its points to pixels from the corner of its box.
+    to_box: Transform
+    /// Without the paint.
+    ink: Ink
+    /// The box in pixels.
+    size: (u16, u16)
+    /// The corner of the box when it was rasterized.
+    x: u16
+    y: u16
+    first_patch: u32
+    patch_count: u32
+    /// Its part of the coverage.
+    first_byte: u32
+    byte_count: u32
+    /// The next one in the same place of `Inkings.heads`.
+    next: u32 = NONE
+}
+
+/// The outlines of one frame, each once however often it is drawn, and what they cover.
+priv struct Inkings {
+    rows: Vec<Inked> = []
+    /// The first row for each value of the lowest bits of a hash. The length is a power of two.
+    heads: Vec<u32> = []
+    patches: Vec<Patch> = []
+    /// By patch, how much of it is covered if it is covered evenly, and 255 if `coverage` says it.
+    shares: Vec<u8> = []
+    coverage: Vec<u8> = []
+}
+
+/// Makes room for up to `count` outlines. What the last frame drew moves to `last`, and what the frame
+/// before it left there is dropped.
+fn DrawList.begin_outlines(mut d: DrawList, count: u64) {
+    std.mem.swap(mut d.rows, mut d.last.rows)
+    std.mem.swap(mut d.heads, mut d.last.heads)
+    std.mem.swap(mut d.patches, mut d.last.patches)
+    std.mem.swap(mut d.shares, mut d.last.shares)
+    std.mem.swap(mut d.coverage, mut d.last.coverage)
+    d.rows.clear()
+    d.heads.clear()
+    d.patches.clear()
+    d.shares.clear()
+    d.coverage.clear()
+    if count == 0 { return }
+    let places: u64 = 1
+    while places < 2 * count { places *= 2 }
+    d.heads.reserve(places)
+    for _ in 0..places { d.heads.push(NONE) }
+}
+
+/// Keeps the steps that this frame's rows point to. The scene is about to be used for another frame.
+fn DrawList.end_outlines(mut d: DrawList, s: Scene) {
+    d.last_steps.clear()
+    d.last_steps.append_copy(s.steps)
+}
+
+/// Adds the slots of one outline, which touches no pixel outside `pixels`.
+priv fn emit_outline(mut d: DrawList, s: Scene, index: u32, pixels: PixelBox, opacity: f32) {
+    let it = s.outlines[index]
+    let k = d.scale
+    let m = d.scopes[it.scope.raw].to_window
+    let to_box = Transform {
+        a: m.a * k, b: m.b * k, c: m.c * k, d: m.d * k
+        tx: settled(m.tx * k - pixels.x0.to_f32()), ty: settled(m.ty * k - pixels.y0.to_f32())
+    }
+    let steps = s.steps[it.first_step.to_u64()..(it.first_step + it.step_count).to_u64()]
+    let first = d.patches.len().to_u32()
+    let row = Inked {
+        hash: 0, first_step: it.first_step, step_count: it.step_count
+        to_box, ink: it.ink.with_paint(.Solid(ichor.Color {})), size: (pixels.x1 - pixels.x0, pixels.y1 - pixels.y0), x: pixels.x0, y: pixels.y0
+        first_patch: first, patch_count: 0, first_byte: d.coverage.len().to_u32(), byte_count: 0
+    }
+    row.hash = hash_of(row, steps)
+    let same = find_inked(d.rows, d.heads, s.steps, row, steps)
+    if same != NONE {
+        // This frame has it already, so both read the same coverage.
+        for i in d.rows[same].first_patch..d.rows[same].first_patch + d.rows[same].patch_count {
+            let p = d.patches[i]
+            d.patches.push(Patch { outline: index, first: p.first, pixels: moved(p.pixels, d.rows[same], row) })
+            d.shares.push(d.shares[i])
+        }
+    } else {
+        let before = find_inked(d.last.rows, d.last.heads, d.last_steps, row, steps)
+        if before != NONE { d.take_over(before, row, index) } else { rasterize(mut d, index, it.ink, to_box, steps, pixels) }
+        row.patch_count = d.patches.len().to_u32() - first
+        row.byte_count = d.coverage.len().to_u32() - row.first_byte
+        let place = row.hash & (d.heads.len() - 1)
+        row.next = d.heads[place]
+        d.heads[place] = d.rows.len().to_u32()
+        d.rows.push(move row)
+    }
+    for i in first..d.patches.len().to_u32() {
+        d.slots.push(Slot { index: i, opacity: opacity * (d.shares[i].to_f32() / 255.0), pixels: d.patches[i].pixels })
+    }
+}
+
+/// Copies what row `before` of the last frame covered.
+priv fn DrawList.take_over(mut d: DrawList, before: u32, row: Inked, index: u32) {
+    let from = d.last.rows[before].first_byte
+    let count = d.last.rows[before].byte_count.to_u64()
+    for i in d.last.rows[before].first_patch..d.last.rows[before].first_patch + d.last.rows[before].patch_count {
+        let p = d.last.patches[i]
+        let first = if p.first == EVEN { EVEN } else { p.first - from + row.first_byte }
+        d.patches.push(Patch { outline: index, first, pixels: moved(p.pixels, d.last.rows[before], row) })
+        d.shares.push(d.last.shares[i])
+    }
+    d.coverage.resize_u8(row.first_byte.to_u64() + count, 0)
+    d.coverage.copy_from_slice(row.first_byte.to_u64(), d.last.coverage[0..d.last.coverage.len()], from.to_u64(), count)
+}
+
+/// Where a part of `old` is once its box starts where that of `now` does.
+@inline
+priv fn moved(p: PixelBox, old: Inked, now: Inked) -> PixelBox {
+    PixelBox { x0: now.x + (p.x0 - old.x), y0: now.y + (p.y0 - old.y), x1: now.x + (p.x1 - old.x), y1: now.y + (p.y1 - old.y) }
+}
+
+/// The nearest 256th of a pixel. An outline that moves by whole pixels lands on almost the same part of
+/// a pixel, but seldom on exactly the same. This is too little to see: it changes the coverage of a pixel
+/// by at most one step of 255. Numbers so large that they have no such parts stay as they are.
+@inline
+priv fn settled(x: f32) -> f32 { if std.f32.abs(x) < 32768.0 { std.f32.floor(x * 256.0 + 0.5) / 256.0 } else { x } }
+
+/// The row that covers the same as `row` with these steps, or `NONE`. `all` holds the steps of `rows`.
+priv fn find_inked(rows: [Inked], heads: [u32], all: [PathStep], row: Inked, steps: [PathStep]) -> u32 {
+    if heads.len() == 0 { return NONE }
+    let at = heads[row.hash & (heads.len() - 1)]
+    while at != NONE {
+        let r = rows[at]
+        if r.hash == row.hash && r.to_box == row.to_box && r.ink == row.ink && r.size == row.size
+            && all[r.first_step.to_u64()..(r.first_step + r.step_count).to_u64()] == steps { return at }
+        at = r.next
+    }
+    NONE
+}
+
+priv fn hash_of(r: Inked, steps: [PathStep]) -> u64 {
+    let h = mixed(r.step_count.to_u64() << 32 | r.size.0.to_u64() << 16 | r.size.1.to_u64(), r.to_box.a, r.to_box.b)
+    h = mixed(mixed(h, r.to_box.c, r.to_box.d), r.to_box.tx, r.to_box.ty)
+    match r.ink {
+        .Fill { fill } => if fill.rule == .EvenOdd { h = mixed(h, 1.0, 0.0) }
+        .Stroke { stroke } => h = mixed(h, stroke.width, stroke.miter)
+    }
+    for step in steps {
+        match step {
+            .Move { to } => h = mixed(h ^ 1, to.x, to.y)
+            .Line { to } => h = mixed(h, to.x, to.y)
+            .Quadratic { by, to } => h = mixed(mixed(h, by.x, by.y), to.x, to.y)
+            .Cubic { by, then, to } => h = mixed(mixed(mixed(h, by.x, by.y), then.x, then.y), to.x, to.y)
+            .Close => h = mixed(h ^ 2, 0.0, 0.0)
+        }
+    }
+    h
+}
+
+@inline @overflow(wrap)
+priv fn mixed(h: u64, a: f32, b: f32) -> u64 {
+    let x = (h ^ (a.to_bits().to_u64() | b.to_bits().to_u64() << 32)) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
