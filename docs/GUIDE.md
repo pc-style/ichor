@@ -402,7 +402,7 @@ These are the controls that edit a value. All of them work with the keyboard alo
 | Something to turn on and off that takes effect at once | `ui.switch(name, mut on)?` |
 | A few values that are all in view. `across: true` puts them side by side | `ui.radios(name, mut value, choices)?` |
 | More values, in a menu | `ui.select(name, mut value, choices)?` |
-| The part of a window to show. The view draws what belongs to it | `ui.tabs(name, mut value, choices)?` |
+| The part of a window to show. The view draws what belongs to it. For tabs that close, see below | `ui.tabs(name, mut value, choices)?` |
 | A number. `step: 1.0` keeps it whole | `ui.slider(name, mut at, from: 9.0, to: 24.0)?` |
 
 A checkbox and a switch show their name. The others give theirs only to screen readers and tests, so put a `ui.text` beside them where the choices do not speak for themselves. `ui.progress(name, done, to: all)` shows how far something is. It has no handler, so it takes no `?`.
@@ -414,6 +414,32 @@ s.click(.Select, "Order")
 s.click(.Radio, "By title")
 assert s.find(.Select, "Order").value == "By title"
 ```
+
+### Tabs that close
+
+The tabs of `ui.tabs` only have names. When each needs a close button, a mark or an icon, put a `ui.tab` for each into a `ui.tab_bar`, and draw in it what you like:
+
+```blood lab/guide/tabbing.blood
+ui.tab_bar("Notes") { ui =>
+    for i in 0..me.all.len() {
+        ui.keyed(me.all[i].id) { ui =>
+            let (name, saved) = (me.all[i].name.clone(), me.all[i].text == me.all[i].saved)
+            ui.tab(if saved { name } else { "$name, not saved" }, me.all[i].id == me.front) { ui =>
+                ui.on_choose() { _ => me.front = me.all[i].id }?
+                ui.text(name)
+                if !saved { ui.text("●", text_size: 9.0) }
+                ui.close_button("Close $name") { me.close(i) }?
+            }
+        }
+    }
+}
+```
+
+The first argument of `ui.tab` is what a screen reader says in place of the text in the tab, so say there what the dot means. The second one says whether the tab is the chosen one.
+
+The Left and Right arrows choose a tab, and Delete closes it. When the front tab closes, set `me.front` to another one, and the focus goes there too. Tabs that find no room scroll.
+
+**A click can move the focus on to what the tab shows, but an arrow key must not,** or the next one would no longer be for the tabs. So `on_choose` hears which it was. In the code editor of `lab/studio` it is `{ how => if how is .Arrow { me.bring(i) } else { me.write_in(i) } }`, and `write_in` also puts the caret in the file.
 
 ## 9. Show a table
 
