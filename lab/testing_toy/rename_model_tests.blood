@@ -194,17 +194,43 @@ test "the model draws its own statechart" {
     assert chart.contains("Saving --> Failed : fail\n")
 }
 
-/// The notes app, driven through its screen by the model's actions.
+/// The notes app, driven through its screen by the model's actions. It can go back to where it was, so
+/// `verify` takes each step once from every state of the app and not only of the model.
 struct NotesSut {
-    start: ichor.testing.Screen<lab.testing_toy.Toy<lab.testing_toy.Notes>, lab.testing_toy.World<lab.testing_toy.Notes>>
-    s: ichor.testing.Screen<lab.testing_toy.Toy<lab.testing_toy.Notes>, lab.testing_toy.World<lab.testing_toy.Notes>>
+    flaw: lab.testing_toy.Flaw
+    run: ichor.testing.Run<lab.testing_toy.World<lab.testing_toy.Notes>>
     /// The request of the dialog that is open, and how many are left from earlier ones.
     mine: Option<u64> = .None
     late: u32 = 0
 }
 
+/// What the app has asked before makes no difference, so neither do the numbers of its requests.
+impl std.Eq for NotesSut {
+    fn eq(a: Self, b: Self) -> bool { a.mine.is_some() == b.mine.is_some() && a.late == b.late && a.plain() == b.plain() }
+}
+
+fn NotesSut.plain(sut: NotesSut) -> lab.testing_toy.World<lab.testing_toy.Notes> {
+    let at = copy_of(sut.run.state)
+    ichor.testing.Stage.rebase(lab.testing_toy.notes_app(), mut at, sut.run.now)
+    at
+}
+
+fn copy_of<S: Clone + Storable>(s: S) -> S { s.clone() }
+
+fn sut_of(flaw: lab.testing_toy.Flaw) -> NotesSut { NotesSut { flaw, run: ichor.testing.Run<lab.testing_toy.World<lab.testing_toy.Notes>> { state: lab.testing_toy.notes_with(flaw) } } }
+
+fn NotesSut.seen(sut: NotesSut) -> ichor.testing.Snapshot { ichor.testing.look(lab.testing_toy.notes_app(), sut.run.state, sut.run.now) }
+
+fn NotesSut.do_step(mut sut: NotesSut, step: ichor.testing.Step) -> Option<str> {
+    let before = sut.seen()
+    if sut.run.perform(lab.testing_toy.notes_app(), before, step) is .Some(why) { return .Some(why.clone()) }
+    sut.run.note_late(before, sut.seen())
+    .None
+}
+
 fn NotesSut.answer(mut sut: NotesSut, own: bool, move reply: ichor.testing.Reply) -> Option<str> {
-    let calls = sut.s.now().pending.clone()
+    if if own { sut.mine is .None } else { sut.late == 0 } { return .Some("there is none") }
+    let calls = sut.seen().pending
     // Requests the app gave up on come after those it waits for.
     let nth = calls.len().to_u32() + 1
     for i in 0..calls.len() {
@@ -214,22 +240,20 @@ fn NotesSut.answer(mut sut: NotesSut, own: bool, move reply: ichor.testing.Reply
         }
     }
     if own { sut.mine = .None } else { sut.late -= 1 }
-    sut.s.try_step(.Finish { what: "rename to a", nth, reply })
+    sut.do_step(.Finish { what: "rename to a", nth, reply })
 }
 
 impl verify.Sut<Dialog, Act> for NotesSut {
     fn reset(mut sut: Self) {
-        sut.s = sut.start.clone()
-        sut.mine = .None
-        sut.late = 0
+        sut = sut_of(sut.flaw)
     }
     fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
         let why = match a {
-            .Wait => sut.s.try_step(.Wait(0))
-            .Open => sut.s.try_step(.Click(ichor.testing.Target { role: .Button, name: "Rename", nth: 1 }))
-            .Type => sut.s.try_step(.Type("a"))
-            .Save => sut.s.try_step(.Click(ichor.testing.Target { role: .Button, name: "Save" }))
-            .Cancel => sut.s.try_step(.Press("Escape"))
+            .Wait => sut.do_step(.Wait(0))
+            .Open => sut.do_step(.Click(ichor.testing.Target { role: .Button, name: "Rename", nth: 1 }))
+            .Type => sut.do_step(.Type("a"))
+            .Save => sut.do_step(.Click(ichor.testing.Target { role: .Button, name: "Save" }))
+            .Cancel => sut.do_step(.Press("Escape"))
             .Done => sut.answer(true, .Done(""))
             .Fail => sut.answer(true, .Failed("no"))
             .LateDone => sut.answer(false, .Done(""))
@@ -237,7 +261,7 @@ impl verify.Sut<Dialog, Act> for NotesSut {
         }
         if why is .Some(_) { fail verify.Refused {} }
         if a == .Save {
-            let calls = sut.s.now().pending.clone()
+            let calls = sut.seen().pending
             sut.mine = .Some(calls[calls.len() - 1].id)
         }
         if a == .Cancel && sut.mine is .Some(_) {
@@ -246,7 +270,7 @@ impl verify.Sut<Dialog, Act> for NotesSut {
         }
     }
     fn observe(sut: Self) -> Dialog {
-        let seen = sut.s.now()
+        let seen = sut.seen()
         let out = Dialog { late: sut.late, mine: sut.mine is .Some(_) }
         let .Some(field) = seen.find(ichor.testing.Target { role: .TextField, name: "Name" }) else { return out }
         out.empty = seen.nodes[field].value == ""
@@ -261,27 +285,30 @@ impl verify.Sut<Dialog, Act> for NotesSut {
     }
 }
 
-fn conform(flaw: lab.testing_toy.Flaw, most: u32) -> verify.Proof<Act> needs { std.test.Asserts } {
-    let start = ichor.testing.open(lab.testing_toy.notes_app(), lab.testing_toy.notes_with(flaw))
+impl verify.Snapshot<NotesSut> for NotesSut {
+    fn save(sut: Self) -> NotesSut { sut.clone() }
+    fn restore(mut sut: Self, move snap: NotesSut) { sut = snap }
+}
+
+/// Holds every state of the app against the model, and prints how long that took.
+fn refine(flaw: lab.testing_toy.Flaw, most: u32) -> verify.Proof<Act> {
     let spec = verify.spec<Rename, Dialog, Act>(Rename { most })
     let found = spec.try_explore(.{ name: "rename" })
-    let sut = NotesSut { s: start.clone(), start }
+    let sut = sut_of(flaw)
     let from = std.perf.now_ns()
-    let out = spec.try_conform(found.space, mut sut, .{ name: "notes" })
+    let out = spec.try_refine(found.space, mut sut, .{ name: "notes" }) { d: Dialog => d }
     let us = (std.perf.now_ns() - from) / 1000
-    let _ = dbg("conform most $most: ${found.space.states_len()} states, ${found.space.generated_edges()} steps, $us us")
+    let _ = dbg("refine most $most: ${found.space.states_len()} states, ${found.space.generated_edges()} steps, $us us")
     out
 }
 
 test "the notes app does what the model says, through its screen" {
-    assert conform(.None, 2) is .Proved { .. }
+    assert refine(.None, 8) is .Proved { .. }
 }
 
 test "the model finds the late answer and the Escape flaw in the notes app" {
-    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } = conform(.AnswerOutlivesDialog, 2) else { return assert false }
-    let _ = dbg("${id.text()}: ${names(Rename {}, steps)}")
+    let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } = refine(.AnswerOutlivesDialog, 2) else { return assert false }
     assert names(Rename {}, steps) == "open, type, save, cancel, open, late done"
-    let .Violated { id: other, witness: verify.Witness.Edge { steps: path, .. }, .. } = conform(.EscapeClearsError, 2) else { return assert false }
-    let _ = dbg("${other.text()}: ${names(Rename {}, path)}")
+    let .Violated { witness: verify.Witness.Edge { steps: path, .. }, .. } = refine(.EscapeClearsError, 2) else { return assert false }
     assert names(Rename {}, path) == "open, type, save, fail, cancel"
 }

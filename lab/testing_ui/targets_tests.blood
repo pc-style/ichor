@@ -1,0 +1,184 @@
+/// Apps that ask a list or a field for something with a target. Exploring comes back to a screen however
+/// often they asked, and still finds what depends on the number of calls.
+namespace lab.testing_ui.tests
+
+/// What a button does: nothing, hide what was asked, give it the other target, start the target again, copy
+/// the other one into it, or hide what was asked and start its target again. With `Together` it does nothing,
+/// and "Ask" calls both targets.
+@derive(Copy)
+enum Twist { Plain, Fades, Switches, Restarts, Copies, Returns, Together }
+
+fn number(twist: Twist) -> u8 { match twist { .Plain => 0, .Fades => 1, .Switches => 2, .Restarts => 3, .Copies => 4, .Returns => 5, .Together => 6 } }
+
+/// "Ask" brings row 20 into view.
+@derive(Eq, Hash)
+struct Shelves {
+    twist: u8
+    to: ichor.ListTarget = ichor.ListTarget.new()
+    other: ichor.ListTarget = ichor.ListTarget.new()
+    away: bool = false
+}
+
+fn shelves(mut ui: ichor.Ui, mut me: Shelves) {
+    try {
+        ui.button("Ask") { me.to.row(20); if me.twist == 6 { me.other.row(20) } }?
+        ui.button("Twist") {
+            match me.twist {
+                1 | 2 => { me.away = !me.away }
+                3 => { me.to = ichor.ListTarget.new(); me.to.row(20) }
+                4 => { me.to = me.other }
+                5 => {
+                    me.away = !me.away
+                    if me.away { me.to = ichor.ListTarget.new(); me.to.row(20) }
+                }
+                _ => {}
+            }
+        }?
+        if !(me.twist is 1 | 5) || !me.away {
+            ui.column(ichor.Style { width: .Fill(1.0), height: .Fixed(70.0) }) { ui =>
+                ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                ui.list(mut me, 40, { _, i => i }, show: if me.twist == 2 && me.away { me.other } else { me.to }) { ui, _, i => ui.text("Row $i", height: .Fixed(30.0)) }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn shelves_with(twist: Twist) -> Shelves {
+    let me = Shelves { twist: number(twist) }
+    if twist is .Switches | .Copies { me.other.row(20) }
+    me
+}
+
+fn shelves_app() -> ichor.testing.App<Shelves> {
+    let app = ichor.testing.app(shelves, WINDOW)
+    app.targets = { me, calls => calls.list(mut me.to); calls.list(mut me.other) }
+    app
+}
+
+/// Two fields with a target each. The twists are about the second.
+@derive(Eq, Hash)
+struct Slip {
+    twist: u8
+    one: ichor.FocusTarget = ichor.FocusTarget.new()
+    two: ichor.FocusTarget = ichor.FocusTarget.new()
+    away: bool = false
+    text: str = ""
+}
+
+fn slip(mut ui: ichor.Ui, mut me: Slip) {
+    try {
+        ui.field("One", mut me.text, target: me.one)?
+        if !(me.twist is 1 | 5) || !me.away { ui.field("Two", mut me.text, target: if me.twist == 2 && me.away { me.one } else { me.two })? }
+        ui.button("Ask one") { call(mut me.one) }?
+        ui.button("Ask two") { call(mut me.two); if me.twist == 6 { call(mut me.one) } }?
+        ui.button("Twist") {
+            match me.twist {
+                1 | 2 => { me.away = !me.away }
+                3 => { me.two = ichor.FocusTarget.new(); call(mut me.two) }
+                4 => { me.two = me.one }
+                5 => {
+                    me.away = !me.away
+                    if me.away { me.two = ichor.FocusTarget.new(); call(mut me.two) }
+                }
+                _ => {}
+            }
+        }?
+    } catch { ichor.Done {} => {} }
+}
+
+/// One place in the program, so that calls differ in nothing but their number.
+fn call(mut t: ichor.FocusTarget) { t.focus() }
+
+fn slip_app() -> ichor.testing.App<Slip> {
+    let app = ichor.testing.app(slip, WINDOW)
+    app.targets = { me, calls => calls.field(mut me.one); calls.field(mut me.two) }
+    app
+}
+
+fn copy_of<S: Clone + Storable>(s: S) -> S { s.clone() }
+
+/// Goes the same random ways with the real counts and with new ones, for as long as those are said to make no
+/// difference, and returns how many steps showed the same screen, and how many ways were given up.
+fn in_step<S: Eq + Hash + Clone + Storable>(app: ichor.testing.App<S>, start: ichor.testing.Live<S>, o: ichor.testing.Explore) -> (u64, u64) needs { std.test.Asserts } {
+    let (same, ended): (u64, u64) = (0, 0)
+    let choices: Vec<ichor.testing.Step> = []
+    for seed in 1..=o.walks.to_u64() {
+        let rng = std.rand.seeded(seed)
+        let a = ichor.testing.Run<ichor.testing.Live<S>> { state: copy_of(start) }
+        let b = ichor.testing.Run<ichor.testing.Live<S>> { state: copy_of(start) }
+        assert app.recount(mut b.state)
+        for _ in 0..o.steps {
+            let (x, y) = (ichor.testing.look(app, a.state, a.now), ichor.testing.look(app, b.state, b.now))
+            assert x.text(.Layout) == y.text(.Layout)
+            choices.clear()
+            x.choices(o, mut choices)
+            let step = choices[rng.below(choices.len())].clone()
+            assert a.perform(app, x, step) == b.perform(app, y, step)
+            if !app.recount(mut b.state) { ended += 1; break }
+            // Drawing again asks the lists and fields once more.
+            assert app.redraw(mut copy_of(a.state)) == app.redraw(mut copy_of(b.state))
+            same += 1
+        }
+    }
+    (same, ended)
+}
+
+/// The list stays where it is.
+fn twist_moves_nothing(b: ichor.testing.Snapshot, step: ichor.testing.Step, s: ichor.testing.Snapshot) -> Option<str> {
+    if !(step is .Click(t) && t.name == "Twist") { return .None }
+    if b.find(role: .Text, name: "Row 20").is_some() == s.find(role: .Text, name: "Row 20").is_some() { .None } else { .Some("the list moved") }
+}
+
+test "an app that asks a list or a field again and again is explored to the end" {
+    for twist in [Twist.Plain, Twist.Fades, Twist.Together] {
+        let app = shelves_app()
+        ichor.testing.prove(app, app.start(shelves_with(twist)), ichor.testing.basics(), states: 200, keys: [], wheel: [-300, 300])
+        if twist is .Together { continue }
+        let fields = slip_app()
+        ichor.testing.prove(fields, fields.start(Slip { twist: number(twist) }), ichor.testing.basics(), states: 1000, longest: 1, keys: ["Tab"])
+    }
+}
+
+test "exploring counts the calls where their number makes a difference" {
+    let rules: Vec<ichor.testing.Rule> = [ichor.testing.Rule { name: "a twist moves nothing", check: twist_moves_nothing }]
+    for twist in [Twist.Switches, Twist.Restarts] {
+        // The list goes on to a target that was called once. If its own was too, the two are the same.
+        let start = shelves_with(twist)
+        start.to.row(20)
+        let app = shelves_app()
+        let .Broken(b) = ichor.testing.try_explore(app, app.start(start.clone()), rules, states: 200, keys: [], wheel: [-300, 300]) else { return assert false }
+        assert b.shortest && b.steps.len() == 3
+        assert ichor.testing.replay_steps(app, app.start(start), b.steps, rules) is .Some(again) && again.steps.len() == 3
+    }
+}
+
+test "a list that was asked while it faded out is not the same as one that was asked before" {
+    // Both have been asked twice, show the same and have the focus at the same place.
+    let ways: Vec<ichor.testing.Screen<ichor.testing.App<Shelves>, ichor.testing.Live<Shelves>>> = []
+    for late in [true, false] {
+        let s = ichor.testing.show(shelves, shelves_with(.Fades), WINDOW)
+        s.click(.Button, "Ask")
+        if !late { s.click(.Button, "Ask") }
+        s.wheel(.Group, "", 300, nth: 2)
+        s.click(.Button, "Twist")
+        if late { s.click(.Button, "Ask") } else { s.press("Shift+Tab") }
+        s.press("Tab")
+        ways.push(s)
+    }
+    assert ways[0].state().app == ways[1].state().app && ways[0].now().text(.Layout) == ways[1].now().text(.Layout)
+    assert ways[0].state() != ways[1].state()
+    for s in mut ways { s.click(.Button, "Twist") }
+    ways[0].see(.Text, "Row 20")
+    ways[1].gone(.Text, "Row 20")
+}
+
+test "counting the calls anew changes nothing that shows" {
+    for twist in [Twist.Plain, Twist.Fades, Twist.Switches, Twist.Restarts, Twist.Copies, Twist.Returns, Twist.Together] {
+        let app = shelves_app()
+        let (same, ended) = in_step(app, app.start(shelves_with(twist)), .{ walks: 60, steps: 30, keys: [], wheel: [-300, 300, 10] })
+        assert same > 0 && (ended == 0) == (twist is .Plain | .Fades | .Together)
+        let fields = slip_app()
+        let (same, ended) = in_step(fields, fields.start(Slip { twist: number(twist) }), .{ walks: 60, steps: 30, longest: 1, keys: ["Tab"] })
+        assert same > 0 && (ended == 0) == (twist is .Plain | .Fades)
+    }
+}

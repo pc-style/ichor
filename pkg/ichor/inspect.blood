@@ -63,9 +63,8 @@ pub struct KeptLeaving {
 @derive(Copy, Eq, Hash)
 pub struct KeptScroll { pub place: u32, pub x: u32, pub y: u32 }
 
-/// What one `ui.list` keeps. The scroll offset alone does not tell which rows are in view. What is not
-/// here follows from the state in each build, such as the `ListTarget` that it has answered.
-@derive(Copy, Eq, Hash)
+/// What one `ui.list` keeps. The scroll offset alone does not tell which rows are in view.
+@derive(Eq, Hash)
 pub struct KeptList {
     pub place: u32
     /// The rows that are drawn side by side, by index.
@@ -77,6 +76,9 @@ pub struct KeptList {
     pub lost: Option<(u64, bool)>
     /// The average height of a row. It decides how far a long way goes.
     pub stride: u32
+    /// The call that it answered last. The state does not tell, for one that is leaving or that has
+    /// another target now.
+    pub shown: ListTarget = ListTarget {}
 }
 
 /// `buttons` has one bit for each that is down, and `first` is the one that a click takes. `intact` says
@@ -137,7 +139,11 @@ pub fn Ui.kept(ui: Ui, now: u64 = 0) -> Kept {
                 out.leaving.push(KeptLeaving { place, parent: up, key: ui.tree.key[slot], gone: ui.gone_at(id).saturating_sub(now) })
             }
         }
-        if ui.list_at(id) is .Some(k) { out.lists.push(ui.lists[k].kept(place)) }
+        if ui.list_at(id) is .Some(k) {
+            let l = ui.lists[k].kept(place)
+            l.shown = ui.lists[k].shown
+            out.lists.push(l)
+        }
         place += 1
         slot = ui.after_drawn(slot)
     }
@@ -281,4 +287,107 @@ pub fn Ui.is_layer(ui: Ui, slot: u32) -> bool { ui.nodes[slot.to_u64()].layer.st
 pub fn Ui.is_in_sight(ui: Ui, id: ichor.core.NodeId) -> bool requires ui.tree.contains(id) {
     let r = ui.rect(id)
     ui.clips[id.slot.to_u64()].contains(ichor.core.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+}
+
+// ---- Calls of targets
+
+/// A call of a `ListTarget` or a `FocusTarget`: how many there were, and what it asked for.
+@derive(Copy, Eq)
+priv struct Call {
+    calls: u64
+    /// 0 for a row by its index, 1 for a row by its key, 2 for a field.
+    kind: u8
+    at: u64
+}
+
+/// The targets in an application's state, for `Ui.recount`.
+pub struct Calls {
+    priv named: Vec<Call>
+    /// What each list and each field had answered at the last count.
+    priv before: Vec<(u64, Call)>
+    /// The targets take their counts from `named` in this turn, from `next` on.
+    priv writes: bool
+    priv next: u64
+}
+
+pub fn Calls.new() -> Calls { Calls { named: [], before: [], writes: false, next: 0 } }
+
+pub fn Calls.list(mut c: Calls, mut t: ListTarget) { t.calls = c.pass(Call { calls: t.calls, kind: if t.keyed { 1 } else { 0 }, at: t.at }) }
+
+pub fn Calls.field(mut c: Calls, mut t: FocusTarget) { t.calls = c.pass(Call { calls: t.calls, kind: 2, at: t.site }) }
+
+priv fn Calls.pass(mut c: Calls, t: Call) -> u64 {
+    if !c.writes {
+        c.named.push(t)
+        return t.calls
+    }
+    c.next += 1
+    c.named[c.next - 1].calls
+}
+
+/// Which named target a count from `renumber` belongs to, from 1 on. 0 for the application's own count.
+priv fn owner(c: Call) -> u64 { c.calls >> 32 }
+
+/// Counts the calls of the targets that `targets` names anew, so that an interface whose lists and fields
+/// have answered them all is the same however many there were. A list or a field only looks at whether its
+/// target is the one that it answered last, so the count itself makes no difference as long as each goes on
+/// with the same target and that is only called.
+///
+/// Returns false, and changes nothing, when that does not hold: a list went on to another target, or a
+/// target began again or was copied from another one. Then two counts can be equal by chance. Call it after
+/// each event, with the same `calls`. Two things go unnoticed: a list that goes to another target and back
+/// within one event, and a copy of a target that `targets` does not name.
+pub fn Ui.recount<S: std.Storable>(mut ui: Ui, mut state: S, mut calls: Calls, targets: fn(mut S, mut Calls) -> ()) -> bool {
+    calls.named.clear()
+    calls.writes = false
+    targets(mut state, mut calls)
+    if calls.named.is_empty() { return true }
+    let now: Vec<(u64, Call)> = []
+    for l in ui.lists { now.push(((l.id.slot.to_u64() << 32) | l.id.gen.to_u64(), Call { calls: l.shown.calls, kind: if l.shown.keyed { 1 } else { 0 }, at: l.shown.at })) }
+    for a in ui.answered { now.push((a.place, Call { calls: a.target.calls, kind: 2, at: a.target.site })) }
+    if !calls.renumber(mut now) { return false }
+    let n = ui.lists.len()
+    for k in 0..n { ui.lists[k].shown = ListTarget { calls: now[k].1.calls, keyed: now[k].1.kind == 1, at: now[k].1.at } }
+    for k in 0..ui.answered.len() { ui.answered[k].target = FocusTarget { calls: now[n + k].1.calls, site: now[n + k].1.at } }
+    calls.before = now
+    calls.writes = true
+    calls.next = 0
+    targets(mut state, mut calls)
+    true
+}
+
+/// The counts of named target `i` begin at `i + 1` in the high half. There, 1 is its last call and 0 any call
+/// before that. An answer to it is one or the other.
+priv fn Calls.renumber(mut c: Calls, mut now: Vec<(u64, Call)>) -> bool {
+    for i in 0..c.named.len() {
+        let t = c.named[i]
+        if t.calls == 0 || owner(t) == i + 1 { continue }
+        // It began again, or is a copy of another one now, and somebody remembers its last call.
+        if now.any({ a => owner(a.1) == i + 1 }) { return false }
+    }
+    let by: Vec<u64> = []
+    for (id, a) in now {
+        let from = owner(a)
+        if a.calls != 0 {
+            let old: Option<Call> = .None
+            for (at, b) in c.before { if at == id && (b.kind == 2) == (a.kind == 2) && b.calls != 0 { old = .Some(b) } }
+            if from == 0 {
+                // Of two that are equal this can be the wrong one. The next build then gives the other one, which
+                // counts as going on to another target.
+                for i in 0..c.named.len() { if c.named[i] == a { from = i + 1; break } }
+                if from != 0 && old.is_some() { return false }
+            }
+            if old is .Some(b) && owner(b) != from { return false }
+        }
+        by.push(from)
+    }
+    for k in 0..now.len() {
+        if by[k] == 0 { continue }
+        let (id, a) = now[k]
+        // A target can be gone before the list that it was for.
+        let last = by[k] <= c.named.len() && c.named[by[k] - 1] == a
+        now[k] = (id, if last { Call { calls: (by[k] << 32) + 1, ..a } } else { Call { calls: by[k] << 32, kind: if a.kind == 2 { 2 } else { 0 }, at: 0 } })
+    }
+    for i in 0..c.named.len() { if c.named[i].calls != 0 { c.named[i].calls = ((i + 1) << 32) + 1 } }
+    true
 }

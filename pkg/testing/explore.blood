@@ -32,8 +32,8 @@ pub struct Explore {
     /// Prints the way to each step before doing it. A trap in the app, such as an index out of range,
     /// ends the test at once, and the last line printed is then the shortest way to it.
     pub trace: bool = false
-    /// The lines that open the app in a printed test.
-    pub setup: str = "let s = ichor.testing.open(program(), State {})\n    s.always(ichor.testing.basics())"
+    /// The lines that open the app in a printed test. `program`, `State` and `rules` stand for its own.
+    pub setup: str = "let s = ichor.testing.open(program(), State {})\n    s.always(rules())"
 }
 
 /// A field default may call a function but not name one.
@@ -303,10 +303,18 @@ priv fn Explore.pressed(o: Explore) -> Vec<ichor.event.Key> {
 /// `o.states`. The clock of `start` reads 0.
 pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore = Explore {}) -> Outcome {
     if replay_steps(p, start, [], rules) is .Some(b) { return .Broken(b.clone()) }
+    // Where it can matter how often a target was called, everything counts as it is, from the beginning.
+    if search(p, start, rules, o, true) is .Some(found) { return move found }
+    search(p, start, rules, o, false) ?? .Passed { states: 0, steps: 0, depth: 0, walked: 0 }
+}
+
+/// `try_explore`, and `.None` when it counts calls `anew` and that could make a difference.
+priv fn search<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore, anew: bool) -> Option<Outcome> {
     let visited = Visited<S> {}
     let pressed = o.pressed()
     let first: S = own(start)
     p.forget(mut first, pressed)
+    if anew && !p.recount(mut first) { return .None }
     let _ = visited.add(move first, 0, .Wait(0), 0)
     let steps: u64 = 0
     let next: u32 = 0
@@ -322,11 +330,12 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
         for step in choices {
             if o.trace { let _ = dbg(way(visited.path(next), step)) }
             let .Some((after, shown)) = advance(p, at, seen, step) else { continue }
+            if anew && !p.recount(mut after) { return .None }
             steps += 1
             if step_fault(p, at, rules, seen, step, shown) is .Some((rule, why)) {
                 let path = visited.path(next)
                 path.push(step.clone())
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: sure, screen: shown.text(.Layout) })
+                return .Some(.Broken(Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: sure, screen: shown.text(.Layout) }))
             }
             p.forget(mut after, pressed)
             // The rest depends on nothing but the state, so once for each is enough.
@@ -334,13 +343,13 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             let new = visited.len() - 1
             if p.has_double(visited.states[new]) { sure = false }
             if state_fault(p, visited.states[new], shown) is .Some((rule, why)) {
-                return .Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(new), shortest: sure, screen: shown.text(.Layout) })
+                return .Some(.Broken(Broken { rule: rule.clone(), why: why.clone(), steps: visited.path(new), shortest: sure, screen: shown.text(.Layout) }))
             }
         }
         next += 1
     }
     let depth = visited.links[visited.len() - 1].depth
-    if next == visited.len() && sure { return .Proved { states: next, steps, depth } }
+    if next == visited.len() && sure { return .Some(.Proved { states: next, steps, depth }) }
     // Every state at a smaller depth than the next one was expanded, so no shorter failure exists.
     let searched = if next < visited.len() { visited.links[next].depth } else { depth }
     let walked: u64 = 0
@@ -357,19 +366,20 @@ pub fn try_explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S,
             let step = choices[rng.below(choices.len())].clone()
             if o.trace { let _ = dbg(way(path, step)) }
             let .Some((after, shown)) = advance(p, at, seen, step) else { continue }
+            if anew && !p.recount(mut after) { return .None }
             walked += 1
             path.push(step.clone())
             if wrong(p, at, after, rules, seen, step, shown) is .Some((rule, why)) {
                 let found = Broken { rule: rule.clone(), why: why.clone(), steps: path, shortest: false, screen: "" }
                 let small = shrink(p, start, found, rules, o)
                 small.shortest = sure && small.steps.len() <= searched.to_u64() + 1
-                return .Broken(small)
+                return .Some(.Broken(small))
             }
             at = after
             seen = shown
         }
     }
-    .Passed { states: visited.len(), steps, depth, walked }
+    .Some(.Passed { states: visited.len(), steps, depth, walked })
 }
 
 priv fn way(path: Vec<Step>, last: Step) -> str {
@@ -407,7 +417,7 @@ pub fn explore<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rul
 /// Like `explore`, and also fails when there were too many screens to visit all of them.
 pub fn prove<P: Stage<S>, S: Clone + Storable + Eq + Hash>(p: P, start: S, rules: Vec<Rule>, o: Explore = Explore {}) needs { std.test.Asserts } {
     if explore(p, start, rules, o) is .Passed { states, .. } {
-        report(if states > o.states { "not proved: more than $states screens; raise `states:` or make the app under test smaller\n" } else {
+        report(if states > o.states { "not proved: more than $states screens; raise `states:`, make the app under test smaller, or set `App.targets` if its state has any\n" } else {
             "not proved: two jobs ask for the same thing and one of them has not begun, so equal screens can go on in different ways\n"
         })
     }

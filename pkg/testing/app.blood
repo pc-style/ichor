@@ -14,6 +14,14 @@ pub struct App<S> {
     pub size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }
     /// Runs once before the first build, like `ichor.app.Setup.start`. This is the place for `ui.bind`.
     pub setup: fn(mut ichor.Ui) -> () = no_setup()
+    /// Names every `ListTarget` and `FocusTarget` in the state. They count their calls, so exploring only
+    /// comes back to a screen after a call if it knows them. Leave out all or none: when a copy of a named one
+    /// is missing here, exploring can overlook a screen.
+    ///
+    /// ```text
+    /// app.targets = { me, calls => calls.list(mut me.results); calls.field(mut me.to_name) }
+    /// ```
+    pub targets: fn(mut S, mut ichor.Calls) -> ()
     /// Finds a click whose work is lost.
     pub probe: fn(Live<S>, ichor.core.NodeId, fn(mut ichor.Ui, mut S) -> ()) -> bool
 }
@@ -24,7 +32,7 @@ priv fn nothing(mut _ui: ichor.Ui) {}
 
 /// An app whose clicks are checked. Its state needs `@derive(Eq)`, and also `Hash` to be explored.
 pub fn app<S: Eq + Clone + Storable>(view: fn(mut ichor.Ui, mut S) -> (), size: ichor.core.Size = ichor.core.Size { w: 800.0, h: 600.0 }, title: str = "App", setup: fn(mut ichor.Ui) -> () = no_setup()) -> App<S> {
-    App<S> { view, title: title.clone(), size, setup, probe: { s, id, view => loses(s, id, view) } }
+    App<S> { view, title: title.clone(), size, setup, targets: { _, _ => {} }, probe: { s, id, view => loses(s, id, view) } }
 }
 
 /// Clicks a copy, so that the real click still goes through hit testing, press and focus.
@@ -51,6 +59,10 @@ pub struct Live<S> {
     away: bool = false
     /// What `Ui.forget_undo` has learned about the text fields. It says nothing about the screen.
     fields: Vec<u64> = []
+    /// While exploring counts the calls of targets anew, and whether that went well so far.
+    calls: ichor.Calls = ichor.Calls.new()
+    anew: bool = false
+    alike: bool = true
     /// What the clock of `ui` read when the clock of the test was last set to 0, and at the last event.
     base: u64 = 0
     at: u64 = 0
@@ -97,6 +109,11 @@ fn Live.note_field<S>(mut s: Live<S>, composes: bool) {
     s.session = session
 }
 
+/// Counts the calls of targets anew after an event, once `Stage.recount` has asked for it.
+fn App.count<S: Storable>(p: App<S>, mut s: Live<S>) {
+    if s.anew && s.alike { s.alike = s.ui.recount(mut s.app, mut s.calls, p.targets) }
+}
+
 priv fn scrolls(n: ichor.Node) -> bool { n.style.scroll_x || n.style.scroll_y }
 
 /// The state of `app` when it opens.
@@ -137,7 +154,9 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
                 .Window { what, .. } => s.ui.handle(mut s.app, s.at, what, p.view)
                 .App { what, .. } => { if what is .Wake { s.ui.wake(mut s.app, s.at, p.view) } }
             }
+            p.count(mut s)
             s.exchange(p.view)
+            p.count(mut s)
             if e is .Window { what, .. } { s.note(what) }
             s.note_field(e is .Window { what: .Compose(_), .. })
             s.ui.pass_time(s.at)
@@ -197,6 +216,11 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
         s.ui.handle(mut s.app, s.at, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.core.Point {} }), p.view)
     }
     fn forget(_p: Self, mut s: Live<S>, keys: [ichor.event.Key]) { if !s.ui.undoes(keys) { s.ui.forget_undo(mut s.fields) } }
+    fn recount(p: Self, mut s: Live<S>) -> bool {
+        s.anew = true
+        p.count(mut s)
+        s.alike
+    }
     fn loses_work(p: Self, s: Live<S>, i: u32) -> bool {
         let slot: u32 = 0
         for _ in 0..i { slot = s.ui.after(slot) }
