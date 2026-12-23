@@ -1,0 +1,285 @@
+/// An editor on a page with other things, with fonts, and what a frame costs.
+namespace ichor.editor_tests
+
+struct Page {
+    body: ichor.edit.Document
+    options: ichor.EditorOptions = ichor.EditorOptions {}
+    open: bool = true
+    /// How much room is above the editor on a page that scrolls.
+    above: f32 = 0.0
+    find: ichor.FocusTarget = ichor.FocusTarget.new()
+}
+
+fn page(mut ui: ichor.Ui, mut me: Page) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true, text_size: 10.0) { ui =>
+            ui.row(height: .Fixed(me.above)) { _ => }
+            ui.button("Find") { me.find.focus() }?
+            if me.open {
+                let options = me.options.clone()
+                options.target = me.find
+                ui.editor("Note", mut me.body, options)?
+            }
+            ui.row(height: .Fixed(me.above)) { _ => }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Sheet { ui: ichor.Ui, me: Page, scene: ichor.scene.Scene }
+
+fn sheet(move me: Page, w: f32 = 200.0) -> Sheet {
+    let size = ichor.Size { w, h: 100.0 }
+    Sheet { ui: ichor.Ui.new(size), me, scene: ichor.scene.Scene.new(size) }
+}
+fn Sheet.build(mut d: Sheet) { d.ui.build(mut d.me, page) }
+fn Sheet.send(mut d: Sheet, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, e, page) }
+fn Sheet.press(mut d: Sheet, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(key(ichor.event.Key { down: true, name, mods })) }
+/// Where the input method hears that the caret is, in the window.
+fn Sheet.caret(d: Sheet) -> ichor.Rect { (d.ui.text_input() ?? ichor.TextPlace { session: 0, caret: ichor.Rect {} }).caret }
+fn in_sight(r: ichor.Rect) -> bool { r.y >= 0.0 && r.y + r.h <= 100.0 }
+fn Sheet.editor(d: Sheet) -> ichor.core.NodeId { d.ui.find(.TextField, "Note") ?? d.ui.tree.root() }
+fn Sheet.focused(d: Sheet) -> bool { d.ui.focused() == .Some(d.editor()) && d.editor() != d.ui.tree.root() }
+fn plain_style(height: ichor.layout.Length) -> ichor.Style { ichor.Style { width: .Fixed(51.5), height } }
+
+test "an editor takes the focus when it appears or when a handler asks" {
+    let d = sheet(Page { body: ichor.edit.Document.new("one"), options: ichor.EditorOptions { focus: true } })
+    d.build()
+    assert d.focused()
+    // Only then: afterwards the user can go somewhere else.
+    d.press(.Tab)
+    d.build()
+    assert !d.focused()
+    d.me.open = false
+    d.build()
+    assert d.ui.editors.is_empty()
+    d.me.options.focus = false
+    d.me.open = true
+    d.build()
+    assert !d.focused()
+    let button = d.ui.rect(d.ui.find(.Button, "Find") ?? d.ui.tree.root())
+    d.send(mouse(.Down { button: .Left, clicks: 1 }, button.x + 3.0, button.y + 3.0))
+    d.send(mouse(.Up { button: .Left }, button.x + 3.0, button.y + 3.0))
+    assert d.focused()
+    d.send(.Commit("x"))
+    assert d.me.body.read() == "xone"
+}
+
+test "an empty editor shows its placeholder until something is in it" {
+    let d = sheet(Page { body: ichor.edit.Document.new(""), options: ichor.EditorOptions { placeholder: .Some("Write here"), focus: true } })
+    d.build()
+    assert d.ui.find(.Text, "Write here").is_some() && d.ui.access(d.editor().slot).text == ""
+    d.send(.Compose(ichor.event.Composition { text: "n", from: 1, to: 1 }))
+    assert d.ui.find(.Text, "Write here").is_none() && d.ui.find(.Text, "n").is_some()
+    d.send(.Compose(ichor.event.Composition { text: "", from: 0, to: 0 }))
+    assert d.ui.find(.Text, "Write here").is_some()
+    d.press(.Enter)
+    assert d.ui.find(.Text, "Write here").is_none() && d.me.body.text().lines() == 2
+}
+
+test "an editor opens at the caret, but not at the end of a text that is all selected" {
+    for all in [false, true] {
+        let doc = ichor.edit.Document.new(numbered(100))
+        if all { doc.select_all() } else { doc.place(doc.text().len()) }
+        let d = sheet(Page { body: move doc, options: ichor.EditorOptions { style: plain_style(.Fixed(60.0)) } })
+        d.build()
+        assert d.ui.find(.Text, "99").is_some() == !all && d.ui.find(.Text, "0").is_some() == all
+        // The same with another document in place of one that is scrolled away, at the same place in the text.
+        d.me.body = ichor.edit.Document.new(numbered(100))
+        d.build()
+        assert d.ui.find(.Text, "0").is_some()
+        let at = ichor.Point { x: 10.0, y: d.ui.rect(d.editor()).y + 10.0 }
+        d.send(.Wheel(ichor.event.Wheel { at, dx: 0.0, dy: -900.0, unit: .Points, phase: .Notch }))
+        assert d.ui.find(.Text, "0").is_none()
+        d.me.body = ichor.edit.Document.new("a\n${numbered(100)}")
+        d.build()
+        assert d.ui.find(.Text, "a").is_some()
+    }
+}
+
+test "a line is as long as leaves room for the caret after it" {
+    let d = sheet(Page { body: ichor.edit.Document.new("0123456789"), options: ichor.EditorOptions { style: ichor.Style { width: .Fixed(50.0), height: .Fixed(60.0) }, focus: true } })
+    d.build()
+    d.press(.End, if d.ui.mac_keys { ichor.event.Mods { meta: true } } else { ichor.event.Mods { ctrl: true } })
+    assert d.caret().x == 5.0 && d.caret().y == d.ui.rect(d.editor()).y + 15.0
+}
+
+test "an editor that hugs its text grows with it up to its largest height, and scrolls after that" {
+    let style = ichor.Style { max_height: 50.0, ..plain_style(.Hug) }
+    let d = sheet(Page { body: ichor.edit.Document.new(""), options: ichor.EditorOptions { style, focus: true } })
+    d.build()
+    let seen: Vec<f32> = []
+    for _ in 0..5 {
+        seen.push(d.ui.rect(d.editor()).h)
+        d.press(.Enter)
+    }
+    assert seen == [15.0, 30.0, 45.0, 50.0, 50.0]
+    // The caret is in the last line, which is in view.
+    let at = d.caret()
+    let box = d.ui.rect(d.editor())
+    assert at.y + at.h == box.y + box.h && d.me.body.text().lines() == 6
+    d.press(.Up, ichor.event.Mods { shift: true })
+    d.press(.Up, ichor.event.Mods { shift: true })
+    d.press(.Up, ichor.event.Mods { shift: true })
+    d.press(.Backspace)
+    assert d.ui.rect(d.editor()).h == 45.0
+    // Many lines at once, and none again.
+    d.send(.Paste(numbered(40)))
+    assert d.ui.rect(d.editor()).h == 50.0
+    let all = d.me.body.text().len()
+    d.me.body.edit([ichor.buffer.Edit { at: 0, cut: all - 4 }])
+    d.build()
+    assert d.ui.rect(d.editor()).h == 30.0
+}
+
+test "typing scrolls the page around an editor to the caret, and a program's change does not" {
+    let d = sheet(Page { body: ichor.edit.Document.new(numbered(20)), above: 300.0, options: ichor.EditorOptions { style: plain_style(.Fixed(200.0)) } })
+    d.build()
+    let page_node = d.ui.tree.id_at(d.ui.tree.parent_of(d.editor().slot))
+    d.press(.Tab)
+    d.press(.Tab)
+    assert d.focused()
+    for _ in 0..19 { d.press(.Down) }
+    let at = d.caret()
+    assert in_sight(at) && d.me.body.text().place(d.me.body.selection().caret).line == 19
+    // The user scrolls the page to its top.
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 150.0, y: 50.0 }, dx: 0.0, dy: 5000.0, unit: .Points, phase: .Notch }))
+    assert d.ui.scroll(page_node).y == 0.0
+    d.me.body.edit([ichor.buffer.Edit { at: 0, add: "new\n" }])
+    d.me.body.place(3)
+    d.build()
+    assert d.ui.scroll(page_node).y == 0.0
+    d.send(.Commit("er"))
+    let at = d.caret()
+    assert in_sight(at) && d.me.body.read().starts_with("newer\n0\n")
+}
+
+/// Rows with an editor each.
+struct Cards { notes: Vec<ichor.edit.Document> }
+
+fn cards(mut ui: ichor.Ui, mut me: Cards) {
+    try {
+        ui.list(mut me, me.notes.len(), { _, i => i }) { ui, me, i => ui.editor("Note $i", mut me.notes[i], style: plain_style(.Fixed(30.0)))? }
+    } catch { ichor.Done {} => {} }
+}
+
+test "typing brings back an editor whose row was scrolled out of view" {
+    let me = Cards { notes: [ichor.edit.Document.new("$i") for i in 0..60] }
+    let ui = ichor.Ui.new(ichor.Size { w: 100.0, h: 100.0 })
+    ui.build(mut me, cards)
+    ui.handle(mut me, 0, down(.Tab), cards)
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 80.0, y: 50.0 }, dx: 0.0, dy: -900.0, unit: .Points, phase: .Notch }), cards)
+    let id = ui.focused() ?? ui.tree.root()
+    assert !ui.is_in_sight(id)
+    ui.handle(mut me, 0, .Commit("a"), cards)
+    assert me.notes[0].read() == "a0" && ui.focused() == .Some(id) && ui.rect(id).y == 0.0
+}
+
+priv fn inter() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }
+
+/// The caret after each press of a key.
+priv fn Sheet.walk(mut d: Sheet, name: ichor.event.KeyName, times: u64) -> Vec<ichor.Rect> {
+    let out: Vec<ichor.Rect> = []
+    for _ in 0..times {
+        d.press(name)
+        out.push(d.caret())
+    }
+    out
+}
+
+test "with a font, Down goes through each line on the screen and End to where it ends" {
+    provide { std.sys.Host } {
+        let words = "The quick brown fox jumps over the lazy dog and goes on to the next hill"
+        let d = sheet(Page { body: ichor.edit.Document.new("$words\n\nend"), options: ichor.EditorOptions { style: ichor.Style { width: .Fixed(90.0), height: .Fixed(90.0) }, focus: true } })
+        d.ui.add_font(.Sans, 400, inter()?)?
+        d.build()
+        let row = d.ui.find(.Text, words) ?? d.ui.tree.root()
+        let box = d.ui.rect(row)
+        d.press(.End)
+        let end = d.caret()
+        let lines = (box.h / end.h + 0.5).to_u64()
+        // It wraps at a space, and the caret at its end is still on the first line.
+        let at = d.me.body.selection().caret.to_u64()
+        assert lines > 3 && end.y == box.y && words[..at].ends_with(" ") && d.me.body.before
+        d.press(.Home)
+        assert d.me.body.selection().caret == 0
+        let down = d.walk(.Down, lines + 1)
+        for i in 1..lines - 1 { assert down[i].y == down[i - 1].y + end.h && down[i].x == box.x }
+        assert d.me.body.text().place(d.me.body.selection().caret) == ichor.buffer.Place { line: 2, column: 0 }
+    }
+}
+
+test "in a line from right to left, Left goes on in the text and Home to its right" {
+    provide { std.sys.Host } {
+        let d = sheet(Page { body: ichor.edit.Document.new("שלום עולם\nabc"), options: ichor.EditorOptions { style: ichor.Style { width: .Fixed(150.0), height: .Fixed(60.0) }, focus: true } })
+        d.ui.add_font(.Sans, 400, inter()?)?
+        d.build()
+        d.press(.End)
+        let left = d.caret().x
+        assert d.me.body.selection().caret == 17
+        d.press(.Home)
+        let right = d.caret().x
+        assert d.me.body.selection().caret == 0 && right > left
+        d.press(.Left)
+        assert d.me.body.selection().caret == 2
+        d.press(.Right)
+        assert d.me.body.selection().caret == 0
+        // The line break is on the left, in one box with the letters.
+        d.press(.Down, ichor.event.Mods { shift: true })
+        d.ui.paint(mut d.scene)
+        let marked = [q for q in d.scene.quads if q.fill == .Solid(ichor.Color.hex(0x2f4f8f))]
+        assert marked[0].x + marked[0].w == right && std.f32.abs(marked[0].x + 3.0 - left) < 0.01 && marked[0].w > 20.0
+        d.press(.Down)
+        d.press(.Home)
+        d.press(.Right)
+        assert d.me.body.selection().caret == 19
+    }
+}
+
+test "without motion the caret does not blink in an editor" {
+    let d = sheet(Page { body: ichor.edit.Document.new("one"), options: ichor.EditorOptions { focus: true } })
+    d.build()
+    assert d.ui.next_wake() is .Some(_)
+    d.ui.reduce_motion(true)
+    assert d.ui.next_wake() is .None
+}
+
+/// What a user does for a while, with a picture after each event.
+priv fn Sheet.use_it(mut d: Sheet, events: [ichor.event.WindowEvent], times: u64) {
+    for _ in 0..times { for i in 0..events.len() {
+        d.ui.handle(mut d.me, 0, events[i], page)
+        d.ui.paint(mut d.scene)
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Sheet.look_around(mut d: Sheet, events: [ichor.event.WindowEvent]) { d.use_it(events, 3) }
+
+/// What can be undone grows with what is written, so its arrays grow now and then.
+@budget(max_heap_allocs: 12)
+priv fn Sheet.write_on(mut d: Sheet, events: [ichor.event.WindowEvent]) { d.use_it(events, 50) }
+
+priv fn down(name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) -> ichor.event.WindowEvent { key(ichor.event.Key { down: true, name, mods }) }
+
+test "moving, selecting and scrolling allocate nothing once warm, and writing next to nothing" {
+    provide { std.sys.Host } {
+        for with_font in [false, true] {
+            let text = ""
+            for i in 0..400 { text.push("line $i of a text with words enough to wrap in this editor\n") }
+            let d = sheet(Page { body: ichor.edit.Document.new(text), options: ichor.EditorOptions { style: ichor.Style { width: .Fixed(150.0), height: .Fixed(80.0) }, focus: true } })
+            if with_font { d.ui.add_font(.Sans, 400, inter()?)? }
+            d.build()
+            let turn = ichor.event.Wheel { at: ichor.Point { x: 20.0, y: 50.0 }, dx: 0.0, dy: -40.0, unit: .Points, phase: .Notch }
+            let shift = ichor.event.Mods { shift: true }
+            let looks = [down(.Down), down(.PageDown), down(.End), down(.Down, shift), down(.PageDown, shift), down(.PageUp), .Wheel(turn), down(.Up)]
+            let writes: Vec<ichor.event.WindowEvent> = [.Commit("a"), .Commit("b"), down(.Backspace), .Commit("c"), down(.Enter), .Commit("d")]
+            d.use_it(looks, 12)
+            d.ui.textures.clear()
+            d.look_around(looks)
+            // Until each row on the screen has held a line of every length.
+            d.use_it(writes, 30)
+            d.ui.textures.clear()
+            d.write_on(writes)
+            assert d.me.body.text().lines() == 401 + 80 && d.scene.glyphs.is_empty() != with_font
+        }
+    }
+}

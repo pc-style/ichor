@@ -40,6 +40,8 @@ priv struct Group {
     before: u64
     after: u64
     end: u64
+    /// The stamp of the text before it.
+    stamp: u64
 }
 
 /// Everything that can be undone or done again. The groups share three lists, so that a new one takes no
@@ -62,16 +64,29 @@ pub struct Buffer {
     log: Run
     /// The revision before the first change in `log`.
     log_from: u32
+    /// The stamp of each revision from that one on.
+    priv stamps: Vec<u64>
     priv past: History
     priv last: Last
 }
 
 pub fn Buffer.new(text: str) -> Buffer requires text.len() <= std.u32.MAX.to_u64() {
-    Buffer { text: Text.new(text), log: Run {}, log_from: 0, past: History {}, last: .Nothing }
+    Buffer { text: Text.new(text), log: Run {}, log_from: 0, stamps: [std.hash.wyhash(text, 0)], past: History {}, last: .Nothing }
 }
 
 /// The text as it is now. `text().to_owned()` is a snapshot, which `Text.follow` brings up to date.
 pub fn Buffer.text(b: Buffer) -> view Text { b.text }
+
+/// Names what the text says now. It is another number after a change, and the old one again once that is
+/// undone. So keep the stamp of what was saved, and compare it to know whether there is something to save.
+/// Two texts with one stamp are the same, also in two buffers, but one text can have several stamps.
+pub fn Buffer.stamp(b: Buffer) -> u64 { b.stamps[b.stamps.len() - 1] }
+
+/// Whether `stamp` named the text at `revision`. It is false for another buffer, and also when the buffer no
+/// longer knows. Ask before `Marks.follow` if a view may have been given another buffer since.
+pub fn Buffer.had(b: Buffer, revision: u32, stamp: u64) -> bool {
+    revision >= b.log_from && revision <= b.text.revision && b.stamps[revision - b.log_from] == stamp
+}
 
 /// Why `apply` would stop at these edits, for edits that come from outside, such as a language server.
 pub fn Buffer.fault(b: Buffer, edits: [Edit]) -> Option<Fault> {
@@ -108,7 +123,7 @@ pub fn Buffer.apply(mut b: Buffer, edits: [Edit], how: Kind, mut carets: Vec<Sel
     let joins = goes_on(b.last, now, edits[0].add) && b.past.left_at(carets)
     b.last = now
     b.past.forget_undone()
-    if !joins { b.past.begin(carets) }
+    if !joins { b.past.begin(carets, b.stamp()) }
     note(b.text, mut b.past.run, edits)
     b.play(b.past.run.changes() - 1, false)
     let (first, last) = b.log.steps_of(b.log.changes() - 1)
@@ -137,6 +152,8 @@ pub fn Buffer.undo(mut b: Buffer) -> Option<Vec<Selection>> {
         k -= 1
         b.play(k, true)
     }
+    let last = b.stamps.len() - 1
+    b.stamps[last] = g.stamp
     .Some(b.past.carets.slice(g.before, g.after))
 }
 
@@ -160,6 +177,7 @@ pub fn Buffer.since(b: Buffer, revision: u32) -> Changes requires revision <= b.
 
 /// Makes change number `k` of the history, or undoes it.
 priv fn Buffer.play(mut b: Buffer, k: u64, back: bool) {
+    b.stamps.push(b.past.run.stamp_after(k, back, b.stamp()))
     b.text.play(b.past.run, k, back)
     b.log.copy_change(b.past.run, k, back)
     if b.log.size_from(0) <= LOG { return }
@@ -167,6 +185,7 @@ priv fn Buffer.play(mut b: Buffer, k: u64, back: bool) {
     let drop: u64 = 0
     while drop + 1 < b.log.changes() && b.log.size_from(drop) > LOG / 2 { drop += 1 }
     b.log.drop_first(drop)
+    drop_items(mut b.stamps, drop)
     b.log_from += drop.to_u32()
 }
 
@@ -192,10 +211,10 @@ priv fn History.forget_undone(mut h: History) {
     h.groups.truncate(h.done)
 }
 
-priv fn History.begin(mut h: History, carets: Vec<Selection>) {
+priv fn History.begin(mut h: History, carets: Vec<Selection>, stamp: u64) {
     let before = h.carets.len()
     h.carets.append_copy(carets)
-    h.groups.push(Group { changes: 0, before, after: h.carets.len(), end: h.carets.len() })
+    h.groups.push(Group { changes: 0, before, after: h.carets.len(), end: h.carets.len(), stamp })
     h.done += 1
 }
 
@@ -211,7 +230,7 @@ priv fn History.end_with(mut h: History, carets: Vec<Selection>) {
 /// About how many bytes the groups from number `g` on take.
 priv fn History.size_from(h: History, g: u64) -> u64 {
     let k = if g == 0 { 0 } else { h.groups[g - 1].changes }
-    h.run.size_from(k) + (h.carets.len() - h.groups[g].before) * 8 + (h.groups.len() - g) * 32
+    h.run.size_from(k) + (h.carets.len() - h.groups[g].before) * 8 + (h.groups.len() - g) * 40
 }
 
 /// Drops the oldest groups once they take too much room, down to three quarters of it.
