@@ -1,0 +1,52 @@
+namespace ichor.work.tests
+
+/// Two panes that can each ask the same things, played without workers.
+struct Panes { asks: ichor.work.Asks<Job>, left: ichor.work.Fetch<str> = .Idle, right: ichor.work.Fetch<str> = .Idle }
+fn Panes.new() -> Panes { Panes { asks: ichor.work.Asks.new() } }
+
+/// The jobs that may begin by `now`.
+fn begun(o: ichor.work.Outstanding<Job>, now: u64) -> u64 { o.jobs.filter { w => w.due <= now }.len() }
+
+test "two places that ask the same thing each get their own answer" {
+    let (me, out, kept) = (Panes.new(), ichor.work.Outstanding.new<Job>(), ichor.state.Locals.new())
+    me.left.ask(mut me.asks, Job.Load("x"))
+    me.right.ask(mut me.asks, Job.Load("x"))
+    out.collect(me.asks.take(), mut kept, 0)
+    let second = out.jobs[1].ticket
+    assert out.finish(second) is .Some(.Load(_))
+    assert !me.left.land(second, "for the right") && me.right.land(second, "for the right")
+    assert me.left.waiting() && out.jobs.len() == 1
+    // It was answered, so a second answer finds nobody.
+    assert out.finish(second) is .None
+}
+
+test "waiting for the same thing is equal however many questions came before, and for another is not" {
+    let (a, b, c) = (Panes.new(), Panes.new(), Panes.new())
+    for i in 0..5u64 { b.left.ask(mut b.asks, Job.Sum([i])) }
+    b.left.cancel(mut b.asks)
+    let _ = b.asks.take()
+    a.left.ask(mut a.asks, Job.Load("x"))
+    a.right.ask(mut a.asks, Job.Load("y"))
+    b.left.ask(mut b.asks, Job.Load("x"))
+    b.right.ask(mut b.asks, Job.Load("y"))
+    assert a.left == b.left && a.right == b.right && a.asks == b.asks
+    assert Hash.hash(a.left) == Hash.hash(b.left) && Hash.hash(a.asks) == Hash.hash(b.asks)
+    // The same jobs in the same order, but the other way round.
+    c.right.ask(mut c.asks, Job.Load("x"))
+    c.left.ask(mut c.asks, Job.Load("y"))
+    assert a.asks == c.asks && a.left != c.left
+}
+
+test "a delayed job begins once nobody asked again for that long" {
+    let (me, out, kept) = (Panes.new(), ichor.work.Outstanding.new<Job>(), ichor.state.Locals.new())
+    let ms: u64 = 1_000_000
+    for (at, text) in [(0u64, "a"), (200, "ab"), (400, "abc")] {
+        me.left.ask(mut me.asks, Job.Load(text.clone()), after: 300)
+        out.collect(me.asks.take(), mut kept, at * ms)
+        assert out.jobs.len() == 1 && begun(out, at * ms) == 0
+    }
+    assert out.next_due(400 * ms) == .Some(700 * ms)
+    assert begun(out, 699 * ms) == 0 && begun(out, 700 * ms) == 1
+    assert out.next_due(700 * ms) is .None
+    assert out.jobs[0].job is .Load("abc")
+}

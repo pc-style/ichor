@@ -1,0 +1,60 @@
+namespace ichor.app
+
+/// The longest wait for events while a job is open, 100 ms. An answer wakes the platform, so a window
+/// does not need this. A headless platform does: it ends a program that waits for events forever.
+priv const PATIENCE: u64 = 100_000_000
+
+/// Like `run`, for a program that also has work done off the main thread.
+///
+/// A handler asks with `me.page.ask(mut me.asks, Job.Load(url))`, a worker carries the job out, and
+/// `ichor.work.Program.land` puts the answer in place before the view runs again. `work` is the one
+/// place that reaches the outside world, and may use every `shareable` service around this call.
+///
+/// ```text
+/// let end = ichor.work.staff<Job, Reply, App>({ orders, done =>
+///     ichor.work.serve(4, orders, done) { move job, stop => work(move job, stop) }
+/// }) { desk =>
+///     ichor.app.run_jobs(options, App.new(), view, fonts, mut desk) { surface, scene, textures, metrics, _ =>
+///         gpu.draw(surface, scene, textures, metrics.scale)
+///     }?
+/// }
+/// ```
+///
+/// The window closes as soon as the user closes it. `staff` returns once every open job has seen that
+/// it is cancelled.
+pub fn run_jobs<S: ichor.work.Program<J, R> + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    options: ichor.platform.WindowOptions
+    move state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
+    move fonts: Vec<FontFile>
+    mut desk: ichor.work.Desk<J, R>
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let state = move state
+    let shell = open(options, mut state, view, move fonts)?
+    while shell.open {
+        shell.exchange(mut state, view, mut desk)
+        let until = desk.wait_until(ichor.platform.Platform.now(), PATIENCE)
+        shell.turn(mut state, view, until, { sh, state => sh.exchange(mut state, view, mut desk) }, draw)
+    }
+    Shell.close(move shell)
+    state
+}
+
+/// Puts the answers that came in place, shows them, and hands out what was asked since the last time.
+fn Shell.exchange<S: ichor.work.Program<J, R> + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    mut sh: Shell
+    mut state: S
+    view: fn(mut ichor.Ui, mut S) -> ()
+    mut desk: ichor.work.Desk<J, R>
+) needs { ichor.platform.Platform } {
+    let answers = desk.answers()
+    if !answers.is_empty() {
+        for a in move answers {
+            let (ticket, answer) = move a
+            ichor.work.Program.land(mut state, mut sh.ui.locals, ticket, move answer)
+        }
+        sh.ui.build(mut state, view)
+    }
+    desk.hand_out(move ichor.work.Program.take_asks(mut state), mut sh.ui.locals, ichor.platform.Platform.now())
+}

@@ -1,0 +1,111 @@
+/// The half that a view sees is plain data. Asking for work changes a list, and nothing starts until
+/// the pass is over.
+namespace ichor.work
+
+/// The jobs that views asked for and gave up since the program last took them. The state holds one,
+/// and only one: its tickets are what tells two questions apart.
+pub struct Asks<J> {
+    priv next: u64
+    pub start: Vec<Asked<J>>
+    pub stop: Vec<ichor.state.Ticket>
+}
+
+@derive(Eq, Hash)
+pub struct Asked<J> {
+    pub ticket: ichor.state.Ticket
+    pub job: J
+    /// How long to wait before the job begins, in milliseconds.
+    pub after: u64
+}
+
+/// How many tickets were used does not count.
+impl<J: std.Eq> std.Eq for Asks<J> { fn eq(a: Asks<J>, b: Asks<J>) -> bool { a.start == b.start && a.stop == b.stop } }
+impl<J: std.Hash> std.Hash for Asks<J> { fn hash(a: Asks<J>) -> u64 { ichor.state.mix_shape(Hash.hash(a.start), Hash.hash(a.stop)) } }
+
+pub fn Asks.new<J>() -> Asks<J> { Asks { next: 1, start: [], stop: [] } }
+
+/// Hands out what has gathered and leaves the lists empty. Tickets go on counting.
+pub fn Asks.take<J: std.Storable>(mut a: Asks<J>) -> Asks<J> {
+    Asks { next: a.next, start: std.mem.replace(mut a.start, []), stop: std.mem.replace(mut a.stop, []) }
+}
+
+/// One question and its answer, in the program's state or in a component's own.
+///
+/// ```text
+/// ui.button("Load") { me.page.ask(mut me.asks, Job.Load(url)) }?
+/// if me.page.waiting() { ui.text("Loading") }
+/// if me.page is .Ready(text) { ui.text(text) }
+/// ```
+///
+/// Asking again gives the old question up, and an answer that is still on its way to it is dropped.
+/// The same happens when the component that keeps a `Fetch` goes away. A `Fetch` in the program's
+/// state has to be given up with `cancel` before it is dropped, or its job runs to the end.
+///
+/// `after` delays a job. This searches once the user has not typed for 300 ms, because each key asks
+/// again. A delayed job holds no thread.
+///
+/// ```text
+/// me.hits.ask(mut me.asks, Job.Search(me.query.clone()), after: 300)
+/// ```
+///
+/// The compiler does not know that `Job.Load` is answered with a text. `Program.land` decides that,
+/// and an answer of another type than `T` cannot land here.
+@derive(Eq, Hash)
+pub enum Fetch<T> { Idle, Waiting(ichor.state.Ticket), Ready(T) }
+
+pub struct AskOptions {
+    /// How long to wait before the job begins, in milliseconds.
+    pub after: u64 = 0
+}
+
+pub fn Fetch.ask<T: std.Storable, J: std.Hash>(mut f: Fetch<T>, mut asks: Asks<J>, move job: J, options: AskOptions = AskOptions {}) {
+    f.cancel(mut asks)
+    let ticket = ichor.state.Ticket { id: asks.next, what: Hash.hash(job) }
+    asks.next += 1
+    asks.start.push(Asked { ticket, job: move job, after: options.after })
+    f = .Waiting(ticket)
+}
+
+/// Gives up an open question. An answer that is already here stays.
+pub fn Fetch.cancel<T, J>(mut f: Fetch<T>, mut asks: Asks<J>) {
+    if f is .Waiting(t) {
+        asks.stop.push(t)
+        f = .Idle
+    }
+}
+
+pub fn Fetch.waiting<T>(f: Fetch<T>) -> bool { f is .Waiting(_) }
+
+/// Keeps `value` if this is where `t` was asked, and says whether it was.
+pub fn Fetch.land<T>(mut f: Fetch<T>, t: ichor.state.Ticket, move value: T) -> bool {
+    if f is .Waiting(open) && open.id == t.id {
+        f = .Ready(move value)
+        return true
+    }
+    false
+}
+
+pub impl<T> std.Default for Fetch<T> { fn default() -> Fetch<T> { .Idle } }
+
+pub impl<T: ichor.state.Local + std.Storable> ichor.state.Local for Fetch<T> {
+    fn cell_count() -> u64 { 1 + ichor.state.Local.cell_count<T>() }
+    fn cell_shape() -> u64 { ichor.state.mix_shape(7, ichor.state.Local.cell_shape<T>()) }
+    fn cell_save(mut v: Fetch<T>, mut out: Vec<ichor.state.Cell>, at: u64) {
+        match move std.mem.replace(mut v, .Idle) {
+            .Idle => { out[at] = .Empty }
+            .Waiting(t) => { out[at] = .Ask { ticket: t, answer: ichor.state.Local.cell_shape<T>() } }
+            .Ready(x) => {
+                let x = move x
+                out[at] = .Word(1)
+                ichor.state.Local.cell_save<T>(mut x, mut out, at + 1)
+            }
+        }
+    }
+    fn cell_load(mut from: Vec<ichor.state.Cell>, at: u64) -> Fetch<T> {
+        match from[at] {
+            .Ask { ticket, .. } => .Waiting(ticket)
+            .Word(1) => .Ready(ichor.state.Local.cell_load<T>(mut from, at + 1))
+            _ => .Idle
+        }
+    }
+}
