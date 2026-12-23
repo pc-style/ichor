@@ -1,0 +1,445 @@
+namespace ichor.divider_tests
+
+priv const DOWN: ichor.event.PointerKind = ichor.event.PointerKind.Down { button: .Left, clicks: 1 }
+priv const UP: ichor.event.PointerKind = ichor.event.PointerKind.Up { button: .Left }
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.6 }
+
+// ---- Several panes in a window
+
+struct Desk { side: f32 = 240.0, outline: f32 = 200.0, terminal: f32 = 150.0, left: f32 = 0.5, most: f32 = 900.0, shows_side: bool = true }
+
+fn desk(mut ui: ichor.Ui, mut me: Desk) {
+    try {
+        ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            if me.shows_side {
+                pane(mut ui, "Files", ichor.Style { width: .Fixed(me.side), min_width: 160.0, max_width: me.most, height: .Fill(1.0) })
+                ui.divider("Side bar", mut me.side)?
+            }
+            ui.column(width: .Fill(1.0), min_width: 300.0, height: .Fill(1.0)) { ui =>
+                ui.row(width: .Fill(1.0), height: .Fill(1.0), min_height: 100.0) { ui =>
+                    pane(mut ui, "Left", ichor.Style { width: .Fill(me.left), min_width: 100.0, height: .Fill(1.0) })
+                    ui.divider("Editors", mut me.left)?
+                    pane(mut ui, "Right", ichor.Style { width: .Fill(1.0 - me.left), min_width: 100.0, height: .Fill(1.0) })
+                }
+                ui.divider("Terminal", mut me.terminal, after: true)?
+                pane(mut ui, "Shell", ichor.Style { width: .Fill(1.0), height: .Fixed(me.terminal), min_height: 60.0 })
+            }
+            ui.divider("Outline", mut me.outline, after: true)?
+            pane(mut ui, "Names", ichor.Style { width: .Fixed(me.outline), min_width: 120.0, height: .Fill(1.0) })
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn pane(mut ui: ichor.Ui, name: str, style: ichor.Style) { ui.column(style) { ui => ui.role(.Group, name); ui.text(name) } }
+
+priv struct User { ui: ichor.Ui, me: Desk, at: ichor.Point = ichor.Point {} }
+
+priv fn user(w: f32) -> User {
+    let u = User { ui: ichor.Ui.new(ichor.Size { w, h: 600.0 }), me: Desk {} }
+    u.ui.build(mut u.me, desk)
+    u
+}
+
+priv fn User.box(u: User, name: str) -> ichor.Rect {
+    for role in [ichor.access.Role.Group, .Splitter] { if u.ui.find(role, name) is .Some(id) { return u.ui.rect(id) } }
+    ichor.Rect { w: -1.0 }
+}
+
+priv fn User.send(mut u: User, what: ichor.event.WindowEvent) { u.ui.handle(mut u.me, 0, what, desk) }
+priv fn User.point(mut u: User, kind: ichor.event.PointerKind) { u.send(.Pointer(ichor.event.Pointer { kind, at: u.at })) }
+priv fn User.press(mut u: User, name: ichor.event.KeyName) { u.send(.Key(ichor.event.Key { down: true, name })) }
+
+priv fn User.grab(mut u: User, name: str) {
+    let r = u.box(name)
+    u.at = ichor.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
+    u.point(DOWN)
+}
+
+priv fn User.drag(mut u: User, x: f32, y: f32) {
+    u.at = ichor.Point { x: u.at.x + x, y: u.at.y + y }
+    u.point(.Move)
+}
+
+test "a drag sizes the pane beside the divider, and stops where another has no more to give" {
+    let u = user(1200.0)
+    u.grab("Side bar")
+    u.drag(60.0, 0.0)
+    assert u.me.side == 300.0 && near(u.box("Files").w, 300.0)
+    // The middle has 698 points, and keeps 300.
+    u.drag(900.0, 0.0)
+    assert near(u.me.side, 1200.0 - 200.0 - 2.0 - 300.0) && near(u.box("Names").w, 200.0)
+    // The divider waits until the pointer is back at it.
+    u.drag(-500.0, 0.0)
+    assert near(u.me.side, 698.0)
+    u.drag(-100.0, 0.0)
+    assert near(u.me.side, 600.0)
+    u.drag(-900.0, 0.0)
+    assert u.me.side == 160.0
+    u.point(UP)
+    u.drag(300.0, 0.0)
+    assert u.me.side == 160.0
+}
+
+test "a pane does not get larger than its maximum" {
+    let u = user(1200.0)
+    u.me.most = 350.0
+    u.ui.build(mut u.me, desk)
+    u.grab("Side bar")
+    u.drag(300.0, 0.0)
+    assert u.me.side == 350.0
+}
+
+test "a divider for the pane after it goes the other way, also from top to bottom" {
+    let u = user(1200.0)
+    u.grab("Outline")
+    u.drag(-50.0, 0.0)
+    assert u.me.outline == 250.0 && near(u.box("Names").x, 950.0)
+    u.point(UP)
+    u.grab("Terminal")
+    u.drag(0.0, -80.0)
+    assert u.me.terminal == 230.0 && near(u.box("Shell").y, 370.0)
+    u.drag(0.0, 500.0)
+    assert u.me.terminal == 60.0
+}
+
+test "a narrower window takes from the pane that fills, then from the others, and gives it back" {
+    let u = user(1200.0)
+    // The two at the sides give way only once the middle has its 300, the wider one first. With less than all the
+    // minimums, 580 and the two dividers, the last pane leaves the window.
+    for (w, files, middle, names) in [(1200.0f32, 240.0f32, 758.0f32, 200.0f32), (742.0, 240.0, 300.0, 200.0), (722.0, 220.0, 300.0, 200.0), (662.0, 180.0, 300.0, 180.0), (500.0, 160.0, 300.0, 120.0), (1200.0, 240.0, 758.0, 200.0)] {
+        u.send(.Resized(ichor.event.Metrics { size: ichor.Size { w, h: 600.0 } }))
+        assert near(u.box("Files").w, files) && near(u.box("Left").w + u.box("Right").w + 1.0, middle) && near(u.box("Names").w, names)
+    }
+    assert u.me.side == 240.0 && u.me.outline == 200.0
+}
+
+test "a drag goes on from what shows, and a cancelled one puts the size back" {
+    let u = user(662.0)
+    let shown = u.box("Files").w
+    assert near(shown, 180.0)
+    u.grab("Side bar")
+    assert u.me.side == 240.0
+    u.drag(-10.0, 0.0)
+    assert near(u.me.side, shown - 10.0)
+    u.point(.Cancel)
+    assert u.me.side == 240.0
+}
+
+test "two panes share their room in proportion" {
+    let u = user(1200.0)
+    u.grab("Editors")
+    u.drag(-100.0, 0.0)
+    let part = u.me.left
+    let (left, right) = (u.box("Left").w, u.box("Right").w)
+    assert near(right - left, 200.0) && part > 0.3 && part < 0.4
+    u.point(UP)
+    u.send(.Resized(ichor.event.Metrics { size: ichor.Size { w: 1600.0, h: 600.0 } }))
+    assert u.me.left == part && near(u.box("Left").w / (u.box("Left").w + u.box("Right").w), part)
+    u.grab("Editors")
+    u.drag(-900.0, 0.0)
+    assert near(u.box("Left").w, 100.0)
+}
+
+struct Halves { left: f32 = 1.5, least: f32 = 50.0, most: f32 = 900.0 }
+
+fn halves(mut ui: ichor.Ui, mut me: Halves) {
+    try {
+        ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            pane(mut ui, "Left", ichor.Style { width: .Fill(me.left), min_width: me.least, max_width: me.most, height: .Fill(1.0) })
+            ui.divider("Edge", mut me.left)?
+            pane(mut ui, "Right", ichor.Style { width: .Fill(2.0 - me.left), min_width: me.least, height: .Fill(1.0) })
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// How wide the left pane is, and its share, after a drag by `x` in a window that is `w` wide.
+priv fn halved(move me: Halves, w: f32, x: f32) -> (f32, f32) {
+    let ui = ichor.Ui.new(ichor.Size { w, h: 100.0 })
+    ui.build(mut me, halves)
+    let at = ui.rect(ui.find(.Splitter, "Edge") ?? ui.tree.root()).x
+    for (kind, by) in [(DOWN, 0.0f32), (ichor.event.PointerKind.Move, x), (UP, x)] {
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: at + 0.5 + by, y: 50.0 } }), halves)
+    }
+    (ui.rect(ui.find(.Group, "Left") ?? ui.tree.root()).w, me.left)
+}
+
+test "shares may add up to any number, and a maximum holds for them too" {
+    let (w, share) = halved(Halves {}, 401.0, -100.0)
+    assert near(w, 200.0) && near(share * 100.0, 100.0)
+    // The number stops as well, or the next drag back would seem to do nothing at first.
+    let (most, part) = halved(Halves { left: 1.0, most: 250.0 }, 401.0, 100.0)
+    assert near(most, 250.0) && near(part * 100.0, 125.0)
+}
+
+test "a drag changes nothing when both panes are at their minimum" {
+    // Layout counts in parts of a point, so a pane can have a little less than a minimum like these.
+    for least in [100.0f32, 100.3, 100.01, 99.99, 100.7] {
+        for x in [-30.0f32, 30.0] { assert near(halved(Halves { left: 1.0, least }, least * 2.0 + 1.0, x).0, least) }
+    }
+}
+
+test "Tab stops at a divider, and the arrow keys across it, Home and End move it" {
+    let u = user(1200.0)
+    u.press(.Tab)
+    assert u.ui.focused() == u.ui.find(.Splitter, "Side bar")
+    for (name, side) in [(ichor.event.KeyName.Right, 250.0f32), (.Left, 240.0), (.Left, 230.0), (.Down, 230.0), (.Home, 160.0), (.Left, 160.0), (.End, 698.0), (.Up, 698.0)] {
+        u.press(name)
+        assert near(u.me.side, side)
+    }
+    u.press(.Tab)
+    u.press(.Tab)
+    assert u.ui.focused() == u.ui.find(.Splitter, "Terminal")
+    for (name, tall) in [(ichor.event.KeyName.Up, 160.0f32), (.Right, 160.0), (.Down, 150.0), (.Home, 60.0), (.End, 499.0)] {
+        u.press(name)
+        assert near(u.me.terminal, tall)
+    }
+}
+
+test "a press on a divider leaves the focus where it is" {
+    let u = user(1200.0)
+    u.press(.Tab)
+    u.grab("Terminal")
+    u.drag(0.0, 10.0)
+    u.point(UP)
+    assert u.me.terminal == 140.0 && u.ui.focused() == u.ui.find(.Splitter, "Side bar")
+}
+
+test "a pane that was hidden comes back with its size, and its divider goes with it" {
+    let u = user(1200.0)
+    u.me.side = 250.0
+    for shows in [false, true] {
+        u.me.shows_side = shows
+        u.ui.build(mut u.me, desk)
+        assert u.ui.find(.Splitter, "Side bar").is_some() == shows
+    }
+    assert u.box("Files").w == 250.0
+}
+
+test "a tool reads how large the pane is, and makes it larger and smaller" {
+    let u = user(1200.0)
+    assert u.value("Side bar") == .Number { at: 240.0, from: 160.0, to: 698.0 } && u.value("Outline") == .Number { at: 200.0, from: 120.0, to: 658.0 }
+    let tool = ichor.access.Mirror.new()
+    u.send(.Access(.Listen))
+    u.hear(mut tool)
+    for name in ["Side bar", "Outline", "Terminal"] {
+        let id = u.ui.find(.Splitter, name) ?? u.ui.tree.root()
+        let was = u.me.side + u.me.outline + u.me.terminal
+        for (up, more) in [(true, 10.0f32), (true, 20.0), (false, 10.0)] {
+            let .Some(ask) = tool.act(id, .Step { up }) else { return assert false }
+            u.send(.Access(ask))
+            assert near(u.me.side + u.me.outline + u.me.terminal, was + more)
+        }
+        u.hear(mut tool)
+        assert tool.entry(id).state.value == u.ui.access(id.slot).state.value
+    }
+    // The value also follows the window, for which no view runs.
+    u.send(.Resized(ichor.event.Metrics { size: ichor.Size { w: 1100.0, h: 600.0 } }))
+    u.hear(mut tool)
+    let id = u.ui.find(.Splitter, "Side bar") ?? u.ui.tree.root()
+    assert tool.entry(id).state.value == .Number { at: 250.0, from: 160.0, to: 588.0 }
+}
+
+priv fn User.value(u: User, name: str) -> ichor.access.Value { u.ui.access((u.ui.find(.Splitter, name) ?? u.ui.tree.root()).slot).state.value }
+
+priv fn User.hear(mut u: User, mut tool: ichor.access.Mirror) {
+    let news = ichor.access.Changes {}
+    u.ui.report(mut news)
+    tool.apply(news)
+}
+
+// ---- Where the pointer finds one
+
+/// Two panes that scroll, side by side or one above the other, with other things over and around them.
+struct Pair { across: bool = true, size: f32 = 150.0, thick: f32 = 1.0, pop: bool = false, beside: bool = false, asks: bool = false, lid: bool = false, tip: bool = false, hits: str = "" }
+
+/// The panes begin here.
+priv const LEFT: f32 = 50.0
+priv const TOP: f32 = 40.0
+
+fn pair(mut ui: ichor.Ui, mut me: Pair) {
+    try {
+        ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.button("Beside", style: ichor.Style { width: .Fixed(LEFT), height: .Fill(1.0) }) { me.hits.push("beside ") }?
+            ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+                ui.button("Above", style: ichor.Style { width: .Fill(1.0), height: .Fixed(TOP) }) { me.hits.push("above ") }?
+                ui.stack(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+                    panes(mut ui, mut me)?
+                    // A layer is painted last, wherever it is called.
+                    if me.tip { ui.popover(at: .Some(ichor.Point { x: 300.0, y: 300.0 })) { ui => ui.text("tip") } }
+                    if me.lid { ui.button("Lid", style: ichor.Style { width: .Fill(1.0), height: .Fixed(30.0) }) { me.hits.push("lid ") }? }
+                }
+                if me.asks { ui.modal("Sure?") { ui => ui.button("Yes") { me.hits.push("yes ") }? } }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn panes(mut ui: ichor.Ui, mut me: Pair) fails { ichor.Done } {
+    let box = ui.open(if me.across { .Row } else { .Column }, ichor.Style { width: .Fill(1.0), height: .Fill(1.0) })
+    defer ui.close(move box)
+    let long: ichor.layout.Length = .Fixed(me.size)
+    ui.column(width: if me.across { long } else { .Fill(1.0) }, height: if me.across { .Fill(1.0) } else { long }, scroll_x: true, scroll_y: true) { ui =>
+        ui.role(.Group, "First")
+        for i in 0..40u64 { ui.keyed(i) { ui => ui.text("line $i", width: .Fixed(900.0), height: .Fixed(20.0)) } }
+        if me.pop { ui.popover(at: .Some(ichor.Point { x: 100.0, y: 100.0 })) { ui => ui.button("Pick", style: ichor.Style { width: .Fixed(120.0), height: .Fixed(80.0) }) { me.hits.push("pick ") }? } }
+    }
+    // It is a child of the row, but takes no room in it.
+    if me.beside { ui.popover() { ui => ui.text("hint") } }
+    ui.divider("Edge", mut me.size, thick: me.thick)?
+    ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui => ui.button("Second", style: ichor.Style { width: .Fill(1.0), height: .Fill(1.0) }) { me.hits.push("second ") }? }
+}
+
+priv struct Hand { ui: ichor.Ui, me: Pair, now: u64 = 0 }
+
+priv fn hand(move me: Pair) -> Hand {
+    let h = Hand { ui: ichor.Ui.new(ichor.Size { w: 450.0, h: 440.0 }), me }
+    h.ui.build(mut h.me, pair)
+    h
+}
+
+priv fn Hand.point(mut h: Hand, kind: ichor.event.PointerKind, x: f32, y: f32) { h.ui.handle(mut h.me, h.now, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } }), pair) }
+
+/// What a press at a place does, `off` points along the way in which the divider moves, from the near side of
+/// the line, and `along` it.
+priv fn Hand.finds(mut h: Hand, off: f32, along: f32 = 200.0) -> str {
+    let (x, y) = if h.me.across { (LEFT + h.me.size + off, TOP + along) } else { (LEFT + along, TOP + h.me.size + off) }
+    let (size, first) = (h.me.size, h.ui.find(.Group, "First") ?? h.ui.tree.root())
+    let was = h.ui.scroll(first)
+    h.me.hits = ""
+    h.point(.Move, x, y)
+    let shown = h.ui.cursor() is .ResizeX | .ResizeY
+    h.point(DOWN, x, y)
+    // Both ways, so that neither the divider nor a thumb can be at its end.
+    h.point(.Move, x + 9.0, y + 9.0)
+    let what = if h.me.size != size { "divider" } else if h.ui.scroll(first) != was { "bar" } else { "" }
+    assert shown == (what == "divider")
+    if what != "" {
+        h.point(.Cancel, x, y)
+        h.ui.scroll_to(first, was.x, was.y)
+        return what
+    }
+    h.point(.Move, x, y)
+    h.point(UP, x, y)
+    h.me.hits.trim().clone()
+}
+
+test "the pointer finds a thin line three points to each side, and a thick one only on it" {
+    for across in [true, false] {
+        let h = hand(Pair { across })
+        let found = [h.finds(off) == "divider" for off in [-3.5f32, -2.5, 0.5, 3.5, 4.5]]
+        assert found == [false, true, true, true, false] && h.finds(4.5) == "second"
+        h.me.thick = 9.0
+        h.ui.build(mut h.me, pair)
+        assert [h.finds(off) == "divider" for off in [-0.5f32, 0.5, 8.5, 9.5]] == [false, true, true, false]
+    }
+}
+
+test "ten of the thirteen points of a scroll bar beside a divider are left" {
+    for across in [true, false] {
+        let h = hand(Pair { across })
+        // Halfway down and to the right, so that a thumb can go both ways.
+        let first = h.ui.find(.Group, "First") ?? h.ui.tree.root()
+        h.ui.scroll_to(first, 300.0, 200.0)
+        let thumb: Option<f32> = .None
+        for along in 2..200u64 { if thumb.is_none() && h.finds(-8.5, along.to_f32()) == "bar" { thumb = .Some(along.to_f32() + 5.0) } }
+        let at = thumb ?? 0.0
+        let found = [h.finds(0.0 - k.to_f32() - 0.5, at) for k in 0..15u64]
+        let want: Vec<str> = []
+        for k in 0..15u64 { want.push(if k < 3 { "divider" } else if k < 13 { "bar" } else { "" }) }
+        assert found == want
+    }
+}
+
+test "what lies over the panes is found before the divider" {
+    for across in [true, false] {
+        // A sibling that is painted later covers the divider, and the line goes on where it ends.
+        for tip in [false, true] {
+            let h = hand(Pair { across, tip, lid: true, size: if across { 150.0 } else { 20.0 } })
+            assert h.finds(2.0, 15.0) == "lid" && h.finds(2.0, 200.0) == (if across { "divider" } else { "lid" })
+        }
+        // A popover that opened in the first pane.
+        let h = hand(Pair { across, pop: true })
+        for off in [-2.5f32, 0.5, 3.5] { assert h.finds(off, 150.0) == "pick" }
+        assert h.finds(-2.5, 30.0) == "divider"
+        h.me.pop = false
+        h.ui.build(mut h.me, pair)
+        assert h.finds(-2.5, 150.0) == "divider"
+        // Behind a modal there is nothing to find.
+        h.me.asks = true
+        h.ui.build(mut h.me, pair)
+        assert h.finds(0.5, 20.0) == ""
+    }
+}
+
+test "the strip stays in the row around the panes" {
+    for across in [true, false] {
+        let h = hand(Pair { across, size: 1.0 })
+        assert h.finds(-1.5) == (if across { "beside" } else { "above" }) && h.finds(-0.5) == "divider" && h.finds(3.5) == "divider"
+    }
+}
+
+test "a popover between two panes is not taken for one" {
+    let h = hand(Pair { beside: true })
+    h.point(DOWN, LEFT + 150.5, 300.0)
+    h.point(.Move, LEFT + 170.5, 300.0)
+    assert h.me.size == 170.0
+}
+
+// ---- Rows of panes that are scrolled away
+
+struct Stack { size: f32 = 100.0, hits: u64 = 0 }
+
+fn stacked(mut ui: ichor.Ui, mut me: Stack) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.button("Top", style: ichor.Style { width: .Fill(1.0), height: .Fixed(50.0) }) { me.hits += 1 }?
+            ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true) { ui =>
+                ui.role(.Group, "Page")
+                ui.column(width: .Fill(1.0), height: .Fixed(200.0)) { ui =>
+                    ui.column(width: .Fill(1.0), height: .Fixed(me.size)) { _ => }
+                    ui.divider("Edge", mut me.size)?
+                    ui.column(width: .Fill(1.0), height: .Fill(1.0)) { _ => }
+                }
+                ui.column(width: .Fill(1.0), height: .Fixed(500.0)) { _ => }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "the strip is cut off where the panes are scrolled out of sight" {
+    let (ui, me) = (ichor.Ui.new(ichor.Size { w: 200.0, h: 250.0 }), Stack {})
+    ui.build(mut me, stacked)
+    let page = ui.find(.Group, "Page") ?? ui.tree.root()
+    // The line is right below the button, and two points of its strip would lie on that.
+    ui.scroll_to(page, 0.0, 99.0)
+    let line = ui.rect(ui.find(.Splitter, "Edge") ?? ui.tree.root())
+    assert line.y == 51.0
+    for (y, size, hits) in [(49.5f32, 100.0f32, 1u64), (50.5, 110.0, 1)] {
+        for (kind, by) in [(DOWN, 0.0f32), (.Move, 10.0), (.Move, 0.0)] {
+            ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 100.0, y: y + by } }), stacked)
+            if by > 0.0 { assert me.size == size }
+        }
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: UP, at: ichor.Point { x: 100.0, y } }), stacked)
+        assert me.hits == hits
+    }
+}
+
+// ---- Cost
+
+test "a step of a drag allocates nothing once warm" {
+    let u = user(1200.0)
+    let scene = ichor.scene.Scene.new(ichor.Size { w: 1200.0, h: 600.0 })
+    u.grab("Side bar")
+    for x in [10.0f32, 25.0, -40.0, 15.0, -10.0] { step_of_drag(mut u, mut scene, x) }
+    no_more(mut u, mut scene)
+    assert u.me.side == 260.0
+}
+
+priv fn step_of_drag(mut u: User, mut scene: ichor.scene.Scene, x: f32) {
+    u.drag(x, 0.0)
+    u.ui.paint(mut scene)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn no_more(mut u: User, mut scene: ichor.scene.Scene) { for x in [10.0f32, 25.0, -15.0] { step_of_drag(mut u, mut scene, x) } }
