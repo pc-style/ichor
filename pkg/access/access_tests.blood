@@ -6,12 +6,18 @@ struct Screen {
     watch: ichor.access.Watch
     entries: Vec<ichor.access.Entry> = []
     places: Vec<ichor.access.Place> = []
+    /// From bottom to top. The first one is the root.
+    layers: Vec<ichor.access.Layer> = []
+    focus: ichor.core.NodeId
     out: ichor.access.Changes = ichor.access.Changes {}
     mirror: ichor.access.Mirror
 }
 
 fn new_screen() -> Screen {
-    let s = Screen { tree: ichor.tree.Tree.new(), watch: ichor.access.Watch.new(), mirror: ichor.access.Mirror.new() }
+    let tree = ichor.tree.Tree.new()
+    let root = tree.root()
+    let s = Screen { tree: move tree, focus: root, watch: ichor.access.Watch.new(), mirror: ichor.access.Mirror.new() }
+    s.layers.push(ichor.access.Layer { id: root })
     s.entries.push(ichor.access.Entry {})
     s.places.push(box(0, 0, 400, 300))
     s
@@ -49,39 +55,84 @@ fn Screen.listen(mut s: Screen) { s.watch.listen(s.tree, s.tree.root()) }
 
 /// Reports what changed and lets the platform's copy take it in.
 fn Screen.report(mut s: Screen) {
+    for k in 0..s.layers.len() { s.watch.layer(k, s.layers.len(), s.layers[k]) }
     s.watch.report(s.tree, mut s.out, { slot => s.entries[slot].clone() }, { slot => s.places[slot] })
     s.watch.clear()
     s.mirror.apply(s.out)
 }
 
-/// A node as a tool should find it, worked out from the tree alone.
+/// A node as a tool should find it, worked out from the tree and the layers alone.
 @derive(Copy)
-struct Found { id: ichor.core.NodeId, parent: ichor.core.NodeId, frame: ichor.core.Rect, clip: ichor.core.Rect }
+struct Found {
+    id: ichor.core.NodeId
+    parent: ichor.core.NodeId
+    frame: ichor.core.Rect
+    clip: ichor.core.Rect
+    /// The place of its layer in `Screen.layers`.
+    layer: u64
+    /// It is the outermost node of that layer.
+    outermost: bool
+    /// The layer does not show, or a modal lies above it.
+    shut: bool
+    listed: bool
+}
+
+/// The place of the layer that starts at `id`, or 0.
+fn layer_at(s: Screen, id: ichor.core.NodeId) -> u64 {
+    let k: u64 = 0
+    for i in 1..s.layers.len() { if s.layers[i].id == id { k = i } }
+    k
+}
+
+fn is_shut(s: Screen, layer: u64) -> bool {
+    let shut = s.layers[layer].hidden
+    for i in layer + 1..s.layers.len() { if s.layers[i].modal && !s.layers[i].hidden { shut = true } }
+    shut
+}
 
 /// `named` says that the control around `slot` has a name, which a tool reads in place of the text inside.
-fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, named: bool, x: f32, y: f32, clip: ichor.core.Rect, mut out: Vec<Found>) {
+fn walk(s: Screen, slot: u32, parent: ichor.core.NodeId, layer: u64, named: bool, x: f32, y: f32, clip: ichor.core.Rect, mut out: Vec<Found>) {
     let at = s.tree.first_child(slot)
     while at != ichor.tree.NONE {
         let e = s.entries[at].clone()
         let p = s.places[at]
+        let id = s.tree.id_at(at)
         let frame = ichor.core.Rect { x: x + p.box.x, y: y + p.box.y, w: p.box.w, h: p.box.h }
-        let inner = parent
+        let own = layer_at(s, id)
+        // A layer starts afresh: only the window cuts it off, and it is not part of a control.
+        let mine = if own > 0 { own } else { layer }
+        let around = if own > 0 { s.places[0].box } else { clip }
+        let told = named && own == 0
         let plain = !e.can.press && !e.can.focus
-        let left_out = if e.role is .Group { e.name == "" && !e.clips } else { e.role is .Text && named }
-        if !(plain && left_out) {
-            inner = s.tree.id_at(at)
-            out.push(Found { id: inner, parent, frame, clip })
-        }
-        let names = if e.role is .Button | .Checkbox | .Switch | .Slider { e.name != "" } else { named && plain }
-        walk(s, at, inner, names, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { clip.intersect(frame) } else { clip }, mut out)
+        let left_out = if e.role is .Group { e.name == "" && !e.clips } else { e.role is .Text && told }
+        let shut = is_shut(s, mine)
+        let listed = !shut && !(plain && left_out)
+        out.push(Found { id, parent, frame, clip: around, layer: mine, outermost: own > 0, shut, listed })
+        let names = if e.role is .Button | .Checkbox | .Switch | .Slider { e.name != "" } else { told && plain }
+        walk(s, at, if listed { id } else { parent }, mine, names, frame.x - p.scroll.x, frame.y - p.scroll.y, if e.clips { around.intersect(frame) } else { around }, mut out)
         at = s.tree.next_sibling(at)
     }
 }
 
-fn expected(s: Screen) -> Vec<Found> {
+/// Every node below the root in reading order.
+fn all_nodes(s: Screen) -> Vec<Found> {
     let out: Vec<Found> = []
-    walk(s, 0, s.tree.root(), false, 0.0, 0.0, s.places[0].box, mut out)
+    walk(s, 0, s.tree.root(), 0, false, 0.0, 0.0, s.places[0].box, mut out)
     out
+}
+
+fn expected(s: Screen) -> Vec<Found> { [f for f in all_nodes(s) if f.listed] }
+
+/// What a tool should find at a point: the highest layer that has anything there decides.
+fn expected_at(s: Screen, all: Vec<Found>, at: ichor.core.Point) -> ichor.core.NodeId {
+    let top = s.tree.root()
+    let layer: u64 = 0
+    for f in all {
+        if f.shut || f.layer < layer || !f.frame.contains(at) || !f.clip.contains(at) { continue }
+        if f.listed { top = f.id } else if f.outermost { top = s.tree.root() } else { continue }
+        layer = f.layer
+    }
+    top
 }
 
 /// Every node that the tool finds, from the root down in reading order.
@@ -96,18 +147,22 @@ fn collect(m: ichor.access.Mirror, id: ichor.core.NodeId, mut out: Vec<ichor.cor
 
 fn agrees(s: Screen, at: ichor.core.Point) -> bool {
     let m = s.mirror.clone()
+    let all = all_nodes(s)
     let want = expected(s)
     let got: Vec<ichor.core.NodeId> = []
     collect(m, m.root(), mut got)
     if got.len() != want.len() { return false }
-    let top = m.root()
     for i in 0..want.len() {
         let w = want[i]
         if got[i] != w.id || m.parent(w.id) != w.parent || m.frame(w.id) != w.frame { return false }
         if m.entry(w.id) != s.entries[w.id.slot] { return false }
-        if w.frame.contains(at) && w.clip.contains(at) { top = w.id }
     }
-    m.hit(at) == top
+    let focus = s.tree.root()
+    for f in all {
+        if m.act(f.id, .Reveal).is_some() == f.shut { return false }
+        if f.id == s.focus && !f.shut { focus = f.id }
+    }
+    m.focused() == focus && m.hit(at) == expected_at(s, all, at)
 }
 
 /// A group that may take a press, or something with a role that may have no name.
@@ -119,8 +174,38 @@ fn any_control(group: bool, mut t: std.Tape) -> ichor.access.Entry {
     ichor.access.Entry { role: roles[t.pick(5)], name: if n == 0 { "" } else { "row $n" }, can }
 }
 
+/// Says whether the open node starts a layer. A new one may go below others, as in a program where one
+/// that closed comes back.
+fn Screen.raise(mut s: Screen, up: bool, mut t: std.Tape) {
+    let id = s.tree.current()
+    if layer_at(s, id) > 0 == up { return }
+    if up {
+        s.layers.push(ichor.access.Layer { id })
+        let k = s.layers.len() - 1
+        for _ in 0..t.pick(3) {
+            if k == 1 { break }
+            s.layers[k] = s.layers[k - 1]
+            k -= 1
+            s.layers[k] = ichor.access.Layer { id }
+        }
+    } else { s.layers = [l for l in s.layers if l.id != id] }
+}
+
+/// Layers come into sight and go out of it, and the focus moves, all without a run.
+fn move_any(mut s: Screen, mut t: std.Tape) {
+    for k in 1..s.layers.len() {
+        if t.pick(3) == 0 { s.layers[k].hidden = !s.layers[k].hidden }
+        if t.pick(6) == 0 { s.layers[k].modal = !s.layers[k].modal }
+    }
+    let all = all_nodes(s)
+    if !all.is_empty() && t.pick(3) == 0 {
+        s.focus = all[t.pick(all.len())].id
+        s.watch.focused(s.focus)
+    }
+}
+
 /// A few sections in any order, each with rows. Some sections are skipped, as a component whose input
-/// did not change would be.
+/// did not change would be. Two of them are layers, and so is some of what is in a row.
 fn run_any(mut s: Screen, mut t: std.Tape) {
     s.tree.begin()
     for _ in 0..t.pick(5) {
@@ -132,15 +217,20 @@ fn run_any(mut s: Screen, mut t: std.Tape) {
             place.scroll.y = t.pick(4).to_f32() * 10.0
         }
         let fresh = s.open(key, ichor.access.Entry { role, name, clips: key == 3 && t.pick(4) > 0 }, place)
+        s.raise(key >= 4, mut t)
         if !fresh && t.pick(3) == 0 { s.tree.keep() } else {
             for _ in 0..t.pick(5) {
                 let row = t.pick(7)
                 let _ = s.open(row, any_control(row == 0, mut t), box(5, row.to_i32() * 15, 90, 20))
                 if row < 3 {
                     let deeper = t.pick(3) == 0
-                    if deeper { let _ = s.open(8, any_control(t.pick(2) == 0, mut t), box(0, 0, 80, 15)) }
+                    if deeper {
+                        let _ = s.open(8, any_control(t.pick(2) == 0, mut t), box(t.pick(3).to_i32() * 40, 0, 80, 15))
+                        s.raise(t.pick(3) > 0, mut t)
+                    }
                     let can = ichor.access.Can { press: t.pick(6) == 0 }
                     let _ = s.open(9, ichor.access.Entry { role: .Text, name: "text ${t.pick(2)}", can }, box(t.pick(2).to_i32() * 80, 0, 40, 10))
+                    s.raise(t.pick(3) == 0, mut t)
                     s.tree.close()
                     if deeper { s.tree.close() }
                 }
@@ -150,6 +240,7 @@ fn run_any(mut s: Screen, mut t: std.Tape) {
         s.tree.close()
     }
     s.finish()
+    s.layers = [l for l in s.layers if s.tree.contains(l.id)]
 }
 
 test "a tool finds what is on screen after any runs" (seed: u64) {
@@ -161,12 +252,15 @@ test "a tool finds what is on screen after any runs" (seed: u64) {
         let ok = true
         for _ in 0..6 {
             for _ in 0..tape.pick(4) { run_any(mut s, mut tape) }
+            move_any(mut s, mut tape)
             let before: Vec<ichor.core.NodeId> = []
             let after: Vec<ichor.core.NodeId> = []
             if s.mirror.contains(s.mirror.root()) { collect(s.mirror, s.mirror.root(), mut before) }
+            let focus = s.mirror.focused()
             s.report()
             collect(s.mirror, s.mirror.root(), mut after)
             if before != after && !s.mirror.notices.contains(.Arranged) { ok = false }
+            if focus != s.mirror.focused() && !s.mirror.notices.contains(.Focused(s.mirror.focused())) { ok = false }
             let at = ichor.core.Point { x: tape.pick(300).to_f32(), y: tape.pick(300).to_f32() }
             if !agrees(s, at) { ok = false }
         }

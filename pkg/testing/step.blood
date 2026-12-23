@@ -11,10 +11,27 @@ pub enum Step {
     Drag { target: Target, dx: i32, dy: i32 }
     /// Turns the wheel over whatever holds a control until its middle shows.
     ScrollTo(Target)
+    /// Presses the button on the middle of a control and keeps it down.
+    Hold(Target)
+    /// Moves the pointer to the middle of a control.
+    MoveTo(Target)
+    /// Moves the pointer there and lets the button go.
+    Drop(Target)
+    /// Turns the wheel over a control. The content moves by `dy` points, so a negative number goes on.
+    Wheel { target: Target, dy: i32 }
+    /// The input method shows `text`, which is not finished. Empty text gives up.
+    Compose(str)
+    /// The input method is done and gives this text.
+    Commit(str)
     /// A key with its modifiers, such as `Enter`, `Shift+Tab` or `Meta+S`.
     Press(str)
     /// Text typed one character at a time.
     Type(str)
+    /// Makes the window this large, in points.
+    Resize { w: u32, h: u32 }
+    /// Another window gets the keyboard, or this one gets it back.
+    Leave
+    Return
     /// Time passes, in milliseconds.
     Wait(u64)
     /// Answers the request called `what`. `nth` counts from 1, oldest first, and 0 says that there is
@@ -43,6 +60,34 @@ pub fn Step.code(step: Step) -> str {
             out.push("scroll_to(")
             push_target(mut out, t)
         }
+        .Hold(t) => {
+            out.push("hold(")
+            push_target(mut out, t)
+        }
+        .MoveTo(t) => {
+            out.push("move_to(")
+            push_target(mut out, t)
+        }
+        .Drop(t) => {
+            out.push("drop_on(")
+            push_target(mut out, t)
+        }
+        .Wheel { target, dy } => {
+            out.push("wheel(")
+            push_target(mut out, target)
+            out.push(", $dy")
+        }
+        .Compose(text) => {
+            out.push("compose(")
+            push_quoted(mut out, text)
+        }
+        .Commit(text) => {
+            out.push("commit(")
+            push_quoted(mut out, text)
+        }
+        .Resize { w, h } => out.push("resize($w, $h")
+        .Leave => out.push("leave(")
+        .Return => out.push("come_back(")
         .Press(key) => {
             out.push("press(")
             push_quoted(mut out, key)
@@ -169,6 +214,41 @@ pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: St
             .Err(why) => return .Some(why.clone())
             .Ok(i) => return r.scroll_to(p, t, i)
         }
+        .Hold(t) => match seen.reach(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => {
+                if seen.hands.held { return .Some("a button is already down") }
+                r.pointer(p, .Move, middle(seen.nodes[i].rect))
+                r.pointer(p, .Down { button: .Left, clicks: 1 }, middle(seen.nodes[i].rect))
+            }
+        }
+        .MoveTo(t) => match seen.only(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => r.pointer(p, .Move, middle(seen.nodes[i].rect))
+        }
+        .Drop(t) => match seen.only(t) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => {
+                if !seen.hands.held { return .Some("no button is down") }
+                r.pointer(p, .Move, middle(seen.nodes[i].rect))
+                r.pointer(p, .Up { button: .Left }, middle(seen.nodes[i].rect))
+            }
+        }
+        .Wheel { target, dy } => match seen.only(target) {
+            .Err(why) => return .Some(why.clone())
+            .Ok(i) => r.window(p, .Wheel(ichor.event.Wheel { at: middle(seen.nodes[i].rect), dx: 0.0, dy: dy.to_f32(), unit: .Points, phase: .Notch }))
+        }
+        .Compose(text) => {
+            if seen.hands.caret is .None { return .Some("nothing takes text") }
+            r.window(p, .Compose(ichor.event.Composition { text: text.clone(), from: text.len().to_u32(), to: text.len().to_u32() }))
+        }
+        .Commit(text) => {
+            if seen.hands.caret is .None { return .Some("nothing takes text") }
+            r.window(p, .Commit(text.clone()))
+        }
+        .Resize { w, h } => r.window(p, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: w.to_f32(), h: h.to_f32() }, scale: 1.0 }))
+        .Leave => r.window(p, .Focused(false))
+        .Return => r.window(p, .Focused(true))
         .Press(name) => {
             let .Some(key) = parse_key(name) else { return .Some("no key is called \"$name\"") }
             r.key(p, key)
@@ -189,7 +269,7 @@ pub fn Run.perform<P: Stage<S>, S>(mut r: Run<S>, p: P, seen: Snapshot, step: St
             let at = nth.to_u64().saturating_sub(1)
             if at >= ids.len() { return .Some("the app is not waiting for \"$what\"") }
             r.answered = .Some(ids[at])
-            r.input(p, .Finish { id: ids[at], reply: reply.clone() })
+            r.input(p, .Finish { id: ids[at], at: r.now, reply: reply.clone() })
         }
     }
     .None
@@ -243,7 +323,8 @@ priv fn Run.wait<P: Stage<S>, S>(mut r: Run<S>, p: P, ns: u64) -> Option<str> {
     .Some("a timer is still due after it fired $MAX_FIRES times")
 }
 
-/// The key press `name` stands for: `Enter`, `a`, `Shift+Tab`, `Ctrl+Alt+Delete`.
+/// The key press `name` stands for: `Enter`, `a`, `Shift+Tab`, `Ctrl+Alt+Delete`. `Main+c` is `Meta+c` on
+/// macOS and `Ctrl+c` elsewhere.
 pub fn parse_key(name: str) -> Option<ichor.event.Key> {
     let mods = ichor.event.Mods {}
     let rest = name.clone()
@@ -253,6 +334,9 @@ pub fn parse_key(name: str) -> Option<ichor.event.Key> {
             rest = rest[6..].clone()
         } else if rest.starts_with("Ctrl+") {
             mods.ctrl = true
+            rest = rest[5..].clone()
+        } else if rest.starts_with("Main+") {
+            if std.os.target() is .MacOs { mods.meta = true } else { mods.ctrl = true }
             rest = rest[5..].clone()
         } else if rest.starts_with("Alt+") {
             mods.alt = true

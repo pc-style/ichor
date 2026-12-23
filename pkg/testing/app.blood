@@ -40,14 +40,59 @@ priv fn loses<S: Eq + Clone + Storable>(s: Live<S>, id: ichor.core.NodeId, view:
 pub struct Live<S> {
     pub app: S
     pub ui: ichor.Ui
+    /// What was copied last. Every test starts with an empty clipboard.
+    pub clipboard: Option<str> = .None
+    /// Where the pointer is while a button is down.
+    held: Option<(u32, u32)> = .None
+    /// The input method's unfinished text, and the field that it was for.
+    composing: str = ""
+    session: u32 = 0
+    /// Another window has the keyboard.
+    away: bool = false
+    /// What the clock of `ui` read when the clock of the test was last set to 0, and at the last event.
+    base: u64 = 0
+    at: u64 = 0
 }
 
 impl<S: Eq> Eq for Live<S> {
-    fn eq(a: Self, b: Self) -> bool { a.app == b.app && a.ui.kept() == b.ui.kept() }
+    fn eq(a: Self, b: Self) -> bool { a.app == b.app && a.clipboard == b.clipboard && a.held == b.held && a.composing == b.composing && a.away == b.away && a.ui.kept(a.base) == b.ui.kept(b.base) }
 }
 
 impl<S: Hash> Hash for Live<S> {
-    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(a.ui.kept().hash())) }
+    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(a.ui.kept(a.base).hash() ^ a.clipboard.hash() ^ std.rand.splitmix_mix(a.held.hash() ^ a.composing.hash() ^ a.away.hash()))) }
+}
+
+/// Copies and pastes what handlers asked for, as `ichor.app` does after each event.
+priv fn Live.exchange<S: Storable>(mut s: Live<S>, view: fn(mut ichor.Ui, mut S) -> ()) {
+    let copied = std.mem.take(mut s.ui.copied)
+    if copied is .Some(text) { s.clipboard = .Some(text.clone()) }
+    if !s.ui.wants_paste { return }
+    s.ui.wants_paste = false
+    let held = s.clipboard.clone()
+    if held is .Some(text) { s.ui.handle(mut s.app, s.at, .Paste(text.clone()), view) }
+}
+
+/// Notes what the platform hears about.
+priv fn Live.note<S>(mut s: Live<S>, what: ichor.event.WindowEvent) {
+    match what {
+        .Pointer(p) => match p.kind {
+            .Down { .. } => { s.held = .Some((p.at.x.to_bits(), p.at.y.to_bits())) }
+            .Move => { if s.held is .Some(_) { s.held = .Some((p.at.x.to_bits(), p.at.y.to_bits())) } }
+            .Up { .. } | .Cancel => { s.held = .None }
+            .Leave => {}
+        }
+        .Compose(c) => { s.composing = c.text.clone() }
+        .Commit(_) => { s.composing = "" }
+        .Focused(on) => { s.away = !on }
+        _ => {}
+    }
+}
+
+/// Drops an unfinished composition when the text goes elsewhere, as the platform does.
+fn Live.note_field<S>(mut s: Live<S>, composes: bool) {
+    let session = match s.ui.text_input() { .Some(t) => t.session, .None => 0 }
+    if session != s.session && !composes { s.composing = "" }
+    s.session = session
 }
 
 priv fn scrolls(n: ichor.Node) -> bool { n.style.scroll_x || n.style.scroll_y }
@@ -59,6 +104,7 @@ pub fn App.start<S: Storable>(app: App<S>, move state: S) -> Live<S> {
     setup(mut live.ui)
     live.ui.check_keys()
     live.ui.build(mut live.app, app.view)
+    live.ui.pass_time(0)
     live
 }
 
@@ -84,19 +130,26 @@ priv fn value_of(e: ichor.access.Entry) -> str {
 impl<S: Storable> Stage<Live<S>> for App<S> {
     fn send(p: Self, mut s: Live<S>, input: Input) {
         if input is .Event(e) {
+            s.at = s.base + e.at()
             match e {
-                .Window { what, at, .. } => s.ui.handle(mut s.app, at, what, p.view)
-                .App { what, at } => { if what is .Wake { s.ui.wake(mut s.app, at, p.view) } }
+                .Window { what, .. } => s.ui.handle(mut s.app, s.at, what, p.view)
+                .App { what, .. } => { if what is .Wake { s.ui.wake(mut s.app, s.at, p.view) } }
             }
+            s.exchange(p.view)
+            if e is .Window { what, .. } { s.note(what) }
+            s.note_field(e is .Window { what: .Compose(_), .. })
+            s.ui.pass_time(s.at)
         }
     }
     fn tree(p: Self, s: Live<S>, mut out: Vec<Node>) {
         // The place in `out` of each slot on the way from the root to the current node.
         let path: Vec<(u32, u32)> = []
         let place_of: Vec<u32> = Vec.filled(s.ui.tree.slots(), 0)
+        let ids: Vec<ichor.core.NodeId> = []
         let slot: u32 = 0
         while slot != ichor.tree.NONE {
             let n = s.ui.node(slot)
+            ids.push(s.ui.tree.id_at(slot))
             let up = s.ui.tree.parent_of(slot)
             while !path.is_empty() && path[path.len() - 1].0 != up { path.truncate(path.len() - 1) }
             let root = path.is_empty()
@@ -110,7 +163,9 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
                 disabled: e.disabled
                 selected: e.state.selected
                 expanded: e.state.expanded
-                modal: e.role is .Dialog
+                modal: e.role is .Dialog || n.layer is .Panel
+                floats: s.ui.is_layer(slot)
+                unseen: !s.ui.is_in_sight(s.ui.tree.id_at(slot))
                 focusable: s.ui.is_focusable(s.ui.tree.id_at(slot))
                 focused: s.ui.focused() == .Some(s.ui.tree.id_at(slot))
                 scrolls: scrolls(n)
@@ -120,20 +175,24 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
             slot = s.ui.after(slot)
         }
         for i in 0..out.len().to_u32() {
-            let .Some(id) = s.ui.hit(middle(out[i].rect)) else { continue }
-            // Parents come first, so a node drawn over this one has a higher place and is not inside it.
-            let top = place_of[id.slot]
-            let at = top
-            while at > i { at = out[at].parent }
-            if top > i && at != i { out[i].front = .Some(top) }
+            if s.ui.in_front(ids[i]) is .Some(id) { out[i].front = .Some(place_of[id.slot]) }
         }
     }
     fn pending(_p: Self, _s: Live<S>, mut _out: Vec<Request>) {}
-    fn next_timer(_p: Self, s: Live<S>) -> Option<u64> { s.ui.deadline() }
+    fn hands(_p: Self, s: Live<S>) -> Hands {
+        Hands { held: s.held.is_some(), caret: s.ui.text_input().map { move t => t.caret }, composing: s.composing.clone(), away: s.away, comes_back: s.ui.kept().behind.any({ it => it != ichor.tree.NONE }) }
+    }
+    /// The end of a wait for the rest of a chord, or a box that has left.
+    fn next_timer(_p: Self, s: Live<S>) -> Option<u64> {
+        let next = std.num.min(s.ui.deadline() ?? std.u64.MAX, s.ui.leaves_at() ?? std.u64.MAX)
+        if next == std.u64.MAX { .None } else { .Some(next.saturating_sub(s.base)) }
+    }
     /// Also moves the pointer out of the window, so that equal screens do not differ in what is hovered.
     fn rebase(p: Self, mut s: Live<S>, now: u64) {
-        s.ui.handle(mut s.app, now, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.core.Point {} }), p.view)
-        s.ui.rebase(now)
+        s.base += now
+        s.at = s.base
+        if s.held is .Some(_) { return }
+        s.ui.handle(mut s.app, s.at, .Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.core.Point {} }), p.view)
     }
     fn loses_work(p: Self, s: Live<S>, i: u32) -> bool {
         let slot: u32 = 0
@@ -151,5 +210,5 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
         .Some("two rows of one loop have the key ${twin.key}")
     }
     fn wants_paint(_p: Self, s: Live<S>) -> bool { s.ui.dirty }
-    fn paint(_p: Self, mut s: Live<S>, mut out: ichor.scene.Scene) { s.ui.paint(mut out) }
+    fn paint(_p: Self, mut s: Live<S>, mut out: ichor.scene.Scene) { s.ui.paint(mut out, .Some(s.at)) }
 }
