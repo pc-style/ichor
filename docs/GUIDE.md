@@ -14,11 +14,12 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and does not show the messages yet.
+- `ui.editor` wraps its lines and has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select and copy text only in a text field or an editor.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
+- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It calls a menu a group and its entries buttons, and it has no name for a list. Nobody has tried full screen, several displays or 120 Hz.
@@ -224,11 +225,32 @@ For code, `numbers: true` shows the number of each line on its left, and `style:
 
 Code gets colors when the document knows its language: `ichor.edit.Document.new(file, language: "rs")`. That is the name of a language, such as `"rust"`, or the ending of a file name without the dot. Text in a language that Ichor does not know stays plain, and `ichor.edit.knows_language(name)` tells which ones it knows. `colors: ichor.CodeColors { comment: GREEN }` changes some of the colors. They are made for a dark background, and `ichor.CODE_LIGHT` has all of them for a light one. After a jump to the end of a long file the text is there at once, and its colors can come a few pictures later.
 
-To mark what a compiler has found, call `me.text.put_notes(found, revision)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.text().revision` when you ask for it. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since, and you check again. A note moves with its text and goes when its first or its last character does. The messages are yours to show, such as in a list below the editor. For a light editor there is `note_colors: ichor.NOTES_LIGHT`.
+To mark what a compiler has found, call `me.text.put_notes(found, stamp)`. Each `ichor.edit.Note` says which bytes it is about, whether it is an error, a warning or a hint, and why, and the editor draws a line under those bytes. A check takes a while, so run it in a job, and keep `me.text.stamp()` when you ask for it. That number names what the text says. The notes then go to where their text is now, whatever the user wrote meanwhile. When `put_notes` returns false, too much has changed since or the user has opened another file, and you check again. A note moves with its text and goes when its first or its last character does.
+
+The editor shows what a note says in a box beside its letter, while the pointer is there. `me.text.go_to_note()` takes the caret to the next note and shows that box too, and `go_to_note(true)` goes back to the one before. Bind a key to it. Here that is Cmd and ', as in Xcode, and Shift goes back:
+
+```blood lab/guide/writing.blood
+fn source(mut ui: ichor.Ui, mut me: Source) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.on_key() { k =>
+                let goes = k.down && k.base == "'" && (k.mods.ctrl || k.mods.meta)
+                if goes { let _ = me.text.go_to_note(k.mods.shift) }
+                goes
+            }?
+            ui.editor("Source", mut me.text, focus: true, numbers: true, style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
+        }
+    } catch { ichor.Done {} => {} }
+}
+```
+
+Escape closes the box, and only the next Escape goes outwards. The box also goes with the next edit or step of the caret. A screen reader reads the message out after `go_to_note`, and not when the pointer rests on a letter. For a list of all messages there is `me.text.notes()`, and for a line at the bottom of the window `me.text.note_at(byte)`, which returns the worst note there.
+
+An editor that fills its window needs no outline to show that it has the focus. `ring: ichor.Color {}` takes that away, as here. For a light editor there are `note_colors: ichor.NOTES_LIGHT` and `note_box`, the style of the box: start from `..ichor.NOTE_BOX`.
 
 **Enter starts a new line here.** Tab, Escape, and Enter with Ctrl or Cmd still go outwards, so the column gets Cmd+Enter and saves.
 
-`is_saved` compares no text. `stamp` is a number that names what the text says, and `mark_saved` notes which text is in the file. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
+`is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above. For the notes of another book, put another document into the state, and put a key around the editor with `ui.keyed(book.id) { ui => .. }`. It then opens at the caret of that document.
 
@@ -314,6 +336,8 @@ fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
 ```
 
 `ui.menu` draws the button and, while it is open, the menu. The arrow keys move through the entries, and typing the first letters of one jumps to it. Picking an entry runs its handler and closes the menu, and Escape or a click outside closes it too. Then the keyboard goes back to "More". `align: .End` lines up the right edges.
+
+Enter picks only an entry that looks chosen. Opened by key, the menu starts at its first entry. After a click none is chosen, until the user moves the pointer onto one or presses an arrow key.
 
 `ui.submenu` is an entry that opens another menu beside it: with a click, with the Right arrow, or when the pointer rests on it for a moment. The Left arrow closes it again. A test does both by name, and lets the time pass:
 
@@ -734,11 +758,11 @@ A clone of a picture copies its pixels, which takes about 3 ms for each million 
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
 ```blood lab/guide/unsaved.blood
-ui.before_close(mut me.leaving, me.text != me.saved, me.text)
+ui.before_close(mut me.leaving, me.text != me.saved, me.text, .Idle)
 if me.leaving is .Asks { ask(mut ui, mut me)? }
 ```
 
-`ui.before_close` says whether there is unsaved work, and what it is. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+`ui.before_close` says whether there is unsaved work, what it is, and whether a job is saving. This note is saved at once, so no job ever is: `.Idle`. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
 
 ```blood lab/guide/unsaved.blood
 fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
@@ -756,9 +780,11 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 
 **"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
 
-**"Don't Save" gives up what the last argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
+**An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
-The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
+**"Don't Save" gives up what the third argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
+
+The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
 
 A test closes the window like this:
 
@@ -830,7 +856,38 @@ match answer {
 }
 ```
 
+**`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
+
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
+
+**The window must not close before the job is done.** The `Fetch` knows how far it is, and `ui.before_close` hears it from there:
+
+```blood lab/guide_files/main.blood
+/// What Ichor has to know before the window closes.
+fn Note.save_state(me: Note) -> ichor.Saving {
+    match me.saving { .Waiting(_) => .Running, .Ready(.Err(_)) => .Failed, _ => .Idle }
+}
+```
+
+```blood lab/guide_files/main.blood
+ui.before_close(mut me.leaving, me.text != me.saved, me.text, me.save_state())
+```
+
+So the first save below still gets into the file, and "Don't Save" gives up only the eggs. When the save fails, the question comes back:
+
+```blood lab/guide_files/main.blood
+s.type_text("Milk")
+s.press("Main+s")
+s.type_text(", eggs")
+s.close()
+s.click(.Button, "Don't Save")
+s.gone(.Dialog, "Save changes?")
+assert !s.closed()
+s.finish("write /a.txt", .Failed("The disk is full."))
+s.click(.Button, "Save", within: "Save changes?")
+```
+
+While the window waits, nothing tells the user why it is still there. So show a word such as "Saving" while `me.saving.waiting()`. The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
 
 On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
 
@@ -1080,18 +1137,18 @@ From top to bottom, the sheet shows:
 **An app that you ship does not contain the inspector**, because the inspector comes with a `main` of its own. Move what `main` does into a function that both can call:
 
 ```blood lab/guide/books.blood
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     provide { std.tasks.PoolTasks, ichor.desktop.Mac } { start()? }
 }
 
 /// Opens the window. `lab.guide_inspect` calls it too.
-pub fn start() needs { std.sys.Fs, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn start() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
 ```
 
 The other `main` provides `ichor.inspect.Mac`, and that is the only difference:
 
 ```blood lab/guide_inspect/main.blood
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     provide { std.tasks.PoolTasks, ichor.inspect.Mac } { guide.books.start()? }
 }
 ```
@@ -1120,7 +1177,51 @@ blood build --release --lto full guide.books.main -o books
 
 On a Mac, `--lto full` made the CPU part of a picture 7% to 17% faster in [eight test screens](../research/12-performance.md), and the finished app of this guide a little smaller. From an empty cache its build took 9 seconds instead of 4.
 
-The program still reads its font from the path in `main`, starting at the folder it is run in. So give the font along with it.
+### Make a .app
+
+A `.app` opens with a double click and has a name and an icon in the Dock. Describe it in a `bundle.json`. The finished app of this guide has this one:
+
+```json lab/guide/bundle.json
+{
+  "name": "Books",
+  "id": "com.example.books",
+  "version": "1.0",
+  "entry": "guide.books.main",
+  "icon": "lab/guide/icon.png",
+  "files": ["pkg/text/fonts/Inter-Regular.ttf", "pkg/text/fonts/Inter-LICENSE.txt"]
+}
+```
+
+`id` tells macOS which app this is, so keep it the same in later versions. `icon` is a square PNG, best with 1024 pixels on each side. All paths start at the root of your repository. Then name the folder with the `bundle.json`, on a Mac:
+
+```sh
+blood run ichor.bundle.main -- lab/guide    # makes Books.app in this folder
+```
+
+It builds the program with the flags above. Run it again for a new version: the `Books.app` that is there stays whole until the new one is ready.
+
+**A `.app` does not run in your repository, so a plain path finds nothing there.** List each file that the program reads in `files`, and ask `ichor.app.resource` where it is. In the app it is inside the `.app`, and with `blood run` it is the path as you wrote it:
+
+```blood lab/guide/books.blood
+let font = ichor.app.resource("pkg/text/fonts/Inter-Regular.ttf")?
+let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read(font)? }] }
+```
+
+If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a terminal and read why. It names a file that is missing.
+
+If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
+
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+
+### What people see who download it
+
+**macOS does not open a downloaded copy with a double click.** It says that Apple could not verify that the app is free of malware, and offers to move it to the Trash. Whoever trusts you gets around that once:
+
+1. Close the message with Done.
+2. Open System Settings, then Privacy & Security, and press Open Anyway next to the name of the app.
+3. Press Open Anyway again, and enter the password of an administrator.
+
+The message goes away only if you sign the app with a certificate of the Apple Developer Program, which costs money, and send it to Apple to be checked. `ichor.bundle.main` does neither. The app that you built yourself opens on your Mac without any of this.
 
 ## Mistakes that the compiler does not catch
 
@@ -1204,6 +1305,8 @@ fn Books.remove(mut me: Books, i: u64) {
 ```
 
 A test can check that nothing is left with `assert s.now().pending.is_empty()`.
+
+**A job that saves is the exception.** If it still waits for a worker, `cancel` stops it, and what the user saved never gets into the file. Let it finish before you remove its document.
 
 ## What the compiler says
 

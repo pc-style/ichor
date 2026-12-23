@@ -132,15 +132,8 @@ priv fn some_notes(mut t: std.Tape, text: str) -> Vec<ichor.edit.Note> {
     found
 }
 
-/// Whether the caret is in a line without letters.
-priv fn Desk.at_empty_line(d: Desk) -> bool {
-    let text = d.me.body.text()
-    let line = text.place(d.me.body.selection().caret).line
-    text.line_start(line) == text.line_end(line)
-}
-
 test "each note has a line under its letters, wherever they go" (seed: u64) {
-    verify.property(seed: seed, trials: 100) { mut t => lines_right(mut t) }
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 100) { mut t => lines_right(mut t) }
 }
 
 priv fn lines_right(mut t: std.Tape) -> bool {
@@ -148,8 +141,9 @@ priv fn lines_right(mut t: std.Tape) -> bool {
     d.press(.Tab)
     // How many letters the input method has not finished.
     let more: u64 = 0
-    // What the document said at each revision.
-    let past: Vec<str> = [d.me.body.read()]
+    // What the document said after each step, and its stamp then. And the same for one of an earlier document.
+    let past: Vec<(str, u64)> = [(d.me.body.read(), d.me.body.stamp())]
+    let earlier: Option<(str, u64)> = .None
     for _ in 0..t.pick(30) {
         let text = d.me.body.read()
         // A system sends no keys to the program while the input method has something unfinished.
@@ -157,7 +151,7 @@ priv fn lines_right(mut t: std.Tape) -> bool {
             0 | 1 => {
                 let found = some_notes(mut t, text)
                 t.show("found", found)
-                if !d.me.body.put_notes(move found, d.me.body.text().revision) { return false }
+                if !d.me.body.put_notes(move found, d.me.body.stamp()) { return false }
                 d.build()
             }
             2 => { let s = LETTERS[t.pick(6)]; t.show("write", s); d.send(.Commit(s.clone())) }
@@ -172,11 +166,15 @@ priv fn lines_right(mut t: std.Tape) -> bool {
                 if d.ui.text_input() is .None { more = 0 }
             }
             9 => {
-                // The answer about a text from before.
+                // The answer about a text from before, or about another document that was there then.
                 let since = t.pick(past.len())
-                let found = some_notes(mut t, past[since])
-                t.show("found in revision", (since, found.clone()))
-                if !d.me.body.put_notes(move found, since.to_u32()) { return false }
+                let (asked, stamp) = if t.pick(3) == 0 && earlier is .Some(e) { e.clone() } else { past[since].clone() }
+                let found = some_notes(mut t, asked)
+                t.show("found late", (asked, found.clone()))
+                let had = [n.clone() for n in d.me.body.notes()]
+                let known = past.any({ p => p.1 == stamp })
+                if d.me.body.put_notes(move found, stamp) != known { t.show("known", known); return false }
+                if !known && d.me.body.notes() != had[0..] { return false }
                 d.build()
             }
             10 => {
@@ -201,11 +199,12 @@ priv fn lines_right(mut t: std.Tape) -> bool {
             }
             13 => {
                 let new = some_text(mut t, 160)
+                earlier = .Some(past[t.pick(past.len())].clone())
                 d.me.body = ichor.edit.Document.new(new)
                 let found = some_notes(mut t, new)
                 t.show("another document", (new.clone(), found.clone()))
-                if !d.me.body.put_notes(move found, 0) { return false }
-                past = [move new]
+                if !d.me.body.put_notes(move found, d.me.body.stamp()) { return false }
+                past = [(move new, d.me.body.stamp())]
                 more = 0
                 d.build()
             }
@@ -213,9 +212,7 @@ priv fn lines_right(mut t: std.Tape) -> bool {
             15 => { t.show("undo", d.me.body.undo()); d.build() }
             _ => { t.show("redo", d.me.body.redo()); d.build() }
         }
-        while past.len().to_u32() <= d.me.body.text().revision { past.push(d.me.body.read()) }
-        // FAULT: in an empty line, unfinished text gets no line from a note that goes on behind it.
-        if more > 0 && d.at_empty_line() { continue }
+        if past[past.len() - 1].1 != d.me.body.stamp() { past.push((d.me.body.read(), d.me.body.stamp())) }
         let want = d.wanted(d.me.body.selection().caret, more)
         let got = d.lines()
         if !same(got, want) { t.show("got", got); t.show("want", want); return false }
@@ -234,7 +231,7 @@ test "a line under a letter is on whole pixels, and only a note that changes dra
             d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
             let _ = d.lines()
             d.build()
-            assert !d.ui.dirty && d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20 }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], 0)
+            assert !d.ui.dirty && d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20 }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], d.me.body.stamp())
             d.build()
             assert d.ui.dirty
             let all = d.lines()
@@ -249,17 +246,38 @@ test "a line under a letter is on whole pixels, and only a note that changes dra
             d.build()
             assert !d.ui.dirty
             // The same notes in other words look the same.
-            d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20, message: "no such name" }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], 0)
+            d.me.body.put_notes([ichor.edit.Note { from: 16, to: 20, message: "no such name" }, ichor.edit.Note { from: 4, to: 7, kind: .Hint }], d.me.body.stamp())
             d.build()
             assert !d.ui.dirty
         }
     }
 }
 
+test "a letter that an input method shows in an empty row gets the line of the note around it" {
+    let d = desk("a\n\nb")
+    assert d.me.body.put_notes([ichor.edit.Note { from: 0, to: 4 }], d.me.body.stamp())
+    d.press(.Tab)
+    d.press(.Down)
+    assert d.lines().len() == 2
+    d.send(.Compose(ichor.event.Composition { text: "é", from: 0, to: 0 }))
+    assert d.lines().len() == 3 && same(d.lines(), d.wanted(2, 1))
+}
+
+test "with a font the lines are in the next picture too when nothing has changed" {
+    provide { std.sys.Host } {
+        let d = desk("one\ntwo\nthree")
+        d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+        assert d.me.body.put_notes([ichor.edit.Note { from: 4, to: 7 }, ichor.edit.Note { from: 8, to: 10, kind: .Hint }], d.me.body.stamp())
+        d.build()
+        let first = d.lines()
+        assert first.len() == 2 && first[0].kind != first[1].kind && d.lines() == first
+    }
+}
+
 test "a line with thousands of notes shows 100 of them, and the errors before the others" {
     let d = desk("ab".repeat(3000))
     let found = [ichor.edit.Note { from: 2 * k.to_u32(), to: 2 * k.to_u32() + 1, kind: if k >= 2990 { .Error } else { .Hint } } for k in 0..3000]
-    assert d.me.body.put_notes(move found, 0) && d.me.body.notes().len() == 3000
+    assert d.me.body.put_notes(move found, d.me.body.stamp()) && d.me.body.notes().len() == 3000
     d.build()
     let unders = d.ui.unders.clone()
     assert unders.len() == 100
@@ -269,7 +287,7 @@ test "a line with thousands of notes shows 100 of them, and the errors before th
 test "a note between the two bytes of a line break is shown at the end of its line, and once" {
     let d = desk("ab\r\ncd")
     for at in [2u32, 3, 4] {
-        assert d.me.body.put_notes([ichor.edit.Note { from: at, to: at }], 0)
+        assert d.me.body.put_notes([ichor.edit.Note { from: at, to: at }], d.me.body.stamp())
         d.build()
         assert d.lines() == [if at < 4 { Line { x: 10.0, y: 13.0, w: 5.0, kind: 1 } } else { Line { x: 0.0, y: 28.0, w: 5.0, kind: 1 } }]
     }

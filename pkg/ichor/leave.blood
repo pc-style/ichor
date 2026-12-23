@@ -14,6 +14,17 @@ pub enum Leaving {
 
 impl std.Default for Leaving { fn default() -> Leaving { .No } }
 
+/// What the job that saves is doing. The window does not close before it is done.
+@derive(Copy, Eq, Hash)
+pub enum Saving {
+    /// There is none, or it has saved.
+    Idle
+    /// It was asked for, and its answer has not landed. It may still wait for a worker.
+    Running
+    /// The last one could not save.
+    Failed
+}
+
 /// What came of the wish to close the window.
 @derive(Copy, Eq)
 pub enum Leave {
@@ -21,6 +32,8 @@ pub enum Leave {
     None
     /// The view asks the user.
     Waits
+    /// The user has nothing to answer, but a save is not done.
+    Saves
     /// The window can close.
     Agreed
     /// The user wants to go on.
@@ -38,6 +51,8 @@ struct Asking {
     open: bool = false
     /// There is unsaved work that the user was not asked about.
     holds: bool = false
+    /// A save is not done.
+    saves: bool = false
     /// The view itself wants the window closed.
     wished: bool = false
     /// A call wrote `leaving`, and the view may have looked at it before.
@@ -52,8 +67,9 @@ struct Asking {
 @derive(Copy, Eq, Hash, Default, ichor.state.Local)
 priv struct Noted {
     leaving: Leaving = .No
-    /// The hash of the work that was given up, while `leaving` is `.Yes`.
+    /// The hash of the work that was given up, and whether its last save had failed, while `leaving` is `.Yes`.
     work: u64 = 0
+    failed: bool = false
 }
 
 /// How often a view may run again for one wish to close the window: to hand the question on, to show it, and
@@ -67,7 +83,7 @@ fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.wit
 /// come here. Without unsaved work the window closes at once, and so does one whose view has no such call.
 ///
 /// ```text
-/// ui.before_close(mut me.leaving, me.text != me.saved, me.text)
+/// ui.before_close(mut me.leaving, me.text != me.saved, me.text, me.save_state())
 /// if me.leaving is .Asks {
 ///     ui.modal("Save changes?") { ui =>
 ///         ui.on_dismiss() { me.leaving = .No }?
@@ -83,6 +99,18 @@ fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.wit
 /// done, and if it fails, the user can choose again. A handler can also set `.Asks` or `.Yes` without being
 /// asked, for a button that closes the window.
 ///
+/// **The window never closes while `saving` is `.Running`**, also not after "Don't Save" or when nothing is
+/// unsaved, because closing would stop the job. It closes when the answer lands. If something is unsaved then, because
+/// the save failed or the user undid a change meanwhile, Ichor asks first. Both cases need the truth about the job:
+///
+/// ```text
+/// fn Note.save_state(me: Note) -> ichor.Saving {
+///     match me.saving { .Waiting(_) => .Running, .Ready(.Err(_)) => .Failed, _ => .Idle }
+/// }
+/// ```
+///
+/// An application that saves without a job passes `.Idle`.
+///
 /// `work` is what gets lost when the window closes: pass all of it. "Don't Save" counts for exactly that. When
 /// a job, a dialog about files or another window adds something later, `leaving` is `.No` again, and Ichor asks
 /// once more. Ichor hashes `work` in each build while `leaving` is `.Yes`, and never otherwise. For an
@@ -94,7 +122,7 @@ fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.wit
 ///
 /// ```text
 /// let text = me.docs[i].text
-/// ui.before_close(mut me.docs[i].leaving, text != me.docs[i].saved, text)
+/// ui.before_close(mut me.docs[i].leaving, text != me.docs[i].saved, text, me.docs[i].save_state())
 /// ```
 ///
 /// Quitting asks one window after the other and
@@ -104,20 +132,22 @@ fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.wit
 ///
 /// Call it where every build comes by, so not in a row of `ui.list`: work that no call tells about is not
 /// asked about.
-pub fn Ui.before_close<T: Hash>(mut ui: Ui, mut leaving: Leaving, unsaved: bool, work: T, @caller site: std.Site) {
+pub fn Ui.before_close<T: Hash>(mut ui: Ui, mut leaving: Leaving, unsaved: bool, work: T, saving: Saving, @caller site: std.Site) {
     if !(ui.pass is .Build) { return }
-    ui.ask_before_close(site, mut leaving, unsaved, if leaving is .Yes { Hash.hash(work) } else { 0 })
+    ui.ask_before_close(site, mut leaving, unsaved, if leaving is .Yes { Hash.hash(work) } else { 0 }, saving)
 }
 
-priv fn Ui.ask_before_close(mut ui: Ui, site: std.Site, mut leaving: Leaving, unsaved: bool, work: u64) {
+priv fn Ui.ask_before_close(mut ui: Ui, site: std.Site, mut leaving: Leaving, unsaved: bool, work: u64, saving: Saving) {
     // What the last run left there.
     let (at, note) = ui.locals.take<Noted>(ui.tree.current(), ichor.tree.key_of(site.raw, ui.salt))
     let last = note.leaving
     let was = leaving
     // The answer to a question goes from `.Asks` to `.Yes`.
     if last is .No && !(leaving is .No) || last is .Yes && leaving is .Asks { ui.asking.began = true }
-    // The user gave up something else than what is there now.
-    if last is .Yes && leaving is .Yes && note.work != work { leaving = .No }
+    let failed = saving is .Failed
+    // The user gave up something else than what is there now, or did not know that the save would fail.
+    if last is .Yes && leaving is .Yes && (note.work != work || failed && !note.failed) { leaving = .No }
+    if saving is .Running { ui.asking.saves = true }
     if ui.asking.withdraws { leaving = .No } else {
         match leaving {
             .Yes => { ui.asking.wished = true }
@@ -138,7 +168,7 @@ priv fn Ui.ask_before_close(mut ui: Ui, site: std.Site, mut leaving: Leaving, un
         ui.asking.moved = true
         ui.wrote_leaving = true
     }
-    note = Noted { leaving, work: if leaving is .Yes { work } else { 0 } }
+    note = if leaving is .Yes { Noted { leaving, work, failed } } else { Noted { leaving } }
     ui.locals.put<Noted>(at, mut note)
 }
 
@@ -153,22 +183,22 @@ fn Ui.leave_goes_on(mut ui: Ui) -> bool {
         ui.asking.withdraws = true
         return true
     }
-    if last.open { ui.leave = .Waits } else if last.wished || ui.leave is .Waits {
+    if last.open { ui.leave = .Waits } else if last.wished || ui.leave is .Waits | .Saves {
         if last.holds {
             ui.leave = .Waits
             ui.asking.gives = true
             return true
         }
-        ui.leave = .Agreed
+        ui.leave = if last.saves { .Saves } else { .Agreed }
     }
     last.moved
 }
 
 /// What came of the wish to close the window. The program asks after each event, and carries it out. An
-/// answer comes only once.
+/// answer comes only once, but `.Waits` and `.Saves` last.
 pub fn Ui.take_leave(mut ui: Ui) -> Leave {
     let leave = ui.leave
-    if !(leave is .Waits) { ui.leave = .None }
+    if !(leave is .Waits | .Saves) { ui.leave = .None }
     ui.wants_out = false
     leave
 }
