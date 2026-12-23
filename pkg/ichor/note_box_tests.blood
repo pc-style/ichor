@@ -1,0 +1,564 @@
+/// The box with what a check has found about a letter, next to a model of when it opens and what it says.
+namespace ichor.note_box_tests
+
+priv const WINDOW: ichor.Size = ichor.Size { w: 200.0, h: 200.0 }
+priv const KINDS: [ichor.edit.NoteKind; 3] = [.Error, .Warning, .Hint]
+/// A letter is as wide and a line as high as this, because the window has no font.
+priv const ACROSS: f32 = 5.0
+priv const DOWN: f32 = 15.0
+
+/// `top` is how much room there is above the editor.
+priv struct Checked { body: ichor.edit.Document, top: f32 = 0.0, escapes: u64 = 0, clicks: u64 = 0, moves: u64 = 0 }
+
+fn checked(mut ui: ichor.Ui, mut me: Checked) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), text_size: 10.0) { ui =>
+            ui.on_key() { k =>
+                let goes = k.down && k.name == .Function(8)
+                if goes && me.body.go_to_note(k.mods.shift) { me.moves += 1 }
+                let escapes = k.down && k.name is .Escape
+                if escapes { me.escapes += 1 }
+                goes || escapes
+            }?
+            ui.row(height: .Fixed(me.top)) { _ => }
+            ui.editor("Code", mut me.body, style: ichor.Style { height: .Fixed(90.0), pad: ichor.Edges {}, border: 0.0, radius: 0.0, ..ichor.EDITOR })?
+            ui.button("Check") { me.clicks += 1 }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Desk { ui: ichor.Ui, me: Checked }
+
+priv fn desk(text: str, top: f32 = 0.0) -> Desk {
+    let ui = ichor.Ui.new(WINDOW, 1.0, false)
+    let me = Checked { body: ichor.edit.Document.new(text), top }
+    ui.build(mut me, checked)
+    Desk { ui: move ui, me: move me }
+}
+fn Desk.build(mut d: Desk) { d.ui.build(mut d.me, checked) }
+fn Desk.send(mut d: Desk, e: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, e, checked) }
+fn Desk.press(mut d: Desk, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) { d.send(.Key(ichor.event.Key { down: true, name, mods })) }
+fn Desk.move_to(mut d: Desk, x: f32, y: f32) { d.send(.Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x, y } })) }
+fn Desk.click(mut d: Desk, x: f32, y: f32) {
+    d.move_to(x, y)
+    d.button(true, x, y)
+    d.button(false, x, y)
+}
+fn Desk.button(mut d: Desk, down: bool, x: f32, y: f32) {
+    let kind: ichor.event.PointerKind = if down { .Down { button: .Left, clicks: 1 } } else { .Up { button: .Left } }
+    d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } }))
+}
+fn Desk.wheel(mut d: Desk, x: f32, y: f32, by: f32) { d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x, y }, dx: 0.0, dy: by, unit: .Points, phase: .Notch })) }
+
+/// Where the input method hears that the caret is.
+priv fn Desk.caret(d: Desk) -> ichor.Rect { (d.ui.text_input() ?? ichor.TextPlace { session: 0, caret: ichor.Rect {} }).caret }
+
+/// The open box: where it is, whether it is an alert, and its messages from top to bottom.
+priv struct Box { slot: u32, at: ichor.Rect, alert: bool, says: Vec<str> }
+
+priv fn Desk.box(d: Desk) -> Option<Box> {
+    let found: Option<Box> = .None
+    for slot in 1..d.ui.tree.slots().to_u32() {
+        let id = d.ui.tree.id_at(slot)
+        if !d.ui.tree.contains(id) || !d.ui.is_layer(slot) { continue }
+        let says: Vec<str> = []
+        let row = d.ui.tree.first_child(slot)
+        while row != ichor.tree.NONE {
+            says.push(d.ui.label(d.ui.tree.next_sibling(d.ui.tree.first_child(row))).to_owned())
+            row = d.ui.tree.next_sibling(row)
+        }
+        // There is never a second one, and none that is open and does not show.
+        if found.is_some() || d.ui.is_hidden(slot) { says.push("another box") }
+        found = .Some(Box { slot, at: d.ui.rect(id), alert: d.ui.role_of(slot) is .Alert, says })
+    }
+    found
+}
+
+/// A letter of the text and where it is drawn. `end` is where the next one begins, and a line break is one letter.
+@derive(Copy)
+priv struct Letter { from: u32, end: u32, x: f32, y: f32, breaks: bool }
+
+/// The letters of all rows that are drawn, by going through the text one by one.
+priv fn Desk.letters(d: Desk) -> Vec<Letter> {
+    let text = d.me.body.read()
+    let out: Vec<Letter> = []
+    for r in d.ui.lists[0].rows {
+        let box = d.ui.text_box(d.ui.tree.first_child(r.id.slot).to_u64())
+        let fit = (box.w / ACROSS).to_u64()
+        let at = d.me.body.text().line_start(r.index.to_u32()).to_u64()
+        let cell: u64 = 0
+        loop {
+            let ends = at == text.len() || text[at..].starts_with("\n") || text[at..].starts_with("\r\n")
+            let end = if at == text.len() { at } else { text.next_grapheme(at) }
+            // At the end of a line that goes on below, a line break is still on the upper one.
+            let row = if ends && cell > 0 && cell % fit == 0 { cell / fit - 1 } else { cell / fit }
+            out.push(Letter { from: at.to_u32(), end: end.to_u32(), x: box.x + (cell - row * fit).to_f32() * ACROSS, y: box.y + row.to_f32() * DOWN, breaks: ends })
+            if ends { break }
+            at = end
+            cell += 1
+        }
+    }
+    out
+}
+
+/// The numbers of the notes about a letter, from the first one in the text.
+priv fn Desk.about(d: Desk, l: Letter) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..d.me.body.notes().len() {
+        let n = d.me.body.notes()[k]
+        let within = n.from >= l.from && (n.from < l.end || l.from == l.end && n.from == l.from)
+        if within || n.from < l.from && n.to > l.from { out.push(k) }
+    }
+    out
+}
+
+/// Those with a line right there. One that ends with a line break has its line under the letters before that.
+priv fn Desk.lined(d: Desk, l: Letter) -> Vec<u64> {
+    let out = d.about(l)
+    if l.breaks { out.retain({ k => d.me.body.notes()[k].from >= l.from }) }
+    out
+}
+
+/// What the box has to say about them, the worst first.
+priv fn Desk.wanted(d: Desk, l: Letter) -> Vec<str> {
+    let out: Vec<str> = []
+    for kind in KINDS { for k in d.about(l) { if d.me.body.notes()[k].kind == kind && d.me.body.notes()[k].message != "" { out.push(d.me.body.notes()[k].message.clone()) } } }
+    out
+}
+
+/// Which letter the pointer is on, if a note is about it and it is in the editor. Behind the letters of a line only a
+/// note counts that has its line there.
+priv fn Desk.under(d: Desk, x: f32, y: f32) -> Option<Letter> {
+    if x < 0.0 || y < d.me.top || y >= d.me.top + 90.0 { return .None }
+    for l in d.letters() {
+        if x < l.x || x >= l.x + ACROSS || y < l.y || y >= l.y + DOWN { continue }
+        return if d.lined(l).is_empty() { .None } else { .Some(l) }
+    }
+    .None
+}
+
+/// What the model knows: the letter that `go_to_note` went to, or the one that the pointer asks about.
+@derive(Copy, Eq, Show)
+priv enum Asked { Nobody, Key(u32), Pointer(u32) }
+
+priv fn Desk.letter_with(d: Desk, at: u32) -> Option<Letter> {
+    for l in d.letters() { if at >= l.from && (at < l.end || l.from == l.end && at == l.from) { return .Some(l) } }
+    .None
+}
+
+/// Whether the letter shows in the editor at all.
+priv fn Desk.shows(d: Desk, l: Letter) -> bool { l.y < d.me.top + 90.0 && l.y + DOWN > d.me.top }
+
+/// Whether the letter that the model knows of still shows.
+priv fn Desk.is_near(d: Desk, asked: Asked) -> bool {
+    match asked { .Key(at) | .Pointer(at) => d.letter_with(at) is .Some(l) && d.shows(l), .Nobody => true }
+}
+
+priv const LETTERS: [str; 7] = ["a", "é", " ", "日", "\n", "b", "\r\n"]
+
+priv fn some_text(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) { out.push(LETTERS[t.pick(LETTERS.len())]) }
+    out
+}
+
+test "the box says what is known about a letter, and goes when it has to" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 250) { mut t => box_right(mut t) }
+}
+
+priv fn box_right(mut t: std.Tape) -> bool {
+    let first = some_text(mut t, 300)
+    t.show("text", first)
+    // With the editor further down the box has more room above.
+    let d = desk(first, if t.pick(2) == 0 { 0.0 } else { 80.0 })
+    d.press(.Tab)
+    let asked: Asked = .Nobody
+    let focused = true
+    // What the check before the last one found.
+    let older: Vec<ichor.edit.Note> = []
+    for step in 0..t.pick(50) {
+        let was = d.box()
+        let (escapes, clicks, moves) = (d.me.escapes, d.me.clicks, d.me.moves)
+        let text = d.me.body.read()
+        let caret = d.me.body.selection().caret
+        match t.pick(19) {
+            0 | 1 => {
+                let found: Vec<ichor.edit.Note> = []
+                for k in 0..t.pick(if t.pick(3) == 0 { 10 } else { 3 }) {
+                    // Most of them where the view is at first.
+                    let from = text.floor_char_boundary(t.pick(if t.pick(3) == 0 { text.len() } else { std.num.min(text.len(), 60) } + 1))
+                    if text[..from].ends_with("\r") && text[from..].starts_with("\n") { from -= 1 }
+                    let to = text.floor_char_boundary(from + t.pick(std.num.min(text.len() - from, if t.pick(3) == 0 { 60 } else { 4 }) + 1))
+                    found.push(ichor.edit.Note { from: from.to_u32(), to: std.num.max(from, to).to_u32(), kind: KINDS[t.pick(3)], message: if t.pick(5) == 4 { "" } else { "$step.$k" } })
+                }
+                // Now and then the check finds the same again, or what it found before.
+                match t.pick(5) {
+                    3 => { found = older.clone() }
+                    4 => { found = [n.clone() for n in d.me.body.notes()] }
+                    _ => {}
+                }
+                older = [n.clone() for n in d.me.body.notes()]
+                // No box opens by itself where there was nothing to say.
+                if asked is .Key(at) && d.letter_with(at) is .Some(l) && d.wanted(l).is_empty() { asked = .Nobody }
+                let short = ""
+                for n in found { short.push("${n.from}-${n.to}${match n.kind { .Error => "E", .Warning => "W", .Hint => "H" }}${n.message} ") }
+                t.show("found", short)
+                if !d.me.body.put_notes(move found, d.me.body.stamp()) { return false }
+                d.build()
+            }
+            2 | 3 => {
+                let back = t.pick(3) == 0
+                t.show("go", back)
+                let now = if asked is .Key(at) { at } else { caret }
+                d.press(.Function(8), ichor.event.Mods { shift: back })
+                let places = [n.from for n in d.me.body.notes()]
+                if (d.me.moves == moves) != places.is_empty() { t.show("moves", d.me.moves); return false }
+                if !places.is_empty() {
+                    let to = if back { places[places.len() - 1] } else { places[0] }
+                    if back { for p in places { if p < now { to = p } } } else {
+                        for k in 0..places.len() { if places[places.len() - 1 - k] > now { to = places[places.len() - 1 - k] } }
+                    }
+                    asked = .Key(to)
+                }
+            }
+            4 | 5 | 6 => {
+                // Somewhere, on a letter with a note, or on the box.
+                let (x, y) = (t.pick(210).to_f32() - 5.0, t.pick(100).to_f32() + 0.5 + d.me.top)
+                let noted = [l for l in d.letters() if d.shows(l) && l.y >= d.me.top && !d.about(l).is_empty()]
+                match t.pick(6) {
+                    0 | 1 | 2 | 3 if !noted.is_empty() => {
+                        let l = noted[t.pick(noted.len())]
+                        // Now and then right behind it.
+                        x = l.x + (if t.pick(4) == 0 { 7.5 } else { 2.5 })
+                        y = l.y + 7.0
+                    }
+                    4 => if was is .Some(b) {
+                        x = b.at.x + t.pick(b.at.w.to_u64()).to_f32()
+                        y = b.at.y + t.pick(b.at.h.to_u64()).to_f32()
+                    }
+                    _ => {}
+                }
+                t.show("move", (x, y))
+                d.move_to(x, y)
+                asked = d.asks(asked, was, x, y)
+            }
+            7 => {
+                t.show("press", "Escape")
+                d.press(.Escape)
+                if d.me.escapes != escapes + (if was.is_some() { 0 } else { 1 }) { t.show("escapes", d.me.escapes); return false }
+                if was.is_some() { asked = .Nobody }
+            }
+            8 => {
+                let s = LETTERS[t.pick(LETTERS.len())]
+                t.show("write", s)
+                if focused {
+                    d.send(.Commit(s.clone()))
+                    asked = .Nobody
+                }
+            }
+            9 | 14 => {
+                t.show("press", "Left")
+                d.press(.Left)
+                // It also scrolls back to the caret.
+                if focused && asked is .Key(_) || !d.is_near(asked) { asked = .Nobody }
+            }
+            10 | 11 => {
+                let by = (t.pick(120).to_f32() - 60.0) * (if t.pick(3) == 0 { 3.0 } else { 1.0 })
+                let (x, y) = (t.pick(180).to_f32() + 0.5, t.pick(88).to_f32() + 0.5 + d.me.top)
+                t.show("wheel", (x, y, by))
+                d.move_to(x, y)
+                asked = d.asks(asked, was, x, y)
+                let shown = d.box()
+                let on_box = shown is .Some(b) && b.at.contains(ichor.Point { x, y })
+                let before = d.ui.scrolls[d.ui.lists[0].id.slot.to_u64()].y
+                d.wheel(x, y, by)
+                if on_box && d.ui.scrolls[d.ui.lists[0].id.slot.to_u64()].y != before { t.show("scrolled under the box", true); return false }
+                if !d.is_near(asked) { asked = .Nobody }
+                if !on_box { asked = d.asks(asked, d.box_at(asked), x, y) }
+            }
+            12 => {
+                // The button takes the focus, and one press on it is enough.
+                t.show("click", "Check")
+                d.click(20.0, d.me.top + 100.0)
+                let covered = was is .Some(b) && b.at.contains(ichor.Point { x: 20.0, y: d.me.top + 100.0 })
+                if !covered {
+                    asked = .Nobody
+                    focused = false
+                    if d.me.clicks != clicks + 1 { t.show("clicks", d.me.clicks); return false }
+                } else {
+                    // A press on the box is one in the editor.
+                    focused = true
+                    if d.me.clicks != clicks { t.show("clicked through", d.me.clicks); return false }
+                }
+            }
+            15 => {
+                t.show("press", "Tab")
+                d.press(.Tab)
+                if focused && asked is .Key(_) || !d.is_near(asked) { asked = .Nobody }
+                focused = !focused
+            }
+            16 => {
+                // A trackpad can still send turns of the wheel from there.
+                let (x, y) = (t.pick(180).to_f32() + 0.5, -4.5f32)
+                let by = if t.pick(2) == 0 { t.pick(120).to_f32() - 60.0 } else { 0.0 }
+                t.show("leave", (x, y, by))
+                d.send(.Pointer(ichor.event.Pointer { kind: .Leave, at: ichor.Point { x, y } }))
+                if by != 0.0 { d.wheel(x, y, by) }
+                if asked is .Pointer(_) || !d.is_near(asked) { asked = .Nobody }
+            }
+            17 => {
+                let (x, y) = (t.pick(180).to_f32() + 0.5, t.pick(88).to_f32() + 0.5 + d.me.top)
+                let (to_x, to_y) = (t.pick(180).to_f32() + 0.5, t.pick(88).to_f32() + 0.5 + d.me.top)
+                t.show("drag", (x, y, to_x, to_y))
+                d.move_to(x, y)
+                asked = d.asks(asked, was, x, y)
+                let on_box = d.box() is .Some(b) && b.at.contains(ichor.Point { x, y })
+                if !on_box {
+                    d.button(true, x, y)
+                    d.move_to(to_x, to_y)
+                    if d.box().is_some() { t.show("opens while the button is held", true); return false }
+                    d.button(false, to_x, to_y)
+                    asked = .Nobody
+                    focused = true
+                }
+            }
+            _ => {
+                let (x, y) = (t.pick(180).to_f32() + 0.5, t.pick(88).to_f32() + 0.5 + d.me.top)
+                t.show("press", (x, y))
+                d.move_to(x, y)
+                asked = d.asks(asked, was, x, y)
+                let on_box = d.box() is .Some(b) && b.at.contains(ichor.Point { x, y })
+                let had = d.me.body.selection()
+                d.click(x, y)
+                focused = true
+                if on_box {
+                    // It is there to be read, and the caret stays.
+                    if d.me.body.selection() != had { t.show("caret moved", true); return false }
+                } else { asked = .Nobody }
+            }
+        }
+        if (d.ui.focused() is .Some(id) && d.ui.role_of(id.slot) is .TextField) != focused { t.show("focus", focused); return false }
+        // A letter about which nothing is said has no box, and the pointer does not ask about it any more.
+        let want: Vec<str> = []
+        let letter: Option<Letter> = .None
+        match asked {
+            .Key(at) | .Pointer(at) => if d.letter_with(at) is .Some(l) {
+                letter = .Some(l)
+                want = d.wanted(l)
+                if d.about(l).is_empty() || want.is_empty() && asked is .Pointer(_) { asked = .Nobody }
+            }
+            .Nobody => {}
+        }
+        let got = d.box()
+        let says = if got is .Some(b) { b.says.clone() } else { [] }
+        if says != want { t.show("asked", asked); t.show("says", says); t.show("want", want); return false }
+        if got is .Some(b) && letter is .Some(l) {
+            if b.alert != (asked is .Key(_)) { t.show("alert", b.alert); return false }
+            // Right below the letter or right above it, and 8 points from the edges of the window.
+            if !d.shows(l) || b.at.y != std.f32.max(l.y + DOWN, 8.0) && b.at.y + b.at.h != l.y { t.show("letter", (l.from, l.x, l.y)); t.show("box", (b.at.x, b.at.y, b.at.w, b.at.h)); return false }
+            if b.at.x != std.f32.max(l.x, 8.0) && b.at.x + b.at.w != WINDOW.w - 8.0 { t.show("letter", (l.from, l.x, l.y)); t.show("across", (b.at.x, b.at.y, b.at.w, b.at.h)); return false }
+        }
+        let shown = d.ui.kept()
+        d.build()
+        if d.ui.kept() != shown { t.show("another build changes it", true); return false }
+    }
+    true
+}
+
+/// The box as it has to be for what the model knows, before the pointer moves.
+priv fn Desk.box_at(d: Desk, asked: Asked) -> Option<Box> { if asked is .Nobody { .None } else { d.box() } }
+
+/// What the model knows after the pointer went somewhere. `was` is the box before that.
+priv fn Desk.asks(d: Desk, asked: Asked, was: Option<Box>, x: f32, y: f32) -> Asked {
+    if was is .Some(b) && b.at.contains(ichor.Point { x, y }) { return asked }
+    let off: Asked = if asked is .Key(_) { asked } else { .Nobody }
+    let l = d.under(x, y) ?? return off
+    let old: Option<Letter> = match asked { .Key(at) | .Pointer(at) => d.letter_with(at), .Nobody => .None }
+    // With the same notes it stays where it is, as long as that is in the same line.
+    if was.is_some() && old is .Some(o) && d.me.body.text().place(o.from).line == d.me.body.text().place(l.from).line && d.lined(o) == d.lined(l) { return asked }
+    if d.wanted(l).is_empty() { .Nobody } else { .Pointer(l.from) }
+}
+
+/// What a screen reader says about the window as it is now, if it says anything.
+priv fn Desk.said(mut d: Desk, mut m: ichor.access.Mirror) -> Vec<str> {
+    let changes = ichor.access.Changes {}
+    d.ui.report(mut changes)
+    m.apply(changes)
+    let out: Vec<str> = []
+    for n in m.notices { if n is .Said(id) { out.push(m.message(id)) } }
+    out
+}
+
+test "a screen reader says what the user went to, and nothing when the pointer rests somewhere" {
+    let d = desk("one two\nthree")
+    let found: Vec<ichor.edit.Note> = [ichor.edit.Note { from: 0, to: 3, message: "no such name" }, ichor.edit.Note { from: 0, to: 3, kind: .Hint, message: "try two" }, ichor.edit.Note { from: 4, to: 7, message: "no such number" }, ichor.edit.Note { from: 8, to: 13, message: "no such number" }]
+    assert d.me.body.put_notes(move found, d.me.body.stamp())
+    d.build()
+    d.press(.Tab)
+    let m = ichor.access.Mirror.new()
+    d.send(.Access(.Listen))
+    let _ = d.said(mut m)
+    d.move_to(2.0, 7.0)
+    assert d.box().is_some() && d.said(mut m).is_empty()
+    d.move_to(22.0, 7.0)
+    assert d.box().is_some() && d.said(mut m).is_empty()
+    // The first one has a box already, because the pointer is there. The next says the same of another word.
+    for want in ["no such number", "no such number", "no such name try two", "no such number"] {
+        d.press(.Function(8))
+        let all = ""
+        for h in d.said(mut m) { all.push("[$h]") }
+        assert all == "[$want]"
+    }
+    d.press(.Escape)
+    assert d.box().is_none() && d.said(mut m).is_empty()
+}
+
+/// Six notes about a word in each line, and a font for the text if there is one.
+priv fn long_desk(message: str, font: Option<Vec<u8>>, top: f32 = 0.0) -> Desk {
+    let text = ""
+    for i in 0..100 { text.push("let line$i = with(words)\n") }
+    let d = desk(text, top)
+    if font is .Some(f) { try { d.ui.add_font(.Sans, 400, f.clone())? } catch { _ => { assert false } } }
+    let found: Vec<ichor.edit.Note> = []
+    for i in 0u32..100 {
+        let from = d.me.body.text().line_start(i) + 4
+        for k in 0..6 { found.push(ichor.edit.Note { from, to: from + 5, kind: KINDS[k % 3], message: "$message $i" }) }
+    }
+    let _ = d.me.body.put_notes(move found, d.me.body.stamp())
+    d.build()
+    d.press(.Tab)
+    d
+}
+
+test "with a font the box is right under the caret, and above it when there is no room below" {
+    provide { std.sys.Host } {
+        let d = long_desk("no such name", .Some(std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?), 80.0)
+        let sides: Vec<bool> = []
+        // How high each box is, and the larger room beside its letter.
+        let high: Vec<(f32, f32)> = []
+        let most: f32 = 0.0
+        for _ in 0..12 {
+            d.press(.Function(8))
+            let caret = d.caret()
+            let b = d.box() ?? Box { slot: 0, at: ichor.Rect {}, alert: false, says: [] }
+            let below = b.at.y == caret.y + caret.h
+            assert b.says.len() == 6 && b.at.x == caret.x && caret.x > 10.0 && (below || b.at.y + b.at.h == caret.y)
+            sides.push(below)
+            high.push((b.at.h, std.f32.max(caret.y, WINDOW.h - caret.y - caret.h) - 8.0))
+            most = std.f32.max(most, b.at.h)
+        }
+        assert sides[0] && !sides[11]
+        for (h, room) in high { assert std.f32.abs(h - std.f32.min(room, most)) < 0.1 }
+        // The last one shows all six.
+        assert high[11].0 == most && most < high[11].1
+    }
+}
+
+/// How far the box and the text are scrolled.
+priv fn Desk.scrolled(d: Desk, box: u32) -> (f32, f32) { (d.ui.scroll(d.ui.tree.id_at(box)).y, d.ui.scroll(d.ui.lists[0].id).y) }
+
+test "a message that has no room beside its letter scrolls, and the text behind it does not" {
+    let d = long_desk("far too many words to say about so small a thing, and then some more of them", .None)
+    for _ in 0..3 { d.press(.Function(8)) }
+    let b = d.box() ?? Box { slot: 0, at: ichor.Rect {}, alert: false, says: [] }
+    // The third line has more room below it than above.
+    assert b.at.y == 45.0 && b.at.y + b.at.h == WINDOW.h - 8.0
+    let start = d.scrolled(b.slot)
+    // One turn more than it takes to reach the end.
+    for _ in 0..12 { d.wheel(b.at.x + 20.0, b.at.y + 20.0, -40.0) }
+    let end = d.scrolled(b.slot)
+    let last = d.ui.tree.last_child(b.slot)
+    let row = d.ui.rect(d.ui.tree.id_at(last))
+    assert start == (0.0, 0.0) && end.0 > 40.0 && end.1 == 0.0 && row.y + row.h == b.at.y + b.at.h - 4.0
+}
+
+test "a box whose line the user scrolled far away does not come back with it" {
+    let d = long_desk("no such name", .None)
+    for by_pointer in [false, true] {
+        if by_pointer { d.move_to(22.0, 7.0) } else { d.press(.Function(8)) }
+        let had = d.box().is_some()
+        // At a place without a note, far enough that the line is not even drawn.
+        for by in [-900.0f32, 900.0] {
+            d.wheel(150.0, 50.0, by)
+            assert had && d.box().is_none()
+        }
+        d.press(.Escape)
+    }
+    assert d.me.escapes == 2
+}
+
+/// What a user does for a while, with a picture after each event.
+priv fn Desk.use_it(mut d: Desk, events: [ichor.event.WindowEvent], mut scene: ichor.scene.Scene, times: u64) {
+    for _ in 0..times { for i in 0..events.len() {
+        d.ui.handle(mut d.me, 0, events[i], checked)
+        d.ui.paint(mut scene)
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Desk.look_around(mut d: Desk, events: [ichor.event.WindowEvent], mut scene: ichor.scene.Scene) { d.use_it(events, mut scene, 3) }
+
+priv fn to(x: f32, y: f32) -> ichor.event.WindowEvent { .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x, y } }) }
+priv fn next(shift: bool) -> ichor.event.WindowEvent { .Key(ichor.event.Key { down: true, name: .Function(8), mods: ichor.event.Mods { shift } }) }
+priv fn turn(by: f32) -> ichor.event.WindowEvent { .Wheel(ichor.event.Wheel { at: ichor.Point { x: 32.0, y: 21.0 }, dx: 0.0, dy: by, unit: .Points, phase: .Notch }) }
+
+test "going from message to message allocates nothing once warm" {
+    provide { std.sys.Host } {
+        for with_font in [false, true] {
+            let font: Option<Vec<u8>> = if with_font { .Some(std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?) } else { .None }
+            let d = long_desk("no such name", font)
+            let scene = ichor.scene.Scene.new(WINDOW)
+            // Letters in two lines, the box of the second one, and off it.
+            let events = [to(32.0, 6.0), to(32.0, 36.0), to(40.0, 50.0), to(190.0, 80.0), next(false), next(false), turn(-30.0), turn(30.0), next(true), next(true)]
+            for i in 0..events.len() {
+                d.ui.handle(mut d.me, 0, events[i], checked)
+                assert d.box().is_some() == (i != 3)
+            }
+            d.use_it(events, mut scene, 60)
+            d.ui.textures.clear()
+            d.look_around(events, mut scene)
+        }
+    }
+}
+
+/// The box after the user went to the first note.
+priv fn Desk.box_of_first(mut d: Desk, move notes: Vec<ichor.edit.Note>) -> Box {
+    let _ = d.me.body.put_notes(move notes, d.me.body.stamp())
+    d.build()
+    d.press(.Tab)
+    d.press(.Function(8))
+    d.box() ?? Box { slot: 0, at: ichor.Rect {}, alert: false, says: [] }
+}
+
+test "the box has room for 20 messages, and in a low window for at least one" {
+    let d = desk("one\ntwo three")
+    let b = d.box_of_first([ichor.edit.Note { from: 4, to: 7, kind: KINDS[2 - k % 3], message: "$k" } for k in 0..30])
+    assert b.says.len() == 20 && b.says[0] == "2" && b.says[10] == "1" && b.says[19] == "28"
+    d.send(.Resized(ichor.event.Metrics { size: ichor.Size { w: 200.0, h: 62.0 }, scale: 1.0 }))
+    d.build()
+    assert (d.box() ?? b).at.h == 40.0
+}
+
+test "in a text from right to left the box begins at the left edge of its letter" {
+    provide { std.sys.Host } {
+        let d = desk("abc שלום abc abc abc")
+        d.ui.add_font(.Sans, 400, std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?)?
+        let b = d.box_of_first([ichor.edit.Note { from: 6, to: 8, message: "x" }])
+        let right = d.caret().x
+        d.me.body.place(8)
+        d.build()
+        assert b.at.x == d.caret().x && b.at.x < right
+    }
+}
+
+test "the box goes when the pointer goes on to a scroll bar" {
+    let d = long_desk("no such name", .None)
+    d.wheel(20.5, 6.0, -1.0)
+    d.move_to(20.5, 20.0)
+    let had = d.box().is_some()
+    // `ichor.testing` has to tell these two windows apart when it explores them.
+    let asked = d.ui.kept().tip
+    d.move_to(197.0, 8.0)
+    assert had && d.ui.bar_at(ichor.Point { x: 197.0, y: 8.0 }).is_some() && d.box().is_none()
+    assert asked is .Some(_) && d.ui.kept().tip is .None
+}
