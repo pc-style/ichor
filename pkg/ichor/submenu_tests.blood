@@ -1,0 +1,507 @@
+namespace ichor.tests
+
+struct Edits {
+    log: str = ""
+    locked: bool = false
+    /// `Move` is not in the menu.
+    gone: bool = false
+    /// Takes the arrow keys to the sides, as a tree or tabs do.
+    keys: str = ""
+}
+
+fn edits(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.on_key() { k => if k.down && k.name is .Left | .Right { me.keys.push("${k.name} ") }; k.name is .Left | .Right }?
+            ui.menu("Edit") { ui =>
+                ui.entry("Cut") { me.log.push("cut ") }?
+                if !me.gone {
+                    ui.submenu("Move", disabled: me.locked) { ui =>
+                        ui.entry("Up") { me.log.push("up ") }?
+                        ui.submenu("Far") { ui => ui.entry("Top") { me.log.push("top ") }? }
+                        ui.button("Forget") { me.gone = true }?
+                    }
+                }
+                ui.submenu("Turn") { ui => ui.entry("Over") { me.log.push("over ") }? }
+                ui.entry("Paste") { me.log.push("paste ") }?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Reader { ui: ichor.Ui, me: Edits, now: u64 = 0 }
+
+/// With the menu open.
+fn reader(move me: Edits) -> Reader {
+    let r = Reader { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 300.0 }), me }
+    r.ui.build(mut r.me, edits)
+    r.tap("Edit")
+    r
+}
+
+fn Reader.send(mut r: Reader, what: ichor.event.WindowEvent) { r.ui.handle(mut r.me, r.now, what, edits) }
+
+fn Reader.press(mut r: Reader, name: ichor.event.KeyName) { r.send(.Key(named_key(name))) }
+
+fn Reader.point(mut r: Reader, name: str, kind: ichor.event.PointerKind) {
+    let b = r.ui.rect(r.ui.find(.Button, name) ?? r.ui.tree.root())
+    r.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: b.x + 4.0, y: b.y + 4.0 } }))
+}
+
+fn Reader.tap(mut r: Reader, name: str) {
+    r.point(name, .Down { button: LEFT, clicks: 1 })
+    r.point(name, .Up { button: LEFT })
+}
+
+/// Lets time pass as the program does, which only wakes the interface when it asks for that.
+fn Reader.wait(mut r: Reader, ms: u64) {
+    r.now += ms * 1_000_000
+    if r.ui.next_wake() is .Some(at) && at <= r.now { r.ui.wake(mut r.me, r.now, edits) }
+}
+
+/// Moves the pointer there and leaves it for a while.
+fn Reader.rest(mut r: Reader, name: str) {
+    r.point(name, .Move)
+    r.wait(200)
+}
+
+/// Which of the menus are open, by their first entry.
+fn Reader.open(r: Reader) -> str {
+    let out = ""
+    for name in ["Cut", "Up", "Top", "Over"] { if r.ui.find(.Button, name).is_some() { out.push("$name ") } }
+    out
+}
+
+fn Reader.holder(r: Reader) -> str { match r.ui.focused() { .Some(id) => r.ui.label(id.slot).to_owned(), .None => "" } }
+
+test "the Right arrow goes into a submenu and the Left arrow out of it, one at a time" {
+    let r = reader(Edits {})
+    // On another entry both go on to what is around the menu.
+    r.press(.Right)
+    r.press(.Left)
+    assert r.open() == "Cut " && r.me.keys == "KeyName.Right KeyName.Left "
+    r.me.keys.clear()
+    r.press(.Down)
+    // With another key held it is not the menu's.
+    r.send(.Key(ichor.event.Key { mods: ichor.event.Mods { shift: true }, ..named_key(.Right) }))
+    assert r.open() == "Cut " && r.me.keys == "KeyName.Right "
+    r.me.keys.clear()
+    r.press(.Right)
+    assert r.open() == "Cut Up " && r.holder() == "Up"
+    r.press(.Down)
+    r.press(.Right)
+    assert r.open() == "Cut Up Top " && r.holder() == "Top"
+    r.press(.Left)
+    assert r.open() == "Cut Up " && r.holder() == "Far"
+    r.press(.Left)
+    assert r.open() == "Cut " && r.holder() == "Move" && r.me.keys == ""
+    // Out of the outermost menu there is no way to the left, so the key goes on.
+    r.press(.Left)
+    assert r.open() == "Cut " && r.holder() == "Move" && r.me.keys == "KeyName.Left "
+    r.press(.Enter)
+    r.press(.Enter)
+    assert r.me.log == "up " && r.open() == "" && r.holder() == "Edit"
+}
+
+test "Escape closes one submenu after the other, innermost first" {
+    let r = reader(Edits {})
+    r.tap("Move")
+    r.tap("Far")
+    for (open, holder) in [("Cut Up ", "Far"), ("Cut ", "Move"), ("", "Edit")] {
+        r.press(.Escape)
+        assert r.open() == open && r.holder() == holder
+    }
+}
+
+test "a submenu goes when its entry does, and the focus stays in the menu around it" {
+    let r = reader(Edits {})
+    r.tap("Move")
+    r.tap("Far")
+    // The program takes it away, with a submenu open in the submenu.
+    r.me.gone = true
+    r.ui.build(mut r.me, edits)
+    assert r.open() == "Cut " && r.holder() == "Turn"
+    r.press(.Right)
+    assert r.open() == "Cut Over "
+    // The user does, from inside, and the pointer rests where the entry was.
+    let s = reader(Edits {})
+    s.rest("Move")
+    s.tap("Forget")
+    assert s.me.gone && s.open() == "Cut " && s.holder() == "Turn"
+    s.wait(1000)
+    s.press(.Enter)
+    assert s.open() == "Cut Over "
+    // It comes back closed.
+    s.press(.Left)
+    s.me.gone = false
+    s.ui.build(mut s.me, edits)
+    assert s.open() == "Cut " && s.holder() == "Turn"
+}
+
+/// A menu in the upper right corner of the window.
+fn cornered(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), align_x: .End) { ui =>
+            ui.menu("Edit", align: .End) { ui =>
+                ui.entry("Cut") {}?
+                ui.submenu("Move") { ui =>
+                    ui.entry("Up") { me.log.push("up ") }?
+                    ui.submenu("Far") { ui => ui.entry("Top") { me.log.push("top ") }? }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "at the right edge of the window a submenu opens to the left, and works as elsewhere" {
+    for room in [600.0_f32, 130.0] {
+        let ui = ichor.Ui.new(ichor.Size { w: room, h: 300.0 })
+        let me = Edits {}
+        ui.build(mut me, cornered)
+        for key in [ichor.event.KeyName.Tab, .Enter, .Down, .Right, .Down, .Right] { ui.handle(mut me, 0, .Key(named_key(key)), cornered) }
+        let boxes: Vec<ichor.Rect> = []
+        for name in ["Move", "Up", "Top"] { boxes.push(ui.rect(ui.find(.Button, name) ?? ui.tree.root())) }
+        for b in boxes { assert b.x >= 0.0 && b.right() <= room }
+        // Without room on either side it lies over the menu.
+        if room > 500.0 { assert boxes[1].right() < boxes[0].x && boxes[2].right() < boxes[1].x }
+        ui.handle(mut me, 0, .Key(named_key(.Left)), cornered)
+        assert ui.find(.Button, "Top").is_none() && ui.find(.Button, "Up").is_some()
+        ui.handle(mut me, 0, .Key(named_key(.Right)), cornered)
+        ui.handle(mut me, 0, .Key(named_key(.Enter)), cornered)
+        assert me.log == "top " && ui.find(.Button, "Cut").is_none()
+    }
+}
+
+test "an entry of a submenu closes every menu that it was opened from" {
+    let r = reader(Edits {})
+    r.tap("Move")
+    r.tap("Far")
+    r.tap("Top")
+    assert r.me.log == "top " && r.open() == "" && r.holder() == "Edit"
+}
+
+test "the pointer opens a submenu when it rests on it, and closes it when it rests on another entry" {
+    let r = reader(Edits {})
+    r.point("Move", .Move)
+    r.wait(100)
+    assert r.open() == "Cut "
+    r.wait(60)
+    assert r.open() == "Cut Up " && r.holder() == "Up"
+    r.press(.Left)
+    assert r.open() == "Cut " && r.holder() == "Move"
+    r.rest("Move")
+    assert r.open() == "Cut Up "
+    // On the way over other entries it stays.
+    for name in ["Turn", "Paste", "Turn"] {
+        r.point(name, .Move)
+        r.wait(100)
+    }
+    r.point("Up", .Move)
+    r.wait(1000)
+    assert r.open() == "Cut Up "
+    r.rest("Far")
+    assert r.open() == "Cut Up Top "
+    // From one to the other.
+    r.rest("Turn")
+    assert r.open() == "Cut Over "
+    r.rest("Paste")
+    assert r.open() == "Cut " && r.holder() == "Turn" && r.ui.next_wake() is .None
+    r.tap("Paste")
+    assert r.me.log == "paste "
+}
+
+test "the pointer that moves on its entry does not start over, and one that leaves opens nothing" {
+    let r = reader(Edits {})
+    let b = r.ui.rect(r.ui.find(.Button, "Move") ?? r.ui.tree.root())
+    for i in 0..4 {
+        r.send(.Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: b.x + 4.0 + i.to_f32(), y: b.y + 4.0 } }))
+        r.wait(50)
+    }
+    assert r.open() == "Cut Up "
+    let s = reader(Edits {})
+    s.point("Move", .Move)
+    s.point("Move", .Leave)
+    s.wait(1000)
+    assert s.open() == "Cut "
+    // With a button held it does not open either.
+    s.point("Cut", .Down { button: LEFT, clicks: 1 })
+    s.rest("Move")
+    assert s.open() == "Cut " && s.ui.next_wake() is .None
+}
+
+test "nothing happens before the pointer has rested long enough, or when its entry has gone" {
+    let r = reader(Edits {})
+    r.point("Move", .Move)
+    // Something else wakes the program first.
+    r.now += 100_000_000
+    r.ui.wake(mut r.me, r.now, edits)
+    assert r.open() == "Cut "
+    r.press(.Escape)
+    r.wait(1000)
+    assert r.open() == "" && r.ui.next_wake() is .None
+    // The submenu was opened by hand in the meantime.
+    let s = reader(Edits {})
+    s.point("Move", .Move)
+    s.press(.Down)
+    s.press(.Right)
+    s.press(.Down)
+    s.wait(1000)
+    assert s.open() == "Cut Up " && s.holder() == "Far"
+}
+
+test "a menu of submenus alone closes with an entry too, and room between entries is none of them" {
+    let ui = ichor.Ui.new(ichor.Size { w: 600.0, h: 300.0 })
+    let me = Edits {}
+    ui.build(mut me, only_submenus)
+    let _ = ui.click(mut me, ui.find(.Button, "All") ?? ui.tree.root(), only_submenus)
+    let _ = ui.click(mut me, ui.find(.Button, "One") ?? ui.tree.root(), only_submenus)
+    let one = ui.rect(ui.find(.Button, "One") ?? ui.tree.root())
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: one.x + 5.0, y: one.bottom() + 1.0 } }), only_submenus)
+    assert ui.next_wake() is .None
+    let _ = ui.click(mut me, ui.find(.Button, "Go") ?? ui.tree.root(), only_submenus)
+    assert me.log == "go " && ui.find(.Button, "One").is_none()
+}
+
+fn only_submenus(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.menu("All") { ui =>
+                ui.submenu("One") { ui => ui.entry("Go") { me.log.push("go ") }? }
+                ui.submenu("Two") { ui => ui.entry("Stay") {}? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a click on an entry whose submenu is open leaves it open" {
+    let r = reader(Edits {})
+    r.rest("Move")
+    r.point("Move", .Down { button: LEFT, clicks: 1 })
+    assert r.open() == "Cut Up "
+    r.point("Move", .Up { button: LEFT })
+    r.wait(1000)
+    assert r.open() == "Cut Up "
+    // A press on another one closes it, and that entry is picked all the same.
+    r.tap("Paste")
+    assert r.me.log == "paste " && r.open() == ""
+}
+
+test "a disabled submenu opens in no way, and one that is open closes" {
+    let r = reader(Edits { locked: true })
+    r.rest("Move")
+    r.tap("Move")
+    assert r.open() == "Cut "
+    r.press(.Down)
+    assert r.holder() == "Turn"
+    r.press(.Up)
+    r.rest("Turn")
+    r.rest("Move")
+    // It is an entry like others, so the submenu beside it closes.
+    assert r.open() == "Cut "
+    r.me.locked = false
+    r.ui.build(mut r.me, edits)
+    r.rest("Move")
+    assert r.open() == "Cut Up "
+    r.me.locked = true
+    r.ui.build(mut r.me, edits)
+    assert r.open() == "Cut " && r.holder() == "Move"
+    // It keeps the focus, but has no use for the arrow key any more.
+    r.press(.Right)
+    assert r.me.keys == "KeyName.Right "
+}
+
+test "a submenu opens again while it is still on its way out" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Edits {}
+    ui.build(mut me, fading_submenu)
+    let _ = ui.click(mut me, ui.find(.Button, "Edit") ?? ui.tree.root(), fading_submenu)
+    for (key, open) in [(ichor.event.KeyName.Right, true), (.Left, false), (.Right, true)] {
+        ui.handle(mut me, 0, .Key(named_key(key)), fading_submenu)
+        let _ = fills(mut ui)
+        assert ui.find(.Button, "Up").is_some() == open
+    }
+    assert ui.label((ui.focused() ?? ui.tree.root()).slot) == "Up"
+}
+
+fn fading_submenu(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.menu("Edit") { ui =>
+                ui.submenu("Move") { ui =>
+                    ui.animate(exit: .Some(ichor.motion.Look { opacity: 0.0 }))
+                    ui.entry("Up") { me.log.push("up ") }?
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a list in a submenu that the pointer opens draws its rows at once" {
+    let ui = ichor.Ui.new(ichor.Size { w: 600.0, h: 300.0 })
+    let me = Edits {}
+    ui.build(mut me, long_submenu)
+    let _ = ui.click(mut me, ui.find(.Button, "Edit") ?? ui.tree.root(), long_submenu)
+    let r = ui.rect(ui.find(.Button, "Places") ?? ui.tree.root())
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: r.x + 4.0, y: r.y + 4.0 } }), long_submenu)
+    ui.wake(mut me, ui.next_wake() ?? 0, long_submenu)
+    let last = ui.find(.Button, "Place 3") ?? ui.tree.root()
+    assert last != ui.tree.root() && ui.is_in_sight(last) && ui.find(.Button, "Place 90").is_none()
+    let was = ui.outline()
+    ui.build(mut me, long_submenu)
+    assert ui.outline() == was
+}
+
+fn long_submenu(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.menu("Edit") { ui =>
+                ui.submenu("Places", popover: ichor.Style { width: .Fixed(120.0), height: .Fixed(150.0), ..ichor.POPOVER }) { ui =>
+                    ui.list(mut me, 100, { _, i => i }) { ui, me, i => ui.entry("Place $i") { me.log.push("$i ") }? }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a binding of the view around it gets an arrow key only where the menu has no use for it" {
+    for key in [ichor.input.KeyCap.Name(.Right), .Code(0x4F)] {
+        let ui = ichor.Ui.new(WINDOW)
+        let me = Edits {}
+        ui.bind([ichor.input.Stroke { key }], Act.Save)
+        ui.build(mut me, edits_bound)
+        let _ = ui.click(mut me, ui.find(.Button, "Edit") ?? ui.tree.root(), edits_bound)
+        let right = ichor.event.Key { code: 0x4F, ..named_key(.Right) }
+        ui.handle(mut me, 0, .Key(right.clone()), edits_bound)
+        assert me.log == "save "
+        ui.handle(mut me, 0, .Key(named_key(.Down)), edits_bound)
+        ui.handle(mut me, 0, .Key(right.clone()), edits_bound)
+        assert me.log == "save " && ui.find(.Button, "Up").is_some()
+    }
+}
+
+fn edits_bound(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.on_action(Act.Save) { me.log.push("save ") }?
+            ui.menu("Edit") { ui =>
+                ui.entry("Cut") {}?
+                ui.submenu("Move") { ui => ui.entry("Up") {}? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "what is kept says that the pointer rests on an entry, and since when" {
+    let (r, s) = (reader(Edits {}), reader(Edits {}))
+    assert r.ui.kept() == s.ui.kept()
+    r.point("Move", .Move)
+    assert r.ui.outline() == s.ui.outline() && r.ui.kept() != s.ui.kept()
+    // The same, reached later.
+    s.now = 5_000_000_000
+    s.point("Move", .Move)
+    assert r.ui.kept() != s.ui.kept() && r.ui.kept() == s.ui.kept(s.now)
+    s.ui.rebase(s.now)
+    assert r.ui.kept() == s.ui.kept()
+    // An entry that is gone leaves nothing behind.
+    r.press(.Escape)
+    assert r.ui.kept().rest is .None && r.ui.next_wake() is .None
+}
+
+test "the entry of an open submenu stays lit while the pointer is elsewhere" {
+    let r = reader(Edits {})
+    r.press(.Down)
+    r.press(.Right)
+    assert r.ui.access((r.ui.find(.Button, "Move") ?? r.ui.tree.root()).slot).state.expanded == .Some(true)
+    assert r.fill_of("Move") == ichor.CHOICE.hover.fill && r.fill_of("Turn").is_clear()
+}
+
+fn Reader.fill_of(r: Reader, name: str) -> ichor.Color { r.ui.node((r.ui.find(.Button, name) ?? r.ui.tree.root()).slot).style.fill }
+
+test "submenus that do not change allocate nothing" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Edits {}
+    ui.build(mut me, edits_quiet)
+    for name in ["Edit", "Move"] { let _ = ui.click(mut me, ui.find(.Button, name) ?? ui.tree.root(), edits_quiet) }
+    ui.build(mut me, edits_quiet)
+    same_edits(mut ui, mut me)
+    assert ui.find(.Button, "Up").is_some()
+}
+
+fn edits_quiet(mut ui: ichor.Ui, mut me: Edits) {
+    try { ui.column() { ui => ui.menu("Edit") { ui => ui.submenu("Move") { ui => ui.entry("Up") { me.log.clear() }? } } } } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_edits(mut ui: ichor.Ui, mut me: Edits) { ui.build(mut me, edits_quiet) }
+
+/// Nothing in either menu can be picked but the way from one to the other.
+fn nothing_to_pick(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.menu("Edit") { ui =>
+                ui.entry("Cut", disabled: true) {}?
+                ui.submenu("Move", disabled: me.locked) { ui => ui.entry("Up", disabled: true) {}? }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a menu with nothing to pick has the focus itself, closes with the same keys and gives it back" {
+    for (locked, keys, holder) in [(false, [ichor.event.KeyName.Enter, .Right, .Left], "Move"), (false, [.Enter, .Right, .Escape], "Move"), (true, [.Tab, .Enter, .Escape], "Edit")] {
+        let ui = ichor.Ui.new(WINDOW)
+        let me = Edits { locked }
+        ui.build(mut me, nothing_to_pick)
+        ui.handle(mut me, 0, .Key(named_key(.Tab)), nothing_to_pick)
+        for key in keys[..2] { ui.handle(mut me, 0, .Key(named_key(key)), nothing_to_pick) }
+        let menu = ui.focused() ?? ui.tree.root()
+        assert ui.node(menu.slot).layer is .Popover { .. } && ui.holds(menu.slot, (ui.find(.Button, if locked { "Cut" } else { "Up" }) ?? ui.tree.root()).slot)
+        // There is nowhere else for it to go.
+        for key in [ichor.event.KeyName.Down, .Tab, .Enter, .Right] {
+            ui.handle(mut me, 0, .Key(named_key(key)), nothing_to_pick)
+            assert ui.focused() == .Some(menu)
+        }
+        ui.handle(mut me, 0, .Key(named_key(keys[2])), nothing_to_pick)
+        assert ui.label((ui.focused() ?? ui.tree.root()).slot) == holder && ui.find(.Button, "Up").is_none()
+        assert ui.find(.Button, "Cut").is_some() != locked
+    }
+}
+
+test "the focus goes on to an entry that can be picked by now, and stays there when it no longer can" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Edits { locked: true }
+    ui.build(mut me, one_to_pick)
+    let _ = ui.click(mut me, ui.find(.Button, "Edit") ?? ui.tree.root(), one_to_pick)
+    assert ui.node((ui.focused() ?? ui.tree.root()).slot).layer is .Popover { .. }
+    for locked in [false, true] {
+        me.locked = locked
+        ui.build(mut me, one_to_pick)
+        assert ui.focused() == ui.find(.Button, "Cut")
+    }
+}
+
+fn one_to_pick(mut ui: ichor.Ui, mut me: Edits) {
+    try { ui.column() { ui => ui.menu("Edit") { ui => ui.entry("Cut", disabled: me.locked) { me.log.clear() }? } } } catch { ichor.Done {} => {} }
+}
+
+test "Tab finds the only control of a menu far down in a list" {
+    for back in [false, true] {
+        let ui = ichor.Ui.new(WINDOW)
+        let me = Edits {}
+        ui.build(mut me, far_control)
+        for key in [ichor.event.KeyName.Tab, .Enter] { ui.handle(mut me, 0, .Key(named_key(key)), far_control) }
+        ui.handle(mut me, 0, .Key(ichor.event.Key { mods: ichor.event.Mods { shift: back }, ..named_key(.Tab) }), far_control)
+        assert ui.focused().is_some() && ui.focused() == ui.find(.Button, "Pick")
+        ui.handle(mut me, 0, .Key(named_key(.Escape)), far_control)
+        assert ui.focused() == ui.find(.Button, "Edit")
+    }
+}
+
+fn far_control(mut ui: ichor.Ui, mut me: Edits) {
+    try {
+        ui.column() { ui =>
+            ui.menu("Edit", popover: ichor.Style { width: .Fixed(120.0), height: .Fixed(80.0), ..ichor.POPOVER }) { ui =>
+                ui.list(mut me, 100, { _, i => i }) { ui, me, i => if i == 60 { ui.button("Pick") { me.log.push("pick ") }? } else { ui.text("Row $i") } }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
