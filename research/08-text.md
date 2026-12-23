@@ -123,7 +123,7 @@ The slowest work we could make a font ask for (verified, `compare/slowest.py`, s
 
 **The last row is the largest cost left.** The limit is for one glyph, and nothing adds them up. The atlas draws each glyph once for a size and position, also one that comes out empty, so this is paid once and not in every frame.
 
-**The search.** `compare/damage.py` changes bytes, counts, offsets, lengths and whole tables, cuts files, and damages directories and the headers of collections. It puts each font to every use: loading, shaping in both directions, typing into a long line, wrapping, carets, and drawing at two sizes, with 2 GB of memory and 20 seconds. Before there were limits, 1,500 cases gave one trap and two hangs. 402,000 cases while the limits were made and 90,000 since then gave none.
+**The search.** `compare/damage.py` changes bytes, counts, offsets, lengths and whole tables, cuts files, and damages directories and the headers of collections. It puts each font to every use: loading, shaping in both directions, typing into a long line, wrapping, carets, and drawing at two sizes, with 2 GB of memory and 20 seconds. Before there were limits, 1,500 cases gave one trap and two hangs. 402,000 cases while the limits were made and 110,000 since then gave none.
 
 ```
 blood build --release lab.text_oracle.main -o /tmp/oracle
@@ -132,7 +132,7 @@ python3 -I lab/text-oracle/compare/damage.py /tmp/oracle 20000 SEED /tmp/kept $T
 python3 -I lab/text-oracle/compare/slowest.py /tmp/oracle
 ```
 
-`A.ttf+B.ttf` makes a collection of both. A run of 20,000 takes one to two minutes on 8 cores. It prints every trap, every case over two seconds or 300 MB, and keeps that font in `/tmp/kept`. `DIFFERS` means that typing gave something else than shaping the whole line. All 14 such cases in the last 70,000 had used up a limit in one of the two ways only.
+`A.ttf+B.ttf` makes a collection of both. A run of 20,000 takes one to two minutes on 8 cores. It prints every trap, every case over two seconds or 300 MB, and keeps that font in `/tmp/kept`. `DIFFERS` means that typing gave something else than shaping the whole line. All 17 such cases in the last 90,000 had used up a limit in one of the two ways only.
 
 Random damage does not find slow fonts. In 180,000 cases it missed one that kept 2,000 letters busy for over 20 seconds. Whoever adds a loop over something from the file should give it a cost and a case in `slowest.py`. `damage_tests.blood` has one small font for each kind of failure.
 
@@ -154,34 +154,34 @@ HarfBuzz 10.2 called from Python took 188 to 257 ms and 102 to 132 ms for shapin
 
 A line costs 8 to 11 µs cold. An editor that lays out only what it shows opens a file in under a millisecond of text work. One that needs the height of every wrapped line pays the full 0.1 s once, and should spread it over frames.
 
-A jump in a `ui.list` to rows that were never shown costs 18.7 million instructions, of which the lookup tables take a third. A letter typed into a field of 5,000 costs 3.1 million (verified, `lab/perf-controls` under callgrind).
+A jump in a `ui.list` to rows that were never shown costs 16.7 million instructions. A letter typed into a field of 5,000 costs 3.3 million, and cost 12.1 before only what is near it was shaped (verified, `lab/perf-controls` under callgrind, full LTO).
 
 Drawing an emoji for the first time takes about 0.1 ms at 32 pixels, shaping included. Shaping and wrapping with warm memory, and asking the cache for a known text, allocate nothing (verified, `shape_tests.blood` and `cache_tests.blood`).
 
 ## A letter in a long line
 
-**A letter typed into 10,000 characters of code costs 0.13 to 0.21 ms, where it took 5.0 to 5.5 ms** (verified, `lab/text-line`, a `ui.field` in Inter and JetBrains Mono, the same machine). Shaping was 92% of the work before. Event means everything but the picture:
+**A letter typed into 10,000 characters of code costs 0.13 to 0.21 ms, where it took 4.7 to 5.1 ms** (verified, `lab/text-line`, a `ui.field` in Inter and JetBrains Mono, full LTO, three runs). Shaping was 92% of the work before. Event means everything but the picture:
 
-| Line | Event before | Event now | Picture, before and now |
+| Line | Event before | Event now | Picture now |
 |---|---|---|---|
-| Code, 1,000 | 355 to 424 µs | 13 to 22 µs | 25 to 34 µs |
-| Code, 10,000 | 5.0 to 5.5 ms | 0.13 to 0.21 ms | 0.23 to 0.33 ms |
-| Code, 100,000 | 61 to 67 ms | 2.0 to 3.0 ms | 3.1 to 3.4 ms |
-| English, 100,000 | 130 to 161 ms | 1.7 to 2.8 ms | 2.2 to 3.0 ms |
-| Arabic, 1,000 | 349 to 356 µs | 105 to 109 µs | 40 to 43 µs |
-| Arabic, 100,000 | 31 to 39 ms | 13 to 17 ms | 3.2 to 4.6 ms |
+| Code, 1,000 | 412 to 426 µs | 17 to 21 µs | 39 to 41 µs |
+| Code, 10,000 | 4.7 to 5.1 ms | 0.13 to 0.21 ms | 0.29 to 0.37 ms |
+| Code, 100,000 | 49 to 64 ms | 2.0 to 2.8 ms | 3.9 to 4.2 ms |
+| English, 100,000 | 124 to 171 ms | 2.0 to 2.7 ms | 3.6 to 3.8 ms |
+| Arabic, 1,000 | 339 to 478 µs | 102 to 109 µs | 46 to 50 µs |
+| Arabic, 100,000 | 30 to 38 ms | 13 ms | 3.7 to 4.6 ms |
 
-Lines of 100 characters cost the same as before (instructions within 1.2%). Shaping 10,000 short lines from nothing costs 0.8% more. The English line has accents that each moved the rest of the text when they joined their letter. They now move it once, and shaping all 100,000 characters from nothing takes 19 ms instead of 124 to 156.
+A letter in a line of 100 costs the same as before (instructions within 2%). Shaping 10,000 short lines from nothing costs 1.3% more. The English line has accents that each moved the rest of the text when they joined their letter. They now move it once, and shaping all of its 100,000 characters from nothing takes 18 ms instead of 121 to 158.
 
 While a long text is shaped, each lookup ties together the glyphs it looks at. A gap that no tie crosses is a cut: both sides come out the same whatever the other holds. After a change, the engine shapes a window that starts and ends at a cut, with one more cut on either side of the change. If those two still hold, the rest of the line did not notice, and the old glyphs stay. If not, it tries 8 and then 64 cuts. `pkg/text/change.blood` has the details.
 
-**The result is the same to the last bit** (verified, `oracle edits`). 1.26 million random changes in long lines were compared with shaping the whole line, in 303 fonts and all scripts they have, with marks, joiners and letters a font has to put together. The last 290,880 ran on the final code. This search found that such letters were put together differently when another mark stood anywhere in the line. That is fixed, also for short texts.
+**The result is the same to the last bit** (verified, `oracle edits`). 969,600 random changes in long lines were compared with shaping the whole line, in 303 fonts and all scripts they have, with marks, joiners and letters a font has to put together. Of these, 699,624 were shaped in part. This search found that such letters were put together differently when another mark stood anywhere in the line. That is fixed, also for short texts.
 
 What still grows with the line:
 
-- **The picture is now the larger half** for text that reads rightward. `Typesetter.set_glyphs` in `pkg/ichor/text.blood` hands on every glyph, also those out of sight. Skipping these would leave a cost for what is on screen only.
+- **The picture is now the larger half** for text that reads rightward. A label keeps its glyphs until its text changes, so each letter makes `Typesetter.set_glyphs` in `pkg/ichor/text.blood` look all of them up again, also those out of sight. Skipping these would leave a cost for what is on screen only.
 - Copying the glyphs and finding the lines takes 20 to 30 ns for each character.
-- With any right-to-left character, the whole line is read again for directions, breaks and fonts, at 130 to 170 ns for each character. Only shaping stays near the change.
+- With any right-to-left character, the whole line is read again for directions, breaks and fonts, at about 130 ns for each character. Only shaping stays near the change.
 
 The whole line is shaped again when over half of it is new, as after two changes far apart in one step, when a style changed elsewhere, when fonts were added, or when the cache no longer has an earlier version. It looks at the 64 newest long texts.
 
