@@ -831,6 +831,8 @@ match answer {
 }
 ```
 
+**`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
+
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
 
 On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
