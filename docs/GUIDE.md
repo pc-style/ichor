@@ -18,7 +18,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - In a table the user cannot move or hide a column, or choose rows by dragging over them. There is no tree, whose rows open to show more.
 - The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
-- An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
+- The colors that text and controls have by themselves are made for a dark window. An app with a light one has to set them all, as [section 10](#10-give-it-a-look) shows for the text.
 - VoiceOver has read three small programs aloud, and no whole app. It does not find the rows of a `ui.table` yet. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
@@ -532,6 +532,25 @@ ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PR
 `align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
 
 A window has no background color of its own, so give the outermost container a `fill`.
+
+An app can be light or dark as the system is, and let the user choose. `look` is an `Option<ichor.event.Appearance>` in the state, and `.None` means "like the system":
+
+```blood lab/guide/looks.blood
+ui.title_bar(me.look)
+let look = me.look ?? ui.appearance()
+let colors = if look is .Dark { NIGHT } else { DAY }
+```
+
+**`ui.appearance()` says how the system looks**, and the view runs again when the user changes that. `ui.title_bar` is for the part of the window that the system draws. Give it the choice itself, so that `.None` leaves the title bar to the system. An app without such a choice does not need the call, unless its own colors are always light or always dark. Then `appearance: .Some(.Dark)` in its `WindowOptions` is enough.
+
+`colors` has a `fill` and a `color`, and text takes over the `color` of the container around it. Buttons, fields and menus have colors of their own, which are made for a dark window. Pass them a `style` in a light one.
+
+A test switches the system:
+
+```blood lab/guide/looks.blood
+s.system_look(.Dark)
+s.see(.Text, "Good night")
+```
 
 ## 11. Work in the background
 
