@@ -238,6 +238,26 @@ This took 17 lines with `ui.local`, `ui.popover` and `ui.on_dismiss`, and every 
 - **The handler runs before the menu closes,** because without the menu the view would not come to the handler. If it removes the row of the menu, `on_dismiss` does not run.
 - **`ui.menu` takes no `?`,** because a click on its button changes only what `menu` keeps, and the rest of the view may run on.
 
+## A control with a value does not say that it changed
+
+```blood
+ui.checkbox("Show hidden files", mut me.hidden)?
+ui.checkbox(tag, mut has) catch { done => { me.toggle(tag); fail done } }    // something follows the change
+```
+
+**`if ui.checkbox(..)? { me.save() }` compiles, but it brings back the bug that ending the pass took away.** To return `true` in the pass that changes the value, the control has to let that pass run on, and then the rest of the view sees what the `if` changed. Saving a setting goes well. A task that is archived when it is ticked stops the program (`blood run lab.api_told.main`):
+
+```text
+blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main.blood:38: index 1 out of bounds for len 1
+```
+
+- **The next call cannot end the pass in its place.** The view reads `me.all[i]` for the arguments of that call, before the call runs.
+- **A second pass that only reports the change has the same fault,** because nothing marks the end of the `if`.
+- **The block cannot be an option of the same call.** Blood 0.0.19 gives a trailing block no default (`argument_arity_mismatch`).
+- **A block that gets the new value works:** `ui.checkbox_to(tag, has) { on => me.set(tag, on) }?`. It ends the pass and borrows nothing twice. But it needs a second function for each control, so it is not built.
+
+`Ui.probe` answers `.Lost` for work that stands below the control instead of in the `catch`.
+
 ## Page Up and Page Down ask the list for a row
 
 **`ui.page(at)` says which rows lie one page before and after row `at`,** because only the list knows how many rows fit.
