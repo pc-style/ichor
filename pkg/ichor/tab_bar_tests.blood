@@ -1,0 +1,350 @@
+namespace ichor.tab_bar_tests
+
+struct Sheet { id: u64, name: str, saved: bool = true, note: str = "" }
+
+/// An editor with its files in a bar, and a button after them.
+struct Desk {
+    files: Vec<Sheet>
+    front: u64 = 1
+    /// The file that asks before it closes.
+    asks: Option<u64> = .None
+    /// The name of a file can be written over in its tab.
+    renames: bool = false
+    room: f32 = 600.0
+    said: str = ""
+}
+
+priv fn desk_of(names: [str]) -> Desk {
+    let me = Desk { files: [] }
+    for i in 0..names.len() { me.files.push(Sheet { id: i + 1, name: names[i].clone() }) }
+    me
+}
+
+priv fn Desk.show(mut me: Desk, i: u64, how: ichor.TabChoice) {
+    me.front = me.files[i].id
+    me.said.push(if how is .Arrow { "<${me.files[i].name}>" } else { "[${me.files[i].name}]" })
+}
+
+priv fn Desk.close(mut me: Desk, i: u64) { if me.files[i].saved { me.drop(i) } else { me.asks = .Some(me.files[i].id) } }
+
+priv fn Desk.drop(mut me: Desk, i: u64) {
+    let gone = me.files[i].id
+    me.asks = .None
+    let _ = me.files.try_remove(i)
+    if me.front == gone && !me.files.is_empty() { me.front = me.files[std.num.min(i, me.files.len() - 1)].id }
+}
+
+fn desk(mut ui: ichor.Ui, mut me: Desk) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_x: true) { ui => ui.column(width: .Fixed(me.room), height: .Fill(1.0)) { ui =>
+            ui.button("Before") {}?
+            ui.tab_bar("Open files", style: ichor.Style { width: .Fill(1.0), scroll_x: true }) { ui =>
+                for i in 0..me.files.len() {
+                    ui.keyed(me.files[i].id) { ui =>
+                        let (name, saved) = (me.files[i].name.clone(), me.files[i].saved)
+                        ui.tab(if saved { name } else { "$name, not saved" }, me.files[i].id == me.front) { ui =>
+                            ui.on_choose() { how => me.show(i, how) }?
+                            if me.renames { ui.field("Name", mut me.files[i].name)? } else { ui.text(name) }
+                            ui.close_button("Close $name") { me.close(i) }?
+                        }
+                    }
+                }
+                ui.button("New") { me.said.push("new") }?
+            }
+            for i in 0..me.files.len() {
+                if me.files[i].id == me.front { ui.keyed(me.front) { ui => ui.field("Text", mut me.files[i].note)? } }
+            }
+            if std.slice.find_index(me.files, { f => me.asks == .Some(f.id) }) is .Some(i) {
+                ui.modal("Save?") { ui =>
+                    ui.button("Drop") { me.drop(i) }?
+                    ui.button("Stay") { me.asks = .None }?
+                }
+            }
+        } }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct User { ui: ichor.Ui, me: Desk }
+
+priv fn user(names: [str]) -> User {
+    let u = User { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 400.0 }), me: desk_of(names) }
+    u.ui.build(mut u.me, desk)
+    u
+}
+
+priv fn User.send(mut u: User, what: ichor.event.WindowEvent) { u.ui.handle(mut u.me, 0, what, desk) }
+priv fn User.key(mut u: User, k: ichor.event.Key) { u.send(.Key(k.clone())) }
+priv fn User.press(mut u: User, name: ichor.event.KeyName) { u.key(ichor.event.Key { down: true, name }) }
+priv fn User.id(u: User, role: ichor.access.Role, name: str) -> ichor.core.NodeId { u.ui.find(role, name) ?? u.ui.tree.root() }
+
+priv fn User.click(mut u: User, role: ichor.access.Role, name: str) {
+    let r = u.ui.rect(u.id(role, name))
+    let at = ichor.Point { x: r.x + 3.0, y: r.y + 3.0 }
+    u.send(.Pointer(ichor.event.Pointer { kind: .Down { button: .Left, clicks: 1 }, at }))
+    u.send(.Pointer(ichor.event.Pointer { kind: .Up { button: .Left }, at }))
+}
+
+/// The role and the name of what has the focus.
+priv fn User.focus(u: User) -> str {
+    match u.ui.focused() { .Some(id) => "${u.ui.role_of(id.slot).name()} ${u.ui.label(id.slot)}", .None => "nothing" }
+}
+
+/// The names of the tabs, with the chosen one in brackets.
+priv fn User.tabs(u: User) -> str {
+    let out = ""
+    let at = u.ui.after(0)
+    while at != ichor.tree.NONE {
+        if u.ui.role_of(at) is .Tab {
+            if !out.is_empty() { out.push(" ") }
+            out.push(if u.ui.access(at).state.selected == .Some(true) { "[${u.ui.label(at)}]" } else { u.ui.label(at).to_owned() })
+        }
+        at = u.ui.after(at)
+    }
+    out
+}
+
+test "the arrow keys, Home and End choose another tab, and the focus goes along" {
+    let u = user(["one", "two", "three"])
+    u.press(.Tab)
+    u.press(.Tab)
+    assert u.focus() == "Tab one" && u.me.said == ""
+    for (key, tabs, focus) in [
+        (ichor.event.KeyName.Right, "one [two] three", "Tab two"), (.End, "one two [three]", "Tab three"), (.Right, "[one] two three", "Tab one")
+        (.Left, "one two [three]", "Tab three"), (.Left, "one [two] three", "Tab two"), (.Home, "[one] two three", "Tab one")
+    ] {
+        u.press(key)
+        assert u.tabs() == tabs && u.focus() == focus
+    }
+    // Home does nothing at the first one, and the bar leaves other keys and shortcuts alone.
+    u.press(.Home)
+    u.press(.Down)
+    u.key(ichor.event.Key { down: true, name: .Right, mods: ichor.event.Mods { shift: true } })
+    u.key(ichor.event.Key { down: false, name: .Right })
+    assert u.me.said == "<two><three><one><three><two><one>" && u.focus() == "Tab one"
+}
+
+test "a click, Enter, Space and a tool choose a tab in the other way" {
+    let u = user(["one", "two", "three"])
+    u.click(.Tab, "two")
+    assert u.focus() == "Tab two" && u.tabs() == "one [two] three"
+    u.press(.Enter)
+    u.key(ichor.event.Key { down: true, name: .Char, base: " ", text: " " })
+    let three = u.id(.Tab, "three")
+    u.send(.Access(.Act { node: three, action: .Press }))
+    assert u.me.said == "[two][two][two][three]" && u.focus() == "Tab three"
+    // Each after the other kind.
+    u.press(.Left)
+    u.press(.Enter)
+    assert u.me.said == "[two][two][two][three]<two>[two]"
+}
+
+test "Tab stops at the bar once, at the chosen tab, or at the first when none is chosen" {
+    let u = user(["one", "two", "three"])
+    for (front, stop) in [(2u64, "Tab two"), (9, "Tab one"), (3, "Tab three")] {
+        u.me.front = front
+        u.ui.build(mut u.me, desk)
+        u.click(.Button, "Before")
+        u.press(.Tab)
+        assert u.focus() == stop
+        u.press(.Tab)
+        assert u.focus() == "Button New"
+        u.key(ichor.event.Key { down: true, name: .Tab, mods: ichor.event.Mods { shift: true } })
+        assert u.focus() == stop
+    }
+}
+
+test "the focus stays with another control in the bar, and goes along with the chosen tab only from a tab" {
+    let u = user(["one", "two", "three"])
+    u.click(.Button, "New")
+    u.me.front = 2
+    u.ui.build(mut u.me, desk)
+    assert u.focus() == "Button New" && u.me.said == "new"
+    // Arrow keys are not for the bar here.
+    u.press(.Right)
+    assert u.tabs() == "one [two] three"
+    u.click(.Tab, "one")
+    u.me.front = 3
+    u.ui.build(mut u.me, desk)
+    assert u.focus() == "Tab three"
+}
+
+test "a bar leaves the focus in the tabs of another one" {
+    let u = User { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 400.0 }), me: desk_of(["one", "two"]) }
+    u.ui.build(mut u.me, twice)
+    for _ in 0..2 { u.ui.handle(mut u.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), twice) }
+    let second = u.ui.focused()
+    assert second.is_some() && second != u.ui.find(.Tab, "one")
+    u.ui.build(mut u.me, twice)
+    assert u.ui.focused() == second
+    // Each has a stop of its own, also when no tab is chosen.
+    u.me.front = 9
+    u.ui.build(mut u.me, twice)
+    u.ui.handle(mut u.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), twice)
+    assert u.ui.focused() == u.ui.find(.Tab, "one")
+    u.ui.handle(mut u.me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), twice)
+    assert u.ui.focused() != u.ui.find(.Tab, "one") && u.focus() == "Tab one"
+}
+
+fn twice(mut ui: ichor.Ui, mut me: Desk) { for i in 0..2 { ui.keyed(i) { ui => bare(mut ui, mut me) } } }
+
+test "the cross closes its tab without choosing it, and leaves the focus alone" {
+    let u = user(["one", "two", "three"])
+    u.click(.TextField, "Text")
+    u.click(.Button, "Close two")
+    assert u.tabs() == "[one] three" && u.focus() == "TextField Text" && u.me.said == ""
+    let cross = u.id(.Button, "Close three")
+    assert !u.ui.is_tab_stop(cross)
+    u.send(.Access(.Act { node: cross, action: .Press }))
+    assert u.tabs() == "[one]"
+    // The text in front goes with its tab. The one after it takes the focus over.
+    u.me.files.push(Sheet { id: 8, name: "four" })
+    u.ui.build(mut u.me, desk)
+    u.click(.Button, "Close one")
+    assert u.tabs() == "[four]" && u.focus() == "TextField Text"
+}
+
+test "Delete and Backspace close the tab with the focus, and the focus goes on to the one chosen next" {
+    let u = user(["one", "two", "three", "four"])
+    u.press(.Tab)
+    u.press(.Tab)
+    u.press(.Right)
+    u.press(.Delete)
+    assert u.tabs() == "one [three] four" && u.focus() == "Tab three"
+    // Holding the key closes no more.
+    u.key(ichor.event.Key { down: true, name: .Delete, repeat: true })
+    u.key(ichor.event.Key { down: true, name: .Delete, mods: ichor.event.Mods { shift: true } })
+    assert u.tabs() == "one [three] four"
+    u.press(.End)
+    u.press(.Backspace)
+    assert u.tabs() == "one [three]" && u.focus() == "Tab three"
+    u.press(.Backspace)
+    u.press(.Backspace)
+    assert u.tabs() == "" && u.focus() == "Button New"
+}
+
+test "after a click Delete first shows which tab has the focus" {
+    let u = user(["one", "two"])
+    u.click(.Tab, "two")
+    u.press(.Backspace)
+    assert u.tabs() == "one [two]"
+    u.press(.Backspace)
+    assert u.tabs() == "[one]" && u.focus() == "Tab one"
+}
+
+test "the focus comes back to the bar from a question, to the same tab or to the one that is chosen now" {
+    for gone in ["one", "two", "three"] {
+        let u = user(["one", "two", "three"])
+        for f in mut u.me.files { if f.name == gone { u.me.front = f.id; f.saved = false } }
+        u.ui.build(mut u.me, desk)
+        u.press(.Tab)
+        u.press(.Tab)
+        assert u.focus() == "Tab $gone, not saved"
+        u.press(.Delete)
+        assert u.focus() == "Button Drop"
+        u.press(.Tab)
+        u.press(.Enter)
+        assert u.focus() == "Tab $gone, not saved"
+        u.press(.Delete)
+        u.press(.Enter)
+        assert u.focus() == (if gone == "one" { "Tab two" } else if gone == "two" { "Tab three" } else { "Tab two" })
+    }
+}
+
+test "a field in a tab keeps its keys" {
+    let u = user(["one", "two"])
+    u.me.renames = true
+    u.ui.build(mut u.me, desk)
+    u.click(.TextField, "Name")
+    for key in [ichor.event.KeyName.Home, .Left, .Backspace, .Right, .Delete, .End, .Right] { u.press(key) }
+    assert u.tabs() == "[oe] two" && u.focus() == "TextField Name" && u.me.said == ""
+}
+
+// ---- More tabs than room
+
+/// Whether all of the tab is in the bar.
+priv fn User.sees(u: User, name: str) -> bool {
+    let (bar, r) = (u.ui.rect(u.id(.TabList, "Open files")), u.ui.rect(u.id(.Tab, name)))
+    r.x >= bar.x - 0.1 && r.right() <= bar.right() + 0.1
+}
+
+priv fn crowd() -> User {
+    let names: Vec<str> = []
+    for i in 0..30 { names.push("file $i") }
+    user(names)
+}
+
+test "a tab comes into view when it is chosen, by whatever it is" {
+    let u = crowd()
+    assert u.sees("file 0") && !u.sees("file 20")
+    // By the program, while the focus is elsewhere.
+    u.click(.TextField, "Text")
+    u.me.front = 21
+    u.ui.build(mut u.me, desk)
+    assert u.sees("file 20") && u.focus() == "TextField Text"
+    // By a key, around the end.
+    u.me.front = 30
+    u.ui.build(mut u.me, desk)
+    u.click(.Tab, "file 29")
+    u.press(.Right)
+    assert u.sees("file 0") && u.focus() == "Tab file 0"
+    // By being new.
+    u.me.files.push(Sheet { id: 77, name: "new" })
+    u.me.front = 77
+    u.ui.build(mut u.me, desk)
+    assert u.sees("new")
+    // In a new window.
+    let v = User { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 400.0 }), me: Desk { files: crowd().me.files, front: 25 } }
+    v.ui.build(mut v.me, desk)
+    assert v.sees("file 24")
+}
+
+test "the wheel scrolls the bar, also one that turns only up and down, and the bar stays there" {
+    let u = crowd()
+    let r = u.ui.rect(u.id(.Tab, "file 1"))
+    let at = ichor.Point { x: r.x + 3.0, y: r.y + 3.0 }
+    u.send(.Wheel(ichor.event.Wheel { at, dx: 0.0, dy: -5.0, unit: .Lines, phase: .Notch }))
+    assert u.ui.rect(u.id(.Tab, "file 1")).x == r.x - 100.0
+    u.send(.Wheel(ichor.event.Wheel { at, dx: -50.0, dy: 0.0, unit: .Points, phase: .Notch }))
+    assert u.ui.rect(u.id(.Tab, "file 1")).x == r.x - 150.0
+    // Fingers on a trackpad can go sideways, so up and down is for what is around the bar.
+    u.send(.Wheel(ichor.event.Wheel { at, dx: 0.0, dy: -30.0, unit: .Points, phase: .Began }))
+    assert u.ui.rect(u.id(.Tab, "file 1")).x == r.x - 150.0
+    // Another change does not bring back the chosen tab.
+    u.me.files[0].saved = false
+    u.ui.build(mut u.me, desk)
+    assert !u.sees("file 0, not saved")
+}
+
+test "only the bar scrolls to a chosen tab, and not what is around it" {
+    let u = crowd()
+    u.me.room = 900.0
+    u.me.front = 30
+    u.ui.build(mut u.me, desk)
+    assert u.sees("file 29") && u.ui.rect(u.id(.Button, "Before")).x == 0.0
+}
+
+test "a bar that does not change allocates nothing" {
+    let u = User { ui: ichor.Ui.new(ichor.Size { w: 600.0, h: 400.0 }), me: desk_of(["one", "two"]) }
+    for _ in 0..3 { u.ui.build(mut u.me, bare) }
+    same_bar(mut u.ui, mut u.me)
+    assert u.tabs() == "[one] two"
+}
+
+fn bare(mut ui: ichor.Ui, mut me: Desk) {
+    try {
+        ui.tab_bar("Open files") { ui =>
+            for i in 0..me.files.len() {
+                ui.keyed(me.files[i].id) { ui =>
+                    ui.tab(me.files[i].name, me.files[i].id == me.front) { ui =>
+                        ui.on_choose() { _ => me.front = me.files[i].id }?
+                        ui.text(me.files[i].name)
+                        ui.close_button("Close") { me.close(i) }?
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_bar(mut ui: ichor.Ui, mut me: Desk) { ui.build(mut me, bare) }
