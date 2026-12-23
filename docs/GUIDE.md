@@ -409,6 +409,8 @@ A container takes a style as a whole, `ui.row(ROW) { .. }`, or single fields, `u
 ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty(), style: PRIMARY) { me.add() }?
 ```
 
+`align_x` and `align_y` say where the children of a container go, and where the text of a text or a button goes in a box that is larger than it needs. `ichor.BUTTON` has both at `.Center`. For a button with its text at the left, write `align_x: .Start`. What is inside a container does not take them over.
+
 A window has no background color of its own, so give the outermost container a `fill`.
 
 ## 10. Work in the background
