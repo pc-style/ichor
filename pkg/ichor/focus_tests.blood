@@ -397,3 +397,158 @@ test "Enter and Space press the focused control before anything around it hears 
     assert after_keys("Text", [space, ENTER]) == "around  "
     assert after_keys("Text", [ENTER], true) == "around "
 }
+
+struct Calls {
+    to_first: ichor.FocusTarget = ichor.FocusTarget.new()
+    to_last: ichor.FocusTarget = ichor.FocusTarget.new()
+    first: str = ""
+    last: str = ""
+    /// Gives the target of the last field to the first one too.
+    swapped: bool = false
+    shown: bool = true
+    locked: bool = false
+    asking: bool = false
+}
+
+/// Two fields in a window that shows one of them at a time, and a modal with a button.
+fn calls(mut ui: ichor.Ui, mut me: Calls) {
+    try {
+        ui.column(height: .Fixed(40.0), scroll_y: true) { ui =>
+            ui.button("Go") { me.to_last.focus() }?
+            ui.field("First", mut me.first, target: if me.swapped { me.to_last } else { me.to_first })?
+            ui.column(height: .Fixed(100.0)) { ui => }
+            if me.shown { ui.field("Last", mut me.last, target: me.to_last, focus: true, disabled: me.locked)? }
+            if me.asking { ui.modal("Sure?") { ui => ui.button("Close") { me.asking = false }? } }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Called { ui: ichor.Ui, me: Calls }
+
+fn called() -> Called {
+    let c = Called { ui: ichor.Ui.new(WINDOW), me: Calls { shown: false } }
+    c.ui.build(mut c.me, calls)
+    c.me.shown = true
+    c
+}
+
+/// Builds with what the test changed, and says what has the focus then.
+fn Called.now(mut c: Called) -> str {
+    c.ui.build(mut c.me, calls)
+    holder(c.ui)
+}
+
+test "a handler moves the focus to a field, once for each call, and brings it into view" {
+    let c = called()
+    c.me.to_first.focus()
+    // It was asked, and the other field is only new.
+    assert c.now() == "First"
+    assert c.ui.click(mut c.me, c.ui.find(.Button, "Go") ?? c.ui.tree.root(), calls)
+    let field = c.ui.find(.TextField, "Last") ?? c.ui.tree.root()
+    let page = c.ui.tree.id_at(c.ui.tree.parent_of(field.slot))
+    let there = c.ui.scroll(page).y
+    assert holder(c.ui) == "Last" && there > 0.0
+    // The user goes elsewhere, and what was answered is over.
+    c.ui.handle(mut c.me, 0, .Key(ichor.event.Key { mods: SHIFT, ..TAB }), calls)
+    assert holder(c.ui) == "First" && c.now() == "First"
+    c.me.to_last.focus()
+    c.me.to_last.focus()
+    assert c.now() == "Last"
+    // It comes back into view also when it had the focus all along.
+    c.ui.scroll_to(page, 0.0, 0.0)
+    assert c.now() == "Last" && c.ui.scroll(page).y == 0.0
+    c.me.to_last.focus()
+    assert c.now() == "Last" && c.ui.scroll(page).y == there
+}
+
+test "a call to a field that cannot have the focus is over" {
+    let c = called()
+    assert c.now() == "Last"
+    c.me.to_first.focus()
+    assert c.now() == "First"
+    let page = c.ui.tree.id_at(c.ui.tree.parent_of(c.ui.focused().map { move id => id.slot } ?? 0))
+    let there = c.ui.scroll(page).y
+    c.me.locked = true
+    c.me.to_last.focus()
+    assert c.now() == "First" && c.ui.scroll(page).y == there
+    c.me.locked = false
+    assert c.now() == "First"
+    c.me.asking = true
+    c.me.to_last.focus()
+    assert c.now() == "Close"
+    c.me.asking = false
+    assert c.now() == "First"
+    // A field that is not there takes it when it appears, and does not take it again after it was away.
+    c.me.shown = false
+    c.me.to_last.focus()
+    assert c.now() == "First"
+    c.me.shown = true
+    assert c.now() == "Last"
+    c.me.to_first.focus()
+    assert c.now() == "First"
+}
+
+/// A field that is there or not, with a target and nothing else that could give it the focus, and a row that
+/// is another one each time.
+struct Away { name: str = "", other: str = "", shown: bool = true, to_name: ichor.FocusTarget = ichor.FocusTarget.new(), row: Option<(u64, ichor.FocusTarget)> = .None }
+fn away(mut ui: ichor.Ui, mut me: Away) {
+    try {
+        ui.column() { ui =>
+            ui.field("Other", mut me.other, focus: true)?
+            if me.row is .Some((key, target)) { ui.keyed(key) { ui => ui.field("Row", mut me.other, target: target)? } }
+            if me.shown { ui.field("Name", mut me.name, target: me.to_name)? }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a field that comes back does not answer the same call again" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Away {}
+    me.to_name.focus()
+    ui.build(mut me, away)
+    assert holder(ui) == "Name"
+    for shown in [false, true] {
+        me.shown = shown
+        ui.build(mut me, away)
+        assert holder(ui) == "Other"
+    }
+    me.to_name.focus()
+    ui.build(mut me, away)
+    assert holder(ui) == "Name"
+}
+
+test "a field that is given another target answers that one's calls, and a new one asks for nothing" {
+    let c = called()
+    c.me.shown = false
+    // Both have been called once.
+    c.me.to_first.focus()
+    c.me.to_last.focus()
+    let go = c.ui.find(.Button, "Go") ?? c.ui.tree.root()
+    for swapped in [false, true] {
+        c.me.swapped = swapped
+        assert c.now() == "First"
+        c.ui.handle(mut c.me, 0, .Access(.Act { node: go, action: .Focus }), calls)
+        assert c.now() == "Go"
+    }
+    let answered = c.me.to_last
+    for target in [ichor.FocusTarget.new(), answered] {
+        c.me.to_last = target
+        assert c.now() == "Go"
+    }
+}
+
+test "a window forgets the calls of fields that are gone longest, and not of those it shows" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Away {}
+    me.to_name.focus()
+    ui.build(mut me, away)
+    let to = ichor.FocusTarget.new()
+    to.focus()
+    for i in 0..2000u64 {
+        me.row = .Some((i, to))
+        ui.build(mut me, away)
+        // "Name" comes after it, and would have the focus if its own call counted as new.
+        assert holder(ui) == "Row"
+    }
+    assert ui.kept().answered.len() == 1024
+}
