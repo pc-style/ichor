@@ -172,6 +172,8 @@ fn books(mut ui: ichor.Ui, mut me: Books) {
 
 `ui.on_key` belongs to the container around it, here the column. A key goes first to the control that has the focus, then outwards from container to container, until a handler returns true. The field has no use for Enter, so the column gets it.
 
+Enter and Space press the button that has the focus, if the user can tell which one that is: it has an outline, which shows from the first key until the next click. After a click elsewhere, Enter goes on to the containers, and the button only gets its outline back. A button that was just clicked answers Space.
+
 With `focus_on_click: false` the keyboard stays in the field when somebody clicks "Add", and they can type the next title.
 
 A test types like this:
