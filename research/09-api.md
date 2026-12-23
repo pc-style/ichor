@@ -354,6 +354,8 @@ ui.row(ROOM) { ui =>
 
 A wider window gives it all back. A drag goes on from what shows and not from the number. Below the sum of the minimums the last pane is cut off. A view cannot hide one then, because it does not know the size of the window and does not run for a new one. The application should set the smallest size of its window (`min_size`).
 
+**A divider between shares lands exactly under the pointer.** Layout works out where each pane ends and rounds that down to a unit of 1/64 point. A share that ends a pane right on a unit can come out one short, and one more after each drag there and back. So `Ui.aim_between` aims at the middle of a unit. For the pane after the divider that is half a unit less and not more. With three panes that take shares, half a unit alone is wrong: the units count from where the panes before the two end, and a pane at its minimum or maximum has no part in it. A random test drags two and three panes in five ways and compares the place and the number after each way back.
+
 **Keys:** the two arrows across the divider move it by 10 points, Home and End as far as it goes, and it is one Tab stop. A press leaves the focus where it was. A drag that is cancelled puts the size back. W3C also has Enter close and reopen the pane. That stays with the application, which knows how else the pane is shown.
 
 **The pointer finds a thin line three points to each side.** `Ui.place` lists that strip after the last pane, so it lies over the panes and under popovers, menus and modals. It is cut off at the container around the panes. A scroll bar at the edge of the pane before it can be grabbed in 10 of its 13 points. The thumb is drawn from 2 to 8 points from the edge, or to 11 under the pointer, so the divider takes the nearest one of its 6 points. A line of 7 points or more has no strip.
@@ -362,15 +364,16 @@ A wider window gives it all back. A drag goes on from what shows and not from th
 
 One call that holds both panes does not work: a block that uses `me` beside `mut me.side` is refused with `call_aliases`, and two blocks after one call are a syntax error.
 
-## Planned: a tree is a list of the rows that show
+## A tree is a list of the rows that show
 
-`lab/api_tree` has it on today's `ichor`, with five tests and a benchmark. In `pkg` an application would write:
+`pkg/ichor/outline.blood` has it, and `lab/guide_tree` an application whose folders a job reads. The view is that of a table with one more line:
 
 ```text
-fn Project.pick(mut me: Project, p: ichor.Pick) { me.tree.pick(p) { of, out => children(me.all, of, mut out) } }
+fn Project.pick(mut me: Project, p: ichor.Pick) { me.tree.pick(p) { of, out => inside(me.all, of, mut out) } }
 
 ui.tree("Files") { ui =>
     ui.on_pick() { p => me.pick(p) }?
+    ui.on_letters() { word => me.tree.find(word) { key => me.all[key].name } }?
     ui.list(mut me, me.tree.len(), { me, i => me.tree.row(i).key }, show: me.tree.chosen.show) { ui, me, i =>
         let row = me.tree.row(i)
         let on = me.tree.chosen.has(row.key)
@@ -383,30 +386,38 @@ ui.tree("Files") { ui =>
 }
 ```
 
-**The application keeps an `ichor.Outline` beside its data.** It holds the rows that show, the keys of the open branches, and the `Chosen` rows. The block adds the children of one branch, as keys. It is asked only when a branch opens, or for every open one in `me.tree.fill() { .. }` after the data changed. So a folder can be read from disk when it opens, with another `fill` when its files are there. A branch that closes and opens again shows what was open in it.
+**The application keeps an `ichor.Outline` beside its data.** It holds the rows that show, the keys of the open branches, and the `Chosen` rows. The block adds what is in one branch, as keys. It is asked only when a branch opens, or for every open one in `me.tree.fill() { .. }` after the data changed. So a folder can be read when it opens, with a `fill` when its files are there. If the user closes it before that, the application needs no code: `fill` lists nothing of a closed branch. A branch that closes and opens again shows what was open in it.
 
-**One handler hears everything,** as in a table. `Pick` gets a variant `Fold { row: Option<u64>, open: bool }`. The triangle and tools name a row. Right and Left send `None`, the current row, and `Outline.pick` knows the rest: Right opens a branch, or goes to its first child, and Left closes it, or goes to its parent. `ui.branch(row)` draws the indent and the triangle in one node, so in a tree with columns it goes in the first cell.
+**One handler hears everything,** as in a table. `Pick.Fold { row: Option<u64>, open: bool }` opens and closes. The triangle and tools name a row. Right and Left send `None`, the current row, and `Outline.pick` knows the rest: Right opens a branch, or goes to its first child, and Left closes it, or goes to the branch around. In a `ui.table` both keys go on to what is around it.
 
-**Closing a branch lets go of the rows in it.** AppKit does so too ("a collapsed item's children lose their status as being selected"). Otherwise a user could delete a row that does not show. If the current row was in it, the branch is chosen instead, or the next arrow key would start at the top. The prototype does the second part. The first needs a function in `Chosen`.
+**A press on the triangle counts when the button goes down,** like a press on a row, and chooses nothing. `ui.branch` has no handler of its own. `on_pick` looks where the triangle of the row was drawn, and takes the whole height of the row. In a tree with columns `ui.branch` goes in the first cell.
 
-**A tree of 202,020 rows costs what a list of them costs.** Built with `--release --lto full`, 1,200 × 1,000 points at scale 2, with a picture each step, in microseconds:
+**Closing a branch lets go of the rows in it.** AppKit does so too ("a collapsed item's children lose their status as being selected"). Otherwise a user could delete a row that does not show. Three cases are decided here:
+
+- If the current row was in it, the keys go on from the branch, and the branch is chosen in its place. Rows that are chosen elsewhere stay.
+- If the current row had been taken out of the choice with Command, the keys still go on from the branch, but it is not chosen.
+- If the current row is elsewhere, only the rows in the branch are let go. If a range began in there, Shift goes on from the branch.
+
+**A tree of 202,020 rows costs what a list of them costs.** `lab/api_tree`, built with `--release --lto full`, 1,200 × 1,000 points at scale 2, with a picture each step, in microseconds:
 
 | | 10,101 rows | 202,020 rows |
 |---|---:|---:|
-| A wheel notch in a plain `ui.list` | 25 | 25 |
-| A wheel notch in the tree | 31 | 31 |
-| An arrow key | 46 | 47 |
-| Open or close a branch of 100 near the top | 217 | 372 |
-| Open or close a branch of 10,100 at the top | 195 | 399 |
-| `fill` with every branch open, without a picture | 88 | 3,553 |
+| A wheel notch in a plain `ui.list` | 14 | 14 |
+| A wheel notch in the tree | 19 | 19 |
+| An arrow key | 36 | 36 |
+| Open or close a branch of 100 near the top | 209 | 380 |
+| Open or close a branch of 10,100 at the top | 183 | 407 |
+| `fill` with every branch open, without a picture | 78 | 3,185 |
 
-A row that shows takes 24 bytes. Opening and closing move those after it, and a key looks for the current row among them, which is what grows. One branch of 200,000 rows opens in 3.4 ms and closes in 0.2 ms. Scrolling allocates 7 times in 120 notches, a list once. Opening and closing allocate 11 to 13 times a step.
+A row that shows takes 24 bytes. Opening and closing move those after it, which is what grows. One branch of 200,000 rows opens in 4.2 ms and closes in 0.6 ms. Scrolling allocates 27 times a notch in the list and in the tree, for texts that the cache does not hold yet. With texts that it holds, a notch and an arrow allocate nothing, which a test proves.
 
-**What a tool needs:** one new role `Tree` that holds the `Row`s, `Entry.branch` with the level, the place and the number of children in the branch (W3C asks for all three when rows are missing), `Can.expand`, and `Action.Expand(bool)`, which arrives as a `Pick.Fold`. `Entry.grid` stays as in a table. Thread 07 agrees with this list.
+**What a tool hears:** the role `Tree` holds the `Row`s, and `Entry.branch` has the level, the place and the number of rows in the same branch. W3C asks for all three when rows are missing. `State.expanded` says whether the branch is open, and `Action.Expand(bool)` arrives as a `Pick.Fold`. Right and Left report other selected rows only when they chose one: the list is then asked for another row than before.
 
-What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. The block can use other fields, such as `me.all`, but no method of all of `me` (`call_aliases`).
+What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. For the same reason `Outline.find` cannot call `Chosen.find` (`call_aliases`), and has the same loop. The block can use other fields, such as `me.all`, but no method of all of `me`.
 
-Not planned: dragging rows, and letters that go to a row. The letters need the names of rows that are not drawn, so the application would have to give them.
+A branch that has its own key among the rows inside it opens without end. Each key may show once, as in a list, and nothing checks that yet when a branch opens.
+
+Not there: dragging rows, and opening a branch together with all that is in it.
 
 ## Not verified
 
@@ -414,4 +425,4 @@ Not planned: dragging rows, and letters that go to a row. The letters need the n
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
-- Of the plan for the tree: `ui.tree`, `ui.branch`, `Pick.Fold` from a press on the triangle, and everything about tools. The prototype has a button for the triangle and an `on_key` of its own. Nothing of either plan ran on a Mac.
+- The tree and the divider on a Mac. `mac_access.blood` gives a tree the role of a table, and does not say which row is in which.

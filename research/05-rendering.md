@@ -48,38 +48,42 @@ Costs of a warm frame, verified with `lab/render_cost` (best of 60, 2.6 GHz Xeon
 |---|---|---|---|---|---|
 | 10,000 quads in a grid | 0.11 ms | 0.45 ms | 1 | 1 | 0 |
 | 10,000 quads in a pile | 0.14 ms | 0.24 ms | 1 | 1 | 0 |
-| Grid and 20,000 glyphs | 0.36 ms | 0.64 ms | 2 | 2 | 0 |
 | Cards with shadow, icon, text and menus | 0.38 ms | 0.92 ms | **14** | **3,300** | 0 |
 
-Against the planner before plain boxes, a plan takes 31% to 49% fewer instructions on the screens of the bench with text, and 56% fewer for the pile. It takes 21% more for the grid and 9% more for the cards (verified, callgrind, script not kept), probably because each of their thousands of small boxes is tested for being plain and then still compared (unverified).
-
-The last row is the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
+Against the planner before plain boxes, a plan takes 25% to 49% fewer instructions on the screens of the bench with text, and 57% fewer for the pile. It takes 24% more for the grid and 8% more for the cards (verified, callgrind, script not kept), probably because each of their thousands of small boxes is tested for being plain and then still compared (unverified). The cards are the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
 
 ## Plain boxes: no blending, and a shader that only returns a color
 
-A GPU spends time on the code of a shader also where that code does not run, and while boxes are blended it also shades what a later box covers (measured by 12, `research/12-performance.md`). So `DrawList` puts a box into a batch of kind `Plain` if every pixel it shows has one opaque color: solid fill, square corners, no border, no fading, not turned, and its visible edges and clips between pixels. Plain boxes come first in their level. One that lies on a shadow or a rounded box stays with the other quads, so no box needs a level of its own.
+A GPU spends time on the code of a shader also where that code does not run, and while boxes are blended it also shades what a later box covers (measured by 12, `research/12-performance.md`). So `DrawList` puts a box into a batch of kind `Plain` if every pixel it shows has one opaque color: solid fill, square corners, no border, no fading, not turned, and its visible edges and clips between pixels. Plain boxes come first in their level. One that lies on a rounded box stays with the other quads, so no box needs a level of its own.
 
-GPU time for one picture of `lab/perf-gpui`, each drawn 64 times on the virtual M6, twice, within 0.2 us (verified; GPUI's numbers are 12's, from another Mac of that kind):
+**A large box with a border or round corners is drawn in parts**: a plain middle, and up to four parts of its edge with the general shader. No pixel is in two parts, so nothing is blended twice. The middle of a ring, such as the one around the focus, is left out. Over a shadow the middle goes into a second plain batch of that level, which is one more draw call, on a screen that has shadows.
 
-| Case | Before | Now | GPUI | Draw calls |
-|---|---:|---:|---:|---|
-| `cells`, 500 opaque cells with numbers | 114 us | **62 us** | 74 us | 2, as before |
-| `one`, the same with one change a step | 114 us | **62 us** | 70 us | 2, as before |
-| `back`, a list with a search field | 122 us | 102 us | **61 us** | 4 instead of 3 |
+GPU time for one picture of `lab/perf-gpui`, each drawn 64 times on the virtual M6, twice, within 0.4 us (verified; GPUI's numbers are 12's, from another Mac of that kind):
 
-**The search field costs 39 of the 102 us.** Without it `back` takes 63 us (verified). It is as wide as the window, with a border and round corners, so all of its pixels run the general shader. Drawing the middle of such a box as a plain one, with a slot of its own, should save most of that (unverified). A box whose edges lie between pixels is not plain either, such as rows of 23.8 points.
+| Case | All boxes alike | Plain batches | And middles apart | GPUI | Draw calls |
+|---|---:|---:|---:|---:|---|
+| `cells`, 500 opaque cells with numbers | 114 us | 62 us | **62 us** | 74 us | 2, as at first |
+| `one`, the same with one change a step | 114 us | 62 us | **62 us** | 70 us | 2, as at first |
+| `back`, a list with a search field | 122 us | 102 us | **65 us** | 61 us | 4 instead of 3 |
 
-The pictures do not change: 200 random scenes are equal with and without plain batches on the CPU (verified, `cpu_tests.blood`), and Metal stays within its tolerance.
+One box with a border and round corners takes this long, in us (verified, `lab/render_wide`, within 0.03 for the first four):
+
+| Pixels | 64 x 64 | 112 x 56 | 128 x 128 | 512 x 48 | 2400 x 68 | 1700 x 1000 |
+|---|---:|---:|---:|---:|---:|---:|
+| Whole | 0.64 | 0.95 | 2.3 | 3.5 | 22 | 240 |
+| In parts | 0.28 | 0.27 | 0.5 | 0.4 | 1.3 | 13 to 18 |
+
+So the GPU gains at any size, and the plan decides the limit: 16,384 pixels, the area of 128 by 128. With 4,096 the settings screens also split their buttons and take up to 1.9% more instructions a frame. With 16,384 no screen of the bench takes more than 0.7% more. Left whole: translucent boxes, gradients, boxes that fade or turn, and those under a rounded clip. So are boxes without a border or round corners that end between pixels, such as rows of 23.8 points. Splitting those too costs `scroll-list` 7.7% more instructions (verified).
+
+**A card hides most of its shadow.** A shadow of 800 by 600 pixels with a blur of 48 takes 104 us, and 66 us when four clips leave out what an opaque card on it hides (verified, `lab/render_wide`). Nothing does that yet.
+
+The pictures do not change: 200 random scenes, and 48 with large boxes, are equal with and without all this on the CPU (verified, `cpu_tests.blood`). On Metal a scene of large boxes is equal at three scales, and all pictures stay within the tolerance (verified, `lab/render_metal`).
 
 ## Clips: a chain in the shader
 
 A stencil buffer marks pixels as in or out, so a rounded corner has jagged edges unless the whole target is multisampled. Each change of clip also needs draws of its own, which ends a batch.
 
-Instead, every primitive names a scope, a scope names a clip, and a clip names its parent. The shader multiplies the coverage of each clip on the way up. **A clip never breaks a batch.** Its price is one more shape test per pixel and level, which `Scene.clipped` keeps low: it folds nested rectangles into one and drops a rounded clip that does not cut the inner one (verified, `scene_tests.blood`).
-
-GPUI clips primitives to a rectangle only (read, `content_mask` in `shaders.metal`). Ours can be rounded, nested, and turned against each other (verified, the fifth row of the gallery).
-
-One known flaw: a child that ends exactly on its parent's rounded edge is faded twice there. Browsers show the same thin line.
+Instead, every primitive names a scope, a scope names a clip, and a clip names its parent. The shader multiplies the coverage of each clip on the way up. **A clip never breaks a batch.** Its price is one more shape test per pixel and level, which `Scene.clipped` keeps low: it folds nested rectangles into one and drops a rounded clip that does not cut the inner one (verified, `scene_tests.blood`). GPUI clips primitives to a rectangle only (read, `content_mask` in `shaders.metal`). Ours can be rounded, nested, and turned against each other (verified, the fifth row of the gallery). One known flaw: a child that ends exactly on its parent's rounded edge is faded twice there. Browsers show the same thin line.
 
 ## Antialiasing without derivatives
 
@@ -102,15 +106,14 @@ The tolerance is **1 of 255 in every channel of every pixel**, and every compare
 | Gallery at 1.5x | 1080 x 990 | 1 | 1.2% |
 | A scrolled inbox from `ichor.Ui` | 1040 x 720 | 0 | 0 |
 | `lab/first_view`, before and after two clicks | 920 x 640 | 0 | 0 |
+| Large boxes in parts, on and between pixels, over shadows, clipped and fading | 840 x 660 | 1 | 3.7% |
 | Nine icon files, twice each, in four frames that keep coverage | 540 x 120 | 0 | 0 |
 
 Mistakes planted in the shader show that the tolerance is tight. Moving the edge of an arc by 0.02 pixels gives a difference of 5 to 7, and one shadow weight that is 1% off gives 2. Ignoring clips, borders, the opacity of groups or Oklab gives 129 to 255. A plain color that is 2% off shows in 7 of 14 pictures. Two plants stayed within 1: texel weights rounded to 1/256, as a sampler does it, and glyphs rounded to pixels at exactly one half. So the pictures do not prove those two choices necessary.
 
 A warm frame of the cards above takes 0.34 ms to plan, 0.03 ms to encode and 4.7 ms on the GPU at 3200 x 2000, and 10,000 quads in a grid take 0.18, 0.03 and 5.7 ms (best of 60). Planning and encoding allocate nothing.
 
-The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer.
-
-`MetalRenderer.present`, which draws into a window, works in `lab.window` (seen on that Mac). Outlines have not been drawn in a window yet (unverified).
+The GPU times come from a virtual GPU and say little about a real one (unverified). Metal's API validation reports no error, and `leaks` finds none. Metal's shader validation cannot run there: a program of 20 lines that only reads one buffer hangs that GPU too. **Our shaders are unchecked by that tool**, so nothing has looked for reads outside a buffer. `MetalRenderer.present`, which draws into a window, works in `lab.window` (seen on that Mac). Outlines have not been drawn in a window yet (unverified).
 
 ## Shadows: exact except at the corners
 
@@ -128,9 +131,7 @@ We use the closed form between the corners and six Gauss-Legendre rows in each b
 
 The target is 8-bit sRGB, and blending mixes the encoded values. That is physically wrong and also what GPUI does (read), and browsers and design tools as far as we know (unverified), so a translucent color from a design file looks as it did there. Blending linear light would change every such color.
 
-Gradients are the exception. Encoded sRGB passes through gray between two hues, so a gradient can mix in Oklab instead (verified, the second row of the gallery). Stops are premultiplied, so a fade to transparent does not darken.
-
-The CPU renderer rounds to 8 bits after every blend, because the GPU does. Not done: Display P3, dithering of long gradients, and contrast adjustment for text.
+Gradients are the exception. Encoded sRGB passes through gray between two hues, so a gradient can mix in Oklab instead (verified, the second row of the gallery). Stops are premultiplied, so a fade to transparent does not darken. The CPU renderer rounds to 8 bits after every blend, because the GPU does. Not done: Display P3, dithering of long gradients, and contrast adjustment for text.
 
 ## `pkg/shader` cannot generate our shaders, `abi` can generate their structs
 
