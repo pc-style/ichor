@@ -699,6 +699,18 @@ test "whatever the user does, no rule breaks" {
 
 It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
+## 15. Build it for others
+
+While you work, `blood run` is right. For the app that you give to others, let the compiler look at the whole program at once:
+
+```sh
+blood build --release --lto full guide.books.main -o books
+```
+
+On a Mac, `--lto full` made the CPU part of a picture 7% to 17% faster in [eight test screens](../research/12-performance.md), and the finished app of this guide a little smaller. From an empty cache its build took 9 seconds instead of 4.
+
+The program still reads its font from the path in `main`, starting at the folder it is run in. So give the font along with it.
+
 ## Mistakes that the compiler does not catch
 
 These compile. For the first five, a test tells you: `show`, `prove` and `explore` look for them after every step. The code is in [`mistakes.blood`](../lab/guide/mistakes.blood).
