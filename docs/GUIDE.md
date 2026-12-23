@@ -734,11 +734,11 @@ A clone of a picture copies its pixels, which takes about 3 ms for each million 
 The books are gone when the window closes, because nothing saves them. An app that saves can ask first. This one is a small note with a button that saves its text. `leaving` is an `ichor.Leaving` in the state, and starts as `.No`:
 
 ```blood lab/guide/unsaved.blood
-ui.before_close(mut me.leaving, me.text != me.saved, me.text)
+ui.before_close(mut me.leaving, me.text != me.saved, me.text, .Idle)
 if me.leaving is .Asks { ask(mut ui, mut me)? }
 ```
 
-`ui.before_close` says whether there is unsaved work, and what it is. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
+`ui.before_close` says whether there is unsaved work, what it is, and whether a job is saving. This note is saved at once, so no job ever is: `.Idle`. When somebody wants the window closed, Ichor sets `leaving` to `.Asks`, and the view shows its question:
 
 ```blood lab/guide/unsaved.blood
 fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
@@ -756,9 +756,11 @@ fn ask(mut ui: ichor.Ui, mut me: Note) fails { ichor.Done } {
 
 **"Save" only saves.** The window closes by itself once nothing is unsaved. If a job does the saving, the question stays open until the answer lands, and after an error the user can choose again.
 
-**"Don't Save" gives up what the last argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
+**An app that saves in a job has to say what the job is doing**, or it loses work: closing the window stops the jobs, also a save that still waits for its worker. The last argument is therefore an `ichor.Saving`. While it is `.Running`, the window does not close, also not after "Don't Save" or when nothing is unsaved. It closes when the answer lands. If something is unsaved then, because the save has `.Failed` or the user undid a change meanwhile, Ichor asks first. Section 14 shows this.
 
-The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work the window closes at once.
+**"Don't Save" gives up what the third argument says, and nothing else.** A job can still add a line while a second document is asked about. The text is then another one, and Ichor asks about it again. So pass everything that would be lost, as a tuple if it is more than one thing. For an `ichor.edit.Document` pass `me.doc.stamp()`, because the caret counts in its hash. A document in a `Vec` needs a name first, or the compiler refuses the call: `let text = me.docs[i].text`.
+
+The close button, Cmd-Q and a logout all ask this way. With several windows, quitting asks one after the other. After one "Cancel" all of them stay open, and none has lost its text. Without unsaved work, and without a job that saves, the window closes at once.
 
 A test closes the window like this:
 
@@ -833,6 +835,35 @@ match answer {
 **`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
 
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
+
+**The window must not close before the job is done.** The `Fetch` knows how far it is, and `ui.before_close` hears it from there:
+
+```blood lab/guide_files/main.blood
+/// What Ichor has to know before the window closes.
+fn Note.save_state(me: Note) -> ichor.Saving {
+    match me.saving { .Waiting(_) => .Running, .Ready(.Err(_)) => .Failed, _ => .Idle }
+}
+```
+
+```blood lab/guide_files/main.blood
+ui.before_close(mut me.leaving, me.text != me.saved, me.text, me.save_state())
+```
+
+So the first save below still gets into the file, and "Don't Save" gives up only the eggs. When the save fails, the question comes back:
+
+```blood lab/guide_files/main.blood
+s.type_text("Milk")
+s.press("Main+s")
+s.type_text(", eggs")
+s.close()
+s.click(.Button, "Don't Save")
+s.gone(.Dialog, "Save changes?")
+assert !s.closed()
+s.finish("write /a.txt", .Failed("The disk is full."))
+s.click(.Button, "Save", within: "Save changes?")
+```
+
+The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
 
 On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
 
@@ -1206,6 +1237,8 @@ fn Books.remove(mut me: Books, i: u64) {
 ```
 
 A test can check that nothing is left with `assert s.now().pending.is_empty()`.
+
+**A job that saves is the exception.** If it still waits for a worker, `cancel` stops it, and what the user saved never gets into the file. Let it finish before you remove its document.
 
 ## What the compiler says
 
