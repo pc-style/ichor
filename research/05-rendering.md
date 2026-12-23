@@ -51,6 +51,8 @@ Costs of a warm frame, verified with `lab/render_cost` (best of 60, 2.6 GHz Xeon
 | Grid and 20,000 glyphs | 0.36 ms | 0.64 ms | 2 | 2 | 0 |
 | Cards with shadow, icon, text and menus | 0.38 ms | 0.92 ms | **14** | **3,300** | 0 |
 
+Against the planner before plain boxes, a plan takes 31% to 49% fewer instructions on the screens of the bench with text, and 56% fewer for the pile. It takes 21% more for the grid and 9% more for the cards (verified, callgrind, script not kept), probably because each of their thousands of small boxes is tested for being plain and then still compared (unverified).
+
 The last row is the reason to sort. Filling 10,000 quads and 20,000 glyphs again takes about 0.4 ms, so a frame can be rebuilt and nothing has to be replayed.
 
 ## Plain boxes: no blending, and a shader that only returns a color
