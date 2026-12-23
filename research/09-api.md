@@ -242,13 +242,24 @@ ui.on_key() { k => me.key(k, page) }?
 
 **`me.to_password.focus()` in a handler, and `target: me.to_password` on the field.** A `FocusTarget` only counts calls, and the interface remembers which call was answered at which place in the view. It goes by place and not by node, or a field that comes back into a list would take the focus for an old call. Blood has no counter that all targets could share, and `@caller` is refused in the default of a struct field, so two records' targets can look the same. A field that goes on to another record therefore needs `ui.keyed` with that record's key.
 
+## Ichor as a Git dependency
+
+**An app takes in Ichor as a Git submodule, because Blood 0.0.19 lets no fetched package use `std.Unsafe`.** `ichor.platform` and `objc` need it in 79 definitions to talk to macOS, so a Git dependency could never open a window. The compiler refuses it with "an external dependency may never hold" it, whatever the app grants, and Blood's HEAD `6e4a2f6` still does.
+
+**Look at this again when Blood lets a fetched package use `std.Unsafe`.** I tried the rest in a scratch clone. Apps in another repository then had Ichor as a Git dependency, passed their tests on Linux, and drew a picture without a window. This is what else had to change:
+
+| Refused in a fetched package | What worked |
+|---|---|
+| `ichor.site` declares names in `std` | `site: Site = Site { raw: std.dbg_site() }` instead of `@caller site: std.Site`, in front of a trailing block |
+| `ichor.testing` calls `dbg` | The report goes into the failed assertion, which shows only about 200 bytes of it |
+| `ichor.testing` reaches the FFI of `ichor.platform` through `ichor.work` | `Waker` moves to `ichor.event` |
+| `ichor.work` starts threads | The app writes `Grant { via: ["ichor.testing", "ichor.work"], caps: [.Scheduler] }`, and each of our manifests on the way passes it on |
+
+With only the first change, all 821 tests passed and a build of 1,000 rows took 0.7% fewer instructions. No call in a view changed. A component that hands on its own call site has to pass it by hand, and `std.dbg_site` is public but undocumented. I did not run all tests with the four changes together, and did not try the 68 callback names that an app with a window would have to list.
+
 ## Not verified
 
 - Command palette, text editor and multi-window app are not written in any of the forms. `lab/api_examples` has a cart, a searchable list with a menu, and a login form that waits for a server.
 - The generated design has only the counter and the searchable list, and I counted no cost for it.
 - A large application. The longest view in the examples has about 20 lines.
 - The field with a real input method, dead keys in a secret field, and VoiceOver.
-
-## Next
-
-`docs/GUIDE.md`, with code taken from the examples.
