@@ -5,10 +5,17 @@ priv const GAP: f32 = 4.0
 priv const WHITE: ichor.Color = ichor.Color { rgba: 0xffff_ffff }
 priv const BLACK: ichor.Color = ichor.Color { rgba: 0xff00_0000 }
 
-struct Sheet { icons: Vec<ichor.scene.Scene>, columns: u64, size: f32 }
+struct Sheet {
+    icons: Vec<ichor.scene.Scene>
+    columns: u64
+    size: f32
+    color: ichor.Color = BLACK
+    /// How far down the first row starts, in points.
+    down: f32 = 0.0
+}
 
 fn view(mut ui: ichor.Ui, mut sheet: Sheet) {
-    ui.column(fill: WHITE, color: BLACK) { ui =>
+    ui.column(fill: WHITE, color: sheet.color, pad: ichor.Edges { top: sheet.down }) { ui =>
         let i: u64 = 0
         while i < sheet.icons.len() {
             ui.keyed(i) { ui =>
@@ -118,14 +125,16 @@ fn compare(list: str, size: f32, scale: f32, columns: u64, ours: str, theirs: st
     for k in 0..std.num.min(shown, n) { std.sys.Stdio.write_out("  ${worst[k].0} ${worst[k].1}\n")? }
 }
 
-/// Paints and plans a window of 200 icons `frames` times, and runs the view before each when `builds`. Run
-/// it twice under cachegrind: the difference is what the additional frames cost.
-fn frames(list: str, size: f32, scale: f32, frames: u64, builds: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError } {
+/// Shows a window of 200 icons `frames` times. `how` says what changes from one frame to the next:
+/// `paint` nothing, and the view does not run; `build` nothing; `tint` the color; `pixel` the icons move
+/// down by a pixel; `part` by three tenths of one; `grow` they get larger. Run it twice under cachegrind:
+/// the difference is what the additional frames cost.
+fn frames(list: str, size: f32, scale: f32, frames: u64, how: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError } {
     let texts: Vec<str> = []
     for path in std.sys.Fs.read_text(list)?.lines() { texts.push(std.sys.Fs.read_text(path)?) }
     let sheet = Sheet { icons: [], columns: 20, size }
     for i in 0..200u64 { sheet.icons.push(ichor.scene.Scene.svg(texts[i % texts.len()])?) }
-    let window = ichor.Size { w: 20.0 * (size + 2.0 * GAP), h: 10.0 * (size + 2.0 * GAP) }
+    let window = ichor.Size { w: 20.0 * (size + 2.0 * GAP) + 40.0, h: 10.0 * (size + 2.0 * GAP) + 40.0 }
     let ui = ichor.Ui.new(window, scale)
     let s = ichor.scene.Scene.new(window)
     let d = ichor.scene.DrawList.new()
@@ -133,18 +142,25 @@ fn frames(list: str, size: f32, scale: f32, frames: u64, builds: bool) needs { s
     let allocs: u64 = 0
     let best: [u64; 3] = [std.u64.MAX; 3]
     for n in 0..frames {
+        // Back at the start after 20 frames, so that all of them stay in the window.
+        let k = (n % 20).to_f32()
+        if how == "tint" { sheet.color = ichor.Color.rgba8(0, 0, (n % 20).to_u8(), 255) }
+        if how == "pixel" { sheet.down = k / scale }
+        if how == "part" { sheet.down = k * 0.3 / scale }
+        if how == "grow" { sheet.size = size + k * 0.01 }
         let before = std.perf.heap_allocs()
         let a = std.perf.now_ns()
-        if builds { ui.build(mut sheet, view) }
+        if how != "paint" { ui.build(mut sheet, view) }
         let b = std.perf.now_ns()
         ui.paint(mut s)
         let c = std.perf.now_ns()
         d.build(s, scale)
         let e = std.perf.now_ns()
-        if n > 2 { allocs += std.perf.heap_allocs() - before }
-        best = [std.num.min(best[0], b - a), std.num.min(best[1], c - b), std.num.min(best[2], e - c)]
+        if n >= 40 { allocs += std.perf.heap_allocs() - before }
+        // The first frames make room, and in the step back to the start more than usual moves.
+        if n >= 40 && n % 20 > 1 { best = [std.num.min(best[0], b - a), std.num.min(best[1], c - b), std.num.min(best[2], e - c)] }
     }
-    std.sys.Stdio.write_out("200 icons of $size points at ${scale}x: view ${best[0] / 1000} us, paint ${best[1] / 1000} us, plan ${best[2] / 1000} us, $allocs allocations once warm, ${s.outlines.len()} outlines, ${s.steps.len()} steps, ${d.slots.len()} slots, ${d.coverage.len()} bytes, ${d.batches.len()} draw calls\n")?
+    std.sys.Stdio.write_out("$how, 200 icons of $size points at ${scale}x: view ${best[0] / 1000} us, paint ${best[1] / 1000} us, plan ${best[2] / 1000} us, $allocs allocations once warm, ${s.outlines.len()} outlines, ${s.steps.len()} steps, ${d.slots.len()} slots, ${d.coverage.len()} bytes, ${d.batches.len()} draw calls\n")?
 }
 
 /// What damage puts into a file: pieces of the format in wrong places, and numbers at the edge of what fits.
@@ -244,7 +260,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     if args.len() == 2 && args[0] == "check" { check(args[1])? }
         else if args.len() == 6 && args[0] == "draw" { draw(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5])? }
         else if args.len() == 8 && args[0] == "compare" { compare(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5], args[6], number(args[7])?.to_u64())? }
-        else if args.len() == 6 && args[0] == "frames" { frames(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5] == "build")? }
+        else if args.len() == 6 && args[0] == "frames" { frames(args[1], number(args[2])?, number(args[3])?, number(args[4])?.to_u64(), args[5])? }
         else if args.len() == 5 && args[0] == "fuzz" { fuzz(args[1], number(args[2])?.to_u64(), number(args[3])?.to_u64(), args[4] == "loud")? }
-        else { std.sys.Stdio.write_out("check LIST | fuzz LIST FIRST COUNT quiet|loud | draw LIST SIZE SCALE COLUMNS OUT | compare LIST SIZE SCALE COLUMNS OURS THEIRS SHOWN | frames LIST SIZE SCALE COUNT build|paint\n")? }
+        else { std.sys.Stdio.write_out("check LIST | fuzz LIST FIRST COUNT quiet|loud | draw LIST SIZE SCALE COLUMNS OUT | compare LIST SIZE SCALE COLUMNS OURS THEIRS SHOWN | frames LIST SIZE SCALE COUNT paint|build|tint|pixel|part|grow\n")? }
 }
