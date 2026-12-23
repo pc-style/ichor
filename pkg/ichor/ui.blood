@@ -125,6 +125,11 @@ pub struct Ui {
     pub twin: Option<Twin>
     priv checks_keys: bool
     priv turns: Set<u64>
+    priv lists: Vec<List>
+    /// The lists that a run is inside of, by position in `lists`.
+    priv open_lists: Vec<u64>
+    /// The run follows another one of the same state, because a list has to draw other rows.
+    priv repeats: bool
 }
 
 /// An empty interface for a window of `size` points, on a display with `scale` pixels to a point.
@@ -186,6 +191,9 @@ pub fn Ui.new(size: ichor.core.Size, scale: f32 = 1.0) -> Ui {
         twin: .None
         checks_keys: false
         turns: Set.new()
+        lists: []
+        open_lists: []
+        repeats: false
     }
     ui.layout.set_style(ui.tree.root(), ui.nodes[0].style.layout(.Column))
     ui.targets.link(ui.tree.root(), .None)
@@ -226,10 +234,15 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
 /// Takes all steps of an event.
 fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut Ui, mut S) -> ()) {
     let runs = 0u32
+    // Set while Tab moves the focus and may have to go on: whether it goes back.
+    let tab: Option<bool> = .None
     while ui.input.next(ui.targets, ui.keymap) is .Some(step) {
         match step {
             .Look => { ui.dirty = true }
             .Focus { to, .. } => {
+                let came = tab
+                tab = .None
+                if to is .Some(id) && ui.after_tab(mut state, id, came, view) { continue }
                 ui.focus_moved(to)
                 ui.finish_composition(mut state, view)
                 if ui.follows_focus && runs < FOCUS_RUNS {
@@ -250,7 +263,7 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, view: fn(mut
             .Key(k) => if !ui.type_key(mut state, k.clone(), view) {
                 // Enter and Space press the focused node itself and not a container around it.
                 if presses_control(k) && ui.focused() is .Some(id) { let _ = ui.activate(mut state, id, view) }
-                if moves_focus(k) { ui.input.tab(k.mods.shift) }
+                if moves_focus(k) { tab = ui.press_tab(mut state, k.mods.shift, view) }
             }
         }
     }
@@ -300,6 +313,7 @@ priv fn Ui.settle_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut U
 priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
     ui.dirty = true
     ui.session += 1
+    ui.focus_went(to)
     ui.watch.focused(to ?? ui.tree.root())
 }
 
@@ -340,24 +354,44 @@ priv fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, 
     ui.run_build(mut state, view)
 }
 
-/// Ends an event or a build. If a canvas painted for another size than the one it has now, the view runs
-/// once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
+/// Ends an event or a build. If the event scrolled a list past the rows it drew, or took the focus out
+/// of a row that was drawn only for it, the list draws others.
+///
+/// If a canvas painted for another size than the one it has now, the view runs once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
 /// canvas shows what it painted, cut off at its box, until the next event.
 ///
-/// This run adds to `changed` what the build before it left there. The lists of `ui.tree` hold one run
+/// These runs add to `changed` what the build before them left there. The lists of `ui.tree` hold one run
 /// each, but the canvas is then always in `changed`, so looking at both never misses that something
 /// changed.
 priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let rows = ui.fit_lists() || ui.keeps_left_row()
+    // Without a build in this event, `changed` still tells of an earlier one.
+    if (rows || ui.has_misfit()) && ui.run == ui.fitted { ui.changed.clear() }
+    if rows {
+        ui.run_build(mut state, view)
+        ui.settle_view(mut state, view)
+    }
     if ui.has_misfit() {
-        // Without a build in this event, `changed` still tells of an earlier one.
-        if ui.run == ui.fitted { ui.changed.clear() }
         ui.run_build(mut state, view)
         ui.settle()
     }
     ui.fitted = ui.run
 }
 
+/// Runs the view, and again while a list has to draw other rows than it did.
 priv fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    ui.run_view(mut state, view)
+    let runs: u64 = 1
+    ui.repeats = true
+    while runs < RUNS && ui.fit_lists() {
+        ui.run_view(mut state, view)
+        runs += 1
+    }
+    ui.repeats = false
+    ui.list_controls()
+}
+
+fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.pass = .Build
     ui.answers.clear()
     ui.targets.begin_tags()
@@ -375,6 +409,7 @@ priv fn Ui.run_build<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui,
     ui.settle_listeners()
     ui.locals.close(ui.tree.root())
     ui.finish_run()
+    ui.drop_scrolled_rows()
     ui.watch.changed(ui.changed)
     ui.arrange()
     // Only a caret that moved, so that the user can scroll it out of sight.
@@ -406,6 +441,7 @@ fn Ui.tell_followers(mut ui: Ui) {
     for id in ui.tree.left { ui.targets.unlink(id) }
     for id in ui.tree.returned { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
     for id in ui.tree.added { ui.targets.link(id, .Some(ui.tree.id_at(ui.tree.parent_of(id.slot)))) }
+    ui.sweep_lists()
 }
 
 /// Ends a run of the view.
@@ -415,9 +451,10 @@ priv fn Ui.finish_run(mut ui: Ui) {
     ui.tell_followers()
     let moved = ui.has_moved()
     if moved || !ui.changed.is_empty() { ui.dirty = true }
-    if moved { ui.unplaced = true }
-    if moved || ui.relist { ui.list_controls() }
-    ui.relist = false
+    if moved {
+        ui.unplaced = true
+        ui.relist = true
+    }
 }
 
 /// Whether the last run added, removed or moved a node.
