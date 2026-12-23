@@ -1,0 +1,227 @@
+/// Everything that can happen to an editor in any order: undoing, the clipboard, unfinished text, words, drags
+/// over its edges, other documents, and an editor that is locked or gets another height. What the text says
+/// then is taken from the document, and the picture has to show that.
+namespace ichor.editor_tests
+
+/// The model of what the document says now.
+priv fn read_plain(d: Pad) -> Plain {
+    let p = Plain { cells: [], before: d.me.body.before }
+    let s = d.me.body.selection()
+    let at: u32 = 0
+    let text = d.me.body.read()
+    for c in text.chars() {
+        if at < s.anchor { p.anchor += 1 }
+        if at < s.caret { p.caret += 1 }
+        let one = std.text.from_scalar(c)
+        let k: u64 = 0
+        while k < LETTERS.len() && LETTERS[k] != one { k += 1 }
+        p.cells.push(k)
+        at += one.len().to_u32()
+    }
+    p
+}
+
+priv fn Pad.pass(mut d: Pad, ms: u64) {
+    let end = d.now + ms * 1_000_000
+    while d.ui.next_wake() is .Some(at) && at <= end {
+        d.now = std.num.max(at, d.now)
+        d.ui.wake(mut d.me, d.now, note)
+    }
+    d.now = end
+}
+
+priv fn random_text(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    let breaks = [6u64, 60][t.pick(2)]
+    for _ in 0..t.pick(most) { out.push(if t.pick(breaks) == 0 { "\n" } else { LETTERS[t.pick(4)] }) }
+    out
+}
+
+/// Whether the editor shows what the document says. While it has no focus, it marks nothing.
+priv fn looks_right(mut d: Pad, away: bool) -> str {
+    let p = read_plain(d)
+    if d.ui.focused() == .Some(d.editor()) && !d.me.locked {
+        let wrong = shows(mut d, p)
+        return if away && wrong == "caret" && d.caret() is .None { "" } else { wrong }
+    }
+    if d.caret() is .Some(_) || !d.marked().is_empty() { return "a mark without the focus" }
+    let wrong = shows(mut d, p)
+    if wrong == "caret" || wrong == "selection is not drawn" { "" } else { wrong }
+}
+
+/// Whether the unfinished text is drawn at the caret, with the caret `n` bytes into it.
+priv fn shows_unfinished(mut d: Pad, unfinished: str, n: u32) -> str {
+    let p = read_plain(d)
+    if p.anchor != p.caret { return "something is selected beside unfinished text" }
+    let text = d.me.body.text()
+    let at = text.place(d.me.body.selection().caret)
+    let first: u64 = 0
+    let top: f32 = 1000.0
+    for r in d.ui.lists[0].rows {
+        if top == 1000.0 { top = d.row(r.id).y; first = r.index }
+        let line = ""
+        text.line(r.index.to_u32(), mut line)
+        if r.index == at.line.to_u64() { line = "${line[..at.column.to_u64()]}$unfinished${line[at.column.to_u64()..]}" }
+        if d.ui.label(d.ui.tree.first_child(r.id.slot)) != line && !line.is_empty() { return "row ${r.index} says ${d.ui.label(d.ui.tree.first_child(r.id.slot))} and not $line" }
+    }
+    // As if it was written.
+    let caret = p.caret
+    let count: u64 = 0
+    let bytes: u32 = 0
+    let cells: Vec<u64> = []
+    for c in unfinished.chars() {
+        let one = std.text.from_scalar(c)
+        let k: u64 = 0
+        while LETTERS[k] != one { k += 1 }
+        cells.push(k)
+        if bytes < n { count += 1 }
+        bytes += one.len().to_u32()
+    }
+    p.replace(caret, caret, cells)
+    p.put(caret + count, true, false)
+    let (k, column) = p.place(p.caret, true)
+    let above: u64 = 0
+    for s in p.lines() { if s.line < first { above += 1 } }
+    let y = top + (k.to_f32() - above.to_f32()) * 15.0
+    if y <= -15.0 || y >= d.me.tall { return "the unfinished text is out of view" }
+    if d.caret() != .Some((column.to_f32() * 5.0, y)) { return "the caret is not in the unfinished text" }
+    ""
+}
+
+priv fn anything(mut t: std.Tape) -> bool {
+    let start = random_text(mut t, 300)
+    let padded = t.pick(2) == 1
+    t.show("padding", padded)
+    let d = pad(start, if padded { RIM } else { ichor.Edges {} })
+    d.ui.mac_keys = false
+    // Then the caret does not blink.
+    d.ui.reduce_motion(true)
+    d.press(.Tab)
+    let composing = false
+    let unfinished = ""
+    let inside: u32 = 0
+    // Every text that this document had.
+    let past: Vec<str> = [start.clone()]
+    let down = false
+    let clipboard = ""
+    let away = false
+    for _ in 0..t.pick(40) {
+        let ctrl = ichor.event.Mods { ctrl: true }
+        let shift = t.pick(3) == 0
+        let was = d.me.body.selection()
+        let stamp = d.me.body.stamp()
+        // Whether the caret has to come into view if it goes somewhere.
+        let follows = true
+        // A system sends no keys to the program while the input method has something unfinished.
+        let what = if composing { 20 + t.pick(8) } else if down { 24 + t.pick(8) } else { t.pick(32) }
+        match what {
+            0 | 1 => { let c = t.pick(5); t.show("write", LETTERS[c]); if c == BREAK { d.press(.Enter) } else { d.write(LETTERS[c]) } }
+            2 => { t.show("Backspace, a word", shift); d.press(.Backspace, ichor.event.Mods { ctrl: shift }) }
+            3 => { t.show("Delete, a word", shift); d.press(.Delete, ichor.event.Mods { ctrl: shift }) }
+            4 => { t.show("word left", shift); d.press(.Left, ichor.event.Mods { ctrl: true, shift }) }
+            5 => { t.show("word right", shift); d.press(.Right, ichor.event.Mods { ctrl: true, shift }) }
+            6 => { t.show("up", shift); d.press(.Up, ichor.event.Mods { shift }) }
+            7 => { t.show("down", shift); d.press(.Down, ichor.event.Mods { shift }) }
+            8 => { t.show("page up", shift); d.press(.PageUp, ichor.event.Mods { shift }) }
+            9 => { t.show("page down", shift); d.press(.PageDown, ichor.event.Mods { shift }) }
+            10 => { t.show("home", shift); d.press(.Home, ichor.event.Mods { shift, ctrl: t.pick(2) == 0 }) }
+            11 => { t.show("end", shift); d.press(.End, ichor.event.Mods { shift, ctrl: t.pick(2) == 0 }) }
+            12 | 13 => { t.show("undo", true); d.ask("z"); if !past.contains(d.me.body.read()) { t.show("wrong", "undo leads to a new text"); return false } }
+            14 => { t.show("redo", true); d.ask("z", true); if !past.contains(d.me.body.read()) { t.show("wrong", "redo leads to a new text"); return false } }
+            15 => { t.show("copy", true); d.ask("c") }
+            16 => { t.show("cut", true); d.ask("x") }
+            17 => { t.show("paste", clipboard); d.ask("v") }
+            18 => { t.show("select all", true); d.ask("a"); follows = false }
+            19 => { t.show("Tab", true); d.press(.Tab); follows = false }
+            20 | 21 => {
+                let text = ["a", "aé", "a a a a a a a", ""][t.pick(4)]
+                let n = [0u64, text.len()][t.pick(2)].to_u32()
+                t.show("compose", (text.clone(), n))
+                d.send(compose(text, n, n))
+                composing = !text.is_empty() && d.ui.text_input().is_some()
+                unfinished = text.clone()
+                inside = n
+            }
+            22 | 23 => { let text = ["é", "a, a"][t.pick(2)]; t.show("commit", text); d.write(text); composing = false }
+            24 | 25 => {
+                let by = t.pick(300).to_f32() - 150.0
+                t.show("wheel", by.to_i64())
+                d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: by, unit: .Points, phase: .Notch }))
+                follows = false
+            }
+            26 => {
+                let text = d.me.body.text()
+                let edits: Vec<ichor.buffer.Edit> = []
+                let from: u32 = 0
+                for _ in 0..t.pick(3) + 1 {
+                    // Whole lines, or some letters of one.
+                    let line = t.pick(text.lines().to_u64()).to_u32()
+                    let whole = t.pick(2) == 0
+                    let at = text.line_start(line)
+                    if at < from { continue }
+                    let cut = if !whole { 0u32 } else if line + 1 < text.lines() { text.line_start(line + 1) - at } else { text.line_end(line) - at }
+                    edits.push(ichor.buffer.Edit { at, cut, add: random_text(mut t, 20) })
+                    from = at + cut + 1
+                }
+                t.show("the program edits", [(e.at, e.cut, e.add.clone()) for e in edits])
+                d.me.body.edit(edits)
+                d.ui.build(mut d.me, note)
+                follows = false
+            }
+            27 => match t.pick(5) {
+                0 => {
+                    let new = random_text(mut t, 300)
+                    let caret = t.pick(new.len() + 1).to_u32()
+                    d.me.body = ichor.edit.Document.new(new)
+                    past.clear()
+                    d.me.body.place(caret, before: t.pick(2) == 0)
+                    t.show("another document", (new, caret))
+                    d.ui.build(mut d.me, note)
+                    composing = false
+                    follows = false
+                }
+                1 => { d.me.locked = !d.me.locked; t.show("locked", d.me.locked); d.ui.build(mut d.me, note); composing = false; follows = false }
+                2 => { d.me.tall = [30.0f32, 45.0, 52.0, 60.0][t.pick(4)]; t.show("height", d.me.tall.to_i64()); d.ui.build(mut d.me, note); follows = false }
+                3 => { let on = t.pick(2) == 0; away = !on; t.show("the window has the keyboard", on); d.send(.Focused(on)); follows = false }
+                _ => { let ms = [10u64, 60, 700][t.pick(3)]; t.show("wait", ms); d.pass(ms); follows = false }
+            }
+            28 | 29 => {
+                let clicks = (t.pick(3) + 1).to_u8()
+                let (x, y) = (t.pick(56).to_f32(), t.pick(60).to_f32())
+                if y >= d.me.tall { continue }
+                t.show("press", (clicks, x.to_i64(), y.to_i64()))
+                d.point(.Down { button: .Left, clicks }, x, y)
+                down = true
+                follows = false
+            }
+            30 if down => {
+                let (x, y) = (t.pick(80).to_f32() - 10.0, t.pick(140).to_f32() - 40.0)
+                t.show("drag", (x.to_i64(), y.to_i64()))
+                d.point(.Move, x, y)
+                follows = false
+            }
+            31 if down => { t.show("let go", true); d.point(.Up { button: .Left }, 5.0, 5.0); down = false; follows = false }
+            _ => continue
+        }
+        if d.ui.copied is .Some(text) { clipboard = text.clone(); d.ui.copied = .None }
+        if d.ui.wants_paste { d.ui.wants_paste = false; d.send(.Paste(clipboard.clone())) }
+        let now = d.me.body.selection()
+        let wrong = if composing { if what < 22 && !away { shows_unfinished(mut d, unfinished, inside) } else { "" } } else { looks_right(mut d, away) }
+        if stamp != d.me.body.stamp() { past.push(d.me.body.read()) }
+        if wrong.is_empty() && !composing && follows && (now != was || stamp != d.me.body.stamp()) && d.ui.focused() == .Some(d.editor()) && !d.me.locked && !in_view(mut d, read_plain(d)) { wrong = "the caret is out of view" }
+        let e = d.ui.access(d.editor().slot)
+        if e.text != d.me.body.read() || e.selection != (ichor.access.Selection { anchor: now.anchor, caret: now.caret }) { wrong = "a tool hears something else" }
+        d.ui.dirty = false
+        d.ui.build(mut d.me, note)
+        if d.ui.dirty { wrong = "the same state looks different" }
+        if !wrong.is_empty() {
+            t.show("wrong", wrong)
+            return false
+        }
+    }
+    true
+}
+
+test "whatever happens to an editor, it shows its document" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t => anything(mut t) }
+}

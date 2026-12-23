@@ -1,0 +1,161 @@
+namespace ichor.tests
+
+@derive(Copy, Hash, ichor.Action)
+enum Shredding { Delete }
+
+struct Office { log: str = "", font: Sort = .Size, writes: bool = false }
+
+/// A menu, and around it something that takes every key and a shortcut that is a plain letter.
+fn office(mut ui: ichor.Ui, mut me: Office) {
+    try {
+        ui.column() { ui =>
+            ui.on_key() { k => if k.name is .Char { me.log.push("<${k.base}>") }; false }?
+            if me.writes { ui.on_text(ichor.Rect {}) { t => if t is .Insert(what) { me.log.push("+$what") } }? }
+            ui.on_action(Shredding.Delete) { me.log.push("delete ") }?
+            ui.menu("File") { ui =>
+                ui.entry("Open") { me.log.push("open ") }?
+                ui.entry("Save") { me.log.push("save ") }?
+                ui.entry("Sort", disabled: true) { me.log.push("sort ") }?
+                ui.entry("Save as") { me.log.push("save as ") }?
+                ui.entry("new file") { me.log.push("file ") }?
+                ui.entry("New folder") { me.log.push("folder ") }?
+                ui.entry("Size") { me.log.push("size ") }?
+                ui.entry("Écrire") { me.log.push("write ") }?
+                ui.submenu("Move to") { ui =>
+                    ui.entry("Attic") { me.log.push("attic ") }?
+                    ui.entry("Shed") { me.log.push("shed ") }?
+                }
+            }
+            ui.select("Font", mut me.font, [(.Name, "Inter"), (.Size, "Plex"), (.Date, "Lora")])?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Typist { ui: ichor.Ui, me: Office, now: u64 = 0 }
+
+priv fn typist(role: ichor.access.Role, name: str) -> Typist { typist_in(role, name, false) }
+
+priv fn typist_in(role: ichor.access.Role, name: str, writes: bool) -> Typist {
+    let t = Typist { ui: ichor.Ui.new(SPACE), me: Office { writes } }
+    t.ui.bind([ichor.input.Stroke { key: .Char('s') }], Shredding.Delete)
+    t.ui.build(mut t.me, office)
+    let r = t.ui.rect(t.ui.find(role, name) ?? t.ui.tree.root())
+    for kind in [ichor.event.PointerKind.Down { button: LEFT, clicks: 1 }, .Up { button: LEFT }, .Leave] {
+        t.ui.handle(mut t.me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: r.x + 3.0, y: r.y + 3.0 } }), office)
+    }
+    t
+}
+
+/// Types one key after the other, a tenth of a second apart, and returns the name of what has the focus.
+priv fn Typist.type_all(mut t: Typist, letters: str) -> str {
+    for c in letters.chars() {
+        t.now += 100_000_000
+        let text = std.text.from_scalar(c)
+        t.ui.handle(mut t.me, t.now, .Key(ichor.event.Key { down: true, name: .Char, base: text.lower(), text }), office)
+    }
+    t.holder()
+}
+
+priv fn Typist.press(mut t: Typist, name: ichor.event.KeyName) {
+    t.now += 100_000_000
+    t.ui.handle(mut t.me, t.now, .Key(ichor.event.Key { down: true, name }), office)
+}
+
+priv fn Typist.holder(t: Typist) -> str { match t.ui.focused() { .Some(id) => t.ui.label(id.slot).to_owned(), .None => "" } }
+
+test "letters typed quickly take the focus to the entry that begins with them" {
+    for (letters, name) in [
+        ("s", "Save"), ("S", "Save"), ("save", "Save"), ("save ", "Save as"), ("save a", "Save as"), ("si", "Size"), ("é", "Écrire"), ("NEW FO", "New folder")
+        // The disabled one is not there, and a letter that leads nowhere is left out.
+        ("so", "Save"), ("sxi", "Size"), ("x", "Open"), ("m", "Move to")
+        // One letter again goes on to the next, and around.
+        ("ss", "Save as"), ("sss", "Size"), ("ssss", "Save"), ("sSs", "Size"), ("nn", "New folder"), ("oo", "Open")
+    ] {
+        let t = typist(.Button, "File")
+        assert t.type_all(letters) == name
+        // Nothing around the menu has heard of a letter, and nothing was picked.
+        assert t.me.log == "" && t.ui.find(.Button, "Save").is_some()
+        t.press(.Enter)
+        assert t.ui.find(.Button, "Save").is_some() == (name == "Move to")
+    }
+}
+
+test "after a pause, or a key that moves the focus, letters begin a new word" {
+    let t = typist(.Button, "File")
+    assert t.type_all("s") == "Save"
+    t.now += 899_999_999
+    assert t.type_all("i") == "Size"
+    t.now += 900_000_000
+    assert t.type_all("n") == "new file"
+    t.press(.Down)
+    // "ns" would lead nowhere.
+    assert t.holder() == "New folder" && t.type_all("s") == "Size"
+}
+
+test "Space picks an entry unless it goes on with a name" {
+    let t = typist(.Button, "File")
+    let _ = t.type_all("n ")
+    assert t.me.log == "file " && t.ui.find(.Button, "Save").is_none()
+    let t = typist(.Button, "File")
+    assert t.type_all("new ") == "new file" && t.me.log == ""
+    t.press(.Down)
+    let _ = t.type_all(" ")
+    assert t.me.log == "folder "
+}
+
+test "letters stay in the submenu and in the menu of a select that is open" {
+    let t = typist(.Button, "File")
+    let _ = t.type_all("m")
+    t.press(.Right)
+    assert t.type_all("s") == "Shed" && t.type_all("o") == "Shed"
+    t.press(.Left)
+    assert t.type_all("s") == "Save" && t.me.log == ""
+    let t = typist(.Select, "Font")
+    assert t.holder() == "Plex" && t.type_all("l") == "Lora" && t.me.font == .Size
+    t.press(.Enter)
+    assert t.me.font == .Date && t.holder() == "Font"
+    // The select is closed now, and its letters go on.
+    assert t.type_all("ip") == "Font" && t.me.font == .Date && t.ui.find(.Radio, "Inter").is_none() && t.me.log == "<i><p>"
+}
+
+test "a menu keeps letters from the text and the shortcuts around it, and gives them back" {
+    let t = typist_in(.Button, "File", true)
+    let _ = t.type_all("os")
+    assert t.me.log == "" && t.ui.text_input().is_none()
+    t.press(.Escape)
+    assert t.ui.text_input().is_some()
+    let _ = t.type_all("os")
+    assert t.me.log == "<o>+odelete "
+}
+
+test "a letter brings an entry into view" {
+    let faces: Vec<(u64, str)> = []
+    for i in 0..60 { faces.push((i, "Face $i")) }
+    let me = Faces { at: 0, all: move faces }
+    let ui = ichor.Ui.new(SPACE)
+    ui.build(mut me, many_faces)
+    let _ = ui.click(mut me, ui.find(.Select, "Face") ?? ui.tree.root(), many_faces)
+    assert !ui.is_in_sight(ui.find(.Radio, "Face 47") ?? ui.tree.root())
+    for c in ["f", "a", "c", "e", " ", "4", "7"] { ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Char, base: c.clone(), text: c.clone() }), many_faces) }
+    let to = ui.find(.Radio, "Face 47") ?? ui.tree.root()
+    assert ui.focused() == .Some(to) && ui.is_in_sight(to) && me.at == 0
+}
+
+test "two states are the same once the word is over" {
+    let (typed, moved) = (typist(.Button, "File"), typist(.Button, "File"))
+    assert typed.type_all("s") == "Save"
+    moved.press(.Down)
+    assert typed.ui.kept(typed.now) != moved.ui.kept(moved.now)
+    let later = typed.now + 1_000_000_000
+    typed.ui.wake(mut typed.me, later, office)
+    moved.ui.wake(mut moved.me, later, office)
+    assert typed.ui.kept(later) == moved.ui.kept(later)
+}
+
+test "a word ends in time after the clock was moved back" {
+    let t = typist(.Button, "File")
+    assert t.type_all("s") == "Save"
+    t.ui.rebase(t.now)
+    t.now = 900_000_000
+    assert t.type_all("n") == "new file"
+}
