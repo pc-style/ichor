@@ -1,0 +1,251 @@
+namespace ichor.buffer.tests
+
+priv fn caret(at: u32) -> ichor.buffer.Selection { ichor.buffer.Selection { anchor: at, caret: at } }
+
+/// Types `text` one character at a time at every caret.
+priv fn type_at(mut b: ichor.buffer.Buffer, mut carets: Vec<ichor.buffer.Selection>, text: str) {
+    for c in text.chars() {
+        let edits: Vec<ichor.buffer.Edit> = []
+        for s in carets { edits.push(ichor.buffer.Edit { at: std.num.min(s.anchor, s.caret), cut: std.num.max(s.anchor, s.caret) - std.num.min(s.anchor, s.caret), add: std.text.from_scalar(c) }) }
+        b.apply(edits, .Typing, mut carets)
+    }
+}
+
+priv fn erase(mut b: ichor.buffer.Buffer, mut carets: Vec<ichor.buffer.Selection>, n: u64) {
+    for _ in 0..n {
+        let edits: Vec<ichor.buffer.Edit> = [ichor.buffer.Edit { at: s.caret - 1, cut: 1 } for s in carets]
+        b.apply(edits, .DeleteBack, mut carets)
+    }
+}
+
+/// The text after each undo, until there is nothing left to undo.
+priv fn undone(mut b: ichor.buffer.Buffer) -> Vec<str> {
+    let out: Vec<str> = []
+    while b.undo().is_some() { out.push(read_all(b.text())) }
+    out
+}
+
+test "typing is undone by words, and deleting and moving away start anew" {
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    type_at(mut b, mut carets, "one two  three\nfour")
+    assert carets == [caret(19)]
+    assert undone(mut b) == ["one two  three", "one two  ", "one two", "one", ""]
+    while b.redo().is_some() {}
+    assert read_all(b.text()) == "one two  three\nfour"
+
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    type_at(mut b, mut carets, "abcd")
+    erase(mut b, mut carets, 2)
+    type_at(mut b, mut carets, "x")
+    carets = [caret(0)]
+    type_at(mut b, mut carets, "y")
+    assert read_all(b.text()) == "yabx"
+    assert undone(mut b) == ["abx", "ab", "abcd", ""]
+}
+
+test "Enter starts a group with the line break of Windows too" {
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    type_at(mut b, mut carets, "ab")
+    b.apply([ichor.buffer.Edit { at: 2, add: "\r\n" }], .Typing, mut carets)
+    type_at(mut b, mut carets, "cd")
+    assert undone(mut b) == ["ab", ""]
+}
+
+test "what is typed after an undo is a group of its own, and ends the redo" {
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    type_at(mut b, mut carets, "ab cd")
+    let back = b.undo() ?? []
+    assert back == [caret(2)]
+    type_at(mut b, mut back, "e")
+    assert read_all(b.text()) == "abe" && b.redo().is_none()
+    assert undone(mut b) == ["ab", ""]
+}
+
+test "several carets type at once, and undo brings them back with their selections" {
+    let b = ichor.buffer.Buffer.new("red\nred\nred\n")
+    // The first selection is made backward, the last is only a caret.
+    let start: Vec<ichor.buffer.Selection> = [ichor.buffer.Selection { anchor: 3, caret: 0 }, ichor.buffer.Selection { anchor: 4, caret: 7 }, caret(8)]
+    let carets = start.clone()
+    type_at(mut b, mut carets, "blue")
+    assert read_all(b.text()) == "blue\nblue\nbluered\n"
+    assert carets == [caret(4), caret(9), caret(14)]
+    assert b.undo() == .Some(start) && read_all(b.text()) == "red\nred\nred\n"
+    assert b.redo() == .Some(carets) && read_all(b.text()) == "blue\nblue\nbluered\n"
+}
+
+test "typing goes on between two brackets once the buffer knows where the caret went" {
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    b.apply([ichor.buffer.Edit { at: 0, add: "()" }], .Typing, mut carets)
+    carets = [caret(1)]
+    b.put_carets(carets)
+    type_at(mut b, mut carets, "x")
+    assert read_all(b.text()) == "(x)" && undone(mut b) == [""]
+}
+
+test "a range keeps to its text, and is gone with it" {
+    let b = ichor.buffer.Buffer.new("let value = 1")
+    let from = ichor.buffer.Marks { at: [4], side: .After, revision: 0 }
+    let to = ichor.buffer.Marks { at: [9], side: .Before, revision: 0 }
+    let none: Vec<ichor.buffer.Selection> = []
+    // Next to it on both sides, and inside it.
+    b.apply([ichor.buffer.Edit { at: 4, add: "my " }, ichor.buffer.Edit { at: 6, add: "__" }, ichor.buffer.Edit { at: 9, add: ": u8" }], .Other, mut none)
+    assert read_all(b.text()) == "let my va__lue: u8 = 1"
+    assert from.follow(b) && to.follow(b) && from.at == [7] && to.at == [14]
+    b.apply([ichor.buffer.Edit { at: 5, cut: 11, add: "x" }], .Other, mut none)
+    assert from.follow(b) && to.follow(b) && from.at[0] >= to.at[0]
+}
+
+priv fn wide(n: u64, letter: str) -> str {
+    let out = ""
+    for _ in 0..n { out.push(letter) }
+    out
+}
+
+test "a worker that fell too far behind gets the whole text, and then only changes again" {
+    let b = ichor.buffer.Buffer.new("start\n")
+    let none: Vec<ichor.buffer.Selection> = []
+    let worker = b.text().to_owned()
+    let mark = ichor.buffer.Marks { at: [6], side: .After, revision: 0 }
+    let line = "0123456789abcde\n"
+    let add = wide(200_000, line)
+    b.apply([ichor.buffer.Edit { at: 0, add: add.clone() }], .Other, mut none)
+    assert !b.since(0).is_whole()
+    b.apply([ichor.buffer.Edit { at: 3, cut: 1, add: move add }], .Other, mut none)
+    let news = b.since(worker.revision)
+    assert news.is_whole() && news.from == 0
+    worker.follow(move news)
+    assert worker == b.text() && worker.revision == 2 && worker.lines() == 400_002
+    // A mark cannot come along that way, and says so.
+    assert !mark.follow(b) && mark.at == [6] && mark.revision == 0
+
+    b.apply([ichor.buffer.Edit { at: 1, add: "é" }], .Other, mut none)
+    let news = b.since(worker.revision)
+    assert !news.is_whole()
+    worker.follow(move news)
+    assert worker == b.text() && worker.revision == 3
+}
+
+test "the oldest changes cannot be undone once they take too much room, but the last one always can" {
+    let b = ichor.buffer.Buffer.new("")
+    let carets: Vec<ichor.buffer.Selection> = [caret(0)]
+    for letter in ["a", "b", "c", "d"] {
+        b.apply([ichor.buffer.Edit { at: 0, cut: b.text().len(), add: wide(25_000_000, letter) }], .Other, mut carets)
+        carets = [caret(7), caret(b.text().len() / 2)]
+    }
+    // The first took 25 MB and the others 50 MB each, for what went and what came.
+    type_at(mut b, mut carets, "x")
+    assert b.undo() == .Some([caret(7), caret(12_500_000)])
+    assert b.undo() == .Some([caret(7), caret(12_500_000)]) && b.undo().is_none()
+    assert b.text() == ichor.buffer.Text.new(wide(25_000_000, "c"))
+    assert b.redo() == .Some([caret(25_000_000), caret(25_000_000)]) && b.redo().is_some() && b.redo().is_none()
+}
+
+priv fn swap(at: u32, cut: u32) -> ichor.buffer.Edit { ichor.buffer.Edit { at, cut, add: "x" } }
+
+test "edits that would damage the text are known before anything changes" {
+    let b = ichor.buffer.Buffer.new("aé🙂b")
+    assert b.fault([swap(0, 1), swap(1, 2), swap(3, 4), swap(8, 0)]) is .None
+    assert b.fault([swap(1, 2), swap(0, 1)]) == .Some(.OutOfOrder)
+    assert b.fault([swap(0, 3), swap(1, 2)]) == .Some(.OutOfOrder)
+    // One byte is in both.
+    assert b.fault([swap(0, 1), swap(0, 1)]) == .Some(.OutOfOrder)
+    assert b.fault([swap(2, 0)]) == .Some(.SplitsCharacter) && b.fault([swap(3, 2)]) == .Some(.SplitsCharacter)
+    assert b.fault([swap(7, 2)]) == .Some(.PastEnd) && b.fault([swap(9, 0)]) == .Some(.PastEnd)
+    assert b.fault([swap(std.u32.MAX, std.u32.MAX)]) == .Some(.PastEnd)
+}
+
+test "copies of different age come to the same text" {
+    let b = ichor.buffer.Buffer.new("ab")
+    let none: Vec<ichor.buffer.Selection> = []
+    let early = b.text().to_owned()
+    b.apply([swap(1, 0)], .Other, mut none)
+    let late = b.text().to_owned()
+    b.apply([swap(1, 0)], .Other, mut none)
+    early.follow(b.since(0))
+    late.follow(b.since(1))
+    assert early == late && read_all(late) == "axxb"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ask(b: ichor.buffer.Buffer, mut m: ichor.buffer.Marks, mut out: str) -> u32 {
+    let n: u32 = 0
+    for line in 0..b.text().lines() {
+        b.text().line(line, mut out)
+        let at = b.text().offset(ichor.buffer.Place { line, column: 7 })
+        n += b.text().place(at).column
+    }
+    let _ = m.follow(b)
+    n
+}
+
+test "reading lines, finding places and moving marks allocate nothing" {
+    let b = ichor.buffer.Buffer.new(wide(500, "0123456789abcde\n"))
+    let none: Vec<ichor.buffer.Selection> = []
+    b.apply([swap(0, 0), swap(4000, 1)], .Other, mut none)
+    let m = ichor.buffer.Marks { at: [10, 5000], side: .After, revision: 0 }
+    let out = ""
+    out.reserve(100)
+    assert ask(b, mut m, mut out) == 500 * 7 && m.at == [11, 5001]
+}
+
+priv fn pages(t: ichor.buffer.Text) -> u64 {
+    let n: u64 = 0
+    let at: u32 = 0
+    while at < t.len() { at += t.part(at).len.to_u32(); n += 1 }
+    n
+}
+
+/// Types words of seven letters with a space after each, in the middle of the text.
+priv fn type_words(mut b: ichor.buffer.Buffer, mut carets: Vec<ichor.buffer.Selection>, mut edits: Vec<ichor.buffer.Edit>, letters: u64) {
+    for k in 0..letters {
+        edits[0].at = carets[0].caret
+        edits[0].add = if k % 8 == 7 { " " } else { "é" }
+        b.apply(edits, .Typing, mut carets)
+    }
+}
+
+test "a typed letter allocates only when it starts a new page" {
+    let b = ichor.buffer.Buffer.new(wide(500, "0123456789abcde\n"))
+    let carets: Vec<ichor.buffer.Selection> = [caret(4000)]
+    let edits: Vec<ichor.buffer.Edit> = [ichor.buffer.Edit { at: 0 }]
+    // By then the buffer has begun to forget its oldest changes, and its lists have the room they need.
+    type_words(mut b, mut carets, mut edits, 90_000)
+    let copy = b.text().to_owned()
+    type_words(mut b, mut carets, mut edits, 10_000)
+    let had = pages(b.text())
+    let before = std.perf.heap_allocs()
+    type_words(mut b, mut carets, mut edits, 20_000)
+    let spent = std.perf.heap_allocs() - before
+    // The page itself, and the text that moves to it.
+    assert spent == 2 * (pages(b.text()) - had) && spent < 100
+    let news = b.since(copy.revision)
+    assert !news.is_whole() && b.since(0).is_whole()
+    copy.follow(move news)
+    assert copy == b.text()
+}
+
+test "pages stay small, and what is cut makes room for what comes" {
+    let b = ichor.buffer.Buffer.new("")
+    let none: Vec<ichor.buffer.Selection> = []
+    b.apply([ichor.buffer.Edit { at: 0, add: wide(20_000, "0123456789abcde\n") }], .Other, mut none)
+    let full = pages(b.text())
+    let at: u32 = 0
+    while at < b.text().len() {
+        assert b.text().part(at).len <= 2048
+        at += b.text().part(at).len.to_u32()
+    }
+    let _ = b.undo()
+    let _ = b.redo()
+    let before = std.perf.heap_allocs()
+    for _ in 0..5 { let _ = b.undo(); let _ = b.redo() }
+    assert std.perf.heap_allocs() - before < full / 4 && pages(b.text()) == full
+    // Two letters are left of every line.
+    let cuts: Vec<ichor.buffer.Edit> = [ichor.buffer.Edit { at: k * 16 + 1, cut: 14 } for k in 0..20_000u32]
+    b.apply(cuts, .Other, mut none)
+    assert b.text().len() == 40_000 && pages(b.text()) < full / 4
+}
