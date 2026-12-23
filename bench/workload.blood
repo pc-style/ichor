@@ -1,0 +1,114 @@
+/// Workloads as data: what is on screen, and the events that arrive. Nothing here knows how a frame
+/// is made, so the same rows can drive single packages, the whole runtime, or another framework.
+namespace ichor.bench
+
+/// What a workload shows.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Content {
+    /// A list of `rows` rows, `height` points each, with an icon, a name, a number and a status. Only the
+    /// rows in the window exist as nodes.
+    Rows { rows: u64, height: f32 }
+    /// A document of `lines` lines, each of `spans` colored spans, with line numbers.
+    Code { lines: u64, spans: u64 }
+    /// `depth` boxes inside each other, each with `leaves` texts beside the next box.
+    Nest { depth: u64, leaves: u64 }
+    /// A sidebar of 30 names and `cards` cards with a title, a paragraph and two buttons.
+    Cards { cards: u64 }
+    /// `count` small boxes, a multiple of 50, that a spring each moves to a new place twice a second.
+    Springs { count: u64 }
+    /// The screen `lab/reuse/ui_frame` measures `pkg/ui` with, box for box: a scrolling page of `cards`
+    /// cards, each with `rows` rows of a switch, two texts, a badge and a button. 60 cards of 8 rows are
+    /// 5,283 nodes and 2,040 texts. Without `letters` every text is empty and takes the same room, which
+    /// shows what drawing a block for each character costs.
+    Settings { cards: u64, rows: u64, letters: bool }
+}
+
+/// What happens before each frame.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Script {
+    /// The wheel turns by `step`, down for half the period and then back up.
+    Scroll { step: f32, unit: ichor.event.WheelUnit }
+    /// A character is typed in the middle of the window for half the period, and then deleted again.
+    Type
+    /// The view runs again and describes what it described before.
+    Same
+    /// One leaf changes: the deepest text, or one switch flips.
+    Change
+    /// The pointer goes back and forth between the first two "Edit" buttons.
+    Hover
+    /// The window gets narrower by `step` points for half the period, and then wider again.
+    Resize { step: f32 }
+    /// Only time passes, one frame at 120 Hz. The view runs twice a period.
+    Wait
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Workload {
+    pub name: str
+    /// The window's size in points, and its pixels per point.
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub content: Content
+    pub script: Script
+    /// After this many frames everything is where it started.
+    pub period: u64
+}
+
+/// The nanoseconds between two frames at 120 Hz.
+pub const PERIOD_NS: u64 = 8_333_333
+
+/// The id of the one window every workload has.
+pub const WINDOW: ichor.event.WindowId = ichor.event.WindowId { slot: 0, gen: 0 }
+
+/// Every workload, in the order they are reported. The code windows show 100 lines of 18 points.
+pub fn workloads() -> Vec<Workload> {
+    [
+        Workload { name: "scroll-list", width: 1200.0, height: 1000.0, scale: 2.0, content: .Rows { rows: 10_000, height: 24.0 }, script: .Scroll { step: 3.0, unit: .Lines }, period: 40 }
+        Workload { name: "scroll-code", width: 1200.0, height: 1800.0, scale: 2.0, content: .Code { lines: 5_000, spans: 20 }, script: .Scroll { step: 1.0, unit: .Lines }, period: 40 }
+        Workload { name: "type", width: 1200.0, height: 1800.0, scale: 2.0, content: .Code { lines: 5_000, spans: 20 }, script: .Type, period: 40 }
+        Workload { name: "deep-change", width: 1200.0, height: 1000.0, scale: 2.0, content: .Nest { depth: 100, leaves: 50 }, script: .Change, period: 40 }
+        Workload { name: "resize", width: 1200.0, height: 1000.0, scale: 2.0, content: .Cards { cards: 200 }, script: .Resize { step: 10.0 }, period: 40 }
+        Workload { name: "springs", width: 1200.0, height: 1000.0, scale: 2.0, content: .Springs { count: 1_000 }, script: .Wait, period: 120 }
+        settings("same", .Same, true)
+        settings("same-no-text", .Same, false)
+        settings("flip", .Change, true)
+        settings("hover", .Hover, true)
+        settings("scroll", .Scroll { step: 10.0, unit: .Points }, true)
+        settings("narrow", .Resize { step: 1.0 }, true)
+    ]
+}
+
+priv fn settings(name: str, script: Script, letters: bool) -> Workload {
+    Workload { name: "settings-$name", width: 900.0, height: 900.0, scale: 2.0, content: .Settings { cards: 60, rows: 8, letters }, script, period: 40 }
+}
+
+/// What arrives before frame `i`. Frame `i + period` gets the same event, at a later time.
+pub fn Workload.event(w: Workload, i: u64) -> ichor.event.Event {
+    let at = (i + 1) * PERIOD_NS
+    let turn = i % w.period
+    let back = turn >= w.period / 2
+    let middle = ichor.core.Point { x: w.width / 2.0, y: w.height / 2.0 }
+    let what: ichor.event.WindowEvent = match w.script {
+        .Scroll { step, unit } => {
+            // `dy` says how far the content moves, so scrolling down is negative.
+            let dy = if back { step } else { -step }
+            ichor.event.WindowEvent.Wheel(ichor.event.Wheel { at: middle, dx: 0.0, dy, unit, phase: .Notch })
+        }
+        .Type => if back {
+            ichor.event.WindowEvent.Key(ichor.event.Key { down: true, name: .Backspace })
+        } else {
+            ichor.event.WindowEvent.Key(ichor.event.Key { down: true, name: .Char, base: "x", text: "x" })
+        }
+        .Same | .Change => return ichor.event.Event.App { at, what: .Wake }
+        // The centers of the two buttons, in window points.
+        .Hover => ichor.event.WindowEvent.Pointer(ichor.event.Pointer { kind: .Move, at: ichor.core.Point { x: 830.0, y: if i % 2 == 0 { 119.0 } else { 171.0 } } })
+        .Resize { step } => {
+            let steps = if back { w.period - 1 - turn } else { turn + 1 }
+            let size = ichor.core.Size { w: w.width - step * steps.to_f32(), h: w.height }
+            ichor.event.WindowEvent.Resized(ichor.event.Metrics { size, scale: w.scale })
+        }
+        .Wait => ichor.event.WindowEvent.Frame(ichor.event.Frame { target: at, period: PERIOD_NS })
+    }
+    ichor.event.Event.Window { id: WINDOW, at, what }
+}
