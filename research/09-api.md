@@ -417,7 +417,7 @@ A row that shows takes 24 bytes. Opening and closing move those after it, which 
 
 What Blood refuses: a block cannot be handed on to a second function (`block_expand`), so `pick` asks for children in a loop, as `Chosen.pick` does. For the same reason `Outline.find` cannot call `Chosen.find` (`call_aliases`), and has the same loop. The block can use other fields, such as `me.all`, but no method of all of `me`.
 
-A branch that has its own key among the rows inside it opens without end. Each key may show once, as in a list, and nothing checks that yet when a branch opens.
+**A branch does not open inside itself.** Each key may show once, as in a list, but data can be wrong, and a link can lead back up. `fill` and `pick` leave a row closed when an open branch around it has the same key. They compare only with the branches around, so that costs by the depth. Both rows count as chosen then, and `check_keys` finds them in a test.
 
 Not there: dragging rows, and opening a branch together with all that is in it.
 
