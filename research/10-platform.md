@@ -91,6 +91,18 @@ Both keys go to the program before AppKit's menu sees them, and `Platform.leave_
 
 In Ichor we did not try Command-M in an unfinished word or under a dialog to save.
 
+Whether "Save changes?" starts with the ring on "Save" depends on how it opened, because Enter must not answer what nobody chose. AppKit handles a click on the close button or in the menu bar itself, so `Ui` never sees the pointer. It takes `CloseRequested` and `WindowEvent.Action` for a click, unless the event right before was a key that it left to the system (verified, macOS 27.3.1, `lab/guide_files` and `lab/studio`):
+
+| Opened by | Ring | Enter |
+|---|---|---|
+| Command-W | On "Save" | Saves |
+| The close button, "Close" or "Close Tab" in the menu bar | None | Does nothing until Tab |
+| Command-Q | On "Save" if the user typed last | Saves |
+
+`QuitRequested` does not say how the user quit. After typing, "Quit" chosen with the mouse and a logout therefore show the ring too (read from the code, not tried).
+
+`lab/studio` binds Command-W to "Close Tab". The key closed tabs and asked about an unsaved one. With no tab left it did nothing, and the window stayed.
+
 One difference is left: AppKit disables "Close" and the close button under a sheet. Ichor's modal leaves both enabled, and they ask `ui.before_close` as always.
 
 A window in the Dock comes back by a click there, from the Window menu, and by itself when somebody quits and it has a question. "Close All" (Command-Option-W) presses every close button at once: the window without unsaved work closed while the other one asked.
