@@ -153,7 +153,7 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - A table against `Simple`, which chooses rows one key at a time: clicks, keys, letters and the menu of a row, while rows are sorted, filtered and removed, and the edges of columns that come and go. It found keys that chose rows behind an open menu (`table_random_tests.blood`, where each `FAULT` marks a step that is left out until that is fixed).
 - Pictures in rows, in a menu and in boxes that fade out, at changing sizes and scales, with every third frame lost: no fault (`image_random_tests.blood`).
 - The lines under what a check has found against the letters one by one: old answers, undoing, unfinished text, changes by the program, a lock, other documents and the wheel. A row that is empty but for unfinished text gets no line from a note around it (`note_tests.blood`, marked `FAULT`). `put_notes` also takes the answer about another document, if this one had at least as many changes.
-- The two panes of `lab/guide_panes`, whose divider `prove` drags by 20 points: 672 states in 0.9 seconds, and 38 with `drag: 1000`. A divider between two panes that take shares lands up to 1/64 point beside the pointer, so there a drag and the way back often make a new screen, and exploring did not end within 5,000.
+- The two panes of `lab/guide_panes`, whose divider `prove` drags by 20 points: 672 states in 0.9 seconds, and 38 with `drag: 1000`. Two panes that take shares, in a window 801 wide, have 127 states, and three have 1,510 with `drag: 150`. Exploring those ends because a drag and the way back give the same number again.
 
 ## What the runtime has to guarantee
 
