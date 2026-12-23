@@ -1,0 +1,112 @@
+/// A list of notes, and a window for each note that is open. Every window shows the same counts. The
+/// main window can be told to ask before it closes, and a note can start a job of its own.
+namespace lab.language_windows
+
+@derive(Copy, Eq)
+enum Win { Main, Note(u64) }
+
+struct Note { id: u64, name: str, count: u64 = 0, open: bool = false }
+
+@derive(Copy, Eq, Hash)
+enum Job { Nap(u64) }
+@derive(Copy)
+enum Reply { Slept(u64) }
+
+struct App {
+    main: bool = true
+    notes: Vec<Note>
+    careful: bool = false
+    asking: bool = false
+    asks: ichor.work.Asks<Job>
+}
+
+impl ichor.app.Windows<Win> for App {
+    fn list_windows(me: App, mut out: Vec<ichor.app.OpenWindow<Win>>) {
+        if me.main { out.push(ichor.app.OpenWindow { at: .Main, options: ichor.platform.WindowOptions { title: "Notes", size: ichor.core.Size { w: 360.0, h: 320.0 } } }) }
+        for n in me.notes {
+            if n.open { out.push(ichor.app.OpenWindow { at: .Note(n.id), options: ichor.platform.WindowOptions { title: "${n.name}: ${n.count}", size: ichor.core.Size { w: 260.0, h: 200.0 } } }) }
+        }
+    }
+    fn view_window(mut me: App, mut ui: ichor.Ui, at: Win) {
+        match at {
+            .Main => main_view(mut ui, mut me)
+            .Note(id) => { for i in 0..me.notes.len() { if me.notes[i].id == id { note_view(mut ui, mut me.notes[i], mut me.asks) } } }
+        }
+    }
+    fn close_window(mut me: App, at: Win) {
+        match at {
+            .Main => { if me.careful { me.asking = true } else { me.main = false } }
+            .Note(id) => { for n in mut me.notes { if n.id == id { n.open = false } } }
+        }
+    }
+}
+
+impl ichor.work.Program<Job, Reply> for App {
+    fn take_asks(mut me: App) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: App, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Reply) {
+        let .Slept(ms) = answer
+        let _ = kept.answer(ticket, ms)
+    }
+}
+
+fn main_view(mut ui: ichor.Ui, mut me: App) {
+    try {
+        ui.column(gap: 8.0) { ui =>
+            if me.asking {
+                ui.text("Close this window?")
+                ui.row(gap: 8.0) { ui =>
+                    ui.button("Close it") { me.main = false }?
+                    ui.button("Keep it") { me.asking = false }?
+                }
+            }
+            for i in 0..me.notes.len() {
+                ui.keyed(me.notes[i].id) { ui =>
+                    ui.row(gap: 8.0) { ui =>
+                        ui.button(if me.notes[i].open { "Close" } else { "Open" }) { me.notes[i].open = !me.notes[i].open }?
+                        ui.text("${me.notes[i].name}: ${me.notes[i].count}")
+                    }
+                }
+            }
+            ui.button(if me.careful { "Asks before closing" } else { "Closes at once" }) { me.careful = !me.careful }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn note_view(mut ui: ichor.Ui, mut n: Note, mut asks: ichor.work.Asks<Job>) {
+    try {
+        ui.column(gap: 8.0) { ui =>
+            ui.text("${n.name}: ${n.count}")
+            ui.button("Count") { n.count += 1 }?
+            ui.local<ichor.work.Fetch<u64>>() { ui, nap =>
+                ui.button("Work for 3 s") { nap.ask(mut asks, Job.Nap(3000)) }?
+                ui.text(match nap { .Idle => "no work", .Waiting(_) => "working", .Ready(ms) => "worked for $ms ms" })
+            }
+            ui.button("Close") { n.open = false }?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+fn say(s: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$s\n") }
+
+fn work(job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let .Nap(ms) = job
+    let begun = std.sys.Clock.now()
+    let cut = stop.token().wait_timeout(ms * 1_000_000)
+    say("job of $ms ms ${if cut { "was cancelled" } else { "ended" }} after ${(std.sys.Clock.now() - begun) / 1_000_000} ms")
+    .Slept(ms)
+}
+
+fn start() -> App {
+    App { notes: [Note { id: 1, name: "Milk" }, Note { id: 2, name: "Eggs", open: true }, Note { id: 3, name: "Tea" }], asks: ichor.work.Asks.new() }
+}
+
+/// Start it in the repository, where it finds the font.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+        let end = ichor.work.staff<Job, Reply, App>({ orders, done =>
+            ichor.work.serve(4, orders, done) { move job, stop => work(job, stop) }
+        }) { desk => ichor.desktop.run_windows_jobs<App, Win, Job, Reply>(start(), move setup, mut desk)? }
+        for n in end.notes { say("${n.name}: ${n.count}") }
+    }
+}
