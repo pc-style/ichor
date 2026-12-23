@@ -56,12 +56,12 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **A container says what it is** with `ui.role(.Checkbox, task.title, value: .Checked(task.done))`. Screen readers and tests read the same entry, so a test finds a control by the name a user hears. `ichor.access.Role` is the only list of roles.
 
-**A text field edits text that the application owns.** `ui.field("Email", mut me.email)?` takes typing, input methods, the mouse, the clipboard and undo. The field itself keeps the caret, the selection, what an input method has not finished, and up to 64 KB of steps to undo. Those steps are dropped when the program changes the text. Up, Down, Enter and Escape go on to the containers around the field, so a search field can move through its results. A field holds one line and shapes all of it again for each letter: 44 us with 20 characters, 2 ms with 5,000. A text editor needs something else, which `ichor.buffer` will hold.
+**A text field edits text that the application owns.** `ui.field("Email", mut me.email)?` takes typing, input methods, the mouse, the clipboard and undo. The field itself keeps the caret, the selection, what an input method has not finished, and up to 64 KB of steps to undo. Those steps are dropped when the program changes the text. Up, Down, Enter and Escape go on to the containers around the field, so a search field can move through its results. `focus: true` gives a field the focus when it appears, and a `FocusTarget` in the state lets a handler send the focus there later. A field holds one line and shapes all of it again for each letter: 44 us with 20 characters, 2 ms with 5,000. A text editor needs something else, which `ichor.buffer` will hold.
 
 **A list draws only the rows near the viewport.** `ui.list(mut me, count, { me, i => key }) { ui, me, i => .. }` keeps no table of heights. It remembers one row in view and where that row sits, and lays out the others from there, so nothing that happens further up moves what the user reads. With 100,000 rows a wheel step takes 0.3 ms and a jump to rows that were never shown takes 3 ms, mostly to shape their text (`lab/perf-controls`).
 
 - Two rows never share a key, and a key stays with its row when rows move.
-- `ui.local` state in a row is dropped when the row is out of view, unless the row has the focus, is pressed, or has a popover or a modal open. What has to last belongs in the application's state.
+- `ui.local` state in a row is dropped when the row is out of view, unless the row has the focus or gets it back from a menu, is pressed, or has a popover or a modal open. What has to last belongs in the application's state.
 - `ListTarget.row` brings a row into view by its index. `ListTarget.key` may ask for the key of every row.
 - When the row that the list holds is gone, the list asks for every key once. That takes 13 ms with 1,000,000 rows.
 
