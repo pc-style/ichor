@@ -1,0 +1,124 @@
+/// What a run measured, and the rule that says whether it got worse.
+namespace ichor.bench
+
+/// One phase over a whole period of a workload.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Cost {
+    pub phase: ichor.perf.Phase
+    /// Exact: the same binary gives the same number every time.
+    pub instructions: u64
+    pub allocs: u64
+    /// The fastest period. It says how long the phase takes here, and is never compared. It is 0 when
+    /// nobody reported the phase to `ichor.perf`, and then its time is part of the input phase.
+    pub ns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Outcome {
+    pub workload: Workload
+    pub nodes: u64
+    pub draws: u64
+    pub uploaded: u64
+    /// By `Phase.index`.
+    pub costs: Vec<Cost>
+    /// Wall time of whole frames.
+    pub frame: ichor.perf.Spread
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report { pub outcomes: Vec<Outcome> }
+
+/// Something that costs more than in the baseline.
+@derive(Eq, Show)
+pub struct Regression {
+    pub workload: str
+    pub phase: ichor.perf.Phase
+    pub what: Measure
+    pub was: u64
+    pub now: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Measure { Instructions, Allocations }
+
+/// Fewer extra instructions per frame than this are not a regression. They take about 50 ns.
+pub const SLACK: u64 = 200
+
+pub fn Report.find(r: Report, name: str) -> Option<u64> {
+    for i in 0..r.outcomes.len() { if r.outcomes[i].workload.name == name { return .Some(i) } }
+    .None
+}
+
+/// Lists what got worse: a phase that allocates more, or takes over 1% and over `SLACK` more
+/// instructions. A workload that is new or was redefined has nothing to be compared with.
+pub fn Report.regressions(now: Report, base: Report) -> Vec<Regression> {
+    let found: Vec<Regression> = []
+    for o in now.outcomes {
+        let k = base.find(o.workload.name) ?? continue
+        if base.outcomes[k].workload != o.workload { continue }
+        for c in o.costs {
+            let was = base.outcomes[k].costs[c.phase.index()]
+            if c.allocs > was.allocs {
+                found.push(Regression { workload: o.workload.name.clone(), phase: c.phase, what: .Allocations, was: was.allocs, now: c.allocs })
+            }
+            if c.instructions * 100 > was.instructions * 101 && c.instructions > was.instructions + SLACK * o.workload.period {
+                found.push(Regression { workload: o.workload.name.clone(), phase: c.phase, what: .Instructions, was: was.instructions, now: c.instructions })
+            }
+        }
+    }
+    found
+}
+
+/// The report as a table, one row for each phase, per frame. `base` adds the change in instructions.
+pub fn Report.table(r: Report, base: Option<Report>) -> str {
+    let s = "${left("workload", NAMES)}${left("phase", 8)}${right("instructions", 13)}${right("change", 9)}${right("allocs", 9)}${right("us", 9)}\n"
+    for o in r.outcomes {
+        let sum = Cost { phase: .Input, instructions: 0, allocs: 0, ns: 0 }
+        let sum_was: u64 = 0
+        for c in o.costs {
+            let before = was(base, o.workload, c.phase)
+            s.push(row(o.workload.name, c.phase.name(), c, before, o.workload.period))
+            sum.instructions += c.instructions
+            sum.allocs += c.allocs
+            sum.ns += c.ns
+            sum_was += before ?? 0
+        }
+        s.push(row(o.workload.name, "total", sum, if sum_was == 0 { .None } else { .Some(sum_was) }, o.workload.period))
+        s.push("${left("", NAMES)}${o.nodes} nodes, ${o.draws} draw calls, ${o.uploaded} bytes of slots; whole frames p50 ${micros(o.frame.p50)}, p99 ${micros(o.frame.p99)}, max ${micros(o.frame.max)} us\n\n")
+    }
+    s
+}
+
+/// The baseline's instructions for a phase, if it has the same workload.
+priv fn was(base: Option<Report>, w: Workload, p: ichor.perf.Phase) -> Option<u64> {
+    match base {
+        .None => .None
+        .Some(b) => {
+            let k = b.find(w.name) ?? return .None
+            if b.outcomes[k].workload == w { .Some(b.outcomes[k].costs[p.index()].instructions) } else { .None }
+        }
+    }
+}
+
+/// Characters for the longest name of a workload, and a gap.
+priv const NAMES: u64 = 23
+
+priv fn row(name: str, phase: str, c: Cost, was: Option<u64>, frames: u64) -> str {
+    let change = match was { .None => "-", .Some(w) => percent(w, c.instructions) }
+    "${left(name, NAMES)}${left(phase, 8)}${right("${c.instructions / frames}", 13)}${right(change, 9)}${right(tenths(c.allocs * 10 / frames), 9)}${right(if c.ns == 0 && c.instructions > 0 { "in input" } else { micros(c.ns / frames) }, 9)}\n"
+}
+
+/// The change from `was` to `now` in percent, with two decimals.
+pub fn percent(was: u64, now: u64) -> str {
+    if was == 0 { return if now == 0 { "0.00%" } else { "new" } }
+    let d = if now >= was { now - was } else { was - now }
+    let hundredths = (d * 10_000 + was / 2) / was
+    let cents = hundredths % 100
+    "${if hundredths == 0 { "" } else if now >= was { "+" } else { "-" }}${hundredths / 100}.${cents / 10}${cents % 10}%"
+}
+
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+priv fn micros(ns: u64) -> str { tenths(ns / 100) }
+
+priv fn left(s: str, width: u64) -> str { "$s${" ".repeat(width - std.num.min(s.len(), width))}" }
+priv fn right(s: str, width: u64) -> str { "${" ".repeat(width - std.num.min(s.len(), width))}$s" }

@@ -1,0 +1,233 @@
+/// Measures every workload, prints a table, writes the numbers to a file and compares them with the
+/// baseline. Run it from the root of the workspace:
+///
+/// ```text
+/// blood run ichor.bench.main                    measure and compare with bench/baseline.json
+/// blood run ichor.bench.main -- --only type     only this workload
+/// blood run ichor.bench.main -- --base FILE     compare with an earlier run instead
+/// blood run ichor.bench.main -- --out FILE      write the numbers here, not to .blood/bench.json
+/// blood run ichor.bench.main -- --save          make this run the baseline
+/// ```
+///
+/// It exits with 1 when something got worse and with 2 when it could not measure.
+///
+/// What it measures is a second copy of itself, which it builds from an empty cache each time. Blood
+/// 0.0.19 generates different code for the same source when parts of it are cached: 7% fewer
+/// instructions in one case, and 28% in one phase.
+namespace ichor.bench
+
+/// Periods a rig runs before anything is counted, so that arrays have their room and every spring
+/// moves the way it will keep moving.
+const WARM: u64 = 2
+/// Periods that are timed.
+const TIMED: u64 = 15
+
+priv const BASELINE: str = "bench/baseline.json"
+/// Text is set in this font.
+pub const FONT: str = "pkg/text/fonts/Inter-Regular.ttf"
+priv const LATEST: str = ".blood/bench.json"
+/// Holds the measured copy, its cache and what callgrind writes. Emptied by every run.
+priv const WORK: str = ".blood/bench"
+
+struct Refused { message: str }
+
+struct Options {
+    only: Option<str> = .None
+    base: str = BASELINE
+    out: str = LATEST
+    save: bool = false
+    /// Set in the copy that is measured.
+    built: bool = false
+    /// Set in a copy that runs under callgrind: the workload to run.
+    count: Option<str> = .None
+}
+
+fn options(args: Vec<str>) -> Options fails { Refused } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--save" {
+            o.save = true
+            continue
+        }
+        if flag == "--built" {
+            o.built = true
+            continue
+        }
+        if i == args.len() { fail Refused { message: "$flag is not an option, or needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--only" { o.only = .Some(value) }
+        else if flag == "--base" { o.base = value }
+        else if flag == "--out" { o.out = value }
+        else if flag == "--count" { o.count = .Some(value) }
+        else { fail Refused { message: "$flag is not an option" } }
+    }
+    if o.save && o.only.is_some() { fail Refused { message: "a baseline needs every workload, so --save and --only do not go together" } }
+    o
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { run(std.os.args())? } catch {
+        Refused { message } => { std.sys.Stdio.eprintln("bench: $message"); 2 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bench: $path: $kind"); 2 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bench: the baseline is not a report"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bench: a file is not UTF-8"); 2 }
+    }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused, std.Malformed, std.json.Bad, std.sys.IoError }
+{
+    let o = options(args)?
+    let font = std.sys.Fs.read(FONT)?
+    if o.count is .Some(name) {
+        let w = chosen(.Some(name))?
+        provide { ichor.perf.Perf.Off } {
+            let r = warm(w[0], font)?
+            measured(mut r, 1)
+        }
+        return 0
+    }
+    let picked = chosen(o.only)?
+    if !o.built { return rebuilt(args)? }
+    let now = Report { outcomes: [] }
+    for w in picked { now.outcomes.push(timed(w, font)?) }
+    count(mut now)?
+
+    let base: Option<Report> = .None
+    if !o.save && std.sys.Fs.exists(o.base)? { base = .Some(std.json.decode<Report>(std.sys.Fs.read_text(o.base)?)?) }
+    std.sys.Stdio.write_out(now.table(base))?
+    std.sys.write_text(o.out, std.json.encode(now))?
+    if o.save {
+        std.sys.write_text(BASELINE, std.json.encode(now))?
+        std.sys.Stdio.write_out("Saved as $BASELINE.\n")?
+        return 0
+    }
+    if base is .Some(b) {
+        let worse = now.regressions(b)
+        for x in worse {
+            std.sys.Stdio.write_out("WORSE ${x.workload} ${x.phase.name()}: ${x.was} -> ${x.now} ${if x.what is .Allocations { "allocations" } else { "instructions" }} a period (${percent(x.was, x.now)})\n")?
+        }
+        if worse.len() > 0 { return 1 }
+        std.sys.Stdio.write_out("Nothing got worse than ${o.base}.\n")?
+    } else {
+        std.sys.Stdio.write_out("There is no ${o.base} to compare with.\n")?
+    }
+    0
+}
+
+/// Builds the program from an empty cache and lets that copy do the work. Returns its exit code.
+fn rebuilt(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { Refused, std.sys.IoError } {
+    if std.sys.Fs.exists(WORK)? { std.sys.Fs.remove_tree(WORK)? }
+    std.sys.Fs.make_dir_all(WORK)?
+    let build = std.sys.command("blood")
+    for a in ["--db", "$WORK/cache", "build", "--release", "--symbols", "ichor.bench.main", "-o", "$WORK/bench"] { std.sys.arg(mut build, a) }
+    let built = std.sys.Process.run_status(build)?
+    if built.status != (std.sys.Exit.Code { code: 0 }) { fail Refused { message: "the build failed: ${built.stderr}${built.stdout}" } }
+    let bench = std.sys.command("$WORK/bench")
+    std.sys.arg(mut bench, "--built")
+    for a in args { std.sys.arg(mut bench, a) }
+    bench.stdout = .Inherit
+    bench.stderr = .Inherit
+    match std.sys.Process.run_status(bench)?.status { .Code { code } => code, _ => 2 }
+}
+
+/// The workload called `only`, or all of them.
+fn chosen(only: Option<str>) -> Vec<Workload> fails { Refused } {
+    let all = workloads()
+    let name = match only { .None => return all, .Some(n) => n.clone() }
+    for w in all { if w.name == name { return [w.clone()] } }
+    fail Refused { message: "there is no workload called $name" }
+}
+
+/// A rig that has run `WARM` periods.
+fn warm(w: Workload, font: Vec<u8>) -> Rig needs { ichor.perf.Perf } fails { Refused } {
+    let r = try { Rig.new(w, font.clone())? } catch { _ => fail Refused { message: "$FONT is not a font that can be used" } }
+    for i in 0..WARM * w.period { r.frame(i) }
+    r
+}
+
+/// Runs whole periods. Callgrind collects only inside this function, so it must stay one.
+@inline(never)
+fn measured(mut r: Rig, periods: u64) needs { ichor.perf.Perf } {
+    let from = WARM * r.workload.period
+    for i in from..from + periods * r.workload.period { r.frame(i) }
+}
+
+/// Everything about a workload but its instructions.
+fn timed(w: Workload, font: Vec<u8>) -> Outcome fails { Refused } {
+    let frames = ichor.perf.Window.new(TIMED * w.period)
+    let costs: Vec<Cost> = []
+    for p in ichor.perf.PHASES { costs.push(Cost { phase: p, instructions: 0, allocs: 0, ns: std.u64.MAX }) }
+    let last = ichor.perf.Frame {}
+    provide { ichor.perf.Time.Real, ichor.perf.Perf.Live } {
+        let r = warm(w, font)?
+        let _ = ichor.perf.Perf.end()
+        let i = WARM * w.period
+        for t in 0..TIMED {
+            let ns: [u64; 6] = [0; 6]
+            let allocs: [u64; 6] = [0; 6]
+            for _ in 0..w.period {
+                r.frame(i)
+                i += 1
+                let f = ichor.perf.Perf.end()
+                for k in 0..6u64 {
+                    ns[k] += f.ns[k]
+                    allocs[k] += f.allocs[k]
+                }
+                last = f.clone()
+                frames.push(f)
+            }
+            for k in 0..6u64 {
+                costs[k].ns = std.num.min(costs[k].ns, ns[k])
+                if t == 0 { costs[k].allocs = allocs[k] }
+            }
+        }
+    }
+    Outcome {
+        workload: w.clone()
+        nodes: last.counts[ichor.perf.Count.Visited.index()]
+        draws: last.counts[ichor.perf.Count.Draws.index()]
+        uploaded: last.counts[ichor.perf.Count.Uploaded.index()]
+        costs
+        frame: frames.total()
+    }
+}
+
+/// Fills in the instructions, by running this program once more for each workload under callgrind.
+fn count(mut r: Report) needs { std.sys.Fs, std.sys.Process } fails { Refused, std.Malformed, std.sys.IoError } {
+    let me = std.sys.Fs.resolve("/proc/self/exe")?
+    let commands: Vec<std.sys.Command> = []
+    for o in r.outcomes {
+        let c = std.sys.command("valgrind")
+        for a in ["--tool=callgrind", "--compress-strings=no", "--compress-pos=no", "--toggle-collect=*bench*measured*"] { std.sys.arg(mut c, a) }
+        std.sys.arg(mut c, "--callgrind-out-file=${profile_path(o.workload.name)}")
+        std.sys.arg(mut c, me)
+        std.sys.arg(mut c, "--count")
+        std.sys.arg(mut c, o.workload.name)
+        commands.push(c)
+    }
+    let done = std.sys.run_batch(commands, 6)?
+    for i in 0..done.len() {
+        let name = r.outcomes[i].workload.name.clone()
+        if done[i].status != (std.sys.Exit.Code { code: 0 }) { fail Refused { message: "callgrind failed on $name: ${done[i].stderr}" } }
+        let profile = std.sys.Fs.read_text(profile_path(name))?
+        let all = collected(profile)
+        // A symbol ends in `$` and a hash, or in `_` and another hash first if the function is generic.
+        let place = spent(profile, "", "ichor.Ui.place$$")
+        let layout = spent(profile, "", "ichor.Ui.arrange$$") - spent(profile, "ichor.Ui.arrange$$", "ichor.Ui.place$$")
+        let view = spent(profile, "", "ichor.Ui.run_view") - spent(profile, "ichor.Ui.run_view", "ichor.Ui.arrange$$")
+        let paint = spent(profile, "", "bench.phase_paint")
+        let encode = spent(profile, "", "bench.phase_encode")
+        // The phases are told apart by the names of functions, and a call that is inlined has none.
+        if paint == 0 || encode == 0 || all < view + layout + place + paint + encode { fail Refused { message: "the phases of $name do not add up, so a function that `count` looks for has another name or is inlined now" } }
+        // Whatever is left belongs to input, so nothing can get lost here.
+        let parts = [all - view - layout - place - paint - encode, view, layout, place, paint, encode]
+        for k in 0..6u64 { r.outcomes[i].costs[k].instructions = parts[k] }
+    }
+}
+
+fn profile_path(name: str) -> str { "$WORK/$name.callgrind" }
