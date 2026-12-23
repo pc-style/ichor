@@ -1,0 +1,355 @@
+/// The rules of `research/06-layout.md`, held against random trees. The expected numbers come from the
+/// styles and from other boxes, never from the arithmetic inside the engine.
+namespace ichor.layout.tests
+
+/// A random tree of plans whose styles `change` has the last word on.
+@inline
+priv fn random_plans(mut t: std.Tape, most: u64, change: |mut std.Tape, ichor.layout.Style| -> ichor.layout.Style) -> Vec<Plan> {
+    let plans: Vec<Plan> = [Plan { key: 0, style: random_style(mut t, false) }]
+    for n in 0..t.pick(most) + 2 {
+        if n > 0 {
+            let p = some_box(mut t, plans)
+            grow(mut t, mut plans, false, p)
+        }
+        plans[n].style = change(mut t, plans[n].style)
+    }
+    if plans[0].style.flow is .Measured { plans[0].style.flow = .Column }
+    plans[0].style.pin = .None
+    plans
+}
+
+/// Notes the tree for the message of a test that fails.
+priv fn tell(mut t: std.Tape, plans: Vec<Plan>) {
+    for n in 0..plans.len() {
+        let s = plans[n].style
+        let flow = match s.flow { .Row => "row", .Column => "column", .Wrap => "wrap", .Overlay => "overlay", .Grid => "grid", .Measured => "text" }
+        t.show("box", "$n in ${plans[n].parent}: $flow, width ${length_name(s.width)}, height ${length_name(s.height)}")
+    }
+}
+
+priv fn length_name(l: ichor.layout.Length) -> str {
+    match l { .Hug => "hug", .Fixed(n) => "$n", .Fill(w) => "fill $w" }
+}
+
+/// Lays the plans out from nothing.
+priv fn laid_out(mut plans: Vec<Plan>, w: f32, h: f32) -> (Stage, Vec<ichor.core.NodeId>) {
+    let s = Stage.new()
+    let ids = run(mut s, mut plans, true)
+    s.solve(w, h)
+    (s, ids)
+}
+
+/// The style along the other diagonal: rows become columns, left becomes top.
+priv fn turned(s: ichor.layout.Style) -> ichor.layout.Style {
+    let flow: ichor.layout.Flow = if s.flow is .Row { .Column } else if s.flow is .Column { .Row } else { s.flow }
+    let pin: Option<ichor.layout.Pin> = match s.pin {
+        .Some(p) => .Some(ichor.layout.Pin { left: p.top, top: p.left, right: p.bottom, bottom: p.right })
+        .None => .None
+    }
+    ichor.layout.Style {
+        flow, pin, width: s.height, height: s.width, min_width: s.min_height, min_height: s.min_width
+        max_width: s.max_height, max_height: s.max_width, gap: s.gap, align_x: s.align_y, align_y: s.align_x
+        self_x: s.self_y, self_y: s.self_x, scroll_x: s.scroll_y, scroll_y: s.scroll_x
+        padding: ichor.layout.Edges { left: s.padding.top, top: s.padding.left, right: s.padding.bottom, bottom: s.padding.right }
+    }
+}
+
+test "a column is a row turned on its side" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let flows: Vec<ichor.layout.Flow> = [.Row, .Column, .Overlay]
+        let plans = random_plans(mut t, 12) { mut t, style =>
+            let s = style
+            s.flow = flows[t.pick(3)]
+            s.aspect = 0.0
+            if s.align_x is .Baseline { s.align_x = .Start }
+            if s.align_y is .Baseline { s.align_y = .Start }
+            if s.self_x is .Some(.Baseline) { s.self_x = .None }
+            if s.self_y is .Some(.Baseline) { s.self_y = .None }
+            s
+        }
+        let sides = plans.clone()
+        for p in mut sides { p.style = turned(p.style) }
+        let (w, h) = (t.pick(600).to_f32(), t.pick(600).to_f32())
+        let (a, left) = laid_out(mut plans, w, h)
+        let (b, right) = laid_out(mut sides, h, w)
+        for n in 0..plans.len() {
+            let (p, q) = (a.layout.rect(left[n]), b.layout.rect(right[n]))
+            if p != (ichor.core.Rect { x: q.y, y: q.x, w: q.h, h: q.w }) { return false }
+            let (c, d) = (a.layout.content_size(left[n]), b.layout.content_size(right[n]))
+            if c.w != d.h || c.h != d.w { return false }
+        }
+        true
+    }
+}
+
+/// More than all rounding to units adds up to in a box.
+priv const NEAR: f32 = 0.05
+
+/// A length with room for the content whenever there is room at all.
+priv fn roomy(mut t: std.Tape) -> ichor.layout.Length {
+    match t.pick(4) { 0 | 1 => .Hug, 2 => .Fill(1.0), _ => .Fill((t.pick(30) + 1).to_f32() / 7.0) }
+}
+
+test "a window with room for everything cuts nothing" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let plans = random_plans(mut t, 16) { mut t, style =>
+            ichor.layout.Style {
+                width: roomy(mut t), height: roomy(mut t), max_width: std.f32.INFINITY, max_height: std.f32.INFINITY
+                aspect: 0.0, pin: .None, ..style
+            }
+        }
+        for p in mut plans {
+            for k in mut p.columns { k = ichor.layout.Track { length: roomy(mut t) } }
+            for k in mut p.rows { k = ichor.layout.Track { length: roomy(mut t) } }
+        }
+        plans[0].style.scroll_x = true
+        plans[0].style.scroll_y = true
+        let (s, ids) = laid_out(mut plans, t.pick(600).to_f32() + 40.0, t.pick(600).to_f32() + 40.0)
+        tell(mut t, plans)
+        for n in 0..plans.len() {
+            let style = plans[n].style
+            let all = s.layout.content_size(ids[n])
+            let w = all.w - style.padding.left - style.padding.right
+            let h = all.h - style.padding.top - style.padding.bottom
+            if style.flow is .Measured && (w < plans[n].cells.to_f32() * 10.0 - NEAR || h < 16.0 - NEAR) {
+                t.show("cut text", n)
+                return false
+            }
+            for c in plans[n].children {
+                let r = s.layout.rect(ids[c])
+                if r.x < style.padding.left - NEAR || r.right() > style.padding.left + w + NEAR { t.show("outside x", c); return false }
+                if r.y < style.padding.top - NEAR || r.bottom() > style.padding.top + h + NEAR { t.show("outside y", c); return false }
+                if style.flow is .Overlay { continue }
+                // Neighbors have the whole gap between them, beside each other or one above the other.
+                for d in plans[n].children {
+                    if d == c { continue }
+                    let q = s.layout.rect(ids[d])
+                    let across = std.f32.max(q.x - r.right(), r.x - q.right())
+                    let down = std.f32.max(q.y - r.bottom(), r.y - q.bottom())
+                    let between = if style.flow is .Column | .Row { style.gap } else { style.line_gap ?? style.gap }
+                    if across < style.gap - NEAR && down < between - NEAR { t.show("too close", c); return false }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// How far down a box its first baseline is on the screen, or its bottom edge when it has none.
+priv fn seen_baseline(s: Stage, plans: Vec<Plan>, ids: Vec<ichor.core.NodeId>, n: u64) -> f32 {
+    let at = n
+    let y: f32 = 0.0
+    loop {
+        if plans[at].style.flow is .Measured { return y + plans[at].style.padding.top + 12.0 }
+        let first = plans.len()
+        for c in plans[at].children { if first == plans.len() && plans[c].style.pin.is_none() { first = c } }
+        if first == plans.len() { return y + s.layout.rect(ids[at]).h }
+        at = first
+        y += s.layout.rect(ids[at]).y
+    }
+}
+
+// Boxes that fill a height, scroll down or are cut are left out, because their baselines do not line up
+// today. A box works out its baseline from the height its first child asks for, not from the one it gets.
+test "first baselines line up in a row, however deep they are" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let plans = random_plans(mut t, 8) { mut _, style =>
+            ichor.layout.Style {
+                width: .Hug, height: .Hug, max_width: std.f32.INFINITY, max_height: std.f32.INFINITY, aspect: 0.0, scroll_y: false, ..style
+            }
+        }
+        for p in mut plans {
+            if p.children.is_empty() && !(p.style.flow is .Measured) { p.style.height = .Fixed(t.pick(90).to_f32()) }
+            for k in mut p.columns { k = ichor.layout.Track {} }
+            for k in mut p.rows { k = ichor.layout.Track {} }
+        }
+        plans[0].style = ichor.layout.Style { flow: if t.pick(2) == 0 { .Row } else { .Wrap }, align_y: .Baseline }
+        tell(mut t, plans)
+        let (s, ids) = laid_out(mut plans, 100_000.0, 100_000.0)
+        let line: Option<f32> = .None
+        for c in plans[0].children {
+            if plans[c].style.pin.is_some() || !((plans[c].style.self_y ?? .Baseline) is .Baseline) { continue }
+            let y = s.layout.rect(ids[c]).y + seen_baseline(s, plans, ids, c)
+            t.show("baseline", y)
+            if line is .Some(at) && std.f32.abs(at - y) > NEAR { return false }
+            line = .Some(y)
+        }
+        true
+    }
+}
+
+/// Where a box as long as `length` starts in more room than it needs, when it is a group of its own.
+priv fn aligned(own: Option<ichor.layout.Align>, room: f32, length: f32) -> f32 {
+    match own ?? .Start {
+        .Start | .Baseline | .Between => 0.0
+        .End => room - length
+        .Center | .Around | .Evenly => (room - length) / 2.0
+    }
+}
+
+test "a pinned box keeps its distances, and nothing else notices it" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let plans = random_plans(mut t, 12) { mut _, style => style }
+        let without = plans.clone()
+        for p in mut without { p.children = [c for c in p.children if plans[c].style.pin.is_none()] }
+        let (w, h) = (t.pick(600).to_f32(), t.pick(600).to_f32())
+        let (a, all) = laid_out(mut plans, w, h)
+        let (b, some) = laid_out(mut without, w, h)
+        tell(mut t, plans)
+        for n in 0..plans.len() {
+            if attached(without, n) {
+                if a.layout.rect(all[n]) != b.layout.rect(some[n]) { t.show("moved", n); return false }
+                if a.layout.content_size(all[n]) != b.layout.content_size(some[n]) { t.show("content", n); return false }
+            }
+            let .Some(pin) = plans[n].style.pin else { continue }
+            let style = plans[n].style
+            let r = a.layout.rect(all[n])
+            let box = a.layout.rect(all[plans[n].parent])
+            // With one edge it is held there. With two it is held at both when it fills and may be that long.
+            let one_x = pin.left.is_some() != pin.right.is_some()
+            let one_y = pin.top.is_some() != pin.bottom.is_some()
+            let long_x = style.width is .Fill(_) && style.min_width == 0.0 && style.max_width == std.f32.INFINITY && box.w > 60.0
+            let long_y = style.height is .Fill(_) && style.min_height == 0.0 && style.max_height == std.f32.INFINITY && box.h > 60.0
+            if one_x || long_x {
+                if pin.left is .Some(d) && std.f32.abs(r.x - d) > NEAR { t.show("left", n); return false }
+                if pin.right is .Some(d) && std.f32.abs(box.w - r.right() - d) > NEAR { t.show("right", n); return false }
+            }
+            // Otherwise it is aligned between the two, and an edge that is not given counts as 0.
+            let (left, top) = (pin.left ?? 0.0, pin.top ?? 0.0)
+            let (across, down) = (box.w - left - (pin.right ?? 0.0), box.h - top - (pin.bottom ?? 0.0))
+            if !one_x && r.w <= across && std.f32.abs(r.x - left - aligned(style.self_x, across, r.w)) > NEAR { t.show("across", n); return false }
+            if !one_y && r.h <= down && std.f32.abs(r.y - top - aligned(style.self_y, down, r.h)) > NEAR { t.show("down", n); return false }
+            if one_y || long_y {
+                if pin.top is .Some(d) && std.f32.abs(r.y - d) > NEAR { t.show("top", n); return false }
+                if pin.bottom is .Some(d) && std.f32.abs(box.h - r.bottom() - d) > NEAR { t.show("bottom", n); return false }
+            }
+        }
+        true
+    }
+}
+
+test "scrolled content is as long as a box that hugs it, or as long as the viewport" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let plans = random_plans(mut t, 12) { mut _, style => style }
+        let (w, h) = (t.pick(600).to_f32() + 40.0, t.pick(600).to_f32() + 40.0)
+        let root = ichor.layout.Style { width: .Fixed(w), height: .Fixed(h), min_width: 0.0, min_height: 0.0, max_width: std.f32.INFINITY, max_height: std.f32.INFINITY, scroll_x: false, scroll_y: false, aspect: 0.0, ..plans[0].style }
+        // The page is in a window without limits, so what hugs gets all it wants.
+        let page = plans.clone()
+        tell(mut t, plans)
+        let far: f32 = 100000.0
+        plans[0].style = ichor.layout.Style { scroll_x: true, ..root }
+        page[0].style = ichor.layout.Style { width: .Hug, ..root }
+        let (a, ids) = laid_out(mut plans, far, far)
+        let (b, twins) = laid_out(mut page, far, far)
+        let wide = b.layout.rect(twins[0]).w
+        t.show("wide", wide)
+        if a.layout.content_size(ids[0]).w != std.f32.max(w, wide) { t.show("x", a.layout.content_size(ids[0]).w); return false }
+        plans[0].style = ichor.layout.Style { scroll_y: true, ..root }
+        page[0].style = ichor.layout.Style { height: .Hug, ..root }
+        let (c, down) = laid_out(mut plans, far, far)
+        let (d, tall) = laid_out(mut page, far, far)
+        let high = d.layout.rect(tall[0]).h
+        t.show("high", high)
+        if c.layout.content_size(down[0]).h != std.f32.max(h, high) { t.show("y", c.layout.content_size(down[0]).h); return false }
+        true
+    }
+}
+
+test "a line of a wrap takes every child that fits, and no more" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let s = Stage.new()
+        s.begin(ichor.layout.Style {})
+        let room = t.pick(300).to_f32()
+        let gap = some_of(mut t, 2, 60)
+        t.show("room", room)
+        t.show("gap", gap)
+        let _ = s.open(ichor.layout.Style { flow: .Wrap, width: .Fixed(room), gap: gap })
+        let widths: Vec<f32> = []
+        let ids: Vec<ichor.core.NodeId> = []
+        for _ in 0..t.pick(9) + 1 {
+            let n = t.pick(12)
+            // A box or a text, each at least a point tall so that lines have places of their own.
+            if t.pick(2) == 0 {
+                ids.push(s.box(ichor.layout.Style { width: .Fixed(n.to_f32() * 8.5), height: .Fixed(1.0) }))
+                widths.push(n.to_f32() * 8.5)
+            } else {
+                ids.push(s.text(n, ichor.layout.Style {}))
+                widths.push(n.to_f32() * 10.0)
+            }
+            t.show("width", widths[widths.len() - 1])
+        }
+        s.close()
+        s.finish(1000.0, 1000.0)
+        let last = ichor.core.Rect {}
+        for k in 0..ids.len() {
+            let r = s.layout.rect(ids[k])
+            // Only a child that is too long for a line of its own gets less than it wants.
+            let want = std.f32.min(widths[k], room)
+            if std.f32.abs(r.w - want) > NEAR { return false }
+            let next = last.right() + gap
+            if k == 0 || r.y > last.y {
+                if r.x != 0.0 || (k > 0 && next + want <= room - NEAR) { return false }
+            } else if std.f32.abs(r.x - next) > NEAR || next + want > room + NEAR { return false }
+            last = r
+        }
+        true
+    }
+}
+
+/// A number that a division by zero or a slip in an animation can leave in a style.
+priv fn odd(mut t: std.Tape, good: f32) -> f32 {
+    let all: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, 0.0 - std.f32.INFINITY, -1.0, 0.0 - 0.0, 3.0e38, -3.0e38, 1.0e-45, 1.0e9]
+    let k = t.pick(all.len() * 3)
+    if k < all.len() { all[k] } else { good }
+}
+
+priv fn odd_length(mut t: std.Tape, l: ichor.layout.Length) -> ichor.layout.Length {
+    match l { .Hug => .Hug, .Fixed(n) => .Fixed(odd(mut t, n)), .Fill(n) => .Fill(odd(mut t, n)) }
+}
+
+priv fn odd_edge(mut t: std.Tape) -> Option<f32> { if t.pick(2) == 0 { .Some(odd(mut t, 5.0)) } else { .None } }
+
+/// The number if it is a weight or a ratio that means something, and 0 otherwise.
+priv fn sound(v: f32) -> f32 { if v > 0.0 && v < std.f32.INFINITY { v } else { 0.0 } }
+
+priv fn sound_length(l: ichor.layout.Length) -> ichor.layout.Length { if l is .Fill(w) { .Fill(sound(w)) } else { l } }
+
+test "no number in a style breaks a layout" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let plans = random_plans(mut t, 12) { mut t, style =>
+            let p = style.padding
+            let s = ichor.layout.Style {
+                width: odd_length(mut t, style.width), height: odd_length(mut t, style.height)
+                min_width: odd(mut t, style.min_width), min_height: odd(mut t, style.min_height)
+                max_width: odd(mut t, style.max_width), max_height: odd(mut t, style.max_height)
+                padding: ichor.layout.Edges { left: odd(mut t, p.left), top: odd(mut t, p.top), right: odd(mut t, p.right), bottom: odd(mut t, p.bottom) }
+                gap: odd(mut t, style.gap), line_gap: .Some(odd(mut t, 1.0)), aspect: odd(mut t, style.aspect)
+                span: if t.pick(5) == 0 { 0xFFFF_FFFF } else { style.span }
+                ..style
+            }
+            if style.pin.is_some() { s.pin = .Some(ichor.layout.Pin { left: odd_edge(mut t), top: odd_edge(mut t), right: odd_edge(mut t), bottom: odd_edge(mut t) }) }
+            s
+        }
+        for p in mut plans {
+            for k in mut p.columns { k = ichor.layout.Track { length: odd_length(mut t, k.length), min: odd(mut t, k.min), max: odd(mut t, k.max) } }
+            for k in mut p.rows { k = ichor.layout.Track { length: odd_length(mut t, k.length), min: odd(mut t, k.min), max: odd(mut t, k.max) } }
+        }
+        let (w, h) = (odd(mut t, 300.0), odd(mut t, 300.0))
+        let (s, ids) = laid_out(mut plans, w, h)
+        // A weight or a ratio that is not a positive number is none.
+        for p in mut plans {
+            p.style = ichor.layout.Style { width: sound_length(p.style.width), height: sound_length(p.style.height), aspect: sound(p.style.aspect), ..p.style }
+            for k in mut p.columns { k = ichor.layout.Track { length: sound_length(k.length), ..k } }
+            for k in mut p.rows { k = ichor.layout.Track { length: sound_length(k.length), ..k } }
+        }
+        let (other, twins) = laid_out(mut plans, w, h)
+        for n in 0..ids.len() { if s.layout.rect(ids[n]) != other.layout.rect(twins[n]) { t.show("differs", n); return false } }
+        for id in ids {
+            let r = s.layout.rect(id)
+            let c = s.layout.content_size(id)
+            for v in [r.x, r.y, r.w, r.h, c.w, c.h] { if !std.f32.is_finite(v) { return false } }
+            if r.w < 0.0 || r.h < 0.0 || c.w < r.w || c.h < r.h { return false }
+        }
+        true
+    }
+}
