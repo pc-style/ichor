@@ -51,6 +51,9 @@ priv struct Letters {
     run: ichor.scene.GlyphRun
     /// What they were made for, unless the text or its style has changed since.
     made: Option<Made>
+    /// The part of a long label that `run` has the glyphs of, in device pixels from the one that the box starts in.
+    /// `.None` when it has all of them.
+    part: Option<ichor.scene.Bounds>
     color: ichor.Color
     /// Some have colors of their own, and those can go by the color of the text.
     colorful: bool
@@ -67,7 +70,7 @@ priv struct Made {
     epoch: u32
 }
 
-fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, color: ichor.Color {}, colorful: false } }
+fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, part: .None, color: ichor.Color {}, colorful: false } }
 
 /// Pages of the glyph atlas to keep between frames.
 priv const ATLAS_PAGES: u64 = 4
@@ -207,17 +210,41 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
     let scale = ui.letters.scale
     let (left, top) = (std.f32.floor(box.x * scale), std.f32.floor(box.y * scale))
     let (across, down) = (box.x * scale - left, box.y * scale - top)
-    if !ui.letters.draws_again(slot, across, down, box.w, color) {
+    let corner = ichor.Point { x: left / scale, y: top / scale }
+    if !ui.letters.draws_again(slot, across, down, box.w, color, scene, scope, corner) {
         let lines = ui.lines_of(slot, box.w)
-        ui.letters.set_glyphs(slot, Made { lines, across, down, width: box.w, scale, epoch: ui.letters.atlas.epoch() }, color)
+        ui.letters.set_glyphs(slot, Made { lines, across, down, width: box.w, scale, epoch: ui.letters.atlas.epoch() }, color, scene, scope, corner)
     }
-    scene.kept_run(scope, ichor.Point { x: left / scale, y: top / scale }, ui.letters.drawn[slot].run)
+    scene.kept_run(scope, corner, ui.letters.drawn[slot].run)
 }
 
-/// Whether the glyphs that the label had last are right here too, once they have this color.
-priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: f32, width: f32, color: ichor.Color) -> bool {
+/// What the clip of `scope` leaves visible, in device pixels from `corner`. Motion is part of the scope, so this holds
+/// for one picture.
+priv fn sight(scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, corner: ichor.Point, scale: f32) -> ichor.scene.Bounds {
+    let at = scene.scopes[scope.raw]
+    let clip = scene.clip_bounds[at.clip.raw]
+    let .Some(back) = at.transform.inverse() else { return ichor.scene.Bounds {} }
+    let seen = back.bounds(clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0)
+    ichor.scene.Bounds {
+        x0: (seen.x0 - corner.x) * scale, y0: (seen.y0 - corner.y) * scale, x1: (seen.x1 - corner.x) * scale, y1: (seen.y1 - corner.y) * scale
+    }
+}
+
+/// Half as much again on every side, so that a long label that scrolls gets new glyphs only now and then.
+priv fn with_margin(b: ichor.scene.Bounds) -> ichor.scene.Bounds {
+    let (dx, dy) = ((b.x1 - b.x0) * 0.5, (b.y1 - b.y0) * 0.5)
+    ichor.scene.Bounds { x0: b.x0 - dx, y0: b.y0 - dy, x1: b.x1 + dx, y1: b.y1 + dy }
+}
+
+/// Whether the glyphs that the label had last are right here too, once they have this color, and none is missing that
+/// can be seen now.
+priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: f32, width: f32, color: ichor.Color, scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, corner: ichor.Point) -> bool {
     let .Some(m) = t.drawn[slot].made else { return false }
     if m != (Made { across, down, width, scale: t.scale, epoch: t.atlas.epoch(), ..m }) { return false }
+    if t.drawn[slot].part is .Some(had) {
+        let now = sight(scene, scope, corner, t.scale)
+        if now.x0 < had.x0 || now.y0 < had.y0 || now.x1 > had.x1 || now.y1 > had.y1 { return false }
+    }
     let recolored = t.drawn[slot].color != color
     if recolored && t.drawn[slot].colorful { return false }
     // The next change of the label needs them.
@@ -230,21 +257,34 @@ priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: 
     true
 }
 
-/// Looks up the glyphs of a label, counted from the whole pixel that its box starts in.
-priv fn Typesetter.set_glyphs(mut t: Typesetter, slot: u64, made: Made, color: ichor.Color) {
+/// The most glyphs of a label that all come at once. Finding out which ones show would cost more than it saves.
+priv const SHORT: u64 = 256
+
+/// Looks up the glyphs of a label, counted from the whole pixel that its box starts in. A long label gets only those
+/// that show in this picture, and those half as far again on every side, so that it can scroll a while with them.
+priv fn Typesetter.set_glyphs(mut t: Typesetter, slot: u64, made: Made, color: ichor.Color, scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, corner: ichor.Point) {
     t.drawn[slot].run.clear()
     t.drawn[slot].made = .Some(made)
     t.drawn[slot].color = color
     t.drawn[slot].colorful = false
     let texel = 1.0 / t.scale
     let p = t.cache.paragraph(made.lines)
+    t.drawn[slot].part = .None
+    if p.shaped.glyphs.len() > SHORT { t.drawn[slot].part = .Some(with_margin(sight(scene, scope, corner, t.scale))) }
     let ink = [(color.rgba & 255).to_u8(), ((color.rgba >> 8) & 255).to_u8(), ((color.rgba >> 16) & 255).to_u8()]
     for line in p.lines.lines {
         let base = nearest(made.down + line.baseline * t.scale)
         for i in line.piece_start..line.piece_end {
             let piece = p.lines.pieces[i]
             let run = p.shaped.runs[piece.run]
-            for g in piece.glyph_start..piece.glyph_end {
+            let (from, to) = (piece.glyph_start.to_u64(), piece.glyph_end.to_u64())
+            if t.drawn[slot].part is .Some(part) {
+                let origin = ichor.Point { x: made.across + piece.x * t.scale, y: base.to_f32() }
+                let showing = reaching(p.shaped.glyphs[from..to], from, part, origin, t.scale, t.fonts.face(run.font).reach(), run.size * t.scale)
+                from = showing.0
+                to = showing.1
+            }
+            for g in from..to {
                 let glyph = p.shaped.glyphs[g]
                 let quarter = nearest((made.across + (piece.x + glyph.x) * t.scale) * 4.0)
                 let tile = t.atlas.glyph(t.fonts, run.font, glyph.id, run.size * t.scale, (quarter & 3).to_u32(), ink)
@@ -260,6 +300,24 @@ priv fn Typesetter.set_glyphs(mut t: Typesetter, slot: u64, made: Made, color: i
             }
         }
     }
+}
+
+/// How far rounding to quarter pixels and to the edges of a tile can move ink, in device pixels.
+priv const ROUNDING: f32 = 4.0
+
+/// The numbers of the first of `glyphs` that can have ink in `part`, and of the one after the last. They count from
+/// `first`. The glyphs are placed around `origin` in points, `scale` pixels each. `reach` says how far their ink can go
+/// from there, in ems of `em` pixels: accents hang over, and a glyph can be much wider than its letter.
+priv fn reaching(glyphs: [ichor.text.Glyph], first: u64, part: ichor.scene.Bounds, origin: ichor.Point, scale: f32, reach: ichor.Rect, em: f32) -> (u64, u64) {
+    let x0 = (part.x0 - origin.x - (reach.x + reach.w) * em - ROUNDING) / scale
+    let y0 = (part.y0 - origin.y - (reach.y + reach.h) * em - ROUNDING) / scale
+    let x1 = (part.x1 - origin.x - reach.x * em + ROUNDING) / scale
+    let y1 = (part.y1 - origin.y - reach.y * em + ROUNDING) / scale
+    let from: u64 = 0
+    let to = glyphs.len()
+    while from < to && (glyphs[from].x < x0 || glyphs[from].x > x1 || glyphs[from].y < y0 || glyphs[from].y > y1) { from += 1 }
+    while to > from && (glyphs[to - 1].x < x0 || glyphs[to - 1].x > x1 || glyphs[to - 1].y < y0 || glyphs[to - 1].y > y1) { to -= 1 }
+    (first + from, first + to)
 }
 
 priv fn nearest(x: f32) -> i32 { std.f32.floor(x + 0.5).to_i32() }
