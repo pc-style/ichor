@@ -1,0 +1,272 @@
+namespace ichor.app
+
+/// A program with several windows. Which ones are open follows from the state, so a handler opens or
+/// closes one by changing the state, and `W` names them:
+///
+/// ```text
+/// enum Win { Main, Settings, Doc(u64) }
+/// ```
+///
+/// Name a window by something that stays, such as the id of a document. By its place in a list, the
+/// next document would take over the window of one that was closed.
+pub trait Windows<W> {
+    /// Lists the windows that should be open now. One that is new here opens, one that is missing
+    /// closes, and the title follows. The other options count only when a window opens.
+    fn list_windows(me: Self, mut out: Vec<OpenWindow<W>>)
+    /// The view of one window. It runs only while `list_windows` lists that window.
+    fn view_window(mut me: Self, mut ui: ichor.Ui, at: W)
+    /// The user wants to close a window. It closes when `list_windows` stops listing it, so a program
+    /// can keep it open and ask about unsaved work first.
+    fn close_window(mut me: Self, at: W)
+}
+
+pub struct OpenWindow<W> { pub at: W, pub options: ichor.platform.WindowOptions }
+
+/// Like `run`, for a program with several windows and one state. It returns the state when no window is
+/// left or the user quits.
+///
+/// Every window shows the same state, so a handler in one of them builds the others again too. Each has
+/// its own fonts and glyphs, and `setup.start` runs once for each. `draw` gets the surface of the window
+/// it should draw: textures of two windows can have the same name, so keep them apart by `surface.id()`.
+///
+/// If the system refuses to open a window, the others close and the state is lost.
+pub fn run_windows<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(
+    move state: S
+    move setup: Setup
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let w: Windowed<S, W> = Windowed { app: move state, names: [], at: 0, want: [], runs: 0 }
+    let all = Shells { shown: [], orphans: [], quit: false }
+    defer Shells.close(move all)
+    while all.sync(mut w, setup)? { all.turn(mut w, ichor.platform.NEVER, { _, _ => }, draw) }
+    let Windowed { app, .. } = move w
+    app
+}
+
+/// Like `run_windows`, for a program that also has work done off the main thread. See `run_jobs`.
+pub fn run_windows_jobs<S: Windows<W> + ichor.work.Program<J, R> + std.Storable, W: std.Eq + std.Clone + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    move state: S
+    move setup: Setup
+    mut desk: ichor.work.Desk<J, R>
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+) -> S needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let w: Windowed<S, W> = Windowed { app: move state, names: [], at: 0, want: [], runs: 0 }
+    let all = Shells { shown: [], orphans: [], quit: false }
+    defer Shells.close(move all)
+    while all.sync(mut w, setup)? {
+        all.exchange(mut w, mut desk)
+        let until = desk.wait_until(ichor.platform.Platform.now(), PATIENCE)
+        all.turn(mut w, until, { all, w => all.exchange(mut w, mut desk) }, draw)
+    }
+    let Windowed { app, .. } = move w
+    app
+}
+
+/// The state, and which windows are open for it. A view is a plain `fn` and cannot remember whose it is,
+/// so `at` tells it.
+///
+/// The names are here and not with the windows. Inside the block given to `pump`, the compiler takes a
+/// name that goes from the windows into this for a borrow that escapes (`view_escapes`).
+struct Windowed<S, W> {
+    app: S
+    /// In the order of `Shells.shown`.
+    names: Vec<W>
+    /// The place of the window whose view runs.
+    at: u64
+    want: Vec<OpenWindow<W>>
+    /// How often a view ran. Only a view can change the state.
+    runs: u64
+}
+
+/// The view of the window at `w.at`. A handler can take its own window away, and the build that follows
+/// it must not show what is gone.
+fn show<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut ui: ichor.Ui, mut w: Windowed<S, W>) {
+    w.runs += 1
+    w.list()
+    if !w.lists(w.at) { return }
+    let name = w.names[w.at].clone()
+    Windows.view_window(mut w.app, mut ui, name)
+}
+
+/// Asks the state which windows it wants now.
+fn Windowed.list<S: Windows<W> + std.Storable, W: std.Storable>(mut w: Windowed<S, W>) {
+    w.want.clear()
+    Windows.list_windows(w.app, mut w.want)
+}
+
+/// Whether the last `list` had the window at `i`.
+fn Windowed.lists<S, W: std.Eq>(w: Windowed<S, W>, i: u64) -> bool {
+    for o in w.want { if o.at == w.names[i] { return true } }
+    false
+}
+
+/// Tells the program that the user wants to close the window at `i`.
+fn Windowed.ask_to_close<S: Windows<W> + std.Storable, W: std.Clone + std.Storable>(mut w: Windowed<S, W>, i: u64) {
+    let name = w.names[i].clone()
+    Windows.close_window(mut w.app, name)
+}
+
+struct Shown {
+    title: str
+    /// The state does not list it any more. Its view must not run again, because what it shows may be
+    /// gone. It closes once the pump returns.
+    gone: bool
+    shell: Shell
+}
+
+linear struct Shells {
+    shown: Vec<Shown>
+    /// Requests of windows that closed.
+    orphans: Vec<ichor.state.Ticket>
+    quit: bool
+}
+
+/// Opens and closes windows until they are those that the state lists. False when the program is over.
+fn Shells.sync<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, setup: Setup) -> bool
+    needs { ichor.platform.Platform } fails { ichor.platform.Refused, ichor.text.FontError }
+{
+    if all.quit { return false }
+    all.mark(mut w)
+    let i: u64 = 0
+    while i < all.shown.len() {
+        if !all.shown[i].gone {
+            i += 1
+            continue
+        }
+        let _ = try w.names.remove(i)
+        match move all.shown.try_remove(i) {
+            .Some(s) => {
+                let Shown { shell, .. } = move s
+                shell.ui.locals.clear()
+                for t in shell.ui.locals.orphans { all.orphans.push(t) }
+                Shell.close(move shell)
+            }
+            .None => {}
+        }
+    }
+    for i in 0..w.want.len() {
+        let options = w.want[i].options.clone()
+        let j: u64 = 0
+        while j < w.names.len() && w.names[j] != w.want[i].at { j += 1 }
+        if j == w.names.len() {
+            let name = w.want[i].at.clone()
+            w.names.push(move name)
+            w.at = j
+            let shell = open(options, mut w, show<S, W>, Setup { fonts: setup.fonts.clone(), start: setup.start })?
+            all.shown.push(Shown { title: options.title.clone(), gone: false, shell: move shell })
+        } else if all.shown[j].title != options.title {
+            ichor.platform.Platform.set_title(all.shown[j].shell.window, options.title)
+            all.shown[j].title = options.title.clone()
+        }
+    }
+    !all.shown.is_empty()
+}
+
+/// Finds out which windows the state still lists.
+fn Shells.mark<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>) {
+    w.list()
+    // One that comes back in the same turn opens anew.
+    for i in 0..all.shown.len() { if !w.lists(i) { all.shown[i].gone = true } }
+}
+
+/// Shows a changed state in every window but `built`, which shows it already.
+fn Shells.refresh<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, built: u64) needs { ichor.platform.Platform } {
+    all.mark(mut w)
+    for i in 0..all.shown.len() {
+        if i == built || all.shown[i].gone { continue }
+        w.at = i
+        all.shown[i].shell.ui.build(mut w, show<S, W>)
+        all.shown[i].shell.serve(mut w, ichor.platform.Platform.now(), show<S, W>)
+        all.shown[i].shell.publish()
+    }
+}
+
+/// Waits for events until `until` at the latest, and brings every window up to date with them.
+fn Shells.turn<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(
+    mut all: Shells
+    mut w: Windowed<S, W>
+    until: u64
+    woken: (mut Shells, mut Windowed<S, W>) -> ()
+    draw: (ichor.platform.Surface, ichor.scene.Scene, ichor.scene.TextureUpdates, ichor.event.Metrics, ichor.event.Frame) -> bool
+) needs { ichor.platform.Platform } {
+    let first = until
+    for i in 0..all.shown.len() {
+        all.shown[i].shell.ask_frame()
+        let due = all.shown[i].shell.ui.deadline() ?? until
+        if due < first { first = due }
+    }
+    ichor.platform.Platform.pump(first, { e =>
+        match e {
+            .App { what, at } => {
+                if what is .QuitRequested { all.quit = true }
+                if what is .ReduceMotion(on) { for i in 0..all.shown.len() { all.shown[i].shell.ui.reduce_motion(on) } }
+                if what is .Wake {
+                    for i in 0..all.shown.len() { all.wake(mut w, i, at) }
+                    woken(mut all, mut w)
+                }
+            }
+            .Window { id, what, at } => {
+                for i in 0..all.shown.len() {
+                    if all.shown[i].gone || all.shown[i].shell.window.id() != id { continue }
+                    let runs = w.runs
+                    w.at = i
+                    if what is .CloseRequested {
+                        w.ask_to_close(i)
+                        all.refresh(mut w, ichor.platform.NEVER)
+                    } else {
+                        all.shown[i].shell.take(mut w, at, what, show<S, W>, draw)
+                        if w.runs != runs { all.refresh(mut w, i) }
+                    }
+                }
+            }
+        }
+        // See `Shell.turn`.
+        for i in 0..all.shown.len() { if !all.shown[i].gone { all.shown[i].shell.ask_frame() } }
+    })
+}
+
+/// Lets time pass in one window.
+fn Shells.wake<S: Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(mut all: Shells, mut w: Windowed<S, W>, i: u64, at: u64) needs { ichor.platform.Platform } {
+    if all.shown[i].gone { return }
+    let runs = w.runs
+    w.at = i
+    all.shown[i].shell.ui.wake(mut w, at, show<S, W>)
+    all.shown[i].shell.serve(mut w, at, show<S, W>)
+    all.shown[i].shell.publish()
+    if w.runs != runs { all.refresh(mut w, i) }
+}
+
+/// Puts the answers that came in place, shows them, and hands out what was asked since the last time.
+fn Shells.exchange<S: Windows<W> + ichor.work.Program<J, R> + std.Storable, W: std.Eq + std.Clone + std.Storable, J: std.Portable + std.Storable, R: std.Portable>(
+    mut all: Shells
+    mut w: Windowed<S, W>
+    mut desk: ichor.work.Desk<J, R>
+) needs { ichor.platform.Platform } {
+    if all.shown.is_empty() { return }
+    let answers = desk.answers()
+    if !answers.is_empty() {
+        for a in move answers {
+            let (ticket, answer) = move a
+            // The window whose component asked. For a question in the program's state any will do.
+            let at: u64 = 0
+            for i in 0..all.shown.len() { if all.shown[i].shell.ui.locals.awaits(ticket) { at = i } }
+            ichor.work.Program.land(mut w.app, mut all.shown[at].shell.ui.locals, ticket, move answer)
+        }
+        all.refresh(mut w, ichor.platform.NEVER)
+    }
+    for i in 1..all.shown.len() {
+        for t in all.shown[i].shell.ui.locals.orphans { all.orphans.push(t) }
+        all.shown[i].shell.ui.locals.orphans.clear()
+    }
+    for t in all.orphans { all.shown[0].shell.ui.locals.orphans.push(t) }
+    all.orphans.clear()
+    desk.hand_out(move ichor.work.Program.take_asks(mut w.app), mut all.shown[0].shell.ui.locals, ichor.platform.Platform.now())
+}
+
+fn Shells.close(move all: Shells) needs { ichor.platform.Platform } {
+    let Shells { shown, .. } = move all
+    for s in move shown {
+        let Shown { shell, .. } = move s
+        Shell.close(move shell)
+    }
+}
