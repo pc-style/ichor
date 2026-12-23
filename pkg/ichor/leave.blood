@@ -34,8 +34,6 @@ struct Asking {
     gives: bool = false
     /// Nobody asks any more.
     withdraws: bool = false
-    /// The user is asked again where they gave up unsaved work.
-    renews: bool = false
     /// A question is open.
     open: bool = false
     /// There is unsaved work that the user was not asked about.
@@ -44,10 +42,18 @@ struct Asking {
     wished: bool = false
     /// A call wrote `leaving`, and the view may have looked at it before.
     moved: bool = false
-    /// The application set `.Asks` or `.Yes` where nobody had asked. Only `leave_goes_on` clears this, as `refused`.
+    /// The application set `.Asks` or `.Yes`, and not to answer a question. Only `leave_goes_on` clears this, as `refused`.
     began: bool = false
     /// The user took a question back. Only `leave_goes_on` clears this, because not every run comes there.
     refused: bool = false
+}
+
+/// What one call of `before_close` left behind.
+@derive(Copy, Eq, Hash, Default, ichor.state.Local)
+priv struct Noted {
+    leaving: Leaving = .No
+    /// The hash of the work that was given up, while `leaving` is `.Yes`.
+    work: u64 = 0
 }
 
 /// How often a view may run again for one wish to close the window: to hand the question on, to show it, and
@@ -55,13 +61,13 @@ struct Asking {
 const LEAVE_RUNS: u32 = 4
 
 /// What the next run starts with.
-fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.withdraws, renews: a.renews, refused: a.refused, began: a.began } }
+fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.withdraws, refused: a.refused, began: a.began } }
 
 /// Lets the view ask about unsaved work before its window closes. The close button, quitting and a logout all
 /// come here. Without unsaved work the window closes at once, and so does one whose view has no such call.
 ///
 /// ```text
-/// ui.before_close(mut me.leaving, me.text != me.saved)
+/// ui.before_close(mut me.leaving, me.text != me.saved, me.text)
 /// if me.leaving is .Asks {
 ///     ui.modal("Save changes?") { ui =>
 ///         ui.on_dismiss() { me.leaving = .No }?
@@ -77,22 +83,41 @@ fn Asking.again(a: Asking) -> Asking { Asking { gives: a.gives, withdraws: a.wit
 /// done, and if it fails, the user can choose again. A handler can also set `.Asks` or `.Yes` without being
 /// asked, for a button that closes the window.
 ///
+/// `work` is what gets lost when the window closes: pass all of it. "Don't Save" counts for exactly that. When
+/// a job, a dialog about files or another window adds something later, `leaving` is `.No` again, and Ichor asks
+/// once more. Ichor hashes `work` in each build while `leaving` is `.Yes`, and never otherwise. For an
+/// `ichor.edit.Document` pass its `stamp()`, because its hash changes with the caret.
+///
 /// A window with several documents has one call and one `leaving` for each, and Ichor asks about one after the
-/// other. In a loop, each needs a key around it, with `keyed`. Quitting asks one window after the other and
+/// other. In a loop, each needs a key around it, with `keyed`. The compiler takes the text of a document in a
+/// `Vec` only by a name of its own:
+///
+/// ```text
+/// let text = me.docs[i].text
+/// ui.before_close(mut me.docs[i].leaving, text != me.docs[i].saved, text)
+/// ```
+///
+/// Quitting asks one window after the other and
 /// closes none before all agreed. After one "Cancel", every `leaving` is `.No` again, so nothing is lost
-/// where the user has already said "Don't Save". The same happens when the user goes on working in another
-/// window while one asks, and then Ichor asks there again. Within one window nothing can tell new work from an
-/// answer, so show the question in a `modal`, which keeps the user from the rest of it.
+/// where the user has already said "Don't Save". Show the question in a `modal`, which keeps the user from
+/// the rest of the window.
 ///
 /// Call it where every build comes by, so not in a row of `ui.list`: work that no call tells about is not
 /// asked about.
-pub fn Ui.before_close(mut ui: Ui, mut leaving: Leaving, unsaved: bool, @caller site: std.Site) {
+pub fn Ui.before_close<T: Hash>(mut ui: Ui, mut leaving: Leaving, unsaved: bool, work: T, @caller site: std.Site) {
     if !(ui.pass is .Build) { return }
+    ui.ask_before_close(site, mut leaving, unsaved, if leaving is .Yes { Hash.hash(work) } else { 0 })
+}
+
+priv fn Ui.ask_before_close(mut ui: Ui, site: std.Site, mut leaving: Leaving, unsaved: bool, work: u64) {
     // What the last run left there.
-    let (at, last) = ui.locals.take<Leaving>(ui.tree.current(), ichor.tree.key_of(site.raw, ui.salt))
+    let (at, note) = ui.locals.take<Noted>(ui.tree.current(), ichor.tree.key_of(site.raw, ui.salt))
+    let last = note.leaving
     let was = leaving
-    if last is .No && !(leaving is .No) { ui.asking.began = true }
-    if ui.asking.renews && leaving is .Yes { leaving = .No }
+    // The answer to a question goes from `.Asks` to `.Yes`.
+    if last is .No && !(leaving is .No) || last is .Yes && leaving is .Asks { ui.asking.began = true }
+    // The user gave up something else than what is there now.
+    if last is .Yes && leaving is .Yes && note.work != work { leaving = .No }
     if ui.asking.withdraws { leaving = .No } else {
         match leaving {
             .Yes => { ui.asking.wished = true }
@@ -109,9 +134,12 @@ pub fn Ui.before_close(mut ui: Ui, mut leaving: Leaving, unsaved: bool, @caller 
             }
         }
     }
-    if leaving != was { ui.asking.moved = true }
-    last = leaving
-    ui.locals.put<Leaving>(at, mut last)
+    if leaving != was {
+        ui.asking.moved = true
+        ui.wrote_leaving = true
+    }
+    note = Noted { leaving, work: if leaving is .Yes { work } else { 0 } }
+    ui.locals.put<Noted>(at, mut note)
 }
 
 /// Whether a wish to close the window has to go on with another run of the view, after the one that just
@@ -141,15 +169,8 @@ fn Ui.leave_goes_on(mut ui: Ui) -> bool {
 pub fn Ui.take_leave(mut ui: Ui) -> Leave {
     let leave = ui.leave
     if !(leave is .Waits) { ui.leave = .None }
-    ui.acted = false
     ui.wants_out = false
     leave
-}
-
-/// Forgets where the user gave up unsaved work, because there may be more of it now. An open question stays.
-pub fn Ui.ask_again<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
-    ui.asking.renews = true
-    ui.build(mut state, view)
 }
 
 /// Takes the wish to close the window back, for a program in which another window stays open.
