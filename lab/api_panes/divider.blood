@@ -1,0 +1,107 @@
+/// A divider between two panes, on what `ichor` offers today. In `ichor` it would be a method of `Ui`.
+namespace lab.api_panes
+
+@derive(Copy)
+pub struct DividerOptions {
+    /// It sizes the pane after it and not the one before, as for a panel on the right or at the bottom.
+    pub after: bool = false
+    /// How far an arrow key moves it, in points.
+    pub step: f32 = 10.0
+    pub thick: f32 = 1.0
+    pub fill: ichor.Color = ichor.Color.hex(0x3a3a3a)
+}
+
+@derive(Copy, Default, ichor.state.Local)
+struct Held { by: f32 = 0.0, was: f32 = 0.0 }
+
+/// Lets the user size the pane before it. `size` is the number that this pane is drawn with: points for
+/// `.Fixed(size)`, and a share for `.Fill(size)`. The smallest sizes are those of the panes themselves.
+pub fn divider(mut ui: ichor.Ui, name: str, mut size: f32, options: DividerOptions = DividerOptions {}, @caller site: std.Site) fails { ichor.Done } {
+    let o = options
+    let across = ui.node(ui.here().slot).flow is .Row
+    let thick: ichor.layout.Length = .Fixed(o.thick)
+    let box = ui.open(.Row, ichor.Style { width: if across { thick } else { .Fill(1.0) }, height: if across { .Fill(1.0) } else { thick }, fill: o.fill, cursor: .Some(if across { .ResizeX } else { .ResizeY }) }, site)
+    defer ui.close(move box)
+    let me = ui.here().slot
+    ui.role(.Slider, name)
+    // A handler cannot look at `ui`, which runs it. In `ichor` this is only for the pass that delivers.
+    let room = room_of(ui, me, across, o.after)
+    ui.local<Held>() { ui, held =>
+        ui.on_pointer() { p =>
+            let at = if across { p.at.x } else { p.at.y }
+            match p.kind {
+                .Down => held = Held { by: at, was: size }
+                .Drag => size = room.after(if o.after { held.by - at } else { at - held.by })
+                .Up => {}
+                .Cancel => size = held.was
+            }
+        }?
+    }
+    ui.on_key() { k =>
+        let to = room.key(k, across, o)
+        if to is .Some(s) { size = s }
+        to.is_some()
+    }?
+    // Today only this lets a container have the focus for its keys.
+    ui.on_click() {}?
+}
+
+/// What layout made of the panes.
+@derive(Copy)
+struct Room {
+    /// Points of the pane that is sized, and what it can have.
+    now: f32 = 0.0
+    least: f32 = 0.0
+    most: f32 = 0.0
+    /// What one point is in the number of the application.
+    unit: f32 = 1.0
+}
+
+fn Room.after(r: Room, by: f32) -> f32 { std.f32.clamp(r.now + by, r.least, r.most) * r.unit }
+
+fn Room.key(r: Room, k: ichor.event.Key, across: bool, o: DividerOptions) -> Option<f32> {
+    if !k.down || k.mods != (ichor.event.Mods {}) { return .None }
+    let on = if across { k.name is .Right } else { k.name is .Down }
+    let back = if across { k.name is .Left } else { k.name is .Up }
+    if on || back { return .Some(r.after(if on == o.after { -o.step } else { o.step })) }
+    match k.name { .Home => .Some(r.least * r.unit), .End => .Some(r.most * r.unit), _ => .None }
+}
+
+priv fn long(ui: ichor.Ui, slot: u32, across: bool) -> f32 {
+    let id = ui.tree.id_at(slot)
+    if !ui.layout.contains(id) { return 0.0 }
+    let r = ui.rect(id)
+    if across { r.w } else { r.h }
+}
+
+priv fn least_of(ui: ichor.Ui, slot: u32, across: bool) -> f32 { if across { ui.node(slot).style.min_width } else { ui.node(slot).style.min_height } }
+
+priv fn share_of(ui: ichor.Ui, slot: u32, across: bool) -> Option<f32> {
+    match if across { ui.node(slot).style.width } else { ui.node(slot).style.height } { .Fill(w) => .Some(w), _ => .None }
+}
+
+/// The boxes are those of the last build, which is the one that the user sees and acts on.
+priv fn room_of(ui: ichor.Ui, me: u32, across: bool, after: bool) -> Room {
+    let (before, next) = (ichor.tree.NONE, ui.tree.next_sibling(me))
+    let at = ui.tree.first_child(ui.tree.parent_of(me))
+    while at != me {
+        before = at
+        at = ui.tree.next_sibling(at)
+    }
+    let (pane, other) = if after { (next, before) } else { (before, next) }
+    if pane == ichor.tree.NONE || other == ichor.tree.NONE { return Room {} }
+    let (now, least) = (long(ui, pane, across), least_of(ui, pane, across))
+    if share_of(ui, pane, across) is .Some(w) {
+        // Both take a share, and only what one has can go to the other.
+        let rest = long(ui, other, across)
+        return Room { now, least, most: now + std.f32.max(rest - least_of(ui, other, across), 0.0), unit: (w + (share_of(ui, other, across) ?? 0.0)) / std.f32.max(now + rest, 1.0) }
+    }
+    // Every pane that fills gives way, down to its minimum.
+    let give: f32 = 0.0
+    at = ui.tree.first_child(ui.tree.parent_of(me))
+    while at != ichor.tree.NONE {
+        if at != pane && share_of(ui, at, across).is_some() { give += std.f32.max(long(ui, at, across) - least_of(ui, at, across), 0.0) }
+        at = ui.tree.next_sibling(at)
+    }
+    Room { now, least: std.f32.min(least, now), most: now + give }
+}

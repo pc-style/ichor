@@ -1,0 +1,149 @@
+/// Measures the tree against a plain `ui.list` of the same rows.
+namespace lab.api_tree
+
+priv const FONT: str = "pkg/text/fonts/Inter-Regular.ttf"
+priv const VIEW: ichor.Size = ichor.Size { w: 1200.0, h: 1000.0 }
+priv const REPS: u64 = 9
+priv const STEPS: u64 = 120
+
+struct Stage { ui: ichor.Ui, me: Project, scene: ichor.scene.Scene, plan: ichor.scene.DrawList }
+
+@derive(Copy, Eq)
+enum Act { Wheel, Down, Turn(u64), Rest }
+
+struct Case { name: str, look: Look, act: Act, about: str }
+
+const CASES: [Case; 6] = [
+    Case { name: "wheel-plain", look: .Plain, act: .Wheel, about: "ui.list, a row is one text: a notch of 60 points" }
+    Case { name: "wheel-tree", look: .Tree, act: .Wheel, about: "a tree: the same" }
+    Case { name: "down", look: .Tree, act: .Down, about: "an arrow key" }
+    Case { name: "turn-small", look: .Tree, act: .Turn(1), about: "the triangle of the second row, a branch of 100: closes, opens" }
+    Case { name: "turn-large", look: .Tree, act: .Turn(0), about: "the triangle of the first row, a branch of 10,100: closes, opens" }
+    Case { name: "rest", look: .Tree, act: .Rest, about: "a build that changes nothing" }
+]
+
+/// All branches are open.
+fn whole(folders: u64, inner: u64, each: u64) -> Project {
+    let me = sample(folders, inner, each)
+    me.fill()
+    let i: u64 = 0
+    // From the end, so that a branch opens before what is above it moves it.
+    for depth in 0..2u64 {
+        i = me.tree.len()
+        while i > 0 {
+            i -= 1
+            if me.tree.row(i).level == depth.to_u32() { me.pick(.Turn { row: .Some(i), open: true }) }
+        }
+    }
+    me
+}
+
+fn stage(c: Case, font: Vec<u8>, folders: u64) -> Stage fails { ichor.text.FontError } {
+    let ui = ichor.Ui.new(VIEW, 2.0)
+    ui.add_font(.Sans, 400, font.clone())?
+    let s = Stage { ui: move ui, me: whole(folders, 100, 100), scene: ichor.scene.Scene.new(VIEW), plan: ichor.scene.DrawList.new() }
+    s.me.look = c.look
+    s.ui.build(mut s.me, files)
+    s.picture()
+    // The second row, which gives the tree the focus.
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, .Up { button: .Left }] { s.ui.handle(mut s.me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 600.0, y: 36.0 } }), files) }
+    for i in 0..80u64 { s.step(c, i) }
+    s
+}
+
+priv fn Stage.picture(mut s: Stage) {
+    s.ui.paint(mut s.scene, .Some(0))
+    s.plan.build(s.scene, 2.0)
+    s.ui.textures.clear()
+}
+
+priv fn Stage.act(mut s: Stage, c: Case, i: u64) {
+    match c.act {
+        .Wheel => s.ui.handle(mut s.me, 0, .Wheel(ichor.event.Wheel { at: ichor.Point { x: 600.0, y: 500.0 }, dx: 0.0, dy: -60.0, unit: .Points, phase: .Notch }), files)
+        .Down => s.ui.handle(mut s.me, 0, .Key(ichor.event.Key { down: true, name: .Down }), files)
+        .Turn(row) => {
+            s.me.pick(.Turn { row: .Some(row), open: i % 2 == 1 })
+            s.ui.build(mut s.me, files)
+        }
+        .Rest => s.ui.build(mut s.me, files)
+    }
+}
+
+priv fn Stage.step(mut s: Stage, c: Case, i: u64) {
+    s.act(c, i)
+    if c.act != .Rest { s.picture() }
+}
+
+priv fn pad(s: str, w: u64) -> str { "${" ".repeat(w - std.num.min(w, s.len()))}$s" }
+
+priv fn micros(ns: u64) -> str { pad("${ns / 1000}.${ns / 100 % 10}", 9) }
+
+fn timed(c: Case, font: Vec<u8>, folders: u64) -> str fails { ichor.text.FontError } {
+    let all = [std.u64.MAX for _ in 0..STEPS]
+    let (allocs, views, rows): (u64, u64, u64) = (0, 0, 0)
+    for r in 0..REPS {
+        let s = stage(c, font, folders)?
+        let (made, ran) = (std.perf.heap_allocs(), s.me.views)
+        for i in 0..STEPS {
+            let t0 = std.perf.now_ns()
+            s.step(c, i)
+            all[i] = std.num.min(all[i], std.perf.now_ns() - t0)
+        }
+        if r == 0 {
+            allocs = std.perf.heap_allocs() - made
+            views = s.me.views - ran
+            rows = s.me.tree.len()
+        }
+    }
+    all.sort()
+    "${pad(c.name, 12)}${micros(all[STEPS / 2])}${micros(all[STEPS * 19 / 20])}${pad("${views * 10 / STEPS / 10}.${views * 10 / STEPS % 10}", 7)}${pad("$allocs", 8)}${pad("$rows", 8)}  ${c.about}"
+}
+
+/// The parts that go through every row, in microseconds.
+fn parts(folders: u64) -> str {
+    let best: [u64; 5] = [std.u64.MAX; 5]
+    let (n, most): (u64, u64) = (0, 0)
+    for _ in 0..REPS {
+        let me = whole(folders, 100, 100)
+        n = me.tree.len()
+        let t: [u64; 6] = [0; 6]
+        t[0] = std.perf.now_ns()
+        me.fill()
+        t[1] = std.perf.now_ns()
+        me.pick(.Turn { row: .Some(0), open: false })
+        t[2] = std.perf.now_ns()
+        me.pick(.Turn { row: .Some(0), open: true })
+        t[3] = std.perf.now_ns()
+        me.pick(.Pick(.Only(n - 1)))
+        t[4] = std.perf.now_ns()
+        me.pick(.Turn { row: .None, open: false })
+        t[5] = std.perf.now_ns()
+        for i in 0..5u64 { best[i] = std.num.min(best[i], t[i + 1] - t[i]) }
+    }
+    // One folder that holds all.
+    let (shut, open): (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    for _ in 0..REPS {
+        let me = sample(1, 1, folders * 10_000)
+        me.fill()
+        me.pick(.Turn { row: .Some(0), open: true })
+        let t0 = std.perf.now_ns()
+        me.pick(.Turn { row: .Some(1), open: true })
+        let t1 = std.perf.now_ns()
+        most = me.tree.len()
+        me.pick(.Turn { row: .Some(1), open: false })
+        shut = std.num.min(shut, std.perf.now_ns() - t1)
+        open = std.num.min(open, t1 - t0)
+    }
+    "$n rows: fill${micros(best[0])}, close the first folder${micros(best[1])}, open it${micros(best[2])}, choose the last row${micros(best[3])}, Left there${micros(best[4])}\none branch of $most rows: open${micros(open)}, close${micros(shut)}, microseconds"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ichor.text.FontError } {
+    let args = std.os.args()
+    let few = args.len() > 0 && args[0] == "few"
+    let folders: u64 = if few { 1 } else { 20 }
+    let font = std.sys.Fs.read(FONT)?
+    std.sys.Stdio.write_out("        case   median      p95  views  allocs    rows   microseconds a step, with the picture\n")?
+    for c in CASES { std.sys.Stdio.write_out("${timed(c, font, folders)?}\n")? }
+    std.sys.Stdio.write_out("${parts(folders)}\n")?
+    0
+}
