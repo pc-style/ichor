@@ -1,0 +1,532 @@
+/// Selecting text that is there to be read. The window keeps what is selected, and no code of the application runs for
+/// it: a drag marks other letters without a run of the view. Each end of the selection is a node and a place in its
+/// label, so scrolling does not move it.
+namespace ichor
+
+/// Lets the user select the text in the container around this call and copy it. `selection` is the color behind the
+/// letters.
+///
+/// ```text
+/// ui.column(gap: 8.0) { ui =>
+///     ui.selectable()
+///     for m in me.messages { ui.keyed(m.id) { ui => ui.text(m.text) } }
+/// }
+/// ```
+///
+/// That is what `text`, `write`, `paragraph` and `link` show. Not in it are the names of buttons and of other controls,
+/// fields and editors, lists and tables, and what opens in front, such as a popover, which can call this itself. If
+/// one such container is inside another, they are one.
+///
+/// A link or a container with `on_click` still takes a click. A press there that moves by some points selects instead.
+/// What has `on_pointer` keeps its presses. A press on the text takes the focus from a field, and `Edit.Copy` and
+/// `Edit.SelectAll` are then about the text. Tab does not stop at the container.
+pub fn Ui.selectable(mut ui: Ui, selection: ichor.Color = ichor.Color.hex(0x2f4f8f)) {
+    let id = ui.tree.current()
+    let _ = ui.takes(id, .Read)
+    if ui.pass is .Build { ui.reading.readers.push(Readable { node: id, color: selection }) }
+}
+
+/// A container whose text can be selected.
+@derive(Copy)
+struct Readable { node: ichor.core.NodeId, color: ichor.Color }
+
+/// A place in the label of a node, in bytes.
+@derive(Copy, Eq)
+struct TextEnd { node: ichor.core.NodeId, byte: u32 }
+
+/// What the user has selected in the container `within`. After a mere press both ends are the same.
+@derive(Copy, Eq)
+struct Picked { within: ichor.core.NodeId, anchor: TextEnd, caret: TextEnd }
+
+/// The left button, while it is down on text that can be selected.
+@derive(Copy, Eq)
+struct TextHold {
+    within: ichor.core.NodeId
+    /// What the press took and what stays selected during the drag: a place, a word or a whole label.
+    from: TextEnd
+    to: u32
+    unit: ichor.edit.Unit
+    /// Where the button went down, while the press can still become a click.
+    click: Option<ichor.Point>
+    /// The pointer selects now, and nobody else hears of it until the button is up.
+    selects: bool = false
+    /// What it began in is gone, so the rest of the press does nothing.
+    over: bool = false
+}
+
+struct Reading {
+    /// As of the last build.
+    readers: Vec<Readable> = []
+    picked: Option<Picked> = .None
+    hold: Option<TextHold> = .None
+    /// What is selected in each label, in reading order.
+    spans: Vec<Span> = []
+    /// The labels with the anchor and with the caret, as they were when the ends were put there.
+    priv anchored: str = ""
+    priv careted: str = ""
+}
+
+/// How far the pointer moves until a press is no click any more, in points.
+priv const SLOP: f32 = 4.0
+
+/// How far the text scrolls at once while a drag is beyond its edge, in points.
+priv const STRIDE: f32 = 20.0
+
+// ---- Which text it is
+
+/// Whether the node has this only to select text, and nothing else that needs the focus.
+fn Ui.only_reads(ui: Ui, slot: u64) -> bool { ui.wants[slot].bits & bit_of(.Read) != 0 && !ui.is_control(slot) }
+
+/// The outermost container in the layer of `slot` that is around it and whose text can be selected.
+priv fn Ui.reader_of(ui: Ui, slot: u32) -> Option<ichor.core.NodeId> {
+    let out: Option<ichor.core.NodeId> = .None
+    let at = slot
+    while at != ichor.tree.NONE {
+        if ui.listens(ui.tree.id_at(at), .Read) { out = .Some(ui.tree.id_at(at)) }
+        at = ui.around(at)
+    }
+    out
+}
+
+/// Whether the label of the node is there to be read.
+priv fn Ui.is_prose(ui: Ui, slot: u32) -> bool { ui.nodes[slot.to_u64()].flow is .Measured && ui.role_of(slot) is .Text | .Link }
+
+/// Whether no text in the node belongs to that around it.
+priv fn Ui.keeps_words(ui: Ui, slot: u32) -> bool {
+    let role = ui.role_of(slot)
+    ui.nodes[slot.to_u64()].layer.starts() || role.is_pressed() && !(role is .Link) || role is .TextField | .Slider | .Splitter | .Progress | .List | .Table
+}
+
+/// The next text behind `slot` that is in `top`, or `NONE`.
+priv fn Ui.next_prose(ui: Ui, top: u32, slot: u32) -> u32 {
+    let end = ui.past(top)
+    let at = ui.after(slot)
+    while at != end && at != ichor.tree.NONE {
+        if ui.keeps_words(at) {
+            at = ui.past(at)
+            continue
+        }
+        if ui.is_prose(at) { return at }
+        at = ui.after(at)
+    }
+    ichor.tree.NONE
+}
+
+/// Whether `a` comes before `b` in reading order. Both are in `top`.
+priv fn Ui.reads_before(ui: Ui, a: u32, b: u32, top: u32) -> bool {
+    let at = top
+    while at != a && at != b && at != ichor.tree.NONE { at = ui.after(at) }
+    at == a && a != b
+}
+
+/// `p` moved to the nearest point inside `r`.
+priv fn into(r: ichor.Rect, p: ichor.Point) -> ichor.Point {
+    ichor.Point { x: std.f32.min(std.f32.max(p.x, r.x), r.x + std.f32.max(r.w - 1.0, 0.0)), y: std.f32.min(std.f32.max(p.y, r.y), r.y + std.f32.max(r.h - 1.0, 0.0)) }
+}
+
+/// How far `p` is from `start..start + size`. Inside it is -1, so that of two boxes that touch the one with the point wins.
+priv fn off_by(p: f32, start: f32, size: f32) -> f32 { if p < start { start - p } else if p < start + size { -1.0 } else { p - start - size } }
+
+/// The text in `slot` that is nearest to a point, and where the point is once it was moved into everything that
+/// scrolls around that text. In a row the nearest child is the one beside the point, and in a column the one above
+/// or below it.
+priv fn Ui.prose_near(ui: Ui, slot: u32, p: ichor.Point) -> Option<(u32, ichor.Point)> {
+    if ui.is_prose(slot) { return .Some((slot, p)) }
+    let i = slot.to_u64()
+    let at = if ui.nodes[i].style.scroll_x || ui.nodes[i].style.scroll_y { into(ui.clips[i], p) } else { p }
+    let flow = ui.nodes[i].flow
+    let out: Option<(u32, ichor.Point)> = .None
+    let least = std.f32.INFINITY
+    let child = ui.tree.first_child(slot)
+    while child != ichor.tree.NONE {
+        let r = ui.boxes[child.to_u64()]
+        let (dx, dy) = (off_by(at.x, r.x, r.w), off_by(at.y, r.y, r.h))
+        let d = match flow {
+            .Row => dx
+            .Column => dy
+            // First the line that the point is in, and then the nearest one there.
+            _ => if dy > 0.0 { dy * 10_000.0 + std.f32.max(dx, 0.0) } else { dx }
+        }
+        // Of children on top of each other the last one shows.
+        if (d < least || d == least && flow is .Overlay) && !ui.keeps_words(child) && ui.prose_near(child, at) is .Some(found) {
+            out = .Some(found)
+            least = d
+        }
+        child = ui.tree.next_sibling(child)
+    }
+    out
+}
+
+/// The place in the text of `within` that is nearest to a point, and whether it belongs to the letter before it.
+priv fn Ui.end_near(mut ui: Ui, within: ichor.core.NodeId, p: ichor.Point) -> Option<(TextEnd, bool)> {
+    let (slot, at) = ui.prose_near(within.slot, into(ui.clips[within.slot.to_u64()], p))?
+    let i = slot.to_u64()
+    let box = ui.text_box(i)
+    let to = ui.letters.hit(ui.labels[i], ui.look_of(i), ichor.Point { x: at.x - box.x, y: at.y - box.y })
+    // Without a font there is a block for each character, also for those that make up one letter.
+    .Some((TextEnd { node: ui.tree.id_at(slot), byte: ichor.edit.settle(ui.labels[i], to.byte) }, to.side is .Before))
+}
+
+/// Whether the pointer is on text of `within`.
+priv fn Ui.is_on_prose(ui: Ui, within: ichor.core.NodeId) -> bool {
+    let p = ui.input.state.pointer ?? return false
+    let (slot, at) = ui.prose_near(within.slot, p) ?? return false
+    at == p && ui.boxes[slot.to_u64()].contains(p)
+}
+
+/// Whether the node in `slot` is such a container in the layer that starts at `layer`, and the pointer is on its text.
+fn Ui.reads_here(ui: Ui, slot: u32, layer: u32) -> bool {
+    let id = ui.tree.id_at(slot)
+    ui.listens(id, .Read) && ui.layer_of(slot) == layer && ui.is_on_prose(id)
+}
+
+/// What a press takes at a place.
+priv fn Ui.unit_at(ui: Ui, at: TextEnd, before: bool, unit: ichor.edit.Unit) -> (u32, u32) {
+    match unit {
+        .Place => (at.byte, at.byte)
+        .Word => ichor.edit.word_at(ui.labels[at.node.slot.to_u64()], at.byte, before)
+        .Line => (0, ui.labels[at.node.slot.to_u64()].len().to_u32())
+    }
+}
+
+// ---- The pointer
+
+/// The left button went down, and no handler for the pointer took it. Returns whether it is down on text that can
+/// be selected.
+fn Ui.press_prose(mut ui: Ui, p: ichor.event.Pointer) -> bool {
+    if ui.reading.readers.is_empty() || ui.input.state.hover.is_empty() { return false }
+    let .Down { button: .Left, clicks } = p.kind else { return false }
+    let hit = ui.input.state.hover[ui.input.state.hover.len() - 1].slot
+    let within = ui.reader_of(hit) ?? return false
+    // A click can also be for something around the container.
+    let (inside, clickable, at) = (true, false, hit)
+    let control = false
+    while at != ichor.tree.NONE {
+        if at == within.slot { inside = false }
+        if inside && ui.keeps_words(at) { return false }
+        if ui.clicks[at.to_u64()] != 0 {
+            clickable = true
+            control = control || inside
+        }
+        at = ui.around(at)
+    }
+    let (at, before) = ui.end_near(within, p.at) ?? return false
+    if p.mods.shift && ui.reading.picked is .Some(o) && o.within == within {
+        if ui.grab_prose(TextHold { within, from: o.anchor, to: o.anchor.byte, unit: .Place, click: .None }) { ui.drag_prose(p) }
+        return true
+    }
+    let unit: ichor.edit.Unit = if clicks < 2 { .Place } else if clicks == 2 { .Word } else { .Line }
+    let (from, to) = ui.unit_at(at, before, unit)
+    let start = TextEnd { byte: from, ..at }
+    ui.reading.hold = .Some(TextHold { within, from: start, to, unit, click: if clickable { .Some(p.at) } else { .None } })
+    ui.pick(.None)
+    copy_text(ui.labels[at.node.slot.to_u64()], mut ui.reading.anchored)
+    // Two quick clicks on a control are two clicks, so only a drag selects there.
+    if !control { ui.pick(.Some(Picked { within, anchor: start, caret: TextEnd { byte: to, ..at } })) }
+    true
+}
+
+/// From here on the pointer selects. The focus goes to the container, also from the control that the press was on, so
+/// that Enter does not click that. A dialog that has opened since the press keeps the focus, and then nothing is selected.
+priv fn Ui.grab_prose(mut ui: Ui, h: TextHold) -> bool {
+    if !ui.input.focus(ui.targets, .Some(h.within)) {
+        ui.reading.hold = .None
+        return false
+    }
+    ui.reading.hold = .Some(TextHold { selects: true, click: .None, ..h })
+    let _ = ui.input.capture(ui.targets, h.within)
+    true
+}
+
+/// Takes an event of the pointer while the button is down on text. Returns whether nobody else may hear of it.
+fn Ui.point_prose(mut ui: Ui, p: ichor.event.Pointer) -> bool {
+    let h = ui.reading.hold ?? return false
+    ui.pull = .None
+    match p.kind {
+        .Move => {
+            if h.selects {
+                ui.drag_prose(p)
+                return true
+            }
+            if h.click is .Some(c) && (p.at.x - c.x) * (p.at.x - c.x) + (p.at.y - c.y) * (p.at.y - c.y) < SLOP * SLOP { return false }
+            if !ui.grab_prose(h) { return false }
+            ui.drag_prose(p)
+            true
+        }
+        .Up { button: .Left } | .Cancel => {
+            ui.reading.hold = .None
+            h.selects
+        }
+        // The release of the button before got lost.
+        .Down { button: .Left, .. } => {
+            ui.reading.hold = .None
+            false
+        }
+        _ => h.selects
+    }
+}
+
+/// Selects up to the pointer.
+fn Ui.drag_prose(mut ui: Ui, p: ichor.event.Pointer) {
+    let h = ui.reading.hold ?? return
+    if !h.selects || h.over { return }
+    let (at, before) = ui.end_near(h.within, p.at) ?? return
+    let anchor = h.from
+    let caret = at
+    if !(h.unit is .Place) {
+        let (from, to) = ui.unit_at(at, before, h.unit)
+        let same = at.node == h.from.node
+        let back = if same { from < h.from.byte } else { ui.reads_before(at.node.slot, h.from.node.slot, h.within.slot) }
+        anchor.byte = if back { h.to } else { h.from.byte }
+        caret.byte = if back { from } else if same { std.num.max(to, h.to) } else { to }
+    }
+    ui.pick(.Some(Picked { within: h.within, anchor, caret }))
+    ui.pull = if ui.way_on(p.at).is_some() { .Some(Pull { pointer: p, at: ui.now + PULL }) } else { Option<Pull>.None }
+}
+
+/// Which node scrolls because a drag is beyond its edge, and where to: the innermost one around the start of the drag
+/// that can go on. Its padding counts as beyond, because there may be nothing that the pointer can reach behind it.
+priv fn Ui.way_on(ui: Ui, p: ichor.Point) -> Option<(ichor.core.NodeId, ichor.Point)> {
+    let h = ui.reading.hold?
+    let up = ui.around(h.from.node.slot)
+    while up != ichor.tree.NONE {
+        let i = up.to_u64()
+        let style = ui.nodes[i].style
+        if style.scroll_x || style.scroll_y {
+            let view = inside(ui.boxes[i], style.pad).intersect(ui.clips[i])
+            let by = ichor.Point { x: beyond(p.x, view.x, view.w), y: beyond(p.y, view.y, view.h) }
+            let to = ui.drawn_on(ui.tree.id_at(up), by)
+            if by != (ichor.Point {}) && to != ui.scrolls[i] { return .Some((ui.tree.id_at(up), to)) }
+        }
+        up = ui.around(up)
+    }
+    .None
+}
+
+priv fn beyond(p: f32, start: f32, size: f32) -> f32 { if p < start { -STRIDE } else if p >= start + size { STRIDE } else { 0.0 } }
+
+/// Goes on with a drag that is beyond the edge.
+fn Ui.pull_prose(mut ui: Ui, p: ichor.event.Pointer) {
+    if ui.way_on(p.at) is .Some((id, to)) { ui.put_scroll(id, to) }
+    ui.drag_prose(p)
+}
+
+// ---- What is selected
+
+priv fn copy_text(from: str, mut to: str) {
+    to.clear()
+    to.push(from)
+}
+
+/// Selects this. It has to be there, or nothing is selected.
+priv fn Ui.pick(mut ui: Ui, to: Option<Picked>) {
+    if to == ui.reading.picked { return }
+    if to is .Some(p) {
+        let had = ui.reading.picked
+        if !(had is .Some(o) && o.anchor.node == p.anchor.node) { copy_text(ui.labels[p.anchor.node.slot.to_u64()], mut ui.reading.anchored) }
+        if !(had is .Some(o) && o.caret.node == p.caret.node) { copy_text(ui.labels[p.caret.node.slot.to_u64()], mut ui.reading.careted) }
+    }
+    ui.reading.picked = to
+    ui.dirty = true
+    if !ui.list_spans() { ui.reading.picked = .None }
+}
+
+/// Lists what is selected in each label. Returns whether it came by both ends. Without one of them nothing is selected.
+priv fn Ui.list_spans(mut ui: Ui) -> bool {
+    let copied = !ui.reading.spans.is_empty()
+    let whole = ui.find_spans()
+    if !whole { ui.reading.spans.clear() }
+    if copied == ui.reading.spans.is_empty() {
+        // "Copy" has something to do now, or nothing any more.
+        ui.menus.stale = true
+        ui.settle_entries()
+    }
+    whole
+}
+
+priv fn Ui.find_spans(mut ui: Ui) -> bool {
+    ui.reading.spans.clear()
+    let p = ui.reading.picked ?? return false
+    let color = ichor.Color {}
+    for r in ui.reading.readers { if r.node == p.within { color = r.color } }
+    let (first, last) = (false, false)
+    let at = p.within.slot
+    loop {
+        at = ui.next_prose(p.within.slot, at)
+        if at == ichor.tree.NONE { return false }
+        let id = ui.tree.id_at(at)
+        let (is_first, is_last) = (id == p.anchor.node, id == p.caret.node)
+        if !is_first && !is_last && first == last { continue }
+        let (from, to) = (0u32, ui.labels[at.to_u64()].len().to_u32())
+        if is_first && is_last {
+            from = std.num.min(p.anchor.byte, p.caret.byte)
+            to = std.num.max(p.anchor.byte, p.caret.byte)
+        } else if is_first || is_last {
+            let byte = if is_first { p.anchor.byte } else { p.caret.byte }
+            // It ends here if the other end came before.
+            if first || last { to = byte } else { from = byte }
+        }
+        first = first || is_first
+        last = last || is_last
+        if from < to { ui.reading.spans.push(Span { node: id, from, to, breaks: false, color }) }
+        if first && last { return true }
+    }
+}
+
+/// Nothing is selected any more. A drag that goes on does nothing, and there is no click when it ends.
+priv fn Ui.drop_prose(mut ui: Ui) {
+    if ui.reading.hold is .Some(h) {
+        ui.reading.hold = if h.selects { .Some(TextHold { over: true, ..h }) } else { Option<TextHold>.None }
+        ui.pull = .None
+    }
+    ui.pick(.None)
+}
+
+/// Keeps the selection at its letters after a build, which may have changed the labels or taken them away. While
+/// the pointer selects, the end that it holds goes to the text that is under it now.
+fn Ui.settle_prose(mut ui: Ui) {
+    let hold = ui.reading.hold
+    let picked = ui.reading.picked
+    let (within, anchor): (ichor.core.NodeId, ichor.core.NodeId) = match picked {
+        .Some(p) => (p.within, p.anchor.node)
+        .None => match hold { .Some(h) => (h.within, h.from.node), .None => return }
+    }
+    if hold is .Some(h) && h.over && picked is .None { return }
+    if !ui.listens(within, .Read) || !ui.tree.contains(anchor) { return ui.drop_prose() }
+    let i = anchor.slot.to_u64()
+    if ui.labels[i] != ui.reading.anchored {
+        if picked is .Some(p) { picked = .Some(Picked { anchor: TextEnd { byte: moved_end(ui.reading.anchored, ui.labels[i], p.anchor.byte), ..p.anchor }, ..p }) }
+        if hold is .Some(h) && h.from.node == anchor {
+            let from = moved_end(ui.reading.anchored, ui.labels[i], h.from.byte)
+            hold = .Some(TextHold { from: TextEnd { byte: from, ..h.from }, to: moved_end(ui.reading.anchored, ui.labels[i], h.to), ..h })
+        }
+        copy_text(ui.labels[i], mut ui.reading.anchored)
+    }
+    if picked is .Some(p) && ui.tree.contains(p.caret.node) {
+        let k = p.caret.node.slot.to_u64()
+        if ui.labels[k] != ui.reading.careted {
+            picked = .Some(Picked { caret: TextEnd { byte: moved_end(ui.reading.careted, ui.labels[k], p.caret.byte), ..p.caret }, ..p })
+            copy_text(ui.labels[k], mut ui.reading.careted)
+        }
+    }
+    ui.reading.hold = hold
+    ui.reading.picked = picked
+    if picked is .None { return }
+    if ui.list_spans() { return }
+    if hold is .Some(h) && h.selects && !h.over && ui.input.state.pointer is .Some(at) && ui.end_near(within, at) is .Some((to, _)) {
+        return ui.pick(.Some(Picked { within, anchor: (picked ?? return).anchor, caret: to }))
+    }
+    ui.drop_prose()
+}
+
+/// Where a place in the text `was` is in the text `now`. What both begin with and what both end with stays as it is. A
+/// place in between goes to where the change begins. It is never inside a letter.
+priv fn moved_end(was: str, now: str, at: u32) -> u32 {
+    let room = std.num.min(was.len(), now.len())
+    let p = at.to_u64()
+    let same: u64 = 0
+    while same < room && was.byte(same) == now.byte(same) { same += 1 }
+    if p <= same { return ichor.edit.settle(now, at) }
+    // Different letters can begin with the same bytes.
+    let head = start_of_letter(was, same)
+    let tail: u64 = 0
+    while tail < room - head && was.byte(was.len() - 1 - tail) == now.byte(now.len() - 1 - tail) { tail += 1 }
+    ichor.edit.settle(now, (if p >= was.len() - tail { now.len() - (was.len() - p) } else { head }).to_u32())
+}
+
+/// The start of the letter that `at` is inside of, or `at` between two letters.
+priv fn start_of_letter(text: str, at: u64) -> u64 {
+    let end = ichor.edit.settle(text, at.to_u32()).to_u64()
+    if end == at { at } else { text.prev_grapheme(end) }
+}
+
+/// The focus moved. What is selected stays while that is in the container, or comes back to it once a layer in front is
+/// closed. A field, an editor or a table in there has a selection of its own.
+fn Ui.leave_prose(mut ui: Ui) {
+    let p = ui.reading.picked ?? return
+    if ui.input.state.behind.contains(p.within) { return }
+    let inside = false
+    for id in ui.input.state.focus {
+        if inside {
+            if !ui.tree.contains(id) || ui.nodes[id.slot.to_u64()].layer.starts() { return }
+            if ui.listens(id, .Text) || ui.listens(id, .Pick) { return ui.drop_prose() }
+        }
+        if id == p.within { inside = true }
+    }
+    if !inside { ui.drop_prose() }
+}
+
+// ---- Actions
+
+/// The answer of a container whose text can be selected.
+fn Ui.prose_answer(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> Option<Answer> {
+    if ui.reading.readers.is_empty() || !ui.listens(node, .Read) { return .None }
+    // Behind a menu, as in a table, nobody sees what it does.
+    if action == code_of(Edit.SelectAll) { return .Some(Answer { node, action, behind: true, prose: true }) }
+    if action != code_of(Edit.Copy) || ui.reading.spans.is_empty() { return .None }
+    if ui.reading.picked is .Some(p) && ui.reader_of(node.slot) == .Some(p.within) { .Some(Answer { node, action, prose: true }) } else { .None }
+}
+
+/// Does it.
+fn Ui.act_on_prose(mut ui: Ui, node: ichor.core.NodeId, action: ActionCode) {
+    if action == code_of(Edit.Copy) {
+        let out = ""
+        for k in 0..ui.reading.spans.len() {
+            let s = ui.reading.spans[k]
+            if k > 0 { out.push(ui.gap_between(ui.reading.spans[k - 1].node.slot, s.node.slot)) }
+            out.push(ui.labels[s.node.slot.to_u64()][s.from.to_u64()..s.to.to_u64()])
+        }
+        ui.copied = .Some(out)
+        return
+    }
+    let within = ui.reader_of(node.slot) ?? return
+    let first = ui.next_prose(within.slot, within.slot)
+    let last = first
+    let next = first
+    while next != ichor.tree.NONE {
+        last = next
+        next = ui.next_prose(within.slot, next)
+    }
+    // A drag that goes on would begin at the old place.
+    ui.drop_prose()
+    if first == ichor.tree.NONE { return }
+    let end = TextEnd { node: ui.tree.id_at(last), byte: ui.labels[last.to_u64()].len().to_u32() }
+    ui.pick(.Some(Picked { within, anchor: TextEnd { node: ui.tree.id_at(first), byte: 0 }, caret: end }))
+}
+
+/// What a copy has between two texts: a tab before a cell, a space between texts side by side in a row, and a line
+/// break everywhere else.
+priv fn Ui.gap_between(ui: Ui, a: u32, b: u32) -> str {
+    // The largest node around `b` that `a` is not in.
+    let at = b
+    let up = ui.tree.parent_of(at)
+    while !ui.holds(up, a) {
+        at = up
+        up = ui.tree.parent_of(at)
+    }
+    if !(ui.nodes[up.to_u64()].flow is .Row | .Wrap) { return "\n" }
+    if ui.role_of(at) is .Cell { return "\t" }
+    let (x, y) = (ui.boxes[a.to_u64()], ui.boxes[b.to_u64()])
+    if x.y < y.y + y.h && y.y < x.y + x.h { " " } else { "\n" }
+}
+
+// ---- What it looks like
+
+/// Draws what is selected in a label, behind its letters. Labels are drawn in reading order, so `next` is the place in
+/// `spans` of the first one that is still to come. It is paler in a window without the keyboard.
+fn Ui.paint_prose(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.ScopeId, slot: u32, mut next: u64) {
+    if next == ui.reading.spans.len() || ui.reading.spans[next].node != ui.tree.id_at(slot) { return }
+    let s = ui.reading.spans[next]
+    next += 1
+    if !ui.shows(scene, scope, slot.to_u64(), ui.text_box(slot.to_u64())) { return }
+    let color = if ui.input.state.active { s.color } else { s.color.with_alpha(s.color.channels()[3] * 0.5) }
+    ui.find_marked(s.node, s.from, s.to)
+    for r in ui.letters.marked { scene.quad(scope, ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(r) }) }
+}
+
+/// Where a tool hears that the focus is. It knows nothing of a container that has it only for its text, and then
+/// that is the window.
+fn Ui.told_focus(ui: Ui) -> ichor.core.NodeId {
+    let id = ui.focused() ?? return ui.tree.root()
+    if ui.tree.contains(id) && ui.only_reads(id.slot.to_u64()) { ui.tree.root() } else { id }
+}

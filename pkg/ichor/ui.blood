@@ -46,9 +46,9 @@ pub struct Node {
 @derive(Copy, Eq)
 priv enum Pass { Idle, Build, Input }
 
-/// What an input pass delivers to its target.
+/// What an input pass delivers to its target. No pass delivers `Read`, which only marks text that can be selected.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Read }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -179,6 +179,9 @@ pub struct Ui {
     /// The pointer on an entry of a menu.
     rest: Option<Rest>
     tables: Tables
+    reading: Reading
+    /// The entries of menus that do an action, as of the last build.
+    entries: Vec<ActionEntry>
     dividers: Dividers
     /// The letters typed in a menu.
     word: Word
@@ -301,6 +304,8 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         called: .None
         rest: .None
         tables: Tables {}
+        reading: Reading {}
+        entries: []
         dividers: Dividers {}
         word: Word {}
         now: 0
@@ -346,7 +351,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if holds_caret(what) { ui.light_caret() }
     ui.age_bars()
     // The caret goes with the keyboard, and nothing else may have to be drawn for that.
-    if what is .Focused(_) && ui.marks is .Some(_) { ui.dirty = true }
+    if what is .Focused(_) && (ui.marks is .Some(_) || !ui.reading.spans.is_empty()) { ui.dirty = true }
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -390,6 +395,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     if what is .Pointer(p) { ui.note_rest(p.kind) }
     // It can bring another entry under a pointer that stays where it is.
     if what is .Wheel(_) { ui.note_rest(.Move) }
+    if what is .Wheel(w) { ui.drag_prose(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }) }
     // The bar that the wheel brought up can be under the pointer.
     if what is .Wheel(w) && ui.bar_at(w.at).is_some() { ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }), view) }
 }
@@ -515,7 +521,9 @@ priv fn Ui.focus_moved(mut ui: Ui, to: Option<ichor.core.NodeId>) {
     ui.menus.stale = true
     ui.session += 1
     ui.focus_went(to)
-    ui.watch.focused(to ?? ui.tree.root())
+    ui.leave_prose()
+    ui.settle_entries()
+    ui.watch.focused(ui.told_focus())
 }
 
 /// Whether the node can have the focus.
@@ -546,6 +554,7 @@ pub fn Ui.is_clickable(ui: Ui, id: ichor.core.NodeId) -> bool {
 /// middle of an event.
 fn Ui.activate<S: std.Storable>(mut ui: Ui, mut state: S, target: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) -> bool {
     if ui.is_clickable(target) && !ui.is_blocked(target) { ui.close_beside(mut state, target, view) }
+    if ui.action_of(target) is .Some(action) { return ui.pick_action(mut state, target, action, view) }
     ui.is_clickable(target) && !ui.is_blocked(target) && ui.deliver(mut state, target, .Click, view)
 }
 
@@ -659,6 +668,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.spans.clear()
     std.mem.swap(mut ui.unders, mut ui.old_unders)
     ui.unders.clear()
+    ui.reading.readers.clear()
+    ui.entries.clear()
     ui.note_waiting()
     ui.colors_late = false
     ui.begin_run()
@@ -684,6 +695,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     if ui.spans != ui.old_spans || ui.unders != ui.old_unders { ui.dirty = true }
     ui.chase_carets()
     ui.place_caret()
+    ui.settle_prose()
+    ui.settle_entries()
 }
 
 priv fn Ui.begin_run(mut ui: Ui) {
