@@ -269,7 +269,7 @@ blood trap: bounds_check in lab.api_told:lab.api_told.tasks at lab/api_told/main
 - **It waits 150 ms for the pointer to rest,** both to open and to close when the pointer is on another entry. The way into a submenu often leads across other entries, and a hand on its way does not rest that long.
 - **A click on its entry never closes it.** A pointer that comes to click has often rested there already, so the click would close what had just opened.
 - **The Right arrow opens it and the Left arrow closes the innermost one.** In the outermost menu, Left goes on to the view around it, such as a tree.
-- **One fault is left:** when every entry of a submenu is disabled, opening it leaves the focus on nothing. Left and Escape still close it. Until this is fixed, disable the submenu itself, as the guide does.
+- **A menu in which nothing can be picked has the focus itself,** so Left and Escape close it and the focus goes back to the entry. Before, the focus was on nothing, which `ichor.testing.prove` found in the guide's program with a single book.
 
 ## Page Up and Page Down ask the list for a row
 

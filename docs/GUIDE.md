@@ -238,7 +238,7 @@ fn menu(mut ui: ichor.Ui, mut me: Books, i: u64) fails { ichor.Done } {
     let read = me.all[i].read
     ui.menu("More", align: .End) { ui =>
         ui.entry(if read { "Mark as unread" } else { "Mark as read" }) { me.all[i].read = !read }?
-        ui.submenu("Move", disabled: me.all.len() < 2) { ui =>
+        ui.submenu("Move") { ui =>
             ui.entry("Up", disabled: i == 0) { me.all.swap(i, i - 1) }?
             ui.entry("Down", disabled: i + 1 == me.all.len()) { me.all.swap(i, i + 1) }?
         }
@@ -270,7 +270,7 @@ test "no order of clicks and keys breaks a rule" {
 }
 ```
 
-`prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste. That is how `disabled:` came to stand behind "Move": without it, a single book had a submenu in which nothing could be picked, and the focus was lost there.
+`prove` clicks everything on the screen, and presses Tab, Enter and Escape, in every order. It passes when it has seen every screen that can come up. After each step it checks the rules in `basics()`, such as that the focus is never lost and every control has a name. If a rule breaks, it prints the shortest way there, as a test that you can paste.
 
 ## 7. Offer choices
 
