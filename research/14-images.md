@@ -73,6 +73,8 @@ The whole picture of 67 MB takes 40 ms the first time and 8 ms when the memory i
 
 So each frame copies at most 4 MB. A picture up to one megapixel shows in the first frame, and one of 16.8 after 16. Until all of it is there the box stays empty, but has its final size. The view runs once before each of these frames, because `paint` cannot see the state.
 
+In a window that also draws text, the view and `paint` took 0.8 ms on average and 1.1 ms at most for these frames. **The first one took 3.6 to 5.2 ms**, because its memory is new.
+
 ## Unused textures stay, up to 64 MB
 
 A list draws only the rows in view, so a photo that scrolls away loses its box. Here a window of 400 by 900 points scrolls 60 points a frame, down and back three times. Rows are 300 points high. The time is that of the view and `paint`, which make two of the three copies.
