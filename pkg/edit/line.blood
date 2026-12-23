@@ -21,22 +21,14 @@ pub struct Line {
     pub composed_to: u32
 }
 
-/// Where a movement goes, and how far a deletion reaches.
-@derive(Copy, Eq, Show)
-pub enum Step {
-    Back
-    Forward
-    /// To the start of a word, over the spaces and signs after it. Text without spaces, such as
-    /// Chinese, counts as one word.
-    WordBack
-    /// To the end of a word, over the spaces and signs before it.
-    WordForward
-    Start
-    End
-}
-
 /// The selected bytes, from the first to the one after the last.
 pub fn Line.selected(l: Line) -> (u32, u32) { if l.anchor < l.caret { (l.anchor, l.caret) } else { (l.caret, l.anchor) } }
+
+/// A copy of the selected text. The selection has to fit the text.
+pub fn Line.selected_text(l: Line, text: str) -> str {
+    let (from, to) = l.selected()
+    text[from.to_u64()..to.to_u64()].clone()
+}
 
 pub fn Line.has_selection(l: Line) -> bool { l.anchor != l.caret }
 
@@ -61,7 +53,7 @@ pub fn Line.go(mut l: Line, text: str, by: Step, extend: bool = false) {
     let backward = by is .Back | .WordBack | .Start
     let start = if extend { l.caret } else if backward { from } else { to }
     let collapses = !extend && from != to && by is .Back | .Forward
-    l.caret = if collapses { start } else { reach(text, start.to_u64(), by).to_u32() }
+    l.caret = if collapses { start } else { reach(text, start, by) }
     l.before = !backward
     if !extend { l.anchor = l.caret }
 }
@@ -74,9 +66,9 @@ pub fn Line.select_all(mut l: Line, text: str) {
 
 /// Selects the word, the spaces or the signs around a place, as a double click does.
 pub fn Line.select_word(mut l: Line, text: str, at: u32, before: bool) {
-    let (from, to) = run_at(text, settle(text, at).to_u64(), before)
-    l.anchor = from.to_u32()
-    l.caret = to.to_u32()
+    let (from, to) = word_at(text, at, before)
+    l.anchor = from
+    l.caret = to
     l.before = true
 }
 
@@ -85,11 +77,11 @@ pub fn Line.select_word(mut l: Line, text: str, at: u32, before: bool) {
 pub fn Line.drag_word(mut l: Line, text: str, at: u32, before: bool) {
     l.fit(text)
     // The anchor is the start of the first word, or its end while the selection goes backward.
-    let (first, last) = run_at(text, l.anchor.to_u64(), l.caret < l.anchor)
-    let (from, to) = run_at(text, settle(text, at).to_u64(), before)
+    let (first, last) = word_at(text, l.anchor, l.caret < l.anchor)
+    let (from, to) = word_at(text, at, before)
     let backward = from < first
-    l.anchor = (if backward { last } else { first }).to_u32()
-    l.caret = (if backward { from } else { std.num.max(last, to) }).to_u32()
+    l.anchor = if backward { last } else { first }
+    l.caret = if backward { from } else { std.num.max(last, to) }
     l.before = !backward
 }
 
@@ -106,7 +98,7 @@ pub fn Line.insert(mut l: Line, mut text: str, new: str) {
 /// anything to delete.
 pub fn Line.delete(mut l: Line, mut text: str, by: Step) -> bool {
     l.fit(text)
-    if !l.has_selection() { l.anchor = reach(text, l.caret.to_u64(), by).to_u32() }
+    if !l.has_selection() { l.anchor = reach(text, l.caret, by) }
     let (from, to) = l.selected()
     if from == to { return false }
     l.replace(mut text, from, to, "")
@@ -147,64 +139,6 @@ priv fn Line.replace(mut l: Line, mut text: str, from: u32, to: u32, new: str) {
     l.caret = settle(text, from + new.len().to_u32())
     l.anchor = l.caret
     l.before = true
-}
-
-/// The nearest place at or after `at` where a caret can be, or the end of the text.
-priv fn settle(text: str, at: u32) -> u32 {
-    if at.to_u64() >= text.len() { return text.len().to_u32() }
-    let near = text.floor_char_boundary(at.to_u64())
-    if near == 0 { return 0 }
-    // The cluster before ends at `near`, or it goes on and `near` is inside it.
-    text.next_grapheme(text.prev_grapheme(near)).to_u32()
-}
-
-/// Where a step from `at` leads.
-priv fn reach(text: str, at: u64, by: Step) -> u64 {
-    let p = at
-    match by {
-        .Start => return 0
-        .End => return text.len()
-        .Back => if p > 0 { p = text.prev_grapheme(p) }
-        .Forward => if p < text.len() { p = text.next_grapheme(p) }
-        .WordBack => {
-            while p > 0 && !(kind_at(text, text.prev_grapheme(p)) is .Word) { p = text.prev_grapheme(p) }
-            while p > 0 && kind_at(text, text.prev_grapheme(p)) is .Word { p = text.prev_grapheme(p) }
-        }
-        .WordForward => {
-            while p < text.len() && !(kind_at(text, p) is .Word) { p = text.next_grapheme(p) }
-            while p < text.len() && kind_at(text, p) is .Word { p = text.next_grapheme(p) }
-        }
-    }
-    p
-}
-
-@derive(Copy, Eq)
-priv enum Kind { Word, Space, Sign }
-
-priv fn is_letter(text: str, at: u64) -> bool {
-    let c = text.decode_char(at).c
-    c == '_' || std.text.is_alphanumeric(c)
-}
-
-/// What the cluster that starts at `at` belongs to. An apostrophe between letters is part of the word.
-priv fn kind_at(text: str, at: u64) -> Kind {
-    if is_letter(text, at) { return .Word }
-    let c = text.decode_char(at).c
-    if c == ' ' || c == 0xA0 || c == 0x3000 { return .Space }
-    let next = text.next_grapheme(at)
-    if (c == '\'' || c == 0x2019) && at > 0 && next < text.len() && is_letter(text, text.prev_grapheme(at)) && is_letter(text, next) { return .Word }
-    .Sign
-}
-
-/// The stretch of one kind around the cluster after `at`, or around the one before it.
-priv fn run_at(text: str, at: u64, before: bool) -> (u64, u64) {
-    if text.is_empty() { return (0, 0) }
-    let from = if at > 0 && (before || at == text.len()) { text.prev_grapheme(at) } else { at }
-    let to = text.next_grapheme(from)
-    let kind = kind_at(text, from)
-    while from > 0 && kind_at(text, text.prev_grapheme(from)) == kind { from = text.prev_grapheme(from) }
-    while to < text.len() && kind_at(text, to) == kind { to = text.next_grapheme(to) }
-    (from, to)
 }
 
 /// Whether the text can stay as it is in a single line.
