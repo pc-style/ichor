@@ -4,7 +4,7 @@ namespace ichor.list_tests
 struct Line { id: u64, tall: f32, button: bool, hits: u64 = 0 }
 
 @derive(Eq, Hash)
-struct Doc { lines: Vec<Line>, presses: u64 = 0, target: ichor.ListTarget = ichor.ListTarget.new() }
+struct Doc { lines: Vec<Line>, presses: u64 = 0, target: ichor.ListTarget = ichor.ListTarget.new(), follow: bool = false }
 
 priv const VIEW: ichor.core.Size = ichor.core.Size { w: 200.0, h: 100.0 }
 priv const FULL: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0) }
@@ -33,7 +33,7 @@ fn plain(mut ui: ichor.Ui, mut me: Doc) {
 
 fn listed(mut ui: ichor.Ui, mut me: Doc) {
     try {
-        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }, show: me.target) { ui, me, i => line(mut ui, mut me.lines[i])? }
+        ui.list(mut me, me.lines.len(), { me, i => me.lines[i].id }, show: me.target, follow: me.follow) { ui, me, i => line(mut ui, mut me.lines[i])? }
         ui.button("after") { me.presses += 1 }?
     } catch { ichor.Done {} => {} }
 }
@@ -293,4 +293,235 @@ test "Tab goes where it would go in a column while rows come and go" {
             if focus_of(p.b) != "nothing" { near = false } else if was != "nothing" { near = shown } else if what >= 3 && what <= 5 { near = false }
         }
     }
+}
+
+/// How far the last row ends above the bottom of the view.
+fn room_below(ui: ichor.Ui, me: Doc) -> f32 needs { std.test.Asserts } {
+    let y = origin(ui, me)
+    for l in me.lines { y += l.tall }
+    VIEW.h - ui.rect(ui.find(.Button, "after") ?? ui.tree.root()).h - y
+}
+
+test "a list that follows stays at the end until the user scrolls away, and again once he is back" {
+    for start in 1..=12u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 60)
+        me.follow = true
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, listed)
+        let fresh: u64 = 1000
+        let at_end = true
+        for _ in 0..150 {
+            let top = origin(ui, me)
+            let n = me.lines.len()
+            match next(mut seed) % 6 {
+                0 | 1 => for _ in 0..next(mut seed) % 9 + 1 {
+                    fresh += 1
+                    me.lines.push(Line { id: fresh, tall: (next(mut seed) % 200 + 5).to_f32(), button: fresh % 2 == 0 })
+                }
+                2 => if n > 0 { me.lines[n - 1].tall += (next(mut seed) % 150).to_f32() }
+                3 => if n > 0 { let _ = me.lines.try_remove(n - 1) }
+                4 => {
+                    ui.handle(mut me, 0, wheel((next(mut seed) % 90).to_f32()), listed)
+                    at_end = room_below(ui, me) >= 0.0
+                    assert unrest(ui, me) == ""
+                    continue
+                }
+                _ => {
+                    ui.handle(mut me, 0, wheel(0.0 - (next(mut seed) % 900).to_f32()), listed)
+                    at_end = room_below(ui, me) >= 0.0
+                    assert unrest(ui, me) == ""
+                    continue
+                }
+            }
+            ui.build(mut me, listed)
+            assert unrest(ui, me) == ""
+            let room = room_below(ui, me)
+            // Rows that do not fill the view begin at its top.
+            if at_end { assert room == 0.0 || (room > 0.0 && origin(ui, me) == 0.0) } else if me.lines.len() >= n { assert origin(ui, me) == top }
+            if room >= 0.0 { at_end = true }
+        }
+    }
+}
+
+test "a list brings the row it is asked for into view, just far enough, once" {
+    for start in 1..=20u64 {
+        let seed = start
+        let me = doc(next(mut seed) % 300 + 2)
+        let ui = ichor.Ui.new(VIEW)
+        ui.build(mut me, listed)
+        let view = ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h
+        for _ in 0..60 {
+            let n = me.lines.len()
+            if next(mut seed) % 4 == 0 { me.lines[next(mut seed) % n].tall = (next(mut seed) % 150 + 1).to_f32() }
+            ui.build(mut me, listed)
+            let was = origin(ui, me)
+            let to = next(mut seed) % (n + 3)
+            if next(mut seed) % 2 == 0 { me.target.row(to) } else { me.target.key(to + 1) }
+            // A key that no row has asks for nothing, and an index past the end for the last row.
+            let keyed = me.target.keyed
+            let i = if to < n { to } else { n - 1 }
+            ui.build(mut me, listed)
+            let now = origin(ui, me)
+            assert unrest(ui, me) == ""
+            let above: f32 = 0.0
+            for j in 0..i { above += me.lines[j].tall }
+            let tall = me.lines[i].tall
+            let y = was + above
+            let want = if keyed && to >= n { was } else if y < 0.0 || tall > view { 0.0 - above } else if y + tall > view { view - tall - above } else { was }
+            let all = above
+            for j in i..n { all += me.lines[j].tall }
+            let lowest = if all > view { view - all } else { 0.0 }
+            assert now == (if want < lowest { lowest } else { want })
+            // The user may scroll away from it.
+            ui.handle(mut me, 0, wheel(if next(mut seed) % 2 == 0 { 70.0 } else { -70.0 }), listed)
+            let left = origin(ui, me)
+            ui.build(mut me, listed)
+            assert origin(ui, me) == left
+        }
+    }
+}
+
+@derive(Eq, Hash)
+struct Long { count: u64, target: ichor.ListTarget = ichor.ListTarget.new(), open: u64 = 0, runs: u64 = 0 }
+
+fn tall(i: u64) -> f32 { 10.0 + (i * 7919 % 31).to_f32() }
+
+fn long(mut ui: ichor.Ui, mut me: Long) {
+    try {
+        ui.list(mut me, me.count, { _, i => i }, show: me.target) { ui, me, i =>
+            me.runs += 1
+            ui.column(width: .Fill(1.0), height: .Fixed(tall(i) + (if me.open == i + 1 { 33.0 } else { 0.0 }))) { ui =>
+                ui.on_click() { me.open = if me.open == i + 1 { 0 } else { i + 1 } }?
+                ui.text("$i", height: .Fixed(2.0))
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+/// The first and the last row in view with their tops. Fails unless those between lie side by side.
+fn span(ui: ichor.Ui) -> ((u64, f32), (u64, f32)) needs { std.test.Asserts } {
+    let first: Option<(u64, f32)> = .None
+    let last: (u64, f32) = (0, 0.0)
+    let slot = ui.after(0)
+    while slot != ichor.tree.NONE {
+        if ui.node(slot).role is .Text {
+            let i = std.num.parse_u64(ui.label(slot).to_owned()) ?? 0
+            let y = ui.rect(ui.tree.id_at(slot)).y
+            if y < ui.size.h && y + tall(i) > 0.0 {
+                if first is .None { first = .Some((i, y)) } else { assert i == last.0 + 1 && y == last.1 + tall(last.0) }
+                last = (i, y)
+            }
+        }
+        slot = ui.after(slot)
+    }
+    (first ?? (0, std.f32.INFINITY), last)
+}
+
+test "a list of 1,000,000 rows is exact at every distance, and draws a few of them" {
+    let me = Long { count: 1_000_000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    assert span(ui).0 == (0, 0.0)
+    for to in [999_999u64, 0, 500_000, 262_144, 999_000, 17] {
+        me.target.row(to)
+        me.runs = 0
+        ui.build(mut me, long)
+        assert me.runs < 60
+        let (a, z) = span(ui)
+        assert a.0 <= to && to <= z.0 && a.1 <= 0.0 && z.1 + tall(z.0) >= VIEW.h
+        // A point at a time, away from the end and back.
+        let d: f32 = if to == 999_999 { 1.0 } else { -1.0 }
+        for step in [d, d, 0.0 - d, 0.0 - d] {
+            let (b, _) = span(ui)
+            ui.handle(mut me, 0, wheel(step), long)
+            let (c, _) = span(ui)
+            assert c == (b.0, b.1 + step) || c == (b.0 + 1, b.1 + tall(b.0) + step) || (b.0 > 0 && c == (b.0 - 1, b.1 - tall(b.0 - 1) + step))
+        }
+        assert span(ui).0 == a
+    }
+    // Far past either end in one go.
+    me.runs = 0
+    ui.handle(mut me, 0, wheel(-1.0e9), long)
+    let (_, z) = span(ui)
+    assert z == (999_999, VIEW.h - tall(999_999)) && me.runs < 200
+    ui.handle(mut me, 0, wheel(1.0e9), long)
+    assert span(ui).0 == (0, 0.0)
+    // Half the way, by the average height.
+    ui.handle(mut me, 0, wheel(-12_500_000.0), long)
+    let (a, _) = span(ui)
+    assert a.0 > 400_000 && a.0 < 600_000
+}
+
+test "a row that is clicked stays under the pointer when it grows" {
+    let me = Long { count: 1000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-3000.0), long)
+    let i = span(ui).1.0 - 1
+    let id = ui.find(.Text, "$i") ?? ui.tree.root()
+    let y = ui.rect(id).y
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ichor.event.PointerKind.Up { button: .Left }] {
+        ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.core.Point { x: 50.0, y: y + 5.0 } }), long)
+    }
+    assert me.open == i + 1 && ui.rect(ui.find(.Text, "$i") ?? ui.tree.root()).y == y
+}
+
+test "a list keeps its first row in place when the window is resized, and fills it" {
+    let me = Long { count: 1000 }
+    let ui = ichor.Ui.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-3000.0), long)
+    let before = steady_row(ui)
+    for h in [700.0f32, 60.0, 333.0, 100.0] {
+        ui.handle(mut me, 0, .Resized(ichor.event.Metrics { size: ichor.core.Size { w: 200.0, h } }), long)
+        ui.build(mut me, long)
+        let (a, z) = span(ui)
+        assert a.1 <= 0.0 && z.1 + tall(z.0) >= h && steady_row(ui) == before
+    }
+}
+
+/// The first row whose top is in view.
+fn steady_row(ui: ichor.Ui) -> (u64, f32) needs { std.test.Asserts } {
+    let (a, _) = span(ui)
+    if a.1 >= 0.0 { a } else { (a.0 + 1, a.1 + tall(a.0)) }
+}
+
+fn hugging(mut ui: ichor.Ui, mut me: Long) {
+    ui.list(mut me, me.count, { _, i => i }, style: ichor.Style { width: .Fill(1.0), max_height: 70.0 }) { ui, _, i => ui.text("$i", height: .Fixed(tall(i))) }
+}
+
+test "a list that hugs its rows is as tall as they are, up to its limit" {
+    let me = Long { count: 0 }
+    let ui = ichor.Ui.new(VIEW)
+    for n in [0u64, 1, 2, 3, 100_000, 2, 0] {
+        me.count = n
+        ui.build(mut me, hugging)
+        let all: f32 = 0.0
+        for i in 0..std.num.min(n, 100) { all += tall(i) }
+        assert ui.rect(ui.tree.id_at(ui.tree.first_child(0))).h == (if all < 70.0 { all } else { 70.0 })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn scroll_warm(mut ui: ichor.Ui, mut me: Long, mut scene: ichor.scene.Scene) {
+    for d in [-25.0f32, -100.0, -100.0, 25.0, 100.0, 100.0, 1.0e6, -9.0e5] {
+        ui.handle(mut me, 0, wheel(d), long)
+        ui.paint(mut scene)
+    }
+}
+
+test "scrolling a list allocates nothing once warm, also when rows come and go" {
+    let me = Long { count: 1_000_000 }
+    let ui = ichor.Ui.new(VIEW)
+    let scene = ichor.scene.Scene.new(VIEW)
+    ui.build(mut me, long)
+    ui.handle(mut me, 0, wheel(-2.0e6), long)
+    for _ in 0..4 { for d in [-25.0f32, -100.0, -100.0, 25.0, 100.0, 100.0, 1.0e6, -9.0e5] {
+        ui.handle(mut me, 0, wheel(d), long)
+        ui.paint(mut scene)
+    } }
+    let was = span(ui)
+    scroll_warm(mut ui, mut me, mut scene)
+    assert span(ui) != was
 }
