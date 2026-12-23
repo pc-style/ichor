@@ -1,0 +1,532 @@
+namespace ichor.text
+
+// Shaping a long text again after a change to a small part of it.
+//
+// While a long text is shaped, every lookup ties together the glyphs that it looks at. Where no tie crosses the
+// gap between two clusters, the parts on either side of it come out the same whatever the other one holds, and the
+// cluster after the gap gets the flag `CUT`. A lookup may look at the first glyph after a gap if it then changes
+// only what is before it, as kerning does.
+//
+// After a change, a window around it is shaped alone. It begins and ends at a cut, and has one more cut on either
+// side of the change. If the window ties neither of these two, what lies beyond them did not notice the change, and
+// the old glyphs are still right. If it does, a wider window is tried. The result is the same to the last bit as
+// that of shaping the whole text.
+
+/// The shortest text, in bytes, that remembers what this takes.
+priv const MEND_FROM: u64 = 256
+/// The cuts between the outer and the inner end of a window, for each try.
+priv const MARGINS: [u64; 3] = [1, 8, 64]
+/// The later letters of a ligature have no pen of their own. In `Shaped.pens` they have this, less their place in the
+/// ligature. No pen gets as far to the left.
+priv const PART_PEN: i64 = 0 - 0x4000_0000_0000_0000
+
+/// Where two versions of a text differ: bytes `from..old_end` became bytes `from..new_end`.
+@derive(Copy)
+priv struct Change {
+    priv from: u64
+    priv old_end: u64
+    priv new_end: u64
+}
+
+@inline
+priv fn is_inside(bytes: [u8], at: u64) -> bool { at < bytes.len() && (bytes[at] & 0xC0) == 0x80 }
+
+/// The smallest change of whole characters that leads from one text to the other.
+priv fn find_change(old: [u8], new: [u8]) -> Change {
+    let from = std.bytes.common_prefix_len(old, new)
+    while from > 0 && (is_inside(old, from) || is_inside(new, from)) { from -= 1 }
+    let most = std.num.min(old.len(), new.len()) - from
+    let same: u64 = 0
+    while same + 8 <= most {
+        let x = std.bytes.load_u64_le(old, old.len() - same - 8) ^ std.bytes.load_u64_le(new, new.len() - same - 8)
+        if x != 0 { break }
+        same += 8
+    }
+    while same < most && old[old.len() - same - 1] == new[new.len() - same - 1] { same += 1 }
+    while same > 0 && is_inside(new, new.len() - same) { same -= 1 }
+    Change { from, old_end: old.len() - same, new_end: new.len() - same }
+}
+
+/// Whether the text outside of a change kept its style.
+priv fn same_looks(old: [Span], new: [Span], c: Change) -> bool {
+    if old.len() != new.len() { return false }
+    for i in 0..old.len() {
+        let a = old[i].end.to_u64()
+        let b = new[i].end.to_u64()
+        if old[i].style != new[i].style || !((a == b && a <= c.from) || (a >= c.old_end && b == a - c.old_end + c.new_end)) { return false }
+    }
+    true
+}
+
+/// Whether a run can be cut before a cluster whose first slot is `s`, whose first character is `c`, and which starts
+/// with character number `first`. A mark, or a character that lets Arabic letters join across it, needs what is
+/// before it, even if no lookup says so.
+@inline
+priv fn can_cut(s: Slot, first: u32, c: u32) -> bool {
+    if (s.info & SLOT_TIED) != 0 || s.cluster != first || c == 0xE33 || c == 0xEB3 { return false }
+    c < 0x80 || is_letter(c)
+}
+
+/// Whether a character is no mark and not transparent to letters that join.
+priv fn is_letter(c: u32) -> bool {
+    let props = properties(c)
+    joining_type(props) != JOIN_T && (props & PROP_MARK) == 0
+}
+
+/// The character that starts at a byte.
+priv fn char_at(bytes: [u8], at: u64) -> u32 {
+    let b = bytes[at].to_u32()
+    if b < 0x80 { return b }
+    if b < 0xE0 { return ((b & 0x1F) << 6) | (u8_at(bytes, at + 1) & 0x3F) }
+    if b < 0xF0 { return ((b & 0xF) << 12) | ((u8_at(bytes, at + 1) & 0x3F) << 6) | (u8_at(bytes, at + 2) & 0x3F) }
+    ((b & 7) << 18) | ((u8_at(bytes, at + 1) & 0x3F) << 12) | ((u8_at(bytes, at + 2) & 0x3F) << 6) | (u8_at(bytes, at + 3) & 0x3F)
+}
+
+/// The first character of cluster `k`.
+@inline
+priv fn first_char(s: Shaped, k: u64) -> u32 { char_at(s.text, s.clusters[k].start.to_u64()) }
+
+/// The run that holds cluster `k`.
+priv fn run_of(s: Shaped, k: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.runs.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.runs[mid].cluster_start.to_u64() <= k { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The last cluster before `end` that starts with a letter, or 0.
+priv fn letter_before(s: Shaped, end: u64) -> u64 {
+    let k = end
+    while k > 0 {
+        k -= 1
+        if is_letter(first_char(s, k)) { return k }
+    }
+    0
+}
+
+/// The first cluster from `from` on that starts with a letter, or the number of clusters.
+priv fn letter_from(s: Shaped, from: u64) -> u64 {
+    let k = from
+    while k < s.clusters.len() && !is_letter(first_char(s, k)) { k += 1 }
+    k
+}
+
+/// One end of a window: the cut or the end of a run where it stops, and the cut inside of it that has to hold. Both
+/// are the same at the end of a run, because no lookup reaches from one run into another.
+@derive(Copy)
+priv struct Edge {
+    priv outer: u64
+    priv inner: u64
+}
+
+/// Where a window starts that holds cluster `k` and `margin` cuts before it.
+priv fn edge_before(s: Shaped, k: u64, margin: u64) -> Edge {
+    let start = s.runs[run_of(s, k)].cluster_start.to_u64()
+    let inner = start
+    let passed: u64 = 0
+    let at = k
+    while at > start {
+        if (s.clusters[at].flags & CUT) != 0 {
+            if passed == margin { return Edge { outer: at, inner } }
+            passed += 1
+            inner = at
+        }
+        at -= 1
+    }
+    Edge { outer: start, inner: start }
+}
+
+/// Where a window ends that holds cluster `k` and `margin` cuts after it.
+priv fn edge_after(s: Shaped, k: u64, margin: u64) -> Edge {
+    if k >= s.clusters.len() { return Edge { outer: s.clusters.len(), inner: s.clusters.len() } }
+    let end = s.runs[run_of(s, k)].cluster_end.to_u64()
+    let inner = end
+    let passed: u64 = 0
+    for at in k + 1..end {
+        if (s.clusters[at].flags & CUT) == 0 { continue }
+        if passed == margin { return Edge { outer: at, inner } }
+        passed += 1
+        inner = at
+    }
+    Edge { outer: end, inner: if passed == margin { inner } else { end } }
+}
+
+/// Whether a character starts a token for line breaking that says the same whatever is before it: a letter of any
+/// class but BK, CR, LF, NL, SP, ZW, CM, ZWJ, RI, SY, IS, EX, CL and CP.
+priv fn stands_alone(c: u32) -> bool {
+    let class = line_class(properties(c))
+    c > ' ' && !any_of(class, SET_NO_ATTACH | SET_CLOSERS | bit(LB_CM) | bit(LB_ZWJ) | bit(LB_RI) | bit(LB_IS)) && is_letter(c)
+}
+
+/// Whether a character starts a token for line breaking that is not a space.
+priv fn is_solid(c: u32) -> bool { c > ' ' && !any_of(line_class(properties(c)), SET_NO_ATTACH | bit(LB_CM) | bit(LB_ZWJ)) }
+
+/// The last cluster up to `most` from which on line breaks, scripts and fonts can be found without what is before
+/// it, or 0. The line breaks are right from the second cluster after it.
+priv fn window_start(s: Shaped, most: u64) -> u64 {
+    let k = most
+    while k > 0 {
+        if stands_alone(first_char(s, k)) && is_solid(first_char(s, k + 1)) { return k }
+        k -= 1
+    }
+    0
+}
+
+/// The first cluster from `least` on such that the line breaks from the second one after it do not depend on what is
+/// before it, or the number of clusters. A window has to go on for `AHEAD` clusters from there.
+priv fn window_end(s: Shaped, least: u64) -> u64 {
+    let k = least
+    while k + AHEAD < s.clusters.len() {
+        if stands_alone(first_char(s, k)) && is_solid(first_char(s, k + 1)) && is_solid(first_char(s, k + 2))
+            && is_solid(first_char(s, k + 3)) && is_solid(first_char(s, k + AHEAD)) { return k }
+        k += 1
+    }
+    s.clusters.len()
+}
+
+/// Two clusters to stand on, and two that a line break looks ahead.
+priv const AHEAD: u64 = 4
+
+/// Whether a cluster that was just read looks as it did in the old text, in run `r`.
+@inline
+priv fn is_like(e: TextEngine, fonts: Fonts, style: Style, k: u64, r: Run) -> bool {
+    let first = e.clusters[k]
+    e.fonts[k] == r.font && e.scripts[k] == r.script && e.levels[first] == r.level && cells_of(fonts, style, r.font, e.scalars[first]) == r.cells
+}
+
+/// Shapes `text` into `out` as `TextEngine.shape` would, from an earlier version of it that this engine shaped with
+/// spans `before`. False when nothing can be kept, or it would not be worth it. Then `out` holds nothing of use.
+priv fn mend(mut e: TextEngine, fonts: Fonts, old: Shaped, before: [Span], c: Change, text: str, spans: [Span], direction: Direction, mut out: Shaped) -> bool {
+    if !old.tracked || text.len() < MEND_FROM || old.revision != fonts.revision() || e.revision != old.revision
+        || old.drops != e.shaper.drops || !same_looks(before, spans, c) { return false }
+    e.shaper.buffer.tracks = true
+    e.shaper.buffer.strained = false
+    let whole = !old.plain
+    let tries: u64 = 0
+    let done = false
+    let fresh = std.mem.replace(mut e.fresh, Shaped.new())
+    while tries < MARGINS.len() && !done {
+        match shape_window(mut e, fonts, old, c, text, spans, direction, MARGINS[tries], whole, mut fresh) {
+            .Good(w) => {
+                done = splice(e, old, w, c, text, spans, fresh, fonts, mut out)
+                break
+            }
+            .Wider => tries += 1
+            .Whole => {
+                if whole { break }
+                whole = true
+            }
+            .Never => break
+        }
+    }
+    e.fresh = move fresh
+    done
+}
+
+/// What came of a window: it holds, a wider one may, the characters have to be read from the start to the end, or
+/// the change reaches too far.
+priv enum Attempt { Good(Window), Wider, Whole, Never }
+
+/// A window in the old text and the new one, in clusters. The engine's arrays hold the clusters that were read.
+priv struct Window {
+    /// The old clusters that were read again, and by how many clusters the new text is longer.
+    priv first: u64
+    priv end: u64
+    priv grown: i64
+    /// The old clusters that `fresh` stands for. It may go on past `to`.
+    priv from: u64
+    priv to: u64
+    /// The part of the engine's arrays with the right line breaks.
+    priv breaks_from: u64
+    priv breaks_to: u64
+    priv plain: bool
+    priv scripted: u64
+}
+
+@inline
+priv fn moved(k: u64, by: i64) -> u64 { (k.to_i64() + by).to_u64() }
+
+/// Reads the characters around a change, or all of them if `whole`, and shapes the ones in the window into `fresh`.
+priv fn shape_window(mut e: TextEngine, fonts: Fonts, old: Shaped, c: Change, text: str, spans: [Span], direction: Direction, margin: u64, whole: bool, mut fresh: Shaped) -> Attempt {
+    let count = old.clusters.len()
+    // Clusters that did not change, on either side.
+    let kept_left = old.cluster_at(c.from.to_u32())
+    let kept_right = old.cluster_at(c.old_end.to_u32())
+    if kept_right < count && old.clusters[kept_right].start.to_u64() < c.old_end { kept_right += 1 }
+    let a = edge_before(old, letter_before(old, kept_left), margin)
+    let b = edge_after(old, letter_from(old, kept_right), margin)
+
+    // Two clusters to stand on, and the two before the window whose line breaks look ahead into it.
+    let first = if whole || a.outer < AHEAD { 0 } else { window_start(old, a.outer - AHEAD) }
+    let stand = if whole { count } else { window_end(old, b.outer) }
+    let end = if stand < count { stand + AHEAD } else { count }
+    let grown_bytes = c.new_end.to_i64() - c.old_end.to_i64()
+    let bytes: [u8] = text
+    read_text(mut e, bytes, byte_at(old, first).to_u64(), moved(byte_at(old, end).to_u64(), grown_bytes))
+    let level = resolve_levels(mut e, if whole { direction } else { .Ltr })
+    let plain = e.bidi.plain && level == 0
+    if !whole && !plain { return .Whole }
+    if level != old.level { return .Never }
+    e.breaker.breaks(e.scalars, mut e.breaks)
+    split_clusters(mut e, bytes)
+    let read = e.clusters.len() - 1
+    let grown = read.to_i64() - (end - first).to_i64()
+    let scripted = first + choose_scripts(mut e, if first > 0 { old.runs[run_of(old, first - 1)].script } else { SCRIPT_COMMON })
+    let own_script = scripted < first + read
+    if !whole {
+        if first == 0 {
+            if !own_script { return .Whole }
+        } else if old.scripted < first {
+            scripted = old.scripted
+        } else {
+            // Nothing before the window has a script of its own, so all of it may have taken one from in here.
+            if own_script || old.scripted < end { return .Whole }
+            scripted = moved(old.scripted, grown)
+        }
+    }
+    choose_fonts(mut e, fonts, spans)
+
+    // The change can reach further than it is wide: a space can take another font, or a digit another direction.
+    let left = first
+    let r = run_of(old, first)
+    let span: u64 = 0
+    while left < kept_left && left - first < read {
+        while old.runs[r].cluster_end.to_u64() <= left { r += 1 }
+        let start = old.clusters[left].start
+        while span + 1 < spans.len() && spans[span].end <= start { span += 1 }
+        if e.offsets[e.clusters[left - first]] != start || !is_like(e, fonts, spans[span].style, left - first, old.runs[r]) { break }
+        left += 1
+    }
+    let right = end
+    if end > 0 { r = run_of(old, end - 1) }
+    span = spans.len() - 1
+    while right > kept_right && moved(right, grown) > first {
+        let k = right - 1
+        while old.runs[r].cluster_start.to_u64() > k { r -= 1 }
+        let start = moved(old.clusters[k].start.to_u64(), grown_bytes).to_u32()
+        let at = moved(k, grown) - first
+        while span > 0 && spans[span - 1].end > start { span -= 1 }
+        if e.offsets[e.clusters[at]] != start || !is_like(e, fonts, spans[span].style, at, old.runs[r]) { break }
+        right = k
+    }
+    if right == end && end < count { return .Whole }
+    if left < kept_left {
+        a = edge_before(old, letter_before(old, left), margin)
+        if first > 0 && a.outer < first + AHEAD { return .Whole }
+    }
+    if right > kept_right {
+        b = edge_after(old, letter_from(old, right), margin)
+        if end < count && b.outer > stand { return .Whole }
+    }
+
+    // Letters that join need to know whether any does in the parts of their run that are not shaped.
+    let joins = (a.inner > a.outer && old.runs[run_of(old, a.outer)].joins, b.inner < b.outer && old.runs[run_of(old, b.inner)].joins)
+    let drops = e.shaper.drops
+    clear_shaped(mut fresh)
+    let from = a.outer - first
+    let to = moved(b.outer, grown) - first
+    shape_runs(mut e, fonts, spans, from, to, joins, mut fresh)
+    if e.shaper.buffer.strained || e.shaper.drops != drops { return .Never }
+    if a.inner > a.outer && (fresh.clusters[a.inner - a.outer].flags & CUT) == 0 { return .Wider }
+    if b.inner < b.outer && (fresh.clusters[moved(b.inner, grown) - a.outer].flags & CUT) == 0 { return .Wider }
+    .Good(Window {
+        first, end, grown, from: a.outer, to: b.inner, breaks_from: if first == 0 { 0 } else { 2 },
+        breaks_to: if end == count { read } else { moved(stand + 2, grown) - first }, plain, scripted,
+    })
+}
+
+/// The glyphs of clusters `from..to` of a run.
+priv fn glyphs_of(s: Shaped, r: Run, from: u64, to: u64) -> (u64, u64) {
+    if from == to { return (0, 0) }
+    if (r.level & 1) == 1 {
+        let end = if from > r.cluster_start.to_u64() { s.clusters[from - 1].glyph } else { r.glyph_end }
+        return (s.clusters[to - 1].glyph.to_u64(), end.to_u64())
+    }
+    (s.clusters[from].glyph.to_u64(), (if to < r.cluster_end.to_u64() { s.clusters[to].glyph } else { r.glyph_end }).to_u64())
+}
+
+/// A stretch of one run that goes into the new text: clusters `from..to` and their glyphs.
+@derive(Copy)
+priv struct Part {
+    priv from: u64
+    priv to: u64
+    priv glyphs: (u64, u64)
+    /// How far its bytes and its pens move.
+    priv bytes: i64
+    priv units: i64
+}
+
+priv fn stretch_of(s: Shaped, r: Run, from: u64, to: u64, bytes: i64, units: i64) -> Part {
+    Part { from, to, glyphs: glyphs_of(s, r, from, to), bytes, units }
+}
+
+/// Adds the glyphs of a part and returns where they start.
+priv fn push_glyphs(mut out: Shaped, s: Shaped, p: Part) -> u64 {
+    let start = out.glyphs.len()
+    for g in s.glyphs.view_of()[p.glyphs.0..p.glyphs.1] { out.glyphs.push(Glyph { byte: moved(g.byte.to_u64(), p.bytes).to_u32(), ..g }) }
+    for x in s.places.view_of()[p.glyphs.0..p.glyphs.1] { out.places.push(x) }
+    start
+}
+
+/// Adds the clusters of a part whose glyphs are at `glyphs` now.
+priv fn push_clusters(mut out: Shaped, s: Shaped, p: Part, glyphs: u64) {
+    let up = glyphs.to_i64() - p.glyphs.0.to_i64()
+    for c in s.clusters.view_of()[p.from..p.to] {
+        out.clusters.push(Cluster { start: moved(c.start.to_u64(), p.bytes).to_u32(), glyph: moved(c.glyph.to_u64(), up).to_u32(), ..c })
+    }
+    for x in s.pens.view_of()[p.from..p.to] { out.pens.push(if x < PART_PEN { x } else { x + p.units }) }
+}
+
+/// Adds the runs `from..to` of the old text as they were, with their bytes moved.
+priv fn push_runs(mut out: Shaped, old: Shaped, from: u64, to: u64, bytes: i64) {
+    if from >= to { return }
+    let first = old.runs[from]
+    let last = old.runs[to - 1]
+    let clusters = out.clusters.len().to_i64() - first.cluster_start.to_i64()
+    let p = Part {
+        from: first.cluster_start.to_u64(), to: last.cluster_end.to_u64(), glyphs: (first.glyph_start.to_u64(), last.glyph_end.to_u64()),
+        bytes, units: 0,
+    }
+    let at = push_glyphs(mut out, old, p)
+    push_clusters(mut out, old, p, at)
+    let glyphs = at.to_i64() - p.glyphs.0.to_i64()
+    for r in old.runs.view_of()[from..to] {
+        out.runs.push(Run {
+            start: moved(r.start.to_u64(), bytes).to_u32(), end: moved(r.end.to_u64(), bytes).to_u32(),
+            glyph_start: moved(r.glyph_start.to_u64(), glyphs).to_u32(), glyph_end: moved(r.glyph_end.to_u64(), glyphs).to_u32(),
+            cluster_start: moved(r.cluster_start.to_u64(), clusters).to_u32(), cluster_end: moved(r.cluster_end.to_u64(), clusters).to_u32(),
+            ..r
+        })
+    }
+}
+
+/// Whether any letter in bytes `from..to` joins its neighbors.
+priv fn has_joining(bytes: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        if !is_inside(bytes, at) {
+            let joining = joining_type(properties(char_at(bytes, at)))
+            if joining == JOIN_D || joining == JOIN_R || joining == JOIN_L { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+/// Puts the new text together from the old one and the window. False if the window changed what the letters outside
+/// of it were shaped with.
+priv fn splice(e: TextEngine, old: Shaped, w: Window, c: Change, text: str, spans: [Span], fresh: Shaped, fonts: Fonts, mut out: Shaped) -> bool {
+    let bytes = c.new_end.to_i64() - c.old_end.to_i64()
+    let count = old.clusters.len()
+    clear_shaped(mut out)
+    out.text.push_bytes(text)
+    out.level = old.level
+    out.ascent = old.ascent
+    out.descent = old.descent
+    out.line_gap = old.line_gap
+    out.space = old.space
+    // The runs that the window cuts, unless it starts and ends between two.
+    let left = run_of(old, w.from)
+    let right = if w.to < count { run_of(old, w.to) } else { old.ellipsis.to_u64() }
+    let cuts_left = w.from > old.runs[left].cluster_start.to_u64()
+    let cuts_right = w.to < count && w.to > old.runs[right].cluster_start.to_u64()
+    push_runs(mut out, old, 0, left, 0)
+    for i in 0..fresh.runs.len() {
+        let r = fresh.runs[i]
+        let with_left = cuts_left && i == 0
+        let with_right = cuts_right && i + 1 == fresh.runs.len()
+        let l = old.runs[left]
+        let last = old.runs[right]
+        let to = std.num.min(r.cluster_end.to_u64(), moved(w.to, w.grown) - w.from)
+        let units = if with_left { old.pens[w.from] } else { 0 }
+        let end_units = units + (if with_right { fresh.pens[to] } else { r.units })
+        let middle = stretch_of(fresh, r, r.cluster_start.to_u64(), to, 0, units)
+        let run = Run { glyph_start: out.glyphs.len().to_u32(), cluster_start: out.clusters.len().to_u32(), units: end_units, ..r }
+        let before = Part { from: 0, to: 0, glyphs: (0, 0), bytes: 0, units: 0 }
+        let after = before
+        if with_left {
+            before = stretch_of(old, l, l.cluster_start.to_u64(), w.from, 0, 0)
+            run.start = l.start
+        }
+        if with_right {
+            let by = end_units - old.pens[w.to]
+            after = stretch_of(old, last, w.to, last.cluster_end.to_u64(), bytes, by)
+            run.end = moved(last.end.to_u64(), bytes).to_u32()
+            run.units = last.units + by
+        }
+        let rtl = (r.level & 1) == 1
+        let a = push_glyphs(mut out, old, if rtl { after } else { before })
+        let b = push_glyphs(mut out, fresh, middle)
+        let d = push_glyphs(mut out, old, if rtl { before } else { after })
+        push_clusters(mut out, old, before, if rtl { d } else { a })
+        let from = out.clusters.len()
+        push_clusters(mut out, fresh, middle, b)
+        push_clusters(mut out, old, after, if rtl { a } else { d })
+        if with_left { out.clusters[from].flags |= CUT }
+        run.glyph_end = out.glyphs.len().to_u32()
+        run.cluster_end = out.clusters.len().to_u32()
+        if with_left || with_right {
+            // The letters outside the window were shaped by the lookups for joining letters, or by the others.
+            let joins = if with_left { l.joins } else { last.joins }
+            if with_left && with_right && l.joins != last.joins { return false }
+            if joins != (r.joins && has_joining(text, run.start.to_u64(), run.end.to_u64())) { return false }
+            let face = fonts.face(run.font)
+            let style = style_at(spans, run.start)
+            place_run(mut out, mut run, if rtl { run.cluster_start.to_u64() } else { from }, style.size / face.units_per_em, style.letter_spacing)
+        }
+        out.runs.push(run)
+    }
+    push_runs(mut out, old, if cuts_right { right + 1 } else { right }, old.ellipsis.to_u64(), bytes)
+    push_ellipsis(fonts, spans[0].style, mut out)
+    for k in w.breaks_from..w.breaks_to {
+        let flags = out.clusters[w.first + k].flags & ~Cluster.BREAK
+        out.clusters[w.first + k].flags = if e.breaks[e.clusters[k]] != BREAK_NO { flags | Cluster.BREAK } else { flags }
+    }
+    out.tracked = true
+    out.revision = old.revision
+    out.drops = old.drops
+    out.plain = w.plain
+    out.scripted = w.scripted
+    true
+}
+
+priv fn style_at(spans: [Span], byte: u32) -> Style {
+    let i: u64 = 0
+    while i + 1 < spans.len() && spans[i].end <= byte { i += 1 }
+    spans[i].style
+}
+
+/// Finds the points for clusters `from..` of a run and their glyphs from the font units, as `shape_run` does.
+priv fn place_run(mut s: Shaped, mut r: Run, from: u64, k: f32, spacing: f32) {
+    let start = r.cluster_start.to_u64()
+    let end = r.cluster_end.to_u64()
+    let rtl = (r.level & 1) == 1
+    let spaced: f32 = 0.0
+    if spacing != 0.0 {
+        for c in start..from { if s.pens[c] >= PART_PEN { spaced += spacing } }
+    }
+    let x: f32 = 0.0
+    for c in from..end {
+        let pen = s.pens[c]
+        if pen >= PART_PEN {
+            x = pen.to_f32() * k + spaced
+            spaced += spacing
+            s.clusters[c].x = x
+        } else {
+            s.clusters[c].x = x + s.clusters[c].width * (PART_PEN - pen).to_f32()
+        }
+    }
+    r.width = r.units.to_f32() * k + spaced
+    if rtl { for c in from..end { s.clusters[c].x = r.width - s.clusters[c].x - s.clusters[c].width } }
+    for c in from..end {
+        let (lo, hi) = glyphs_of(s, r, c, c + 1)
+        // A ligature starts at its left edge, which in a run that reads leftward is that of its last letter.
+        let head = c
+        if rtl { while head + 1 < end && s.pens[head + 1] < PART_PEN { head += 1 } }
+        let left = s.clusters[head].x
+        for g in lo..hi { s.glyphs[g].x = left + s.places[g].to_f32() * k }
+    }
+}

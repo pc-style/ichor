@@ -14,8 +14,8 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- There is no multi-line text editor. `ui.field` holds one line.
-- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
+- `ui.editor` shows plain text whose lines wrap. It has no syntax colors, bold text or line numbers, and one caret.
+- These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
 - Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
 
