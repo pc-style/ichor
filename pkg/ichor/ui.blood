@@ -165,6 +165,9 @@ pub struct Ui {
     /// The lines under notes in the rows of all editors, and those of the build before.
     unders: Vec<Span>
     priv old_unders: Vec<Span>
+    /// What the pointer asks about in an editor, and a list that is only for looking up its notes.
+    tip: Option<Tip>
+    found: Vec<u64>
     priv editors: Vec<Editor>
     /// How many bytes editors may still read in this event, and whether that was not enough for one of them.
     reads: u32
@@ -294,6 +297,8 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         old_spans: []
         unders: []
         old_unders: []
+        tip: .None
+        found: []
         editors: []
         reads: READS
         colors_late: false
@@ -380,8 +385,10 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         ui.input.start(at, .Pointer(ichor.event.Pointer { kind: .Leave, ..p }))
         ui.follow(mut state, .Nothing, view)
         ui.note_rest(.Leave)
+        ui.point_at_note(mut state, p.at, .Leave, view)
         return
     }
+    if what is .Key(k) { ui.go_on_from_lit(k) }
     ui.input.start(at, what)
     ui.follow(mut state, match what {
         .Pointer(p) => .Pointer(p)
@@ -390,9 +397,15 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         .Commit(t) | .Paste(t) => .Text(.Insert(t.clone()))
         _ => .Nothing
     }, view)
-    if what is .Pointer(p) { ui.note_rest(p.kind) }
-    // It can bring another entry under a pointer that stays where it is.
-    if what is .Wheel(_) { ui.note_rest(.Move) }
+    if what is .Pointer(p) {
+        ui.note_rest(p.kind)
+        ui.point_at_note(mut state, p.at, p.kind, view)
+    }
+    // It can bring another entry or letter under a pointer that stays where it is.
+    if what is .Wheel(w) {
+        ui.note_rest(.Move)
+        ui.point_at_note(mut state, w.at, .Move, view)
+    }
     // The bar that the wheel brought up can be under the pointer.
     if what is .Wheel(w) && ui.bar_at(w.at).is_some() { ui.handle(mut state, at, .Pointer(ichor.event.Pointer { kind: .Move, at: w.at, mods: w.mods }), view) }
 }
@@ -593,7 +606,7 @@ fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
 /// These runs add to `changed` what the build before them left there. The lists of `ui.tree` hold one run
 /// each, but the canvas is then always in `changed`, so looking at both never misses that something
 /// changed.
-priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.close_hidden(mut state, view)
     if ui.called is .Some(id) && ui.focused() == ui.called {
         ui.fetch_row(mut state, id, view)
@@ -611,6 +624,8 @@ priv fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
         ui.run_build(mut state, view)
         ui.settle()
     }
+    ui.fit_notes()
+    ui.drop_unseen_notes(mut state, view)
     ui.trace_holders()
     ui.find_drop()
     ui.fitted = ui.run
@@ -693,7 +708,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
 }
 
 priv fn Ui.begin_run(mut ui: Ui) {
-    ui.run += 1
+    // A program that builds all the time gets to the end within a year, and starts again. 0 means never.
+    ui.run = std.num.max(ui.run.wrapping_add(1), 1)
     ui.tree.begin()
     ui.locals.begin()
 }

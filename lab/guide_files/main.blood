@@ -29,6 +29,11 @@ fn Note.save(mut me: Note) { if me.path is .Some(path) { me.write(path.clone()) 
 
 fn Note.write(mut me: Note, path: str) { me.saving.ask(mut me.asks, Write { path: path.clone(), text: me.text.clone() }) }
 
+/// What Ichor has to know before the window closes.
+fn Note.save_state(me: Note) -> ichor.Saving {
+    match me.saving { .Waiting(_) => .Running, .Ready(.Err(_)) => .Failed, _ => .Idle }
+}
+
 impl ichor.work.Program<Write, Result<Write, str>> for Note {
     fn take_asks(mut me: Note) -> ichor.work.Asks<Write> { me.asks.take() }
     fn land(mut me: Note, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Result<Write, str>) {
@@ -62,7 +67,7 @@ fn note(mut ui: ichor.Ui, mut me: Note) {
                 if path is .Some(p) { me.write(p) }
             }?
         }
-        ui.before_close(mut me.leaving, me.text != me.saved, me.text)
+        ui.before_close(mut me.leaving, me.text != me.saved, me.text, me.save_state())
         if me.leaving is .Asks { ask(mut ui, mut me)? }
     } catch { ichor.Done {} => {} }
 }
@@ -150,6 +155,63 @@ test "a window that closes first saves where the user says" {
     assert !s.closed()
     s.finish("write /a.txt", .Done(""))
     assert s.closed()
+}
+
+test "a window waits for a save that runs, also after Don't Save, and asks again when it fails" {
+    let s = ichor.testing.show_jobs(note, Note { path: .Some("/a.txt"), ..Note.new() }, job_name, answer, SIZE, keys)
+    s.type_text("Milk")
+    s.press("Main+s")
+    s.type_text(", eggs")
+    s.close()
+    s.click(.Button, "Don't Save")
+    s.gone(.Dialog, "Save changes?")
+    assert !s.closed()
+    s.finish("write /a.txt", .Failed("The disk is full."))
+    s.click(.Button, "Save", within: "Save changes?")
+    s.finish("write /a.txt", .Done(""))
+    assert s.closed() && s.state().live.app.saved == "Milk, eggs"
+}
+
+/// Saves twice while a real worker is slow with the first one, writes on, and closes the window with "Don't Save".
+/// Returns what is in the file then.
+fn save_twice_and_close(path: str) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, ichor.platform.Platform, ichor.platform.Waker, ichor.platform.HeadlessControl, ichor.app.Tool }
+    fails { ichor.platform.Refused, ichor.text.FontError, std.sys.IoError, std.Malformed }
+{
+    let begun = std.sync.WaitFlag.new()
+    defer begun.close()
+    let me = Note { text: "a", ..Note.new() }
+    me.write(path)
+    let drawn = false
+    let _ = ichor.work.staff<Write, Result<Write, str>, Note>({ orders, done =>
+        ichor.work.serve(1, orders, done) { move job, stop =>
+            begun.notify_all()
+            if job.text == "a" { let _ = stop.token().wait_timeout(100_000_000) }
+            write(move job)
+        }
+    }) { desk =>
+        ichor.app.run_jobs(ichor.platform.WindowOptions { title: "Note", size: SIZE }, move me, note, ichor.app.Setup {}, mut desk) { _, _, _, _, _ =>
+            if !drawn {
+                drawn = true
+                let _ = begun.wait_timeout(5_000_000_000)
+                // The path is only known once the first save is done, so this one asks for it.
+                let window = ichor.event.WindowId { slot: 0, gen: 1 }
+                for what in [
+                    ichor.event.WindowEvent.Commit("b"), .Action(ichor.Action.code(Act.SaveAs)), .Files([path.clone()]), .Commit("c"), .CloseRequested
+                    .Key(ichor.event.Key { down: true, name: .Tab }), .Key(ichor.event.Key { down: true, name: .Enter })
+                ] { ichor.platform.HeadlessControl.send(.Window { id: window, at: 0, what: what.clone() }) }
+            }
+            .Shown
+        }?
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+test "a save that waits for its worker reaches the file, although the window closes with Don't Save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        let says = std.test.with_temp_dir("note") { dir => save_twice_and_close("$dir/note.txt")? }?
+        assert says == "ab"
+    }
 }
 
 test "no order of clicks, keys, entries and answers breaks a rule" {
