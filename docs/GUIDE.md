@@ -488,6 +488,26 @@ fn Books.remove(mut me: Books) {
 
 The right button chooses the book under the pointer before a menu opens there. If that book is one of several chosen ones, they all stay chosen. `ui.menu` opens beside its button, so a menu at the pointer is a `ui.popover(at: ..)`. [`search.blood`](../lab/state_table/search.blood) has one that removes the chosen files.
 
+**Let such a menu keep the rows that it was opened for.** The user cannot choose others behind an open menu, but a screen reader and your own background work can. "Remove" would then take rows that nobody meant. `Chosen` is a value, so copy it when the menu opens:
+
+```blood lab/state_table/search.blood
+ui.on_pointer(.Right) { p => if p.kind is .Down {
+    me.menu = .Some((id, p.at))
+    me.about = me.chosen.clone()
+} }?
+```
+
+What the menu says and does then goes by the copy:
+
+```blood lab/state_table/search.blood
+/// Removes the files that the menu is about.
+fn Files.remove(mut me: Files) {
+    me.all.retain({ f => !me.about.has(f.id) })
+    me.menu = .None
+```
+
+If your program moves the row to where nobody sees the menu, Ichor calls `ui.on_dismiss`, as for Escape. If it removes the row, the menu goes too, but nothing calls `ui.on_dismiss`. Set `me.menu` to `.None` there yourself, or the menu opens again when the row comes back.
+
 A test finds the header and the rows by their names:
 
 ```blood lab/guide/sorting.blood
