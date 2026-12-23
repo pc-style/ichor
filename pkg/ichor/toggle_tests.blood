@@ -1,0 +1,247 @@
+namespace ichor.tests
+
+struct Prefs {
+    hidden: bool = false
+    dark: bool = true
+    /// What `All` stands for.
+    mail: [bool; 2] = [true, false]
+    tags: Vec<str> = []
+    off: bool = false
+}
+
+fn prefs(mut ui: ichor.Ui, mut me: Prefs) {
+    try {
+        ui.column() { ui =>
+            ui.checkbox("Hidden files", mut me.hidden, disabled: me.off)?
+            ui.switch("Dark", mut me.dark, disabled: me.off)?
+            let all = me.mail[0] && me.mail[1]
+            ui.checkbox("All", mut all, mixed: me.mail[0] != me.mail[1]) catch { ichor.Done {} => {
+                me.mail = [all, all]
+                fail ichor.Done {}
+            } }
+            ui.checkbox("One", mut me.mail[0])?
+            for tag in ["red", "green"] {
+                ui.keyed(tag) { ui =>
+                    let has = me.tags.contains(tag)
+                    ui.checkbox(tag, mut has) catch { ichor.Done {} => {
+                        if has { me.tags.push(tag.clone()) } else { me.tags.retain({ it => it != tag }) }
+                        fail ichor.Done {}
+                    } }
+                }
+            }
+            ui.text("Tags: ${me.tags.len()}")
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+struct Bench { ui: ichor.Ui, me: Prefs }
+
+fn bench(move me: Prefs) -> Bench {
+    let d = Bench { ui: ichor.Ui.new(WINDOW), me }
+    d.ui.build(mut d.me, prefs)
+    d
+}
+
+fn Bench.send(mut d: Bench, what: ichor.event.WindowEvent) { d.ui.handle(mut d.me, 0, what, prefs) }
+
+/// The control, or the root if there is none.
+fn Bench.id(d: Bench, role: ichor.access.Role, name: str) -> ichor.core.NodeId { d.ui.find(role, name) ?? d.ui.tree.root() }
+
+fn Bench.entry(d: Bench, role: ichor.access.Role, name: str) -> ichor.access.Entry { d.ui.access(d.id(role, name).slot) }
+
+/// Clicks `x` points from the left edge of the control.
+fn Bench.click(mut d: Bench, role: ichor.access.Role, name: str, x: f32) {
+    let r = d.ui.rect(d.id(role, name))
+    let at = ichor.Point { x: r.x + x, y: r.y + r.h * 0.5 }
+    d.send(.Pointer(ichor.event.Pointer { kind: .Down { button: LEFT, clicks: 1 }, at }))
+    d.send(.Pointer(ichor.event.Pointer { kind: .Up { button: LEFT }, at }))
+}
+
+fn Bench.holder(d: Bench) -> str { match d.ui.focused() { .Some(id) => d.ui.label(id.slot).to_owned(), .None => "" } }
+
+fn space() -> ichor.event.WindowEvent { .Key(ichor.event.Key { down: true, name: .Char, base: " ", text: " " }) }
+
+test "a checkbox and a switch turn over with a click anywhere on them, Space, Enter and a tool" {
+    let d = bench(Prefs {})
+    assert d.entry(.Checkbox, "Hidden files").state.value == .Checked(false) && d.entry(.Switch, "Dark").state.value == .Checked(true)
+    // On the box, and on the name.
+    d.click(.Checkbox, "Hidden files", 8.0)
+    assert d.me.hidden && d.entry(.Checkbox, "Hidden files").state.value == .Checked(true) && d.holder() == "Hidden files"
+    let w = d.ui.rect(d.id(.Checkbox, "Hidden files")).w
+    d.click(.Checkbox, "Hidden files", w - 3.0)
+    assert !d.me.hidden
+    d.send(space())
+    assert d.me.hidden
+    d.send(.Key(named_key(.Tab)))
+    assert d.holder() == "Dark"
+    d.send(.Key(named_key(.Enter)))
+    assert !d.me.dark && d.me.hidden && d.entry(.Switch, "Dark").state.value == .Checked(false)
+    let dark = d.id(.Switch, "Dark")
+    d.send(.Access(.Act { node: dark, action: .Press }))
+    assert d.me.dark
+}
+
+test "a tool finds nothing inside a checkbox, and hears when it changes" {
+    let d = bench(Prefs {})
+    let m = ichor.access.Mirror.new()
+    d.send(.Access(.Listen))
+    let _ = hear(mut d.ui, mut m)
+    let id = d.id(.Checkbox, "Hidden files")
+    let inside: Vec<ichor.core.NodeId> = []
+    m.children(id, mut inside)
+    assert inside.is_empty() && m.entry(id).can.press && m.entry(id).can.focus
+    d.click(.Checkbox, "Hidden files", 8.0)
+    let _ = hear(mut d.ui, mut m)
+    assert m.entry(id).state.value == .Checked(true)
+}
+
+test "a checkbox for several things is mixed until a click turns all of them on" {
+    let d = bench(Prefs {})
+    assert d.entry(.Checkbox, "All").state.value == .Mixed
+    d.click(.Checkbox, "All", 8.0)
+    assert d.me.mail == [true, true] && d.entry(.Checkbox, "All").state.value == .Checked(true)
+    d.click(.Checkbox, "All", 8.0)
+    assert d.me.mail == [false, false] && d.entry(.Checkbox, "All").state.value == .Checked(false)
+    d.click(.Checkbox, "One", 8.0)
+    assert d.entry(.Checkbox, "All").state.value == .Mixed
+    // Also when what it is given is on already, and then nothing changes but `mixed`.
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Prefs { hidden: true }
+    ui.build(mut me, partly)
+    assert ui.click(mut me, ui.find(.Checkbox, "Some") ?? ui.tree.root(), partly) && me.hidden
+}
+
+fn partly(mut ui: ichor.Ui, mut me: Prefs) {
+    try { ui.column() { ui => ui.checkbox("Some", mut me.hidden, mixed: true)? } } catch { ichor.Done {} => {} }
+}
+
+test "a catch around a checkbox keeps a list in step, and only for the one that was clicked" {
+    let d = bench(Prefs {})
+    d.click(.Checkbox, "green", 8.0)
+    d.click(.Checkbox, "red", 8.0)
+    assert d.me.tags == ["green", "red"] && d.ui.find(.Text, "Tags: 2").is_some()
+    d.click(.Checkbox, "green", 8.0)
+    assert d.me.tags == ["red"] && d.entry(.Checkbox, "red").state.value == .Checked(true) && d.entry(.Checkbox, "green").state.value == .Checked(false)
+}
+
+test "a disabled checkbox and switch keep their value and take no focus" {
+    let d = bench(Prefs { off: true, hidden: true })
+    for (role, name) in [(ichor.access.Role.Checkbox, "Hidden files"), (.Switch, "Dark")] {
+        let e = d.entry(role, name)
+        assert e.disabled && e.state.value == .Checked(true)
+        d.click(role, name, 8.0)
+        let id = d.id(role, name)
+        d.send(.Access(.Act { node: id, action: .Press }))
+        assert !d.ui.is_focusable(id)
+    }
+    assert d.me.hidden && d.me.dark
+    d.send(.Key(named_key(.Tab)))
+    assert d.holder() == "All"
+}
+
+/// The fills in a picture and how far to the right they are.
+priv fn fills(mut ui: ichor.Ui, at: u64 = 1_000_000_000) -> Vec<(u32, f32)> {
+    let scene = ichor.scene.Scene.new(WINDOW)
+    ui.paint(mut scene, .Some(at))
+    let out: Vec<(u32, f32)> = []
+    for q in scene.quads {
+        let t = scene.scopes[q.scope.raw].transform
+        if q.fill is .Solid(c) { out.push((c.rgba, t.a * q.x + t.tx)) }
+    }
+    out
+}
+
+/// Where something has this color.
+priv fn place_of(all: Vec<(u32, f32)>, color: ichor.Color) -> Option<f32> {
+    for (c, x) in all { if c == color.rgba { return .Some(x) } }
+    .None
+}
+
+fn alone(mut ui: ichor.Ui, mut me: Prefs) {
+    try {
+        ui.column() { ui =>
+            ui.checkbox("Hidden files", mut me.hidden, disabled: me.off)?
+            ui.switch("Dark", mut me.dark, disabled: me.off, colors: MINT)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv const MINT: ichor.Palette = ichor.Palette { on: ichor.Color.hex(0x20c080), off: ichor.Color.hex(0x405060), knob: ichor.Color.hex(0xf0f0e0) }
+
+test "the box of a checkbox lights up when the pointer is on its name, and pales when it is disabled" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Prefs { hidden: true }
+    ui.build(mut me, alone)
+    let on = ichor.Palette {}.on
+    assert place_of(fills(mut ui), on).is_some()
+    let r = ui.rect(ui.find(.Checkbox, "Hidden files") ?? ui.tree.root())
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Move, at: ichor.Point { x: r.right() - 3.0, y: r.y + 5.0 } }), alone)
+    let lit = fills(mut ui)
+    assert place_of(lit, on).is_none() && lit.any({ it => it.0 >> 24 == 255 && it.0 & 255 > on.rgba & 255 && it.0 >> 16 & 255 > 200 })
+    // The switch below it stays as it was.
+    assert place_of(lit, MINT.on).is_some()
+    me.off = true
+    ui.build(mut me, alone)
+    // The switch fades, so look when that is over.
+    let _ = fills(mut ui)
+    let pale = fills(mut ui, 2_000_000_000)
+    for c in [on, MINT.on, MINT.knob] {
+        assert place_of(pale, c).is_none() && pale.any({ it => it.0 & 0xff_ffff == c.rgba & 0xff_ffff && it.0 >> 24 < 128 })
+    }
+}
+
+test "the knob of a switch is on the right of a track in its own color while it is on" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Prefs {}
+    ui.build(mut me, alone)
+    let on = fills(mut ui)
+    let (track, knob) = (place_of(on, MINT.on) ?? -1.0, place_of(on, MINT.knob) ?? -1.0)
+    assert track > 0.0
+    assert knob > track + 7.0
+    me.dark = false
+    ui.build(mut me, alone)
+    // The knob slides there.
+    let _ = fills(mut ui)
+    let half = place_of(fills(mut ui, 1_040_000_000), MINT.knob) ?? -1.0
+    assert half < knob && half > track + 2.0
+    let off = fills(mut ui, 2_000_000_000)
+    assert place_of(off, MINT.off) == .Some(track) && place_of(off, MINT.knob) == .Some(track + 2.0)
+}
+
+test "controls that do not change allocate nothing" {
+    let d = bench(Prefs {})
+    d.ui.build(mut d.me, few_prefs)
+    d.ui.build(mut d.me, few_prefs)
+    same_prefs(mut d.ui, mut d.me)
+}
+
+fn few_prefs(mut ui: ichor.Ui, mut me: Prefs) {
+    try {
+        ui.column() { ui =>
+            ui.checkbox("Hidden files", mut me.hidden)?
+            ui.checkbox("All", mut me.mail[0], mixed: true)?
+            ui.switch("Dark", mut me.dark)?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_prefs(mut ui: ichor.Ui, mut me: Prefs) { ui.build(mut me, few_prefs) }
+
+/// Follows a checkbox below it instead of in a `catch`.
+fn follows_late(mut ui: ichor.Ui, mut me: Picker) {
+    try {
+        ui.column() { ui =>
+            let has = me.picked == "ash"
+            ui.checkbox("Ash", mut has)?
+            me.picked = if has { "ash" } else { "" }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a probe finds a checkbox whose change is lost, because what follows stands below it" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = names()
+    ui.build(mut me, follows_late)
+    assert ui.probe(mut me, ui.find(.Checkbox, "Ash") ?? ui.tree.root(), follows_late) == .Lost
+}
