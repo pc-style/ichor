@@ -228,6 +228,9 @@ fn Ui.around(ui: Ui, slot: u32) -> u32 {
     if ui.nodes[slot.to_u64()].layer.starts() { ichor.tree.NONE } else { ui.tree.parent_of(slot) }
 }
 
+/// Whether something else than layout puts the node in its place.
+fn Node.is_apart(n: Node) -> bool { n.layer.starts() || n.is_in_text() }
+
 /// Whether `slot` is `outer` or lies inside it.
 fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
     let at = slot
@@ -238,23 +241,31 @@ fn Ui.holds(ui: Ui, outer: u32, slot: u32) -> bool {
 /// Where a walk in the order of painting is: in the layer that starts at `top`, or in the rest of the
 /// interface while that is the root. `begun` counts the layers it has come to.
 @derive(Copy)
-priv struct Walk { top: u32 = 0, begun: u64 = 0 }
-
-/// The node painted after `slot`, without those that are leaving. It is the next one in reading order
-/// without the layers, and after that come the layers, one by one.
-@inline(always)
-fn Ui.over(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
-    if ui.above.layers.is_empty() { ui.after(slot) } else { ui.over_layers(slot, mut walk) }
+priv struct Walk {
+    top: u32 = 0
+    begun: u64 = 0
+    /// There is nothing to pass over: no layer, and no paragraph with links.
+    plain: bool
 }
 
-/// `over` while a layer is open. It stays a call, because inside the loops that visit every node it takes
-/// registers from them, also when no layer is open.
+@inline(always)
+fn Ui.start_walk(ui: Ui) -> Walk { Walk { plain: ui.above.layers.is_empty() && !ui.letters.links } }
+
+/// The node painted after `slot`, without those that are leaving. It is the next one in reading order
+/// without the layers, and after that come the layers, one by one. What is in a paragraph is left to that.
+@inline(always)
+fn Ui.over(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
+    if walk.plain { ui.after(slot) } else { ui.over_layers(slot, mut walk) }
+}
+
+/// `over` once there was a paragraph with links, or while a layer is open. It stays a call, because inside the
+/// loops that visit every node it takes registers from them, also when there is neither.
 @inline(never)
 priv fn Ui.over_layers(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
     let up = slot
     let at = ui.tree.first_child(slot)
     loop {
-        while at != ichor.tree.NONE && ui.nodes[at.to_u64()].layer.starts() { at = ui.tree.next_sibling(at) }
+        while at != ichor.tree.NONE && ui.nodes[at.to_u64()].is_apart() { at = ui.tree.next_sibling(at) }
         if at != ichor.tree.NONE { return at }
         if up == walk.top {
             at = ui.next_layer(mut walk)
@@ -264,6 +275,18 @@ priv fn Ui.over_layers(ui: Ui, slot: u32, mut walk: Walk) -> u32 {
         at = ui.tree.next_sibling(up)
         up = ui.tree.parent_of(up)
     }
+}
+
+/// The node that `over` comes to after all that is in `slot`, or `NONE` when the layer ends there.
+fn Ui.painted_past(ui: Ui, slot: u32) -> u32 {
+    let at = slot
+    while at != ichor.tree.NONE && !ui.nodes[at.to_u64()].layer.starts() {
+        let next = ui.tree.next_sibling(at)
+        while next != ichor.tree.NONE && ui.nodes[next.to_u64()].layer.starts() { next = ui.tree.next_sibling(next) }
+        if next != ichor.tree.NONE { return next }
+        at = ui.tree.parent_of(at)
+    }
+    ichor.tree.NONE
 }
 
 /// The first node of the next layer, which may be leaving.
@@ -311,6 +334,8 @@ fn is_going(tree: ichor.tree.Tree, nodes: Vec<Node>, slot: u32) -> bool {
 /// The node's style for layout. A layer is laid out as a pinned box, so it takes no room where it was
 /// opened, and is kept as small as the window.
 fn Ui.fitted(ui: Ui, node: Node) -> ichor.layout.Style {
+    // `place_parts` finds its box.
+    if node.is_in_text() { return ichor.layout.Style { pin: .Some(ichor.layout.Pin {}) } }
     let s = node.style.layout(node.flow)
     if node.content.w > 0.0 {
         s.aspect = node.content.w / node.content.h
@@ -458,7 +483,7 @@ fn Ui.next_step(mut ui: Ui) -> Option<ichor.input.Step> {
 
 /// The node's box inside its parent, for a reader that follows the tree.
 fn Ui.box_in_parent(ui: Ui, slot: u32) -> ichor.Rect {
-    if !ui.nodes[slot.to_u64()].layer.starts() { return ui.layout.rect(ui.tree.id_at(slot)) }
+    if !ui.nodes[slot.to_u64()].is_apart() { return ui.layout.rect(ui.tree.id_at(slot)) }
     let box = ui.boxes[slot.to_u64()]
     let up = ui.tree.parent_of(slot).to_u64()
     ichor.Rect { x: box.x - ui.boxes[up].x + ui.drawn_scrolls[up].x, y: box.y - ui.boxes[up].y + ui.drawn_scrolls[up].y, ..box }

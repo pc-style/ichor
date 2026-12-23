@@ -149,6 +149,9 @@ Each has a test in `lab/testing_ui/found_tests.blood`.
 - Letters typed in an open menu, while entries that begin alike are renamed, removed and locked, in 8 setups: all explored completely, with 632 to 2,190 states, no fault (`CASE 99 5000 0 [f]`, cases 120 to 127).
 - An editor against its document, with undo, clipboard, unfinished text, drags and changes by the program in any order, and on a page with other controls in 20 setups: no fault (`editor_random_tests.blood`, and `CASE 99 15000 200`, cases 100 to 119).
 - Closing and quitting with several windows, while menus, file dialogs and jobs write into any of them, against a list of what the user gave up: 6,000 to 8,000 walks for each of several seeds. It found work lost after "Don't Save", which is why `before_close` now takes the work itself (`leave_random_tests.blood` and `menu_random_tests.blood` in `pkg/app`).
+- Entries of the menu bar and dialogs about files, while jobs change the papers they are for and the user closes the window, in 8 setups, 4 of them explored completely with 6,696 or 10,640 states. A dialog went away when the list scrolled away from its row (`CASE 99 20000 300 [f]`, cases 140 to 147).
+- A table against `Simple`, which chooses rows one key at a time: clicks, keys, letters and the menu of a row, while rows are sorted, filtered and removed, and the edges of columns that come and go. It found keys that chose rows behind an open menu (`table_random_tests.blood`, where each `FAULT` marks a step that is left out until that is fixed).
+- Pictures in rows, in a menu and in boxes that fade out, at changing sizes and scales, with every third frame lost: no fault (`image_random_tests.blood`).
 
 ## What the runtime has to guarantee
 
