@@ -38,10 +38,34 @@ priv struct Typesetter {
     asks: Vec<ichor.text.SizeRequest>
     widths: Vec<ichor.text.NaturalWidth>
     sizes: Vec<ichor.text.TextSize>
-    run: Vec<ichor.scene.Glyph>
+    /// By slot of the tree: the glyphs of a label, which most frames draw again.
+    drawn: Vec<Letters>
     /// Boxes of the marked text, for `caret.blood`.
     marked: Vec<ichor.Rect>
 }
+
+/// The glyphs of a label as they were last drawn.
+priv struct Letters {
+    run: ichor.scene.GlyphRun
+    /// What they were made for, unless the text or its style has changed since.
+    made: Option<Made>
+    color: ichor.Color
+    /// Some have colors of their own, and those can go by the color of the text.
+    colorful: bool
+}
+
+@derive(Copy, Eq)
+priv struct Made {
+    lines: ichor.text.LinesId
+    /// How far into a device pixel the box starts.
+    across: f32
+    down: f32
+    width: f32
+    scale: f32
+    epoch: u32
+}
+
+fn new_letters() -> Letters { Letters { run: ichor.scene.GlyphRun.new(), made: .None, color: ichor.Color {}, colorful: false } }
 
 /// Pages of the glyph atlas to keep between frames.
 priv const ATLAS_PAGES: u64 = 4
@@ -49,7 +73,7 @@ priv const ATLAS_PAGES: u64 = 4
 fn new_typesetter(scale: f32) -> Typesetter {
     Typesetter {
         fonts: ichor.text.Fonts.new(), faces: [], cache: ichor.text.TextCache.new(), atlas: ichor.text.Atlas.new(ATLAS_PAGES)
-        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], run: [], marked: []
+        scale: scale, styles: [TextStyle {}], asks: [], widths: [], sizes: [], drawn: [new_letters()], marked: []
     }
 }
 
@@ -172,32 +196,58 @@ fn Ui.paint_label(mut ui: Ui, mut scene: ichor.scene.Scene, scope: ichor.scene.S
         paint_blocks(mut scene, scope, box, ui.labels[slot], style)
         return
     }
-    let lines = ui.lines_of(slot, box.w)
-    ui.letters.set_glyphs(lines, box.x, box.y, style.color)
-    scene.glyph_run(scope, ichor.Point { x: box.x, y: box.y }, ui.letters.run)
+    // Glyphs land on quarter pixels across and whole pixels down. Counted from the pixel that the box starts in,
+    // they stay the same when it moves by whole pixels, as in most scrolling.
+    let scale = ui.letters.scale
+    let (left, top) = (std.f32.floor(box.x * scale), std.f32.floor(box.y * scale))
+    let (across, down) = (box.x * scale - left, box.y * scale - top)
+    if !ui.letters.draws_again(slot, across, down, box.w, color) {
+        let lines = ui.lines_of(slot, box.w)
+        ui.letters.set_glyphs(slot, Made { lines, across, down, width: box.w, scale, epoch: ui.letters.atlas.epoch() }, color)
+    }
+    scene.kept_run(scope, ichor.Point { x: left / scale, y: top / scale }, ui.letters.drawn[slot].run)
 }
 
-/// Fills `run` with a paragraph's glyphs, counted from its corner at (`x`, `y`) in the window. They land
-/// on quarter pixels across and whole pixels down, so scrolling by whole pixels needs no new glyphs.
-priv fn Typesetter.set_glyphs(mut t: Typesetter, lines: ichor.text.LinesId, x: f32, y: f32, color: ichor.Color) {
-    t.run.clear()
+/// Whether the glyphs that the label had last are right here too, once they have this color.
+priv fn Typesetter.draws_again(mut t: Typesetter, slot: u64, across: f32, down: f32, width: f32, color: ichor.Color) -> bool {
+    let .Some(m) = t.drawn[slot].made else { return false }
+    if m != (Made { across, down, width, scale: t.scale, epoch: t.atlas.epoch(), ..m }) { return false }
+    let recolored = t.drawn[slot].color != color
+    if recolored && t.drawn[slot].colorful { return false }
+    // The next change of the label needs them.
+    if !t.cache.keep(m.lines) { return false }
+    for p in t.drawn[slot].run.parts { t.atlas.keep(p.texture.number()) }
+    if recolored {
+        t.drawn[slot].run.recolor(color)
+        t.drawn[slot].color = color
+    }
+    true
+}
+
+/// Looks up the glyphs of a label, counted from the whole pixel that its box starts in.
+priv fn Typesetter.set_glyphs(mut t: Typesetter, slot: u64, made: Made, color: ichor.Color) {
+    t.drawn[slot].run.clear()
+    t.drawn[slot].made = .Some(made)
+    t.drawn[slot].color = color
+    t.drawn[slot].colorful = false
     let texel = 1.0 / t.scale
-    let p = t.cache.paragraph(lines)
+    let p = t.cache.paragraph(made.lines)
     let ink = [(color.rgba & 255).to_u8(), ((color.rgba >> 8) & 255).to_u8(), ((color.rgba >> 16) & 255).to_u8()]
     for line in p.lines.lines {
-        let base = nearest((y + line.baseline) * t.scale)
+        let base = nearest(made.down + line.baseline * t.scale)
         for i in line.piece_start..line.piece_end {
             let piece = p.lines.pieces[i]
             let run = p.shaped.runs[piece.run]
             for g in piece.glyph_start..piece.glyph_end {
                 let glyph = p.shaped.glyphs[g]
-                let quarter = nearest((x + piece.x + glyph.x) * t.scale * 4.0)
+                let quarter = nearest((made.across + (piece.x + glyph.x) * t.scale) * 4.0)
                 let tile = t.atlas.glyph(t.fonts, run.font, glyph.id, run.size * t.scale, (quarter & 3).to_u32(), ink)
                 if tile.w == 0 { continue }
+                if tile.kind is .Color { t.drawn[slot].colorful = true }
                 let left = (quarter >> 2) + tile.left.to_i32()
                 let top = base + nearest(glyph.y * t.scale) - tile.top.to_i32()
-                t.run.push(ichor.scene.Glyph {
-                    x: left.to_f32() * texel - x, y: top.to_f32() * texel - y
+                t.drawn[slot].run.push(ichor.scene.Glyph {
+                    x: left.to_f32() * texel, y: top.to_f32() * texel
                     tile: ichor.scene.Tile { u: tile.x, v: tile.y, w: tile.w, h: tile.h }
                     texel: texel, texture: page_texture(tile.kind, tile.page), color: color
                 })
