@@ -1,0 +1,55 @@
+/// What the workers do: everything that touches the disk.
+namespace studio
+
+@derive(Eq, Hash)
+pub enum Job {
+    List(str)
+    Read(str)
+    /// `stamp` comes back with the answer.
+    Write { path: str, text: str, stamp: u64 }
+}
+
+pub enum Reply { Listed(Result<Folder, str>), Read(Result<ichor.edit.Document, str>), Wrote(Result<u64, str>) }
+
+@derive(Eq, Hash)
+pub struct Folder { pub path: str, pub files: Vec<str> }
+
+/// More bytes than this are no code that somebody wrote.
+priv const LONGEST: u64 = 64_000_000
+
+fn work(move job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+    match move job {
+        .List(path) => .Listed(list(path, stop))
+        .Read(path) => .Read(read(path))
+        .Write { path, text, stamp } => .Wrote(write(path, text, stamp))
+    }
+}
+
+/// The files in a folder and in the folders in it, without hidden ones and those that Git ignores.
+fn list(path: str, stop: std.tasks.CancelSource) -> Result<Folder, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let all = walk.Walk.new(walk.Options.new([path.clone()]))
+    while all.next() is .Some(entry) {
+        if stop.token().is_cancelled() { break }
+        if entry.kind is .File { files.push(entry.rel.clone()) }
+    }
+    if files.is_empty() && !all.all_errors().is_empty() { return .Err("Could not open $path.") }
+    .Ok(Folder { path: path.clone(), files })
+}
+
+fn read(path: str) -> Result<ichor.edit.Document, str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if text.len() > LONGEST { return .Err("${name_of(path)} is too large.") }
+        .Ok(ichor.edit.Document.new(text, language: std.path.extension(path) ?? ""))
+    } catch {
+        std.Malformed { .. } => .Err("${name_of(path)} is no text.")
+        std.sys.IoError { .. } => .Err("Could not read ${name_of(path)}.")
+    }
+}
+
+/// If it fails, the file still has its old content.
+fn write(path: str, text: str, stamp: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, text) catch { std.sys.IoError { .. } => return .Err("Could not save ${name_of(path)}.") }
+    .Ok(stamp)
+}

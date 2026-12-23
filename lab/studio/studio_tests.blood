@@ -1,0 +1,202 @@
+namespace studio
+
+const SIZE: ichor.Size = ichor.Size { w: 900.0, h: 600.0 }
+
+fn job_name(job: Job) -> str {
+    match job {
+        .List(path) => "list $path"
+        .Read(path) => "read $path"
+        .Write { path, text, .. } => "write $path: $text"
+    }
+}
+
+/// A file reads as its answer, and a folder has the files that the answer names, one in each line.
+fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
+    match move reply {
+        .Failed(why) => match move job {
+            .List(_) => .Listed(.Err(why))
+            .Read(_) => .Read(.Err(why))
+            .Write { .. } => .Wrote(.Err(why))
+        }
+        .Done(text) => match move job {
+            .List(path) => .Listed(.Ok(Folder { path, files: text.lines() }))
+            .Read(_) => .Read(.Ok(ichor.edit.Document.new(text)))
+            .Write { stamp, .. } => .Wrote(.Ok(stamp))
+        }
+    }
+}
+
+fn sample() -> Studio {
+    let me = Studio.new()
+    me.folder = "/app"
+    me.files = ["main.blood", "disk.blood", "lib/map.blood", "readme.md"]
+    me
+}
+
+fn show() -> ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>> needs { std.test.Asserts } {
+    let s = ichor.testing.show_jobs(studio, sample(), job_name, answer, SIZE, keys)
+    s.always(ichor.testing.basics())
+    s
+}
+
+/// `show`, with some files open and read.
+fn show_files(paths: [str]) -> ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>> needs { std.test.Asserts } {
+    let s = show()
+    for path in paths {
+        s.press("Main+p")
+        s.type_text(path)
+        s.press("Enter")
+        s.finish("read /app/$path", .Done("one"))
+    }
+    s
+}
+
+test "the palette finds a file, opens it, and puts the caret in it" {
+    let s = show()
+    s.press("Main+p")
+    s.type_text("map")
+    s.see(.Item, "lib/map.blood", within: "Go to file")
+    assert !s.find(.Item, "lib/map.blood", within: "Go to file").disabled
+    s.press("Enter")
+    s.gone(.TextField, "Go to file")
+    s.finish("read /app/lib/map.blood", .Done("fn map() {}"))
+    s.type_text("// ")
+    assert s.find(.TextField, "map.blood").value == "// fn map() {}"
+}
+
+test "Escape and a click outside close the palette, and the keyboard goes back to the text" {
+    let s = show_files(["main.blood"])
+    s.press("Main+p")
+    s.type_text("disk")
+    s.press("Escape")
+    s.gone(.TextField, "Go to file")
+    s.type_text("a")
+    s.press("Main+Shift+p")
+    s.type_text("save")
+    // From one palette to the other and back to the text.
+    s.press("Main+p")
+    s.gone(.TextField, "Find a command")
+    assert s.find(.TextField, "Go to file").value == ""
+    s.click(.TextField, "main.blood")
+    s.gone(.TextField, "Go to file")
+    s.type_text("b")
+    assert s.find(.TextField, "main.blood").value == "abone"
+}
+
+test "the arrows move through what fits and stay inside of it" {
+    let s = show()
+    s.press("Main+p")
+    s.press("Up")
+    assert s.find(.Item, "main.blood", within: "Go to file").selected == .Some(true)
+    for _ in 0..9 { s.press("Down") }
+    assert s.find(.Item, "readme.md", within: "Go to file").selected == .Some(true)
+    // The caret moves in the query, and the choice stays.
+    s.type_text("d")
+    s.press("Down")
+    let at = s.state().live.app.palette.at
+    s.press("Left")
+    assert at == 1 && s.state().live.app.palette.at == 1
+    s.type_text("zz")
+    s.see(.Text, "Nothing fits")
+    s.press("Enter")
+    s.see(.TextField, "Go to file")
+}
+
+test "a command from the palette does what its entry in the menu bar does" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.press("Main+Shift+p")
+    s.gone(.Item, "Save")
+    s.type_text("prev")
+    s.press("Enter")
+    assert s.find(.Tab, "main.blood").selected == .Some(true)
+    s.choose("Next Tab")
+    assert s.find(.Tab, "disk.blood").selected == .Some(true)
+    s.press("Main+Shift+p")
+    s.click(.Item, "Show or Hide Files")
+    s.gone(.List, "Files")
+}
+
+test "a file that is not saved has a mark, and loses it once it is on the disk" {
+    let s = show_files(["main.blood"])
+    assert !s.entry("Save").enabled
+    s.type_text("a")
+    s.see(.Text, "●")
+    s.press("Main+s")
+    s.type_text("b")
+    s.finish("write /app/main.blood: aone", .Failed("The disk is full."))
+    s.see(.Alert, "The disk is full.")
+    s.press("Main+s")
+    s.gone(.Alert, "The disk is full.")
+    s.type_text("c")
+    s.finish("write /app/main.blood: abone", .Done(""))
+    // The last letter came after that.
+    s.see(.Text, "●")
+    s.press("Main+s")
+    s.finish("write /app/main.blood: abcone", .Done(""))
+    s.gone(.Text, "●")
+}
+
+test "a tab with unsaved work asks before it closes" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.press("Main+w")
+    s.gone(.Tab, "disk.blood")
+    s.type_text("a")
+    s.press("Main+w")
+    s.press("Escape")
+    s.see(.Tab, "main.blood")
+    s.press("Main+w")
+    s.click(.Button, "Save")
+    s.finish("write /app/main.blood: aone", .Failed("The disk is full."))
+    s.see(.Alert, "The disk is full.", within: "Save changes to main.blood?")
+    s.click(.Button, "Save")
+    s.finish("write /app/main.blood: aone", .Done(""))
+    s.gone(.Tab, "main.blood")
+}
+
+test "the window asks about one file after the other" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.type_text("a")
+    s.press("Main+Alt+Right")
+    s.type_text("b")
+    s.close()
+    s.click(.Button, "Don't Save", within: "Save changes to main.blood?")
+    s.click(.Button, "Save", within: "Save changes to disk.blood?")
+    assert !s.closed()
+    s.finish("write /app/disk.blood: aone", .Done(""))
+    assert s.closed()
+}
+
+test "a folder comes from the dialog, and the one before stays when it cannot be read" {
+    let s = show()
+    s.press("Main+o")
+    s.pick(["/other"])
+    s.finish("list /other", .Failed("Could not open /other."))
+    s.see(.Text, "Could not open /other.")
+    s.see(.Item, "main.blood")
+    s.choose("Open Folder…")
+    s.pick(["/other"])
+    s.finish("list /other", .Done("a.md\nb.md"))
+    s.gone(.Text, "Could not open /other.")
+    s.click(.Item, "b.md")
+    s.finish("read /other/b.md", .Failed("Could not read b.md."))
+    s.see(.Text, "Could not read b.md.")
+}
+
+test "the keyboard goes through the list of files and into the text" {
+    let s = show()
+    s.press("Tab")
+    s.press("Down")
+    s.press("Down")
+    s.press("Enter")
+    s.finish("read /app/disk.blood", .Done("one"))
+    s.type_text("a")
+    assert s.find(.TextField, "disk.blood").value == "aone"
+}
+
+test "whatever the user does, no rule breaks" {
+    let me = sample()
+    me.files.truncate(2)
+    let app = ichor.testing.job_app(studio, job_name, answer, SIZE, "Studio", keys)
+    app.app.targets = { me, calls => calls.list(mut me.palette.show); calls.list(mut me.row.show); calls.field(mut me.to_text) }
+    let _ = ichor.testing.explore(app, app.start(move me), ichor.testing.basics(), states: 2_000, walks: 50, menus: true, closes: true, longest: 1, keys: ["Tab", "Enter", "Escape", "Down", "Main+p", "Main+Shift+p"])
+}

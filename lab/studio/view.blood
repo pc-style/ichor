@@ -1,0 +1,153 @@
+/// The window.
+namespace studio
+
+const PAPER: ichor.Color = ichor.Color.hex(0x0d1117)
+const PANEL: ichor.Color = ichor.Color.hex(0x161b22)
+const LIT: ichor.Color = ichor.Color.hex(0x21262d)
+const ACCENT: ichor.Color = ichor.Color.hex(0x1f4f9e)
+const QUIET: ichor.Color = ichor.Color.hex(0x8b949e)
+const WRONG: ichor.Color = ichor.Color.hex(0x5c1f24)
+
+const WINDOW: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fill(1.0), fill: PAPER, text_size: 13.0 }
+const CODE: ichor.Style = ichor.Style { font: .Mono, fill: PAPER, radius: 0.0, border: 0.0, ring: ichor.Color {}, ..ichor.EDITOR }
+
+pub fn studio(mut ui: ichor.Ui, mut me: Studio) {
+    menus(mut ui)
+    try {
+        for c in COMMANDS { if me.can(c.act) { ui.on_action(c.act) { me.run(c.act) }? } }
+        ui.column(WINDOW) { ui =>
+            palette(mut ui, mut me)?
+            ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+                if me.side_open {
+                    ui.column(width: .Fixed(me.side), min_width: 120.0, height: .Fill(1.0), fill: PANEL) { ui => files(mut ui, mut me)? }
+                    ui.divider("Files", mut me.side)?
+                }
+                ui.column(width: .Fill(1.0), min_width: 240.0, height: .Fill(1.0)) { ui =>
+                    if !me.tabs.is_empty() { tabs(mut ui, mut me)? }
+                    file(mut ui, mut me)?
+                }
+            }
+        }
+        if me.choosing {
+            ui.open_files(folders: true) { paths =>
+                me.choosing = false
+                if !paths.is_empty() { me.list(paths[0]) }
+            }?
+        }
+        for i in 0..me.tabs.len() {
+            let (unsaved, stamp) = (!me.tabs[i].text.is_saved(), me.tabs[i].text.stamp())
+            ui.keyed(me.tabs[i].id) { ui => ui.before_close(mut me.tabs[i].leaving, unsaved, stamp) }
+        }
+        if std.slice.find_index(me.tabs, { t => t.leaving is .Asks || me.closing == .Some(t.id) }) is .Some(i) { question(mut ui, mut me, i)? }
+    } catch { ichor.Done {} => {} }
+}
+
+/// Asks what to do with a tab that has unsaved work, before it or the window closes.
+fn question(mut ui: ichor.Ui, mut me: Studio, i: u64) fails { ichor.Done } {
+    let name = name_of(me.tabs[i].path).to_owned()
+    ui.modal("Save changes to $name?") { ui =>
+        ui.on_dismiss() { me.stay(i) }?
+        ui.text("Save changes to $name?", text_size: 15.0)
+        problem(mut ui, me.tabs[i])
+        ui.row(gap: 8.0) { ui =>
+            ui.button("Save") { me.save(i) }?
+            ui.button("Don't Save") { if me.closing.is_some() { me.drop_tab(i) } else { me.tabs[i].leaving = .Yes } }?
+            ui.button("Cancel") { me.stay(i) }?
+        }
+    }
+}
+
+/// Neither the tab nor the window closes.
+fn Studio.stay(mut me: Studio, i: u64) {
+    me.closing = .None
+    me.tabs[i].leaving = .No
+}
+
+/// Why a file was not saved.
+fn problem(mut ui: ichor.Ui, tab: Tab) {
+    if tab.saving is .Ready(why) {
+        ui.row(width: .Fill(1.0), pad: ichor.Edges.xy(12.0, 6.0), fill: WRONG) { ui =>
+            ui.role(.Alert, why)
+            ui.text(why)
+        }
+    }
+}
+
+const ROW: ichor.Style = ichor.Style { width: .Fill(1.0), pad: ichor.Edges.xy(10.0, 4.0), hover: ichor.Tint { fill: LIT } }
+const FRONT_ROW: ichor.Style = ichor.Style { fill: ACCENT, hover: ichor.Tint { fill: ACCENT }, ..ROW }
+
+/// The files of the folder.
+fn files(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    ui.role(.List, "Files")
+    if me.listing is .Ready(.Err(why)) { ui.text(why, pad: ichor.Edges.all(10.0), width: .Fill(1.0)) }
+    if me.listing.waiting() { ui.text("Loading", pad: ichor.Edges.all(10.0), color: QUIET) }
+    ui.on_pick(one: true) { p => me.pick(p) }?
+    ui.on_letters() { word => me.row.find(word, me.files.len(), { i => name_of(me.files[i]) }) { i => key_of(me.files[i]) } }?
+    ui.list(mut me, me.files.len(), { me, i => key_of(me.files[i]) }, show: me.row.show) { ui, me, i =>
+        let on = me.row.has(key_of(me.files[i]))
+        ui.row(if on { FRONT_ROW } else { ROW }) { ui =>
+            ui.role(.Item, me.files[i], selected: .Some(on))
+            file_name(mut ui, me.files[i])
+        }
+    }
+}
+
+fn key_of(path: str) -> u64 { Hash.hash(path) }
+
+/// A press or a key opens the file, and Enter also goes to its text.
+fn Studio.pick(mut me: Studio, p: ichor.Pick) {
+    me.row.pick(p, me.files.len()) { i => key_of(me.files[i]) }
+    if p is .Open { me.to_text.focus() }
+    if !(p is .Only(_) | .Open) { return }
+    let at = me.row.current() ?? return
+    if std.slice.find_index(me.files, { f => key_of(f) == at }) is .Some(i) { me.open("${me.folder}/${me.files[i]}") }
+}
+
+/// The name of a file, and then in gray the folder that it is in.
+fn file_name(mut ui: ichor.Ui, path: str) {
+    let name = name_of(path).to_owned()
+    ui.row(width: .Fill(1.0), gap: 8.0) { ui =>
+        ui.text(name, max_lines: 1)
+        if name.len() < path.len() { ui.text(path[..path.len() - name.len() - 1].clone(), color: QUIET, max_lines: 1, width: .Fill(1.0)) }
+    }
+}
+
+const TAB: ichor.Style = ichor.Style { pad: ichor.Edges { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }, gap: 8.0, align_y: .Center, color: QUIET, hover: ichor.Tint { fill: LIT } }
+const FRONT_TAB: ichor.Style = ichor.Style { fill: PAPER, color: ichor.Color.hex(0xe6edf3), hover: ichor.Tint { fill: PAPER }, ..TAB }
+const CROSS: ichor.Style = ichor.Style { pad: ichor.Edges.xy(5.0, 1.0), radius: 4.0, hover: ichor.Tint { fill: ichor.Color.hex(0x30363d) } }
+
+/// The open files.
+fn tabs(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), fill: PANEL, scroll_x: true) { ui =>
+        ui.role(.TabList, "Open files")
+        for i in 0..me.tabs.len() {
+            let on = me.tabs[i].id == me.front
+            ui.keyed(me.tabs[i].id) { ui =>
+                ui.row(if on { FRONT_TAB } else { TAB }) { ui =>
+                    let name = name_of(me.tabs[i].path).to_owned()
+                    ui.role(.Tab, name, selected: .Some(on))
+                    ui.on_click() {
+                        me.front = me.tabs[i].id
+                        me.to_text.focus()
+                    }?
+                    ui.text(name)
+                    if !me.tabs[i].text.is_saved() { ui.text("●", text_size: 9.0) }
+                    ui.button("×", style: CROSS, focus_on_tab: false) { me.close(i) }?
+                }
+            }
+        }
+    }
+}
+
+/// The file in front.
+fn file(mut ui: ichor.Ui, mut me: Studio) fails { ichor.Done } {
+    let .Some(i) = me.place(me.front) else { return }
+    problem(mut ui, me.tabs[i])
+    ui.keyed(me.front) { ui =>
+        match me.tabs[i].reading {
+            .Ready(.None) => ui.editor(name_of(me.tabs[i].path), mut me.tabs[i].text, style: CODE, numbers: true, target: me.to_text)?
+            .Ready(.Some(why)) => ui.text(why, pad: ichor.Edges.all(16.0))
+            .Idle | .Waiting(_) => ui.text("Loading", pad: ichor.Edges.all(16.0), color: QUIET)
+        }
+    }
+}
