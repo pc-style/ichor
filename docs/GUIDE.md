@@ -880,6 +880,19 @@ match answer {
 }
 ```
 
+**Not every way to write a file leaves it as the user had it.** `std.sys.Fs.write_atomic` would take the right to run from a script, and put a file in the place of a link. So the worker does this:
+
+```blood lab/guide_files/main.blood
+/// Puts a text into a file. Whatever goes wrong, the file has all of the old text or all of the new one.
+fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Behind a link, this is the file that it leads to.
+    let file = std.sys.Fs.resolve(path)?
+    let bytes = std.bytes.of_str(text)
+    // `write` keeps the mode of a file, but makes a new one that only its owner can read.
+    if std.sys.Fs.exists(file)? { std.sys.Fs.write(file, bytes)? } else { std.sys.Fs.write_durable(file, bytes, .Stable)? }
+}
+```
+
 **`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
 
 `path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
