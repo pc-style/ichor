@@ -1,152 +1,69 @@
 namespace lab.platform_table
 
-/// How many rows have a node.
-const DRAWN: u64 = 8
+@derive(Copy, Eq, Hash)
+enum By { Name, Size, Kind }
 
-/// The names of the columns. The last one cannot sort the rows.
-const COLUMNS: [str; 3] = ["Name", "Size", "Kind"]
+const COLUMNS: [ichor.Column<By>; 3] = [
+    ichor.Column { id: .Name, name: "Name", least: 160.0 }
+    ichor.Column { id: .Size, name: "Size", width: 90.0, align: .End }
+    ichor.Column { id: .Kind, name: "Kind", width: 90.0, sorts: false }
+]
 
-/// Files by number. Sorted by size, the last one comes first.
+/// The files are the numbers from 1, and a larger number is a larger file.
 struct Files {
-    rows: u64 = 200
-    first: u64 = 0
-    /// The row that keys go on from.
-    at: u64 = 0
-    picked: Vec<u64> = [0]
-    by: u64 = 0
-    down: bool = false
-    tree: ichor.tree.Tree
-    watch: ichor.access.Watch
-    entries: Vec<ichor.access.Entry> = []
-    places: Vec<ichor.access.Place> = []
+    found: Vec<u64>
+    columns: ichor.Columns<By> = ichor.Columns.by(.Name)
+    chosen: ichor.Chosen = ichor.Chosen.new()
+    opened: u64 = 0
 }
 
-fn Files.open(mut f: Files, key: u64, move entry: ichor.access.Entry, x: f32, y: f32, w: f32, h: f32) {
-    let place = ichor.access.Place { box: ichor.Rect { x, y, w, h } }
-    let o = f.tree.open(key)
-    let i = o.id.slot.to_u64()
-    while f.entries.len() <= i {
-        f.entries.push(ichor.access.Entry {})
-        f.places.push(ichor.access.Place {})
-    }
-    if !o.fresh && f.entries[i] != entry { f.watch.changed([o.id.slot]) }
-    if !o.fresh && f.places[i] != place { f.watch.moved([o.id.slot]) }
-    f.entries[i] = entry
-    f.places[i] = place
+fn Files.new(rows: u64) -> Files { Files { found: [i + 1 for i in 0..rows] } }
+
+/// Name and size give the same order here.
+fn Files.sort(mut me: Files) {
+    me.found.sort()
+    if me.columns.down { me.found.reverse() }
 }
 
-/// The file that shows in a row.
-fn Files.file(f: Files, row: u64) -> u64 { if f.down { f.rows - row } else { row + 1 } }
-
-fn Files.build(mut f: Files) {
-    f.tree.begin()
-    f.open(1, ichor.access.Entry { role: .Table, name: "Files", grid: .Size { rows: f.rows, columns: COLUMNS.len() }, can: ichor.access.Can { focus: true } }, 20.0, 20.0, 360.0, 220.0)
-    f.open(1, ichor.access.Entry {}, 0.0, 0.0, 360.0, 20.0)
-    for c in 0..COLUMNS.len() {
-        let sorted: Option<ichor.access.Order> = if c == f.by && c < 2 { .Some(if f.down { .Descending } else { .Ascending }) } else { .None }
-        f.open(10 + c, ichor.access.Entry { role: .ColumnHeader, name: COLUMNS[c].clone(), grid: .Column(c), sorted, can: ichor.access.Can { press: c < 2 } }, c.to_f32() * 120.0, 0.0, 120.0, 20.0)
-        f.tree.close()
-    }
-    f.tree.close()
-    for i in f.first..std.num.min(f.first + DRAWN, f.rows) {
-        let n = f.file(i)
-        let state = ichor.access.State { selected: .Some(f.picked.contains(i)) }
-        f.open(ichor.tree.key_of(2, i), ichor.access.Entry { role: .Row, state, grid: .Row(i), can: ichor.access.Can { select: true } }, 0.0, 20.0 + (i - f.first).to_f32() * 24.0, 360.0, 24.0)
-        let texts: Vec<str> = ["file $n", "${n * 3} KB", "Text"]
-        for c in 0..COLUMNS.len() {
-            f.open(10 + c, ichor.access.Entry { role: .Cell, name: texts[c].clone(), grid: .Column(c) }, c.to_f32() * 120.0, 0.0, 120.0, 24.0)
-            f.tree.close()
-        }
-        f.tree.close()
-    }
-    f.tree.close()
-    f.tree.finish()
-    f.watch.follow(f.tree)
+fn Files.pick(mut me: Files, p: ichor.Pick) {
+    if p is .Open { me.opened = me.chosen.current() ?? 0 }
+    me.chosen.pick(p, me.found.len()) { i => me.found[i] }
 }
 
-fn Files.table(f: Files) -> ichor.core.NodeId { f.tree.id_at(f.tree.first_child(0)) }
+const LINE: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(24.0), align_y: .Center }
+const CHOSEN: ichor.Style = ichor.Style { fill: ichor.Color.hex(0x3050a0), ..LINE }
 
-/// Selects one row alone and brings it into view.
-fn Files.go(mut f: Files, to: i64) {
-    f.at = std.num.clamp(to, 0, f.rows.to_i64() - 1).to_u64()
-    f.picked = [f.at]
-    if f.at < f.first { f.first = f.at }
-    if f.at >= f.first + DRAWN { f.first = f.at + 1 - DRAWN }
-    f.watch.picked(f.table())
-}
-
-fn Files.key(mut f: Files, k: ichor.event.Key) {
-    let at = f.at.to_i64()
-    match k.name {
-        .Down => f.go(at + 1)
-        .Up => f.go(at - 1)
-        .PageDown => f.go(at + DRAWN.to_i64())
-        .PageUp => f.go(at - DRAWN.to_i64())
-        // Ten rows more.
-        .Char if k.base == "n" => { f.rows += 10 }
-        _ => {}
-    }
-}
-
-fn Files.act(mut f: Files, node: ichor.core.NodeId, action: ichor.access.Action) {
-    match f.entries[node.slot].grid {
-        .Row(i) => match action {
-            .Select(.Only) => { f.at = i; f.picked = [i] }
-            .Select(.Add) => { if !f.picked.contains(i) { f.picked.push(i) } }
-            .Select(.Remove) => f.picked.retain({ p => p != i })
-            .Reveal => f.go(i.to_i64())
-            _ => {}
-        }
-        .Column(c) if action is .Press => { f.down = f.by == c && !f.down; f.by = c }
-        _ => {}
-    }
-}
-
-fn Files.text(f: Files) -> str { "rows ${f.first}..${std.num.min(f.first + DRAWN, f.rows)} of ${f.rows}, picked ${std.text.show(f.picked)}, by ${f.by}${if f.down { " down" } else { "" }}" }
-
-/// Answers an event, and builds the table again if it changed anything.
-fn Files.on(mut f: Files, e: ichor.event.WindowEvent) -> bool needs { std.sys.Stdio } {
-    match e {
-        .Key(k) if k.down => {
-            f.key(k)
-            std.sys.Stdio.eprintln(f.text())
-        }
-        .Access(.Listen) => { let table = f.table(); f.watch.listen(f.tree, table) }
-        .Access(.Act { node, action }) if f.tree.contains(node) => {
-            f.act(node, action)
-            std.sys.Stdio.eprintln("asked for ${std.text.show(action)}: ${f.text()}")
-        }
-        _ => return false
-    }
-    f.build()
-    true
-}
-
-fn Files.report(mut f: Files, mut out: ichor.access.Changes) {
-    f.watch.layer(0, 1, ichor.access.Layer { id: f.tree.root() })
-    f.watch.report(f.tree, mut out, { slot => f.entries[slot].clone() }, { slot => f.places[slot] })
-    f.watch.clear()
-}
-
-fn run() needs { ichor.platform.Platform, std.sys.Stdio } fails { ichor.platform.Refused } {
-    let size = ichor.Size { w: 400.0, h: 260.0 }
-    let (window, surface) = ichor.platform.Platform.open(ichor.platform.WindowOptions { title: "Table", size })?
-    let f = Files { tree: ichor.tree.Tree.new(), watch: ichor.access.Watch.new() }
-    f.entries.push(ichor.access.Entry {})
-    f.places.push(ichor.access.Place { box: ichor.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h } })
-    f.build()
-    let out = ichor.access.Changes {}
-    let open = true
-    while open {
-        ichor.platform.Platform.pump(ichor.platform.NEVER) { e =>
-            if e is .App { what: .QuitRequested, .. } | .Window { what: .CloseRequested, .. } { open = false }
-            if e is .Window { what, .. } && f.on(what) {
-                f.report(mut out)
-                if !out.is_empty() { ichor.platform.Platform.publish(window, out) }
+fn files(mut ui: ichor.Ui, mut me: Files) {
+    me.sort()
+    let cells = ui.cells(me.columns, COLUMNS)
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 10.0, fill: ichor.Color.hex(0x1e1e1e)) { ui =>
+            ui.table("Files") { ui =>
+                ui.heads(mut me.columns, COLUMNS, cells)?
+                ui.on_pick() { p => me.pick(p) }?
+                ui.list(mut me, me.found.len(), { me, i => me.found[i] }, style: cells.rows(), show: me.chosen.show) { ui, me, i =>
+                    let n = me.found[i]
+                    let on = me.chosen.has(n)
+                    ui.row(if on { CHOSEN } else { LINE }) { ui =>
+                        ui.role(.Row, "file $n", selected: .Some(on))
+                        ui.write_cell(cells, 0) { out => out.push("file $n") }
+                        ui.write_cell(cells, 1) { out => out.push("${n * 3} KB") }
+                        ui.cell(cells, 2, "Text")
+                    }
+                }
             }
+            ui.button("Add ten files") { for _ in 0..10 { me.found.push(me.found.len() + 1) } }?
+            ui.text("${me.chosen.len()} of ${me.found.len()} files chosen, opened ${me.opened}")
         }
-    }
-    ichor.platform.Platform.close(move window, move surface)
+    } catch { ichor.Done {} => {} }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { ichor.platform.Refused } { provide { ichor.platform.Mac } { run()? } }
+/// Start it in the repository, where it finds the font.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+    let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
+    let options = ichor.platform.WindowOptions { title: "Table", size: ichor.Size { w: 480.0, h: 360.0 } }
+    provide { ichor.desktop.Mac } {
+        let end = ichor.desktop.run(options, Files.new(5_000), files, move setup)?
+        std.sys.Stdio.eprintln("${end.chosen.len()} of ${end.found.len()} files chosen, opened ${end.opened}")
+    }
+}
