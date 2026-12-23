@@ -249,6 +249,62 @@ test "the focus goes into a menu and a modal, stays inside, and comes back" {
     assert !d.me.menu && focus_is_on(d, "File")
 }
 
+priv fn step(mut d: FileDesk, name: ichor.event.KeyName, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: true, name, mods }), files)
+}
+
+test "the arrow keys, Home and End go through a menu, and do nothing in a modal or outside" {
+    let d = desk()
+    tap_on(mut d, "File")
+    for (key, name) in [(ichor.event.KeyName.Down, "More"), (.Down, "Delete"), (.Down, "New"), (.Up, "Delete"), (.Up, "More"), (.Home, "New"), (.End, "Delete"), (.End, "Delete")] {
+        step(mut d, key)
+        assert focus_is_on(d, name)
+    }
+    step(mut d, .Up, ichor.event.Mods { shift: true })
+    d.ui.handle(mut d.me, 0, .Key(ichor.event.Key { down: false, name: .Up }), files)
+    assert focus_is_on(d, "Delete")
+    step(mut d, .Enter)
+    for key in [ichor.event.KeyName.Down, .Up, .End] { step(mut d, key) }
+    assert d.me.asking && focus_is_on(d, "Really delete")
+    for _ in 0..2 { step(mut d, .Escape) }
+    for key in [ichor.event.KeyName.Down, .Up, .End] { step(mut d, key) }
+    assert !d.me.menu && focus_is_on(d, "File")
+}
+
+/// The window hears Down and saves with a key. In it is a menu, which with `inner` hears Down itself.
+fn guarded(mut ui: ichor.Ui, mut me: Keys) {
+    try {
+        ui.on_action(Act.Save) { me.log.push("saved ") }?
+        ui.on_key() { k => if k.down && k.name is .Down { me.log.push("window "); true } else { false } }?
+        if me.menu {
+            ui.popover(focus: true) { ui =>
+                if me.inner { ui.on_key() { k => if k.down && k.name is .Down { me.log.push("menu "); true } else { false } }? }
+                ui.button("New", style: PLAIN) {}?
+                ui.button("Old", style: PLAIN) {}?
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a menu moves through its entries before what is behind it hears of the key, but after its own handler" {
+    let down = ichor.event.Key { down: true, name: .Down, code: 0x51 }
+    for cap in [Option<ichor.input.KeyCap>.None, .Some(.Name(.Down)), .Some(.Code(0x51))] {
+        let k = KeyDesk { ui: ichor.Ui.new(SPACE), me: Keys {} }
+        if cap is .Some(key) { k.ui.bind([ichor.input.Stroke { key }], Act.Save) }
+        k.ui.build(mut k.me, guarded)
+        k.ui.handle(mut k.me, 0, .Key(down.clone()), guarded)
+        assert k.me.log == "" && k.ui.focused() == k.ui.find(.Button, "Old")
+        k.me.inner = true
+        k.ui.build(mut k.me, guarded)
+        k.ui.handle(mut k.me, 0, .Key(down.clone()), guarded)
+        assert k.me.log == "menu " && k.ui.focused() == k.ui.find(.Button, "Old")
+        k.me.menu = false
+        k.ui.build(mut k.me, guarded)
+        k.ui.handle(mut k.me, 0, .Key(down.clone()), guarded)
+        assert k.me.log == if cap is .None { "menu window " } else { "menu saved " }
+    }
+}
+
 priv fn roll(mut d: FileDesk, at: ichor.core.Point) {
     d.ui.handle(mut d.me, 0, .Wheel(ichor.event.Wheel { at, dx: 0.0, dy: -20.0, unit: .Points, phase: .Notch }), files)
 }
@@ -691,6 +747,64 @@ test "layers stay where the view opened them in reading order" {
             button "Keep"
 
         """
+}
+
+struct Canvas { menu: Option<ichor.core.Point> = .None, log: str = "" }
+
+/// A drawing 400 tall in a page that scrolls, below 50 of something else. The right button opens a menu
+/// 100 by 60 at the pointer.
+fn canvas(mut ui: ichor.Ui, mut me: Canvas) {
+    try {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), scroll_y: true) { ui =>
+            ui.column(height: .Fixed(50.0)) { _ => }
+            ui.column(width: .Fill(1.0), height: .Fixed(400.0)) { ui =>
+                ui.on_pointer(.Right) { p => if p.kind is .Down { me.menu = .Some(p.at) } }?
+                if me.menu is .Some(at) {
+                    ui.popover(at: .Some(at), focus: true, style: BARE) { ui =>
+                        ui.on_dismiss() { me.menu = .None }?
+                        ui.button("Cut", style: PLAIN) { me.log.push("cut ") }?
+                        ui.button("Paste", style: PLAIN) { me.log.push("paste ") }?
+                    }
+                }
+            }
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a menu opens at the pointer, turns around at the edges of the window, and follows what was pressed" {
+    for (x, y, left, top) in [
+        (30.0f32, 60.0f32, 30.0f32, 64.0f32)
+        // Up to 8 from the lower edge there is room below the pointer, and then above it.
+        (30.0, 228.0, 30.0, 232.0)
+        (30.0, 229.0, 30.0, 165.0)
+        // It ends 8 before the right edge.
+        (390.0, 60.0, 292.0, 64.0)
+        (390.0, 290.0, 292.0, 226.0)
+    ] {
+        let ui = ichor.Ui.new(SPACE)
+        let me = Canvas {}
+        ui.build(mut me, canvas)
+        for kind in [ichor.event.PointerKind.Down { button: .Right, clicks: 1 }, .Up { button: .Right }] {
+            ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind, at: spot(x, y) }), canvas)
+        }
+        let cut = ui.find(.Button, "Cut") ?? ui.tree.root()
+        assert ui.rect(cut) == box(left, top, 100.0, 30.0) && ui.focused() == .Some(cut)
+    }
+
+    let ui = ichor.Ui.new(SPACE)
+    let me = Canvas {}
+    ui.build(mut me, canvas)
+    ui.handle(mut me, 0, .Pointer(ichor.event.Pointer { kind: .Down { button: .Right, clicks: 1 }, at: spot(30.0, 90.0) }), canvas)
+    let cut = ui.find(.Button, "Cut") ?? ui.tree.root()
+    let turn = ichor.event.Wheel { at: spot(300.0, 20.0), dx: 0.0, dy: -40.0, unit: .Points, phase: .Notch }
+    ui.handle(mut me, 0, .Wheel(turn), canvas)
+    assert ui.rect(cut).y == 54.0 && ui.focused() == .Some(cut)
+    // The drawing still shows, but the place that was pressed does not.
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { dy: -51.0, ..turn }), canvas)
+    ui.handle(mut me, 0, .Key(ENTER.clone()), canvas)
+    assert ui.focused() is .None && me.log == "" && me.menu.is_some()
+    ui.handle(mut me, 0, .Wheel(ichor.event.Wheel { dy: 1.0, ..turn }), canvas)
+    assert ui.rect(cut).y == 8.0 && ui.focused() == .Some(cut)
 }
 
 struct Finder { open: bool = false, query: str = "", at: u64 = 0, chosen: str = "", behind: u64 = 0 }

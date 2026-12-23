@@ -1,7 +1,9 @@
 namespace ichor.text
 
 /// Runs one GPOS subtable at slot `i`. True when it applied.
-priv fn position(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, depth: u32) -> bool {
+priv fn position(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64, depth: u32) -> bool {
+    if l.kind == 2 { return place_pair(f, mut b, l, t, i) }
+    let at = t.at
     if l.kind == 7 || l.kind == 8 { return apply_context(f, mut b, l, at, i, l.kind == 8, true, depth) }
     let d: [u8] = f.data
     let glyph = b.slots[i].glyph
@@ -19,50 +21,63 @@ priv fn position(f: Face, mut b: ShapeBuffer, l: Lookup, at: u64, i: u64, depth:
             add_value(d, mut b.slots[i], value_at, values)
             true
         }
-        2 => {
-            let j = next_seen(d, b, l, i)
-            if j == NO_SLOT { return false }
-            let second = b.slots[j].glyph
-            let first_values = u16_at(d, at + 4)
-            let second_values = u16_at(d, at + 6)
-            let first_size = value_size(first_values)
-            let record = first_size + value_size(second_values)
-            let value_at: u64 = 0
-            if format == 1 {
-                if covered >= u16_at(d, at + 8) { return false }
-                let set = at + u16_at(d, at + 10 + k * 2).to_u64()
-                let lo: u64 = 0
-                let hi = u16_at(d, set).to_u64()
-                while lo < hi {
-                    let mid = (lo + hi) / 2
-                    let row = set + 2 + mid * (record + 2)
-                    let g = u16_at(d, row)
-                    if g == second {
-                        value_at = row + 2
-                        break
-                    }
-                    if g < second { lo = mid + 1 } else { hi = mid }
-                }
-                if value_at == 0 { return false }
-            } else if format == 2 {
-                let c1 = class_in(d, at + u16_at(d, at + 8).to_u64(), glyph)
-                let c2 = class_in(d, at + u16_at(d, at + 10).to_u64(), second)
-                let count = u16_at(d, at + 14)
-                if c1 >= u16_at(d, at + 12) || c2 >= count { return false }
-                value_at = at + 16 + (c1.to_u64() * count.to_u64() + c2.to_u64()) * record
-            } else {
-                return false
-            }
-            add_value(d, mut b.slots[i], value_at, first_values)
-            add_value(d, mut b.slots[j], value_at + first_size, second_values)
-            // The second glyph can start the next pair unless this one moved it.
-            b.next = if second_values != 0 { j + 1 } else { j }
-            true
-        }
         3 => join_cursive(d, mut b, l, at, i, k),
         4 | 5 | 6 => attach_mark(d, mut b, l, at, i, k),
         _ => false,
     }
+}
+
+/// Moves a pair of glyphs apart or together, by a list of pairs (format 1) or by their classes (2).
+priv fn place_pair(f: Face, mut b: ShapeBuffer, l: Lookup, t: Subtable, i: u64) -> bool {
+    let d: [u8] = f.data
+    let at = t.at
+    let glyph = b.slots[i].glyph
+    let format = u16_at(d, at)
+    // The first glyph's place in the list, or its class, from 1.
+    let row = if t.maps.first != 0 { glyph_number(f.maps, t.maps.first, glyph) } else {
+        let covered = coverage(d, at + u16_at(d, at + 2).to_u64(), glyph)
+        if covered == NOT_COVERED { 0 } else if format == 1 { covered + 1 } else { class_in(d, at + u16_at(d, at + 8).to_u64(), glyph) + 1 }
+    }
+    if row == 0 { return false }
+    let j = next_seen(d, b, l, i)
+    if j == NO_SLOT { return false }
+    let second = b.slots[j].glyph
+    let first_values = u16_at(d, at + 4)
+    let second_values = u16_at(d, at + 6)
+    let first_size = value_size(first_values)
+    let record = first_size + value_size(second_values)
+    let value_at: u64 = 0
+    if format == 1 {
+        if row > u16_at(d, at + 8) { return false }
+        let set = at + u16_at(d, at + 8 + row.to_u64() * 2).to_u64()
+        let lo: u64 = 0
+        let hi = u16_at(d, set).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let pair = set + 2 + mid * (record + 2)
+            let g = u16_at(d, pair)
+            if g == second {
+                value_at = pair + 2
+                break
+            }
+            if g < second { lo = mid + 1 } else { hi = mid }
+        }
+        if value_at == 0 { return false }
+    } else if format == 2 {
+        let column = if t.maps.second != 0 { glyph_number(f.maps, t.maps.second, second) } else {
+            class_in(d, at + u16_at(d, at + 10).to_u64(), second)
+        }
+        let count = u16_at(d, at + 14)
+        if row > u16_at(d, at + 12) || column >= count { return false }
+        value_at = at + 16 + ((row - 1).to_u64() * count.to_u64() + column.to_u64()) * record
+    } else {
+        return false
+    }
+    add_value(d, mut b.slots[i], value_at, first_values)
+    add_value(d, mut b.slots[j], value_at + first_size, second_values)
+    // The second glyph can start the next pair unless this one moved it.
+    b.next = if second_values != 0 { j + 1 } else { j }
+    true
 }
 
 /// The bytes a value record takes.
