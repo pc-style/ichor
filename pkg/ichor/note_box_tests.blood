@@ -90,6 +90,29 @@ priv fn Desk.box(d: Desk) -> Option<Box> {
     found
 }
 
+/// How far the text is scrolled, and how far it can be, by counting the letters of all lines.
+priv fn Desk.passed(d: Desk) -> (f32, f32) {
+    let first = d.ui.lists[0].rows[0]
+    let fit = (d.ui.text_box(d.ui.tree.first_child(first.id.slot).to_u64()).w / ACROSS).to_u64()
+    let (above, all) = (0.0f32, 0.0f32)
+    let text = d.me.body.read()
+    let line: u64 = 0
+    for l in text.split("\n") {
+        if line == first.index { above = all }
+        let (letters, at) = (0u64, 0u64)
+        while at < l.len() && l[at..] != "\r" { at = l.next_grapheme(at); letters += 1 }
+        all += std.num.max((letters + fit - 1) / fit, 1).to_f32() * DOWN
+        line += 1
+    }
+    (above + d.me.top - d.ui.rect(first.id).y, std.f32.max(all - 90.0, 0.0))
+}
+
+/// Whether all messages are in view.
+priv fn Desk.says_all(d: Desk, b: Box) -> bool {
+    let (first, last) = (d.ui.rect(d.ui.tree.id_at(d.ui.tree.first_child(b.slot))), d.ui.rect(d.ui.tree.id_at(d.ui.tree.last_child(b.slot))))
+    first.y >= b.at.y && last.y + last.h <= b.at.y + b.at.h
+}
+
 /// A letter of the text and where it is drawn. `end` is where the next one begins, and a line break is one letter.
 @derive(Copy)
 priv struct Letter { from: u32, end: u32, x: f32, y: f32, breaks: bool }
@@ -289,15 +312,21 @@ priv fn box_right(mut t: std.Tape) -> bool {
             }
             10 | 11 => {
                 let by = (t.pick(120).to_f32() - 60.0) * (if t.pick(3) == 0 { 3.0 } else { 1.0 })
-                let (x, y) = (t.pick(180).to_f32() + 0.5, t.pick(88).to_f32() + 0.5 + d.me.top)
+                // Now and then below the editor.
+                let below = t.pick(8) == 0
+                let (x, y) = (t.pick(180).to_f32() + 0.5, (if below { 100 } else { t.pick(88) }).to_f32() + 0.5 + d.me.top)
                 t.show("wheel", (x, y, by))
                 d.move_to(x, y)
                 asked = p.moved(d, asked, was, x, y)
                 let shown = d.box()
                 let on_box = shown is .Some(b) && b.at.contains(ichor.Point { x, y })
-                let before = d.ui.scrolls[d.ui.lists[0].id.slot.to_u64()].y
+                let (before, end) = d.passed()
+                // The text scrolls as if the box were not there, unless the box has more to say than it has room for.
+                let stays = if on_box && shown is .Some(b) { !d.says_all(b) } else { below }
+                let want = if stays { before } else { std.f32.clamp(before - by, 0.0, end) }
                 d.wheel(x, y, by)
-                if on_box && d.ui.scrolls[d.ui.lists[0].id.slot.to_u64()].y != before { t.show("scrolled under the box", true); return false }
+                let after = d.passed().0
+                if after != want { t.show("scrolled from", before); t.show("to", after); t.show("not to", want); return false }
                 if !d.is_near(asked) { asked = .Nobody }
                 asked = p.scrolled(d, asked, x, y)
             }
@@ -399,6 +428,7 @@ priv fn box_right(mut t: std.Tape) -> bool {
 
 /// What the model knows about the pointer: the letter it is on, when the box opens for that, or none once it has, and
 /// until when the next one opens at once.
+@derive(Copy)
 priv struct Pointing { x: f32 = 0.0, y: f32 = 0.0, on: Option<u32> = .None, due: Option<u64> = .None, warm: u64 = 0 }
 
 /// The letter that the pointer asks about in a place. `was` is the box that is open.
@@ -437,9 +467,8 @@ priv fn Pointing.waited(mut p: Pointing, d: Desk, asked: Asked, was: Option<Box>
     let due = p.due ?? return asked
     if due > d.now { return asked }
     p.due = .None
-    if d.asks(asked, was, p.x, p.y) == p.on && p.on is .Some(at) { return d.opened(at) }
-    p.on = .None
-    asked
+    if d.asks(asked, was, p.x, p.y) != p.on { p.on = .None }
+    if p.on is .Some(at) { d.opened(at) } else { asked }
 }
 
 /// The wheel has turned. It opens nothing, and leaves open what the pointer is still on.
@@ -542,6 +571,24 @@ test "a message that has no room beside its letter scrolls, and the text behind 
     let last = d.ui.tree.last_child(b.slot)
     let row = d.ui.rect(d.ui.tree.id_at(last))
     assert start == (0.0, 0.0) && end.0 > 40.0 && end.1 == 0.0 && row.y + row.h == b.at.y + b.at.h - 4.0
+}
+
+test "a turn of the wheel goes on when the text brings a box under the pointer, and when that box goes" {
+    for phase in [ichor.event.WheelPhase.Notch, .Moved] {
+        let d = long_desk("so", .None)
+        // Right at the lower edge of the word, so that its box is under the pointer once the text has moved.
+        d.rest_at(22.0, 14.0)
+        let had = d.box().is_some()
+        let gone = false
+        for k in 1..=20u64 {
+            let e = ichor.event.Wheel { at: ichor.Point { x: 22.0, y: 14.0 }, dx: 0.0, dy: -4.0, unit: .Points, phase: if phase is .Moved && k == 1 { .Began } else { phase } }
+            d.send(.Wheel(e))
+            if k == 1 { assert had && d.box() is .Some(b) && b.at.contains(ichor.Point { x: 22.0, y: 14.0 }) }
+            if d.box().is_none() { gone = true }
+            assert d.passed().0 == k.to_f32() * 4.0
+        }
+        assert gone
+    }
 }
 
 test "a box whose line the user scrolled far away does not come back with it" {
