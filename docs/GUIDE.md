@@ -4,7 +4,7 @@ This guide builds a small app from an empty window: a list of books, with a text
 
 ![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
 
-You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide) and [`lab/guide_window`](../lab/guide_window), and [a test keeps it that way](#how-this-page-stays-true).
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window) and [`lab/guide_files`](../lab/guide_files), and [a test keeps it that way](#how-this-page-stays-true).
 
 ## What Ichor cannot do yet
 
@@ -16,8 +16,9 @@ Ichor is an early version, so check this list first.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
 - `ui.editor` shows plain text whose lines wrap. It has no syntax colors or bold text, and one caret.
 - These controls are ready: text, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, menus, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
-- An app cannot add entries to the menu bar or open a file dialog. It chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
-- Nobody has tried VoiceOver, full screen, several displays or 120 Hz.
+- The menu bar has no Window or Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
+- An app chooses a light or a dark title bar when it opens a window (`WindowOptions.appearance`) and cannot change it later.
+- VoiceOver has read one small program aloud, and no more than that. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
@@ -553,7 +554,85 @@ s.click(.Button, "Cancel")
 assert !s.closed()
 ```
 
-## 12. Let a test look for trouble
+## 12. Fill the menu bar and ask for a file
+
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it on a Mac. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+
+```blood lab/guide_files/main.blood
+@derive(Copy, ichor.Action)
+enum Act { Save, SaveAs }
+```
+
+```blood lab/guide_files/main.blood
+ui.menu_bar() { bar =>
+    bar.menu("File") { bar =>
+        bar.entry("Save", Act.Save)
+        bar.entry("Save As…", Act.SaveAs)
+    }
+    bar.edit()
+}
+```
+
+```blood lab/guide_files/main.blood
+if me.text != me.saved { ui.on_action(Act.Save) { me.save() }? }
+ui.on_action(Act.SaveAs) { me.naming = true }?
+```
+
+**An entry is disabled while nothing takes its action.** So "Save" is gray until there is something to save. Put these handlers next to the outermost container, as here. One inside a container hears its action only while the focus is in there too.
+
+`bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
+
+A key is tied to the action, and the menu shows it next to the entry. `main` passes this function as `start` in its `Setup`:
+
+```blood lab/guide_files/main.blood
+/// Ties keys to the actions, with Cmd on a Mac and Ctrl elsewhere.
+fn keys(mut ui: ichor.Ui) {
+    let main = ichor.event.Mods { meta: ui.mac_keys, ctrl: !ui.mac_keys }
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: main }], Act.Save)
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: ichor.event.Mods { shift: true, ..main } }], Act.SaveAs)
+}
+```
+
+The system's dialog is open for as long as the view calls `ui.save_file`:
+
+```blood lab/guide_files/main.blood
+if me.naming {
+    ui.save_file(me.path ?? "Note.txt") { path =>
+        me.naming = false
+        if path is .Some(p) { me.write(p) }
+    }?
+}
+```
+
+The path is `.None` when the user cancels. **Set `me.naming = false` in both cases**, or the dialog opens again at once. A test tells you when you forget it. `ui.open_files` is the dialog for opening, and gives a list of paths.
+
+The dialog only chooses. A job writes the file, as in section 10, and answers with what it wrote:
+
+```blood lab/guide_files/main.blood
+match answer {
+    // The user can have written more since, so this is what was written, and not `me.text`.
+    .Ok(done) => { me.path = .Some(done.path.clone()); me.saved = done.text.clone(); me.problem = "" }
+    .Err(why) => { me.problem = why.clone() }
+}
+```
+
+`path` and `saved` change only here. After an error, "Save" therefore asks for a file again, and nobody takes the note for saved.
+
+On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 11 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
+
+A test chooses entries and answers the dialog:
+
+```blood lab/guide_files/main.blood
+s.type_text("Milk")
+s.choose("Save")
+s.pick(["/notes/shopping.txt"])
+s.finish("write /notes/shopping.txt", .Failed("The disk is full."))
+s.see(.Text, "The disk is full.")
+```
+
+`s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
+
+## 13. Let a test look for trouble
 
 The whole app can add books without end, so no test can visit every screen. `explore` visits as many as you allow, then goes on at random:
 

@@ -1,0 +1,131 @@
+namespace lab.platform_sheet
+
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service Kit {
+    @c_symbol("ichor_lab_answer") priv fn answer_addr() -> std.ffi.CFn<fn(u64, Obj, i64) -> ()>;
+    @c_symbol("ichor_lab_ask") priv fn ask_addr() -> std.ffi.CFn<fn(u64, Obj, Obj) -> ()>;
+    priv fn answer(at: u64, panel: Obj, code: i64) = "ichor_lab_answer";
+    priv fn ask(at: u64, panel: Obj, window: Obj) = "ichor_lab_ask";
+    priv fn selector(name: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName";
+    @objc_class("NSApplication") priv fn ns_application() -> objc.ObjcClass;
+    @objc("sharedApplication") priv fn app(cls: objc.ObjcClass) -> Obj;
+    @objc("keyWindow") priv fn key_window(app: Obj) -> Option<Obj>;
+    @objc("mainMenu") priv fn main_menu(app: Obj) -> Option<Obj>;
+    @objc_class("NSMenu") priv fn ns_menu() -> objc.ObjcClass;
+    @objc_class("NSMenuItem") priv fn ns_menu_item() -> objc.ObjcClass;
+    @objc_class("NSString") priv fn ns_string() -> objc.ObjcClass;
+    @objc("new") priv fn new(cls: objc.ObjcClass) -> Obj;
+    @objc("alloc") priv fn alloc(cls: objc.ObjcClass) -> Obj;
+    @objc("initWithBytes:length:encoding:") priv fn string_init(o: Obj, @ptr bytes: [u8], len: u64, encoding: u64) -> Obj;
+    @objc("initWithTitle:") priv fn menu_init(o: Obj, title: Obj) -> Obj;
+    @objc("addItem:") priv fn add_item(menu: Obj, item: Obj);
+    @objc("setSubmenu:") priv fn set_submenu(item: Obj, menu: Obj);
+    @objc("addItemWithTitle:action:keyEquivalent:") priv fn add_command(menu: Obj, title: Obj, action: objc.ObjcSel, key: Obj) -> Obj;
+    @objc_class("NSSavePanel") priv fn ns_save_panel() -> objc.ObjcClass;
+    @objc("savePanel") priv fn save_panel(cls: objc.ObjcClass) -> Option<Obj>;
+    @objc("setNameFieldStringValue:") priv fn set_name(panel: Obj, name: Obj);
+    @objc_block("once") priv fn on_answer(f: (i64) -> ()) -> objc.OnceBlock<fn(i64) -> ()>;
+    @objc("beginSheetModalForWindow:completionHandler:") priv fn begin_sheet(panel: Obj, window: Obj, done: objc.OnceBlock<fn(i64) -> ()>);
+    @objc("URL") priv fn url(panel: Obj) -> Option<Obj>;
+    @objc("path") priv fn path(url: Obj) -> Option<Obj>;
+    @objc("UTF8String") priv fn utf8(s: Obj) -> Option<str>;
+}
+
+/// What the block writes. It lives in a `std.hot` box, as the state of the platform does.
+priv struct Answer { times: u32 = 0, code: i64 = 0, path: str = "" }
+
+@c_fn("ichor_lab_ask")
+pub fn lab_ask(at: u64, panel: Obj, window: Obj) {
+    provide { Kit, objc.BlockSys } { provide { objc.DarwinBlockRuntime } {
+        let done = Kit.on_answer({ code => Kit.answer(at, panel, code) })
+        // AppKit copies the block.
+        Kit.begin_sheet(panel, window, done)
+        objc.once_block_release(move done)
+    } }
+}
+
+@c_fn("ichor_lab_answer")
+pub fn lab_answer(at: u64, panel: Obj, code: i64) {
+    provide { Kit } {
+        let path: str = ""
+        if Kit.url(panel) is .Some(url) && Kit.path(url) is .Some(p) { path = Kit.utf8(p) ?? "" }
+        std.hot.with_box_mut<Answer, ()>(at) { mut a =>
+            a.times += 1
+            a.code = code
+            a.path = path.clone()
+        }
+    }
+}
+
+priv fn text(s: str) -> Obj needs { Kit } { Kit.string_init(Kit.alloc(Kit.ns_string()), s, s.len(), 4) }
+
+/// The entries whose actions AppKit sends to whatever has the keyboard.
+priv fn add_edit_menu(app: Obj) needs { Kit } {
+    let .Some(bar) = Kit.main_menu(app) else { return }
+    let item = Kit.new(Kit.ns_menu_item())
+    let menu = Kit.menu_init(Kit.alloc(Kit.ns_menu()), text("Edit"))
+    let _ = Kit.add_command(menu, text("Copy"), Kit.selector(c"copy:"), text("c"))
+    let _ = Kit.add_command(menu, text("Paste"), Kit.selector(c"paste:"), text("v"))
+    let _ = Kit.add_command(menu, text("Select All"), Kit.selector(c"selectAll:"), text("a"))
+    Kit.set_submenu(item, menu)
+    Kit.add_item(bar, item)
+}
+
+/// Shows the sheet once the window has the keyboard, and asks for frames until the answer is there.
+priv fn run(edit: bool) needs { ichor.platform.Platform, Kit, std.sys.Stdio } fails { ichor.platform.Refused } {
+    let _ = (Kit.answer_addr(), Kit.ask_addr())
+    let (window, surface) = ichor.platform.Platform.open(ichor.platform.WindowOptions { title: "Sheet", size: ichor.Size { w: 700.0, h: 500.0 } })?
+    let app = Kit.app(Kit.ns_application())
+    if edit { add_edit_menu(app) }
+    let at = std.hot.box_new<Answer>(Answer {})
+    let asked = false
+    let (frames, last, gap): (u64, u64, u64) = (0, 0, 0)
+    let done = false
+    while !done {
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { e =>
+            match e {
+                .App { what, .. } => std.sys.Stdio.eprintln("app ${std.json.encode(what)}")
+                .Window { what, at: now, .. } => {
+                    if what is .Frame(_) {
+                        if last != 0 { gap = std.num.max(gap, now - last) }
+                        last = now
+                        frames += 1
+                    } else { std.sys.Stdio.eprintln(std.json.encode(what)) }
+                    if !asked && what is .Focused(true) && Kit.key_window(app) is .Some(w) {
+                        asked = true
+                        if Kit.save_panel(Kit.ns_save_panel()) is .Some(panel) {
+                            Kit.set_name(panel, text("Note.txt"))
+                            Kit.ask(at, panel, w)
+                            std.sys.Stdio.eprintln("the sheet is open")
+                        }
+                    }
+                }
+            }
+            ichor.platform.Platform.request_frame(window)
+        })
+        done = std.hot.with_box_mut<Answer, bool>(at) { mut a => a.times > 0 }
+    }
+    // A block that ran twice would show here.
+    for _ in 0..30 {
+        ichor.platform.Platform.request_frame(window)
+        ichor.platform.Platform.pump(ichor.platform.NEVER, { _ => })
+    }
+    let a = std.hot.box_into_inner<Answer>(at)
+    std.sys.Stdio.eprintln("answered ${a.times} time with ${a.code}: ${a.path}")
+    std.sys.Stdio.eprintln("$frames frames while it was open, at most ${gap / 1_000_000} ms apart")
+    ichor.platform.Platform.close(move window, move surface)
+}
+
+/// `platform_sheet [edit]`: with `edit`, the menu bar has an Edit menu.
+pub fn main() -> u8 {
+    provide { std.sys.Host, Kit } { provide { ichor.platform.Mac } {
+        run(std.os.args().len() > 0) catch { ichor.platform.Refused { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        } }
+        0
+    } }
+}

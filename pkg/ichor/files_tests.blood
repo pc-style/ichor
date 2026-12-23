@@ -1,0 +1,112 @@
+namespace ichor.tests
+
+@derive(Eq, Hash)
+struct Folder { opens: bool = false, saves: bool = false, asks: bool = false, stuck: bool = false, got: str = "", saved: Option<str> = .None, other: u32 = 0 }
+
+/// Two dialogs. The one to save comes first in the view.
+fn folder(mut ui: ichor.Ui, mut me: Folder) {
+    try {
+        ui.on_action(Deed.Any) { me.other += 1 }?
+        ui.column() { ui =>
+            if me.saves { ui.save_file("a.txt") { path => me.saves = false; me.saved = path }? }
+            if me.opens {
+                ui.open_files(many: true) { paths =>
+                    me.opens = me.stuck
+                    me.got = std.text.join(paths.to_vec(), "+")
+                }?
+            }
+            ui.button("Open") { me.opens = true }?
+        }
+        if me.asks { ui.modal("Save?") { ui => ui.button("No") { me.asks = false }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+priv fn foldered(mut me: Folder) -> ichor.Ui {
+    let ui = ichor.Ui.new(WINDOW)
+    ui.build(mut me, folder)
+    ui
+}
+
+/// The number of the open dialog, and whether it is the one to save. 0 without one.
+priv fn open_now(ui: ichor.Ui) -> (u64, bool) { if ui.file_dialog() is .Some((n, d)) { (n, d is .Save { .. }) } else { (0, false) } }
+
+test "the paths go to the call that shows the dialog, and cancelling gives none" {
+    let me = Folder { opens: true }
+    let ui = foldered(mut me)
+    let .Some((_, d)) = ui.file_dialog() else { return assert false }
+    assert d == ichor.event.FileDialog.Open { many: true, folders: false }
+    ui.handle(mut me, 0, .Files(["/a", "/b"]), folder)
+    assert me.got == "/a+/b" && !me.opens && ui.file_dialog() is .None && !ui.asks_again()
+    me.saves = true
+    ui.build(mut me, folder)
+    ui.handle(mut me, 0, .Files(["/c"]), folder)
+    assert me.saved == .Some("/c")
+    me.saves = true
+    ui.build(mut me, folder)
+    ui.handle(mut me, 0, .Files([]), folder)
+    assert me.saved is .None && !me.saves
+    // An answer that comes when nobody asks any more.
+    ui.handle(mut me, 0, .Files(["/late"]), folder)
+    assert me.saved is .None && me.got == "/a+/b"
+}
+
+test "a second dialog waits for the first, also when it comes earlier in the view" {
+    let me = Folder { opens: true }
+    let ui = foldered(mut me)
+    let first = open_now(ui)
+    me.saves = true
+    ui.build(mut me, folder)
+    assert open_now(ui) == first && !first.1
+    // The same state from the beginning shows the other one, and the two are not the same screen.
+    let other = foldered(mut me)
+    assert open_now(other).1 && other.kept() != ui.kept()
+    ui.handle(mut me, 0, .Files(["/a"]), folder)
+    assert me.got == "/a" && open_now(ui) == (first.0 + 1, true)
+    // Taken back by the view, without an answer.
+    me.saves = false
+    ui.build(mut me, folder)
+    assert open_now(ui) == (0, false)
+}
+
+test "an answer reaches its call behind a question that came up meanwhile" {
+    let me = Folder { saves: true }
+    let ui = foldered(mut me)
+    me.asks = true
+    ui.build(mut me, folder)
+    assert open_now(ui).1
+    ui.handle(mut me, 0, .Files(["/c"]), folder)
+    assert me.saved == .Some("/c") && me.asks
+}
+
+test "a handler that does not end the calls gets a new dialog" {
+    let me = Folder { opens: true, stuck: true }
+    let ui = foldered(mut me)
+    let before = open_now(ui).0
+    ui.handle(mut me, 0, .Files([]), folder)
+    assert ui.asks_again() && open_now(ui).0 > before
+}
+
+test "entries of the menu bar rest while a dialog is open" {
+    let me = Folder {}
+    let ui = foldered(mut me)
+    let act: ichor.event.WindowEvent = .Action(ichor.Action.code(Deed.Any))
+    ui.handle(mut me, 0, act, folder)
+    me.opens = true
+    ui.build(mut me, folder)
+    ui.handle(mut me, 0, act, folder)
+    assert me.other == 1
+    ui.handle(mut me, 0, .Files([]), folder)
+    ui.handle(mut me, 0, act, folder)
+    assert me.other == 2
+}
+
+test "a dialog that is open allocates nothing when nothing changes" {
+    let me = Folder { saves: true }
+    let ui = foldered(mut me)
+    ui.build(mut me, folder)
+    same_folder(mut ui, mut me)
+    assert open_now(ui) == (1, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_folder(mut ui: ichor.Ui, mut me: Folder) { ui.build(mut me, folder) }
