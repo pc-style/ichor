@@ -506,7 +506,7 @@ fn Files.remove(mut me: Files) {
     me.menu = .None
 ```
 
-If your program moves the row to where nobody sees the menu, Ichor calls `ui.on_dismiss`, as for Escape.
+If your program moves the row to where nobody sees the menu, Ichor calls `ui.on_dismiss`, as for Escape. If it removes the row, the menu goes too, but nothing calls `ui.on_dismiss`. Set `me.menu` to `.None` there yourself, or the menu opens again when the row comes back.
 
 A test finds the header and the rows by their names:
 
