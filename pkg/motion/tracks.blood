@@ -16,6 +16,10 @@ pub struct Color {
     pub a: f32 = 0.0
 }
 
+/// The colors of a node that change on their own.
+@derive(Copy, Eq, Show)
+pub enum Part { Fill, Text, Border }
+
 /// A property and the change to make to it. `from` counts only when the property is at rest.
 /// A property that is moving carries on from where it is.
 @derive(Copy)
@@ -25,7 +29,7 @@ pub enum Change {
     Offset { from: ichor.core.Point, to: ichor.core.Point }
     Size { from: ichor.core.Size, to: ichor.core.Size }
     Opacity { from: f32, to: f32 }
-    Color { from: Color, to: Color }
+    Color { part: Part, from: Color, to: Color }
     Scale { from: f32, to: f32 }
 }
 
@@ -61,7 +65,9 @@ pub struct Snapshot {
     pub offset: Vec<Sample<ichor.core.Point>> = []
     pub size: Vec<Sample<ichor.core.Size>> = []
     pub opacity: Vec<Sample<f32>> = []
-    pub color: Vec<Sample<Color>> = []
+    pub fill: Vec<Sample<Color>> = []
+    pub text: Vec<Sample<Color>> = []
+    pub border: Vec<Sample<Color>> = []
     pub scale: Vec<Sample<f32>> = []
 }
 
@@ -70,8 +76,9 @@ priv const NONE: u32 = 0xFFFF_FFFF
 priv const OFFSET: u64 = 0
 priv const SIZE: u64 = 1
 priv const OPACITY: u64 = 2
-priv const COLOR: u64 = 3
-priv const SCALE: u64 = 4
+priv const SCALE: u64 = 3
+/// The first of three, in the order of `Part`.
+priv const COLOR: u64 = 4
 
 /// The tracks of one property, packed. Track `i` owns `lanes` segments from `i * lanes`.
 priv struct Pool {
@@ -105,7 +112,7 @@ pub fn Tracks.new() -> Tracks {
     Tracks {
         // 1/256 point is under 1/64 pixel at scale 4. A scale of 1e-5 moves an edge 1000 points
         // away by 1/100 point.
-        pools: [pool(2, 0.003_906_25), pool(2, 0.003_906_25), pool(1, 0.000_976_562_5), pool(4, 0.000_976_562_5), pool(1, 0.000_01)]
+        pools: [pool(2, 0.003_906_25), pool(2, 0.003_906_25), pool(1, 0.000_976_562_5), pool(1, 0.000_01), shades(), shades(), shades()]
         exits: []
         reduced: false
         gone: []
@@ -147,8 +154,8 @@ priv fn Tracks.change(mut t: Tracks, id: ichor.core.NodeId, change: Change, how:
         .Opacity { from, to } => {
             t.pools[OPACITY].send(id, [from, 0.0, 0.0, 0.0], [to, 0.0, 0.0, 0.0], STILL, fade(how, t.reduced), at, stay)
         }
-        .Color { from, to } => {
-            t.pools[COLOR].send(id, [from.r, from.g, from.b, from.a], [to.r, to.g, to.b, to.a], STILL, fade(how, t.reduced), at, stay)
+        .Color { part, from, to } => {
+            t.pools[pool_of(part)].send(id, [from.r, from.g, from.b, from.a], [to.r, to.g, to.b, to.a], STILL, fade(how, t.reduced), at, stay)
         }
     }
 }
@@ -215,12 +222,10 @@ pub fn Tracks.sample(t: Tracks, at: u64, mut out: Snapshot) {
     out.offset.clear()
     out.size.clear()
     out.opacity.clear()
-    out.color.clear()
     out.scale.clear()
     out.offset.reserve(t.pools[OFFSET].node.len())
     out.size.reserve(t.pools[SIZE].node.len())
     out.opacity.reserve(t.pools[OPACITY].node.len())
-    out.color.reserve(t.pools[COLOR].node.len())
     out.scale.reserve(t.pools[SCALE].node.len())
     for i in 0..t.pools[OFFSET].node.len() {
         out.offset.push(Sample { node: t.pools[OFFSET].node[i], value: t.point_at(i, at) })
@@ -231,12 +236,19 @@ pub fn Tracks.sample(t: Tracks, at: u64, mut out: Snapshot) {
     for i in 0..t.pools[OPACITY].node.len() {
         out.opacity.push(Sample { node: t.pools[OPACITY].node[i], value: t.opacity_at(i, at) })
     }
-    for i in 0..t.pools[COLOR].node.len() {
-        out.color.push(Sample { node: t.pools[COLOR].node[i], value: t.color_at(i, at) })
-    }
     for i in 0..t.pools[SCALE].node.len() {
         out.scale.push(Sample { node: t.pools[SCALE].node[i], value: t.scale_at(i, at) })
     }
+    t.sample_colors(.Fill, at, mut out.fill)
+    t.sample_colors(.Text, at, mut out.text)
+    t.sample_colors(.Border, at, mut out.border)
+}
+
+priv fn Tracks.sample_colors(t: Tracks, part: Part, at: u64, mut out: Vec<Sample<Color>>) {
+    let kind = pool_of(part)
+    out.clear()
+    out.reserve(t.pools[kind].node.len())
+    for i in 0..t.pools[kind].node.len() { out.push(Sample { node: t.pools[kind].node[i], value: t.color_at(kind, i, at) }) }
 }
 
 /// Samples the frame shown at `at`, then frees the tracks that have ended by then. Their last
@@ -297,10 +309,10 @@ pub fn Tracks.opacity(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<f32> 
     if i == NONE { .None } else { .Some(t.opacity_at(i.to_u64(), at)) }
 }
 
-/// A node's color at `at`, or `.None` when it is at rest.
-pub fn Tracks.color(t: Tracks, id: ichor.core.NodeId, at: u64) -> Option<Color> {
-    let i = t.pools[COLOR].find(id)
-    if i == NONE { .None } else { .Some(t.color_at(i.to_u64(), at)) }
+/// One of a node's colors at `at`, or `.None` when it is at rest.
+pub fn Tracks.color(t: Tracks, id: ichor.core.NodeId, part: Part, at: u64) -> Option<Color> {
+    let i = t.pools[pool_of(part)].find(id)
+    if i == NONE { .None } else { .Some(t.color_at(pool_of(part), i.to_u64(), at)) }
 }
 
 /// A node's scale at `at`, or `.None` when it is at rest.
@@ -333,16 +345,22 @@ priv fn Tracks.opacity_at(t: Tracks, i: u64, at: u64) -> f32 {
     std.f32.clamp(t.pools[OPACITY].pose(i, 0, at).x, 0.0, 1.0)
 }
 
-priv fn Tracks.color_at(t: Tracks, i: u64, at: u64) -> Color {
+priv fn Tracks.color_at(t: Tracks, kind: u64, i: u64, at: u64) -> Color {
     Color {
-        r: std.f32.max(t.pools[COLOR].pose(i, 0, at).x, 0.0)
-        g: std.f32.max(t.pools[COLOR].pose(i, 1, at).x, 0.0)
-        b: std.f32.max(t.pools[COLOR].pose(i, 2, at).x, 0.0)
-        a: std.f32.clamp(t.pools[COLOR].pose(i, 3, at).x, 0.0, 1.0)
+        r: std.f32.max(t.pools[kind].pose(i, 0, at).x, 0.0)
+        g: std.f32.max(t.pools[kind].pose(i, 1, at).x, 0.0)
+        b: std.f32.max(t.pools[kind].pose(i, 2, at).x, 0.0)
+        a: std.f32.clamp(t.pools[kind].pose(i, 3, at).x, 0.0, 1.0)
     }
 }
 
 priv fn Tracks.scale_at(t: Tracks, i: u64, at: u64) -> f32 { t.pools[SCALE].pose(i, 0, at).x }
+
+priv fn pool_of(part: Part) -> u64 {
+    match part { .Fill => COLOR, .Text => COLOR + 1, .Border => COLOR + 2 }
+}
+
+priv fn shades() -> Pool { pool(4, 0.000_976_562_5) }
 
 priv fn pool(lanes: u64, rest: f32) -> Pool {
     Pool { lanes: lanes, rest: rest, node: [], start: [], end: [], curve: [], seg: [], next: [], first: [] }
