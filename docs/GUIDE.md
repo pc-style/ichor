@@ -11,7 +11,6 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 Ichor is an early version, so check this list first.
 
 - Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
-- You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
@@ -29,7 +28,7 @@ Ichor is an early version, so check this list first.
 Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
-git submodule add https://ampcode.com/@pcstyle/ichor ichor
+git submodule add https://github.com/pc-style/ichor.git ichor
 echo 'Workspace { members: ["app", "ichor/pkg/*"] }' > workspace.blood
 cp -r ichor/lab/guide_window app    # the program of section 1
 blood pkg lock

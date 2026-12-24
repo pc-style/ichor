@@ -49,6 +49,7 @@ Measured in `research/12-performance.md`, section 1.
 | `pkg/NAME` | A framework package named `ichor.NAME` |
 | `lab/NAME` | Compiled experiments a report cites, in a package named `lab.NAME` |
 | `research/NN-topic.md` | Findings, at most about 250 lines |
+| `site` | The website. `npm run build` makes its pages from `docs/`, so edit those. A new `##` section in the guide needs a line in `site/pages.mjs` |
 | `docs/ARCHITECTURE.md` | Current decisions and open questions, owned by the lead thread |
 
 ## Working together
