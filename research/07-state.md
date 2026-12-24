@@ -236,9 +236,17 @@ I tried styles from a function, `ichor.button(ui)`, as well. There 124 calls in 
 
 **A switch ends every fade and makes labels of several colors again**, because both keep looked-up colors. No text is shaped, and the view runs once. `lab/state_look` compares a window after a switch with one that always had that look, in seven states and in both directions. On a Mac (macOS 27.3) the title bar, a modal, its menu and a second window changed in the same recorded frame, except once 17 ms apart, and a pixel of the window read f6f6f6 and 1e1e1e (`lab/platform_look`, `lab/guide_window`). Through 1,240 recorded frames of resizing, no strip had another color.
 
-**Known gap: a window opens empty.** `mac_open` shows it before the first picture is drawn, so for one or two recorded frames it has the color that macOS gives it: white in 7 of 10 light openings of `lab/guide_window`, and dark gray in all 5 of the studio. That is older than the light look.
+**`pkg/ichor/contrast_tests.blood` holds both tables to WCAG 2**: 161 pairs on each of three pages, 4.5 for text and 3 for marks, also for disabled text, which WCAG exempts. The old dark values failed in all disabled texts, in most colors of selected code, and in a menu for scroll bars, line numbers and what is off. Lines that only separate need no more than 1.2. A fill of half-transparent gray needs no name, because it fits both looks. Marks under the pointer go a fifth of the way to the color of text. They used to go to white, which made what is off too pale in a light window.
 
-**`pkg/ichor/contrast_tests.blood` holds both tables to WCAG 2**: 127 pairs on each of three pages, 4.5 for text and 3 for marks, also for disabled text, which WCAG exempts. The old dark values failed in all disabled texts, in most colors of selected code, and in a menu for scroll bars, line numbers and what is off. Lines that only separate need no more than 1.2. A fill of half-transparent gray needs no name, because it fits both looks.
+### More contrast: a second value for each name
+
+**With "Increase contrast" of macOS, `ui.colors` holds the second value of each role**, so a frame looks colors up as before. `Colors.with(name, value, contrast: .Some(other))` gives that value. A role without one keeps its first. Buttons, tooltips, the chosen tab and the menu entry under the pointer have a border in `CONTRAST_EDGE`, which is clear in the usual tables, and `Ui.paint` leaves out a border without a color. The focus ring is 3 points wide instead of 2, and the lines of an editor now end at the ring as far as its padding goes.
+
+**The strong tables have to reach 7 for text**, which is level AAA of WCAG 2.2 (1.4.6). WCAG has no stricter level for marks and edges, so they need the 4.5 of ordinary text instead of 3 and 1.2. Three things need less. Disabled text keeps 4.5, or nobody could tell it from the rest. A selection needs 1.8 against its page, because more leaves the colors of code no room. The ring needs 2.5 on a default button, since white text at 7 allows a black ring at most 3 there. It stands out from the page beside it.
+
+On a Mac (macOS 27.3.1) two open windows followed four switches, in light and in dark, and the view ran once for each. In a recording, the content came at most one frame of 17 ms after the title bar. The setting was switched with `UAIncreaseContrastSetEnabled` of the private framework `UniversalAccess`, and AppKit then reported it as on.
+
+**An app does not get slower while the setting is off.** Paint takes between 1.7% less and 0.3% more instructions than `main` at 539efbc, and a whole frame at most 0.5% more, in the eight workloads of `bench` that I measured again at the end.
 
 ## Known gap: a modal whose list has no control in view
 
