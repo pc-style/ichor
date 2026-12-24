@@ -61,7 +61,7 @@ test "the title bar and the colors are as the last build said, and otherwise as 
 /// Nothing in it has to shrink, because a canvas that does makes the view run again.
 const ROOMY: ichor.Size = ichor.Size { w: 300.0, h: 300.0 }
 const PANEL: ichor.Color = ichor.Color.own(0)
-const DAY: ichor.Colors = ichor.LIGHT.with(PANEL, ichor.Color.hex(0xfafafa)).with(ichor.ACCENT, ichor.Color.hex(0x116329))
+const DAY: ichor.Colors = ichor.LIGHT.with(PANEL, ichor.Color.hex(0xfafafa), contrast: .Some(ichor.Color.hex(0xffffff))).with(ichor.ACCENT, ichor.Color.hex(0x116329))
 const NIGHT: ichor.Colors = ichor.DARK.with(PANEL, ichor.Color.hex(0x101010))
 
 /// `late` calls `theme` after everything else, and `themed` not at all.
@@ -84,10 +84,11 @@ fn billboard(mut ui: ichor.Ui, mut me: Billboard) {
 }
 
 /// The picture at `at` of `me` in a window that was never anything else.
-priv fn fresh_billboard(me: Billboard, system: ichor.event.Appearance, at: u64) -> ichor.scene.Scene {
+priv fn fresh_billboard(me: Billboard, system: ichor.event.Appearance, contrast: bool, at: u64) -> ichor.scene.Scene {
     let ui = ichor.Ui.new(ROOMY)
     let own = Billboard { runs: 0, ..me }
     ui.system_look(mut own, system, billboard)
+    ui.system_contrast(mut own, contrast, billboard)
     ui.build(mut own, billboard)
     let scene = ichor.scene.Scene.new(ROOMY)
     ui.paint(mut scene, .Some(at))
@@ -102,15 +103,17 @@ test "after a switch, the next picture is that of a window which had this look f
         let scene = ichor.scene.Scene.new(ROOMY)
         let at = 1_000_000_000u64
         ui.paint(mut scene, .Some(at))
-        for look in [ichor.event.Appearance.Dark, .Light, .Dark] {
+        // One of the two is another than before, so the other call must do nothing.
+        for (look, contrast) in [(ichor.event.Appearance.Dark, false), (.Light, false), (.Light, true), (.Dark, true), (.Light, true), (.Light, false), (.Dark, false)] {
             let runs = me.runs
             ui.system_look(mut me, look, billboard)
+            ui.system_contrast(mut me, contrast, billboard)
             // Also if the view chooses its colors last.
             assert me.runs == runs + 1
             assert ui.dirty
             at += 16_000_000
             ui.paint(mut scene, .Some(at))
-            assert scene == fresh_billboard(me, look, at)
+            assert scene == fresh_billboard(me, look, contrast, at)
             assert !ui.dirty
         }
         // The user chooses, so the colors are known only when the view has run.
@@ -119,11 +122,72 @@ test "after a switch, the next picture is that of a window which had this look f
             ui.build(mut me, billboard)
             at += 16_000_000
             ui.paint(mut scene, .Some(at))
-            assert scene == fresh_billboard(me, .Dark, at)
+            assert scene == fresh_billboard(me, .Dark, false, at)
         }
         me.themed = false
         ui.build(mut me, billboard)
         assert ui.color(ichor.ACCENT) == ichor.DARK.at(ichor.ACCENT) && ui.color(PANEL) == ichor.NO_VALUE
+    }
+}
+
+test "an app gives a color for more contrast, and one that gives none keeps its own" {
+    let ui = ichor.Ui.new(ROOMY)
+    let me = Billboard {}
+    // It is on before the first build.
+    ui.system_contrast(mut me, true, billboard)
+    assert me.runs == 0
+    ui.build(mut me, billboard)
+    assert ui.color(PANEL) == ichor.Color.hex(0xffffff) && ui.color(ichor.ACCENT) == ichor.Color.hex(0x116329)
+    // What the app says nothing about has the value of Ichor.
+    assert ui.color(ichor.TEXT) == ichor.Color.hex(0x000000) && !ui.color(ichor.CONTRAST_EDGE).is_clear()
+    ui.system_look(mut me, .Dark, billboard)
+    assert ui.color(PANEL) == ichor.Color.hex(0x101010) && ui.color(ichor.TEXT) == ichor.Color.hex(0xffffff)
+    ui.system_look(mut me, .Light, billboard)
+    ui.system_contrast(mut me, false, billboard)
+    assert ui.color(PANEL) == ichor.Color.hex(0xfafafa) && ui.color(ichor.TEXT) == ichor.LIGHT.at(ichor.TEXT) && ui.color(ichor.CONTRAST_EDGE).is_clear()
+}
+
+/// How thick the border of each box in the next picture is, of those that have one.
+priv fn borders(mut ui: ichor.Ui) -> Vec<f32> {
+    let scene = ichor.scene.Scene.new(ROOMY)
+    ui.paint(mut scene)
+    [q.border.left for q in scene.quads if q.border.left > 0.0]
+}
+
+test "a button has an edge and the focus a wider ring only for who wants more contrast" {
+    let ui = ichor.Ui.new(ROOMY)
+    let me = Billboard { themed: false }
+    ui.build(mut me, billboard)
+    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), billboard)
+    // The ring is around the checkbox, which is on and so has no border.
+    assert borders(mut ui) == [2.0f32]
+    ui.system_contrast(mut me, true, billboard)
+    assert borders(mut ui) == [3.0f32, 1.0]
+    ui.system_contrast(mut me, false, billboard)
+    assert borders(mut ui) == [2.0f32]
+}
+
+/// Its colors are the strong ones for everybody.
+fn loud(mut ui: ichor.Ui, mut me: Billboard) {
+    ui.theme(.None, light: ichor.LIGHT.strengthened())
+    try {
+        ui.button("Go") {}?
+        ui.checkbox("On", mut me.on, disabled: true)?
+    } catch { ichor.Done {} => {} }
+}
+
+test "the ring and disabled marks stand out more also in an app whose colors stay the same" {
+    let ui = ichor.Ui.new(ROOMY)
+    let me = Billboard {}
+    ui.build(mut me, loud)
+    ui.handle(mut me, 0, .Key(ichor.event.Key { down: true, name: .Tab }), loud)
+    let scene = ichor.scene.Scene.new(ROOMY)
+    for (contrast, ring, part) in [(false, 2.0f32, 0.4f32), (true, 3.0, 0.7), (false, 2.0, 0.4)] {
+        ui.system_contrast(mut me, contrast, loud)
+        assert ui.dirty
+        ui.paint(mut scene)
+        assert [q.border.left for q in scene.quads if q.border.left > 0.0] == [1.0f32, ring]
+        assert scene.quads.any({ q => q.fill == .Solid(ui.color(ichor.ACCENT).with_alpha(part)) })
     }
 }
 
@@ -255,4 +319,6 @@ test "two screens are not the same when only the system looks different, because
     assert light.kept() != dark.kept()
     dark.system_look(mut me, .Light, lantern)
     assert light.kept() == dark.kept()
+    dark.system_contrast(mut me, true, lantern)
+    assert light.kept() != dark.kept()
 }
