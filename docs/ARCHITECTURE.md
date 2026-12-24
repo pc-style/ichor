@@ -26,19 +26,17 @@ This records what is decided, what is a hypothesis, and what is open.
 A component is an ordinary function that takes the interface and its state, both as `mut`:
 
 ```blood
-fn counter(mut ui: ichor.Ui, mut n: u64) {
-    try {
-        ui.row() { ui =>
-            ui.button("Add one") { n += 1 }?
-            ui.text("$n")
-        }
-    } catch { ichor.Done {} => {} }
+fn counter(mut ui: ichor.Ui, mut n: u64) fails { ichor.Done } {
+    ui.row() { ui =>
+        ui.button("Add one") { n += 1 }?
+        ui.text("$n")
+    }
 }
 ```
 
 The runtime calls the same function in two kinds of pass. A build pass matches it against the retained tree. An input pass finds the control that owns an event, runs that control's handler and ends there. A build pass always follows an input pass, so no frame shows half a change.
 
-Only the view of a whole window needs the `try`, because Blood does not let a stored `fn` fail. A component inside it is declared `fails { ichor.Done }` and passes the end of the pass on with `?`.
+A component passes the end of the pass on with `?`. The state of the app implements `ichor.View`, and `ichor.view` ends the pass in one place for every program. It has to be a trait: the type of a `fn` cannot say that it fails, and a block that may fail charges its caller, so nothing between the two could catch it (tried on Blood 0.0.19). Inside, Ichor still passes the view on as a plain `fn`.
 
 `Ui.handle` takes one window event, and `Ui.build` runs the view for any other reason. Both leave the interface consistent: boxes, hit regions and hover belong to the last build. A control that slides under a resting pointer is therefore hovered at once, and the next click goes to what the user sees. `Ui.dirty` says whether a new picture is needed, so an idle window draws nothing.
 
