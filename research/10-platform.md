@@ -156,6 +156,23 @@ Dragged from Finder with the real pointer (verified, `lab/platform_drop`):
 
 The outline costs one more instruction for each node, 0.05% of all instructions in our benchmark (verified, `ichor.bench`).
 
+## Files opened from outside come before the first picture
+
+`application:openURLs:` on our delegate gets every way to open a file, and AppKit answers the Apple event. The program hears `AppEvent.OpenFiles`, which belongs to no window, because files can start a program before it has one.
+
+**AppKit delivers the event that started the program only when it is first asked for an event.** We asked for the first time after the window had shown, and 9 of 10 openings showed one picture without the files. Now `mac_start` asks once before any window exists, and none of 10 did (verified, `lab/platform_open`, recorded with `screencapture -v`). Starting without a file takes as long as before: medians of 123 and 126 ms, against 123 ms.
+
+`ichor.app` keeps the files until a view can take them: it calls `ui.on_open_files`, and no modal or file dialog is in front. Of several windows, the one used last gets them. Tried with the real Finder and Dock (verified, macOS 27.3.1, `lab/platform_open` and `lab/guide_photo` as `.app`):
+
+- A double click, "Open With", a drop on the icon in the Dock and `open -a`, with the app closed and running. Three files with a folder came as one event, and three `open` commands at once started one app, which got all three files.
+- Files that came under a modal, under a file dialog and before the view had a call arrived afterwards.
+- The window that got the files came out of the Dock and in front of the other one. When the program opened a new window for them, the old one stayed in the Dock.
+- The last used window had a question open, so the other window got the files. With a question in both, they went to the one that the user answered first.
+
+`opens` in `bundle.json` becomes `CFBundleDocumentTypes`. File endings are enough, without declaring types of our own. With the rank `Alternate`, TextEdit, Xcode and Preview stayed the default for `txt`, `md` and `png`. With `Owner`, a double click on a new ending opened our app.
+
+`Platform.show` brings a window forward without activating the program. AppKit activates it by itself for opened files.
+
 ## A window can choose its look
 
 macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.theme` changes it while the window is open, together with the colors, and an open file dialog follows its window (verified, `lab/platform_look`).
@@ -264,8 +281,23 @@ Verified on macOS 27.3 with `blood run ichor.bundle.main -- lab/guide`, which to
 - Opened from Finder, a program runs in the folder `/`, so no path of the repository works. `ichor.app.resource` starts at `std.sys.Process.self_path()` instead, which also names the `.app` of a program that is started by hand.
 - Name and icon come up in Finder, in the Dock and in the menu ("Quit Books"), also with `&` and `'` in the name.
 - Blood builds for macOS 15.0 or newer unless `MACOSX_DEPLOYMENT_TARGET` says otherwise, so `Info.plist` asks for 15.0.
+- Packing needs Xcode 16.3 or newer. With 15.4 to 16.2, `--lto full` fails (verified by thread 05, `research/05-rendering.md`).
 - `exchange` swaps the new app for the old one in one step on APFS. A wrong entry or a broken icon leaves the old one whole and signed.
 - A zip with the mark of a download passes the mark on to the app. A double click then shows "Apple could not verify", with Move to Trash and Done. System Settings offers Open Anyway, asks once more, and then wants the password of an administrator. The satellite has no password we know, so we have not seen the app open after that.
+
+## Signing for other Macs is built, but no real certificate has tried it
+
+`blood run ichor.bundle.main -- FOLDER --notarize PROFILE` looks for the certificate, builds, signs with `codesign --options runtime --timestamp`, zips with `ditto`, sends the zip with `notarytool submit --wait`, and staples. The tests replace all tools (`pkg/bundle/bundle_tests.blood`).
+
+- The new app grows as `.Books.app.new/Books.app`. Apple's tools go by the name of the app, so it has its real one from the start.
+- `codesign` gets the SHA-1 of the certificate and not its name. Verified with a certificate we made ourselves. With a SHA-1 that it does not know, its message repeats it, so the command never shows what `codesign` or `notarytool` says when it was told who signs.
+- The command goes by `"status": "Accepted"` in the answer of `notarytool`, and not by its exit code. We found no page of Apple that says what the code is for a refused app.
+- An app with the hardened runtime opened, drew, and took keys and Japanese from the input method, without an entitlement (verified on macOS 27.3 with an ad hoc signature). It links only frameworks of the system. A zip made by `ditto` kept the signature.
+- `security find-identity -v` leaves out certificates that are not valid. We do not know whether it asks Apple about them.
+- The reworked folder was tried on macOS 27.3 without `--notarize`: a second build took the place of the first, and a build that failed left the old app whole and signed.
+- `stapler` asks Apple's server by the hash of the app (seen once, with the app of the guide, which has no answer there).
+
+Unverified, because it needs an account: whether Apple accepts the app, the form of what `notarytool` answers and logs, stapling, and the double click on a downloaded copy.
 
 ## A session can be replayed
 
@@ -288,6 +320,7 @@ All of this section is unverified.
 | `NativeSurface` | Display and surface pointers for Vulkan | `HWND` |
 | Dropped files | `wl_data_device`, answered with `wl_data_offer.accept` | `IDropTarget`, which wants its answer at once, as AppKit does |
 | `raise` | `xdg-activation-v1`, which the desktop may ignore | `SetForegroundWindow`, which often only flashes the taskbar |
+| `OpenFiles` | A new process with the paths as arguments, or `org.freedesktop.Application` on D-Bus | A new process with the paths as arguments, so the program has to pass them to the one that runs |
 | `refuse_quit` | No protocol. The session manager of the desktop asks over D-Bus | `WM_QUERYENDSESSION` wants its answer at once, so refuse with a reason and ask the user after that |
 
 Two things do not fit the interface yet, both on Wayland:
@@ -301,6 +334,8 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 - The menu bar has no Help menu, no recent files and no Services. A menu that a program calls Help comes before Window, and in AppKit apps it comes after. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
-- A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out. Files dropped on the icon in the Dock do not arrive.
+- A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out.
+- `open -g` should leave a program in the background. One with a single window stays there. With several windows, AppKit's own handler activates it before we hear of the files, which a plain AppKit app did not show, and we have not found out why. A program that `open -g` starts always comes to the front, because we activate it at the start.
+- Files of an `own` type have a blank page as their icon in Finder.
 - macOS asks before a program reads the Desktop. On the satellite it did not ask, even for a file that nobody had dropped, so we have not seen that a drop alone gives a `.app` the right to read.
 - Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, a real second display, and a person at the keyboard and trackpad.

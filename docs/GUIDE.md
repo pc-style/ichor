@@ -4,7 +4,7 @@ This guide builds a small app from an empty window: a list of books, with a text
 
 ![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
 
-You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files), [`lab/guide_photo`](../lab/guide_photo) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
 
 ## What Ichor cannot do yet
 
@@ -19,7 +19,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
-- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
+- macOS warns everybody who downloads your app, unless you sign it with a certificate from Apple. Ichor has a command for that, but nobody has tried it with a real certificate, as [section 20](#sign-it-for-other-peoples-macs) says.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried full screen, several displays or 120 Hz.
@@ -795,16 +795,16 @@ test "the answer lands at the book that it was asked for" {
 
 ## 12. Show a photo
 
-`ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
+The photo in [`lab/guide_photo`](../lab/guide_photo) comes from a file that the user chooses. `blood run guide.photo.main` opens it on a Mac. `ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
 
 The answer of the job is a picture, or a text that says why there is none:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 @derive(Eq, Hash)
 enum Loaded { Photo(ichor.Picture), Nothing(str) }
 ```
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 /// Runs on a worker. The window is 800 points wide, which is 1,600 pixels on a Retina display.
 fn load(job: Load) -> Loaded needs { std.sys.Fs } {
     try { .Photo(ichor.image.decode(std.sys.Fs.read(job.path)?, longest: 1600)?) } catch {
@@ -819,16 +819,17 @@ fn load(job: Load) -> Loaded needs { std.sys.Fs } {
 
 The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 const FRAME: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(240.0), align_x: .Center, align_y: .Center }
 ```
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 ui.column(FRAME) { ui =>
     match me.photo {
         .Ready(.Photo(p)) => ui.image(p, "Holiday photo", width: .Fill(1.0), height: .Fill(1.0))
         .Ready(.Nothing(why)) => ui.text(why)
-        .Idle | .Waiting(_) => ui.text("Loading")
+        .Waiting(_) => ui.text("Loading")
+        .Idle => ui.text("Drop a photo here")
     }
 }
 ```
@@ -845,7 +846,7 @@ Know three things about photos:
 
 `ui.on_drop` takes files that the user drags from Finder and drops on the container around the call. Here that is the whole window, and `open` asks for the photo as before:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 ui.on_drop() { d => me.open(d.paths[0]) }?
 ```
 
@@ -855,12 +856,34 @@ While the user holds files over the container, it has an outline in the `ring` c
 
 A test drops on whatever lies in the container, and fails if nothing there takes files:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 s.drop_files(.Text, "On the beach", ["/photos"])
 s.finish("load /photos", .Failed("This file cannot be read."))
 ```
 
 `prove` and `explore` drop what you pass in `files` on every such place.
+
+### Open a photo from Finder
+
+A double click in Finder, "Open With", a drop on the icon of the app and `open -a Photo beach.jpg` all come to `ui.on_open_files`, whether the app is running or starts because of it:
+
+```blood lab/guide_photo/main.blood
+ui.on_open_files() { paths => me.open(paths[0]) }?
+```
+
+**No file is lost.** The files wait while the view has no such call, for example before the user has signed in, and while a modal or a file dialog is open. So the block never runs in the middle of "Save changes?". When several files came meanwhile, they arrive together.
+
+This app shows one photo, so it takes the first path. An app with tabs opens each one, and goes to the tab that is there if the file is open already.
+
+**In an app with several windows, the one that the user used last gets the files**, among those that can take them now. It comes to the front. If your block opens a new window for the files, that one is in front instead.
+
+A test opens files the same way, and `prove` and `explore` open what you pass in `files`:
+
+```blood lab/guide_photo/main.blood
+s.open_files(["beach.jpg"])
+```
+
+macOS offers the app only for files that its `bundle.json` names, as in [section 20](#say-which-files-the-app-opens). The user can still open any file or folder with it, so expect some that the app cannot read.
 
 ### Photos in a list
 
@@ -1541,6 +1564,22 @@ If you ship Inter or JetBrains Mono, list their license files too. Both licenses
 
 The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
 
+### Say which files the app opens
+
+The [photo of section 12](#open-a-photo-from-finder) opens files from Finder. Its `bundle.json` says which ones:
+
+```json lab/guide_photo/bundle.json
+"opens": { "files": ["png", "jpg", "jpeg"] }
+```
+
+| Field | What it names | What macOS does |
+|---|---|---|
+| `files` | Endings of files that other apps open too | Offers the app under "Open With", and lets files of these types be dropped on its icon. A double click still opens the app that it opened before |
+| `own` | Endings of files that only your app makes | Opens them with your app on a double click, and calls them "Photo Document" |
+| `folders` | `true` if the app opens folders | Offers the app for folders |
+
+macOS notices a new app when it first shows up in Finder. While you work on it, open a file with `open -a ./Photo.app beach.jpg`.
+
 ### What people see who download it
 
 **macOS does not open a downloaded copy with a double click.** It says that Apple could not verify that the app is free of malware, and offers to move it to the Trash. Whoever trusts you gets around that once:
@@ -1549,7 +1588,41 @@ The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it o
 2. Open System Settings, then Privacy & Security, and press Open Anyway next to the name of the app.
 3. Press Open Anyway again, and enter the password of an administrator.
 
-The message goes away only if you sign the app with a certificate of the Apple Developer Program, which costs money, and send it to Apple to be checked. `ichor.bundle.main` does neither. The app that you built yourself opens on your Mac without any of this.
+The app that you built yourself opens on your Mac without any of this.
+
+### Sign it for other people's Macs
+
+**Nobody has tried this with a real certificate yet.** Below is what we know and what we don't.
+
+macOS leaves the message out if you signed the app and Apple checked it. For that you need a membership in the Apple Developer Program, which costs money, and two things in your keychain:
+
+1. A "Developer ID Application" certificate. Xcode makes one in its settings, under your account.
+2. A profile for `notarytool`, which keeps your Apple account under a name that you choose. `xcrun notarytool store-credentials` asks for what it needs.
+
+Then name the profile when you make the app:
+
+```sh
+blood run ichor.bundle.main -- lab/guide --notarize my-profile
+```
+
+The command signs the app, sends it to Apple, waits for the answer and puts it into the app. If a step fails, it says which one, and the `Books.app` from before stays. If you have several certificates, add `--certificate` and the SHA-1 of one, which `security find-identity -v -p codesigning` shows. The command prints neither your profile nor your certificate, and nothing that a tool says which was told one of them.
+
+These steps contact Apple. Without `--notarize`, none of them runs:
+
+| Step | What Apple gets |
+|---|---|
+| `codesign --timestamp` | A hash of the signature. Apple sends back the time |
+| `notarytool submit` | The whole app in a zip, and the account of your profile |
+| `notarytool log`, only if Apple refuses the app | The number of the upload, and the account |
+| `stapler staple` | A hash of the app. Apple sends back its answer about it |
+
+The command also lists your certificates with `security find-identity -v`, which leaves out those that are not valid. We do not know whether macOS asks Apple for that.
+
+Pack the finished app for a download with `ditto -c -k --keepParent Books.app Books.zip`.
+
+Our tests replace Apple's tools. They show the order of the steps and what happens when one fails. On a Mac we signed the app of this guide without a certificate, but with the hardened runtime that Apple asks for. It opened, drew and took text, also Japanese, and needed no entitlement.
+
+**Only a real certificate can show the rest:** that Apple accepts the app, that `notarytool` answers in the form that the command reads, that `stapler` finds the answer, and that a downloaded copy then opens with a double click. The command cannot give an app entitlements, which one that uses the camera or the microphone needs.
 
 ## Mistakes that the compiler does not catch
 
