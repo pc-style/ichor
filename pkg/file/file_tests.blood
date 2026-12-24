@@ -1,0 +1,173 @@
+/// Whether any text is lost between a document and its file.
+namespace ichor.file.tests
+
+@derive(Eq, Hash)
+enum Job { Write(ichor.file.Write) }
+
+/// A file on a real disk, the user, a worker, and another program.
+struct Desk {
+    path: str
+    file: ichor.file.TextFile
+    asks: ichor.work.Asks<Job>
+    /// The job that is not done.
+    open: Option<ichor.work.Asked<Job>> = .None
+}
+
+fn new_desk(path: str) -> Desk { Desk { path: path.clone(), file: ichor.file.TextFile.new(path, ichor.edit.Document.new("")), asks: ichor.work.Asks.new() } }
+
+/// Hands over what was asked for. Two jobs could write in the wrong order.
+fn Desk.collect(mut d: Desk) needs { std.test.Asserts } {
+    for asked in d.asks.take().start {
+        assert d.open is .None
+        d.open = .Some(asked.clone())
+    }
+    assert (d.file.saving() is .Running) == d.open.is_some()
+}
+
+fn Desk.save(mut d: Desk, anyway: bool = false) needs { std.test.Asserts } {
+    d.file.save(mut d.asks, Job.Write, anyway: anyway)
+    d.collect()
+}
+
+/// Ends the open job, with a real write or with an error that the disk had.
+fn Desk.finish(mut d: Desk, fails: bool = false) needs { std.sys.Fs, std.test.Asserts } {
+    let .Some(asked) = std.mem.take(mut d.open) else { return }
+    let .Write(w) = asked.job
+    let done: Result<ichor.file.Wrote, ichor.file.Problem> = if fails { .Err(.Failed("full")) } else { w.run() catch { std.sys.IoError { .. } => .Err(.Failed("no")) } }
+    assert !d.file.land(mut d.asks, ichor.state.Ticket { id: asked.ticket.id + 1_000, what: 0 }, done, Job.Write)
+    assert d.file.land(mut d.asks, asked.ticket, done, Job.Write)
+    d.collect()
+}
+
+fn Desk.says(d: Desk) -> Option<str> needs { std.sys.Fs } { try std.sys.Fs.read_text(d.path) }
+
+fn Desk.job_text(d: Desk) -> Option<str> { if d.open is .Some(asked) && asked.job is .Write(w) { .Some(w.text.clone()) } else { .None } }
+
+test "what the user writes during a save counts as unsaved, and what they save meanwhile goes after it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("file") { dir =>
+            let d = new_desk("$dir/a.txt")
+            d.file.text.insert("one")
+            assert !d.file.is_safe() && d.file.saving() is .Idle
+            d.save()
+            assert d.file.is_safe() && !d.file.is_saved()
+            d.file.text.insert(" two")
+            assert !d.file.is_safe()
+            d.save()
+            d.file.text.insert(" three")
+            d.finish()
+            assert d.says() == .Some("one") && d.file.saving() is .Running && !d.file.is_safe()
+            d.finish()
+            // Nobody has saved the rest.
+            assert d.says() == .Some("one two") && d.file.saving() is .Idle && !d.file.is_safe()
+            d.save()
+            d.finish()
+            assert d.says() == .Some("one two three") && d.file.is_saved()
+            // There is nothing to do.
+            d.save()
+            assert d.open is .None
+        }?
+    }
+}
+
+test "after an error nothing goes on its way unasked, and the next save has all of the text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("file") { dir =>
+            let d = new_desk("$dir/a.txt")
+            d.file.text.insert("one")
+            d.save()
+            d.file.text.insert(" two")
+            d.save()
+            d.finish(true)
+            assert d.open is .None && d.file.problem == .Some(.Failed("full")) && d.file.saving() is .Failed && !d.file.is_safe()
+            d.save()
+            assert d.file.problem is .None
+            d.finish()
+            assert d.says() == .Some("one two") && d.file.is_saved() && d.file.saving() is .Idle
+        }?
+    }
+}
+
+test "a text that the file has lost is unsaved again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("file") { dir =>
+            let d = new_desk("$dir/a.txt")
+            d.file.text.insert("one")
+            d.save()
+            d.finish()
+            std.sys.Fs.remove(d.path)?
+            d.file.lost = true
+            assert !d.file.is_safe() && d.file.saving() is .Failed
+            d.save()
+            d.finish()
+            assert d.says() == .Some("one") && d.file.is_saved() && d.file.saving() is .Idle
+        }?
+    }
+}
+
+/// The user, the worker and another program do things in any order. `known` is what the application last read from the
+/// file or wrote into it, and `wants` are the texts that the user has saved and that are not in the file.
+test "no text is lost, whatever happens in between" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("file") { dir =>
+            let rng = std.rand.seeded(seed.wrapping_mul(1_000_003))
+            for round in 0..20 {
+                let d = new_desk("$dir/$round.txt")
+                let (known, wants, over): (Option<str>, Vec<str>, bool) = (.None, [], false)
+                for n in 0..60 {
+                    match rng.below(12) {
+                        0 | 1 | 2 => d.file.text.replace("text $n")
+                        3 => { let _ = d.file.text.undo() }
+                        4 | 5 | 6 => {
+                            let anyway = d.file.problem.is_some() && rng.below(2) == 0
+                            if d.file.is_safe() { continue }
+                            if d.open is .None { over = anyway && d.file.problem is .Some(.Changed) }
+                            if wants.len() == 2 { let _ = wants.try_pop() }
+                            wants.push(d.file.text.read())
+                            d.save(anyway)
+                        }
+                        7 | 8 => {
+                            let (text, before) = (d.job_text() ?? continue, d.says())
+                            assert text == wants[0]
+                            d.finish()
+                            if d.file.problem.is_some() {
+                                // Another program was there, and its text still is.
+                                assert d.file.problem == .Some(.Changed) && d.says() == before && before != known && d.open is .None
+                                wants.clear()
+                            } else {
+                                assert before is .None || before == known || over
+                                assert d.says() == .Some(text.clone())
+                                known = .Some(text)
+                                let _ = wants.try_remove(0)
+                                assert d.job_text() == (if wants.is_empty() { .None } else { .Some(wants[0].clone()) })
+                                over = false
+                            }
+                        }
+                        9 => if d.open.is_some() {
+                            d.finish(true)
+                            wants.clear()
+                        }
+                        10 => std.sys.Fs.write_atomic(d.path, std.bytes.of_str("other $n"))?
+                        _ => if d.open is .None && d.says() is .Some(there) {
+                            let mine = d.file.text.read()
+                            d.file.take(there, ichor.file.name_text(there))
+                            assert d.file.text.read() == there && d.file.is_saved() && d.file.problem is .None
+                            assert there == mine || d.file.text.undo() && d.file.text.read() == mine && !d.file.is_saved()
+                            known = .Some(there.clone())
+                        }
+                    }
+                    let text = d.file.text.read()
+                    if d.file.is_saved() { assert text == (known ?? "") }
+                    if d.file.is_safe() { assert text == (if wants.is_empty() { known.clone() ?? "" } else { wants[wants.len() - 1].clone() }) }
+                }
+                // Whoever goes on saving has all of it in the file.
+                for _ in 0..4 {
+                    d.save(true)
+                    d.finish()
+                    d.finish()
+                }
+                assert d.file.is_saved() && (d.says() ?? "") == d.file.text.read()
+            }
+        }?
+    }
+}
