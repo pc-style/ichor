@@ -1,5 +1,5 @@
-/// Handlers for keys, text, the pointer, the wheel and the size. Each runs in the container that it is called in, and
-/// ends the pass like `on_click`.
+/// Handlers for keys, text, the pointer, the wheel, the size, and whether the window has the keyboard. Each runs in the
+/// container that it is called in, and ends the pass like `on_click`.
 ///
 /// ```text
 /// ui.row() { ui =>
@@ -8,6 +8,7 @@
 ///     ui.on_pointer() { p => slider.set(p.at.x) }?
 ///     ui.on_wheel() { w => slider.turn(w) }?
 ///     ui.on_resize() { size => slider.fit(size) }?
+///     ui.on_active() { active => slider.rests = !active }?
 /// }
 /// ```
 namespace ichor
@@ -167,12 +168,16 @@ fn Ui.turn_wheel<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeI
     ui.deliver(mut state, id, .Wheel, view)
 }
 
-/// What a node with `on_resize` was told last, and `Ui.run` when it had the handler.
+/// What containers hear without an event of their own.
+@derive(Copy, Eq)
+enum Fact { Room(ichor.Size), Active(bool) }
+
+/// What a node with `on_resize` or `on_active` was told last, and `Ui.run` when it had the handler.
 @derive(Copy)
-struct Sized { node: ichor.core.NodeId, run: u32, told: ichor.Size }
+struct Heard { node: ichor.core.NodeId, what: Delivery, run: u32, last: Option<Fact> }
 
 /// How often one container hears of its size in one event.
-priv const SIZE_RUNS: u32 = 4
+priv const FACT_RUNS: u32 = 4
 
 /// Runs `act` with the room inside the container around this call, and ends the pass. It runs once the room is known,
 /// and again whenever it has changed, before that is drawn. The room is the size without the padding.
@@ -185,47 +190,73 @@ priv const SIZE_RUNS: u32 = 4
 @inline
 pub fn Ui.on_resize(mut ui: Ui, act: (ichor.Size) -> ()) fails { Done } {
     let id = ui.tree.current()
-    if ui.pass is .Build { ui.note_sized(id) }
+    if ui.pass is .Build { ui.note_heard(id, .Resize) }
     if ui.hears(id, .Resize) {
         act(ui.room(id.slot.to_u64()))
         ui.done()?
     }
 }
 
-fn Ui.note_sized(mut ui: Ui, id: ichor.core.NodeId) {
-    for k in 0..ui.sized.len() {
-        if ui.sized[k].node == id {
-            ui.sized[k].run = ui.run
+/// Runs `act` with whether the window has the keyboard, and ends the pass. It runs once when the container appears, and
+/// again whenever the window gets the keyboard or loses it to another one, also of another program.
+///
+/// ```text
+/// ui.on_active() { active => if active { me.look_at_files_again() } }?
+/// ```
+///
+/// Which part of the window has it is up to `has_focus`. With several windows each has a handler of its own, and the
+/// one that loses the keyboard may hear of it before or after the one that gets it.
+@inline
+pub fn Ui.on_active(mut ui: Ui, act: (bool) -> ()) fails { Done } {
+    let id = ui.tree.current()
+    if ui.pass is .Build { ui.note_heard(id, .Active) }
+    if ui.hears(id, .Active) {
+        act(ui.input.state.active)
+        ui.done()?
+    }
+}
+
+fn Ui.note_heard(mut ui: Ui, id: ichor.core.NodeId, what: Delivery) {
+    for k in 0..ui.heard.len() {
+        if ui.heard[k].node == id && ui.heard[k].what == what {
+            ui.heard[k].run = ui.run
             return
         }
     }
-    ui.sized.push(Sized { node: id, run: ui.run, told: ichor.Size {} })
+    ui.heard.push(Heard { node: id, what, run: ui.run, last: .None })
 }
 
-/// Tells the containers with `on_resize` which room they have, if that is news to them. In each round every one of them
-/// has its turn, so one that never comes to rest does not keep the others from hearing of theirs.
-fn Ui.tell_sizes<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
-    for _ in 0..SIZE_RUNS {
+/// Tells the containers with `on_resize` or `on_active` what is news to them. In each round every one of them has its
+/// turn, so one that never comes to rest does not keep the others from hearing of theirs.
+fn Ui.tell_facts<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    for _ in 0..FACT_RUNS {
         let news = false
-        for k in 0..ui.sized.len() {
-            if !ui.has_new_size(k) { continue }
-            let id = ui.sized[k].node
-            ui.sized[k].told = ui.room(id.slot.to_u64())
+        for k in 0..ui.heard.len() {
+            let now = ui.fact_for(k)
+            if now.is_none() { continue }
+            let (id, what) = (ui.heard[k].node, ui.heard[k].what)
+            ui.heard[k].last = now
             news = true
-            let _ = ui.deliver(mut state, id, .Resize, view)
+            let _ = ui.deliver(mut state, id, what, view)
             ui.settle_view(mut state, view)
         }
         if !news { break }
     }
     let run = ui.run
-    ui.sized.retain({ it => it.run == run })
+    ui.heard.retain({ it => it.run == run })
 }
 
-priv fn Ui.has_new_size(ui: Ui, k: u64) -> bool {
-    let it = ui.sized[k]
-    if it.run != ui.run || !ui.tree.contains(it.node) { return false }
-    let room = ui.room(it.node.slot.to_u64())
-    room != it.told && room != ichor.Size {} && !ui.is_hidden(ui.layer_of(it.node.slot))
+/// What a container has not heard yet.
+priv fn Ui.fact_for(ui: Ui, k: u64) -> Option<Fact> {
+    let it = ui.heard[k]
+    if it.run != ui.run || !ui.tree.contains(it.node) { return .None }
+    let now = Fact.Active(ui.input.state.active)
+    if it.what is .Resize {
+        let room = ui.room(it.node.slot.to_u64())
+        if room == (ichor.Size {}) || ui.is_hidden(ui.layer_of(it.node.slot)) { return .None }
+        now = .Room(room)
+    }
+    if it.last == .Some(now) { .None } else { .Some(now) }
 }
 
 /// Whether the focus is on the node or inside it. The view runs again when the focus moves.
@@ -258,8 +289,8 @@ fn Ui.note_wants(mut ui: Ui, id: ichor.core.NodeId, bits: u16) {
     ui.wants[i].next |= bits
 }
 
-/// Clicks, actions and sizes have none, because `clicks`, `answers` and `sized` hold them.
-fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256, .Wheel => 2048, .Resize => 0 } }
+/// Clicks, actions, sizes and `on_active` have none, because `clicks`, `answers` and `heard` hold them.
+fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256, .Wheel => 2048, .Resize | .Active => 0 } }
 
 /// A container with a handler for one of these can have the focus: `on_text` and `on_pick`.
 const TAKES_FOCUS: u16 = 8 | 128
