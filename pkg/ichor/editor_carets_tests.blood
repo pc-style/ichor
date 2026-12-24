@@ -1,0 +1,181 @@
+/// Several carets in an editor. `ichor.edit_tests` has what they do to the text.
+namespace ichor.editor_tests
+
+priv const ALT: ichor.event.Mods = ichor.event.Mods { alt: true }
+
+/// An editor with the keyboard in it, on Linux.
+priv fn on_linux(text: str) -> Pad {
+    let d = pad(text)
+    d.ui.mac_keys = false
+    d.press(.Tab)
+    d
+}
+
+/// Presses at a letter with Option.
+priv fn Pad.alt_click(mut d: Pad, x: f32, y: f32, clicks: u8 = 1) {
+    let box = d.inner()
+    for kind in [ichor.event.PointerKind.Down { button: .Left, clicks }, .Up { button: .Left }] {
+        d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: box.x + x, y: box.y + y }, mods: ALT }))
+    }
+}
+
+priv fn Pad.all(d: Pad) -> Vec<(u32, u32)> { [(s.anchor, s.caret) for s in d.me.body.carets()] }
+
+/// Where carets are drawn, the newest last.
+priv fn Pad.all_drawn(mut d: Pad) -> Vec<(f32, f32)> { [(r.x, r.y) for r in d.drawn(ichor.LIGHT.at(ichor.TEXT))] }
+
+test "a press with Option adds a caret, and another one there takes it away" {
+    let d = on_linux("abc\ndef\nghi")
+    d.click(5.0, 3.0)
+    d.alt_click(10.0, 18.0)
+    assert d.all() == [(1, 1), (6, 6)] && d.all_drawn() == [(5.0, 0.0), (10.0, 15.0)]
+    d.write("x")
+    assert d.me.body.read() == "axbc\ndexf\nghi" && d.all() == [(2, 2), (8, 8)]
+    d.ask("z")
+    assert d.me.body.read() == "abc\ndef\nghi" && d.all() == [(1, 1), (6, 6)]
+    d.alt_click(5.0, 3.0)
+    assert d.all() == [(6, 6)]
+    // The last one stays.
+    d.alt_click(10.0, 18.0)
+    assert d.all() == [(6, 6)]
+    // A drag goes on with the new one, and after a caret was taken away there is nothing to drag.
+    d.alt_click(0.0, 33.0)
+    let box = d.inner()
+    for (kind, x) in [(ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, 0.0f32), (.Move, 10.0), (.Up { button: .Left }, 10.0)] {
+        d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: box.x + x, y: box.y + 33.0 }, mods: ALT }))
+    }
+    assert d.all() == [(6, 6)]
+    for (kind, x) in [(ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, 0.0f32), (.Move, 10.0), (.Up { button: .Left }, 10.0)] {
+        d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: box.x + x, y: box.y + 33.0 }, mods: ALT }))
+    }
+    assert d.all() == [(6, 6), (8, 10)] && d.marked() == [(0.0, 30.0, 10.0)] && d.all_drawn() == [(10.0, 15.0)]
+    d.alt_click(5.0, 3.0, 2)
+    assert d.all() == [(6, 6), (8, 10), (0, 3)]
+    d.click(5.0, 3.0)
+    assert d.all() == [(1, 1)]
+}
+
+test "Escape closes the box of a note, then goes back to one caret, and only then goes outward and frees Tab" {
+    let d = on_linux("one two\none")
+    d.me.indent = "  "
+    let _ = d.me.body.put_notes([ichor.edit.Note { from: 4, to: 7, message: "Here" }], d.me.body.stamp())
+    for mac in [false, true] {
+        d.ui.mac_keys = mac
+        d.me.sent = 0
+        d.me.body.place(0)
+        d.ui.build(mut d.me, note)
+        d.ask("d")
+        assert d.all() == [(0, 3)]
+        d.ask("d")
+        d.ask("d")
+        assert d.all() == [(0, 3), (8, 11)] && d.marked().len() == 2
+        d.point(.Move, 2.0, 18.0)
+        d.pass(600)
+        d.point(.Move, 22.0, 3.0)
+        d.pass(600)
+        assert d.ui.outline().contains("Here")
+        d.press(.Escape)
+        assert !d.ui.outline().contains("Here") && d.all().len() == 2 && d.me.sent == 0
+        d.press(.Escape)
+        assert d.all().len() == 1 && d.me.sent == 0
+        d.press(.Tab)
+        assert d.ui.focused() == .Some(d.editor()) && !d.me.body.is_saved()
+        d.ask("z")
+        d.press(.Escape)
+        assert d.me.sent == 1000
+        d.press(.Tab)
+        assert d.ui.focused() == d.ui.find(.Button, "Done")
+        d.click(0.0, 3.0)
+    }
+}
+
+test "unfinished text is at the newest caret, and the finished word goes in at all of them, to be undone at once" {
+    let d = on_linux("ab cd ab")
+    d.click(0.0, 3.0)
+    d.ask("d")
+    d.ask("d")
+    assert d.all() == [(0, 2), (6, 8)]
+    d.me.body.place(4)
+    d.me.body.place(5, add: true)
+    d.me.body.place(1, add: true)
+    d.ui.build(mut d.me, note)
+    d.send(.Compose(ichor.event.Composition { text: "éé", from: 4, to: 4 }))
+    // The others move along with their letters.
+    assert d.seen()[0].1 == "aééb cd ab" && d.all_drawn() == [(30.0, 0.0), (35.0, 0.0), (15.0, 0.0)]
+    d.write("日")
+    assert d.me.body.read() == "a日b c日d日 ab"
+    d.ask("z")
+    assert d.me.body.read() == "ab cd ab" && d.all() == [(4, 4), (5, 5), (1, 1)]
+}
+
+/// The document of one caret, and the same with several, while keys move them.
+test "each of several carets goes where it would go alone" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 60) { mut t => go_alike(mut t) }
+}
+
+priv fn go_alike(mut t: std.Tape) -> bool {
+    let text = random_text(mut t, 200)
+    let wrap = t.pick(2) == 0
+    let d = on_linux(text)
+    let ones: Vec<Pad> = []
+    for k in 0..t.pick(4) + 2 {
+        let p = ichor.edit.Document.new(text).text().len()
+        let at = text.floor_char_boundary(t.pick(p.to_u64() + 1)).to_u32()
+        d.me.body.place(at, add: k > 0)
+        let one = on_linux(text)
+        one.me.wrap = wrap
+        one.me.body.place(at)
+        one.ui.build(mut one.me, note)
+        ones.push(move one)
+    }
+    d.me.wrap = wrap
+    d.ui.build(mut d.me, note)
+    if d.all().len() < ones.len() { return true }
+    t.show("text", text)
+    t.show("wraps", wrap)
+    t.show("carets", d.all())
+    for _ in 0..t.pick(20) {
+        let shift = t.pick(3) == 0
+        let name = [ichor.event.KeyName.Up, .Down, .Up, .Down, .Left, .Right, .Home, .End, .PageUp, .PageDown][t.pick(10)]
+        let mods = ichor.event.Mods { shift, ctrl: name is .Home | .End && t.pick(4) == 0 }
+        t.show("press", "$name $shift ${mods.ctrl}")
+        d.press(name, mods)
+        for one in mut ones { one.press(name, mods) }
+        // Those that met are one now.
+        if d.all().len() < ones.len() { return meets(ones) }
+        for k in 0..ones.len() {
+            if d.me.body.carets()[k] != ones[k].me.body.selection() || d.me.body.spot(k).before != ones[k].me.body.before { t.show("caret", k); t.show("goes to", d.all()); return false }
+        }
+        if meets(ones) { return false }
+        if !shows_each(mut d) { t.show("drawn", d.all_drawn()); t.show("marked", d.marked()); return false }
+        d.ui.dirty = false
+        d.ui.build(mut d.me, note)
+        if d.ui.dirty { t.show("dirty", true); return false }
+    }
+    true
+}
+
+/// Whether the picture has every caret and every selection where it would be if it was the only one.
+priv fn shows_each(mut d: Pad) -> bool {
+    let (carets, marked) = (d.all_drawn(), d.marked())
+    let spots = d.me.body.spots()
+    let n = (carets.len(), marked.len())
+    for s in spots {
+        d.me.body.put_only(s)
+        d.ui.build(mut d.me, note)
+        for c in d.all_drawn() { if !carets.contains(c) { return false }; n.0 -= 1 }
+        for m in d.marked() { if !marked.contains(m) { return false }; n.1 -= 1 }
+    }
+    d.me.body.put_spots(spots)
+    d.ui.build(mut d.me, note)
+    n == (0, 0)
+}
+
+/// Whether two of them would be one.
+priv fn meets(ones: Vec<Pad>) -> bool {
+    for i in 0..ones.len() { for k in 0..i {
+        let ((a, b), (c, e)) = (ones[i].me.body.selected(), ones[k].me.body.selected())
+        if a < e && c < b || (a == b || c == e) && a <= e && c <= b { return true }
+    } }
+    false
+}
