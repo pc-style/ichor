@@ -13,7 +13,7 @@ Ichor is an early version, so check this list first.
 - Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
-- An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
+- An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
@@ -221,7 +221,7 @@ fn notes(mut ui: ichor.Ui, mut me: Notes) {
 }
 ```
 
-A **document** is the text together with the caret, the selection and what can be undone. It belongs to the app, like the `str` of a field. `Document.new` makes one from a text, and `read` copies the whole text out again, so call `read` to save and not in every run of the view.
+A **document** is the text together with the caret, the selection and what can be undone. It belongs to the app, like the `str` of a field. `Document.new` makes one from a text, and `read` copies the whole text out again, so call `read` to save and not in every run of the view. **Do not put a document in an `Option`**: `ui.editor` has to change it, and Blood lets nothing change what `if x is .Some(d)` takes out. For a text that loads later, keep an empty document and a `bool` that says whether it has loaded.
 
 The editor fills the height that it is given, so the column around it needs one. Only the lines near the visible part are drawn, so a text may have a hundred thousand of them. Long lines wrap.
 
@@ -639,6 +639,8 @@ pub fn card(mut ui: ichor.Ui, body: (mut ichor.Ui) -> () fails E) fails E {
 }
 ```
 
+**Such a component needs `@inline`.** Without it, each call with a button in its block is refused with `unhandled_failure: the callee forwards its caller's failures`.
+
 With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because Blood calls no block that can fail inside another one. A handler such as that of a button makes the block one that can fail.
 
 ### A box that does everything itself
@@ -767,6 +769,8 @@ fn find_author(job: WhoWrote, stop: std.tasks.CancelSource) -> str needs { std.t
     }
 }
 ```
+
+A worker can use files with `std.sys.Fs` and start programs with `std.sys.Process`. It cannot read environment variables, because Blood does not share `std.sys.Env` between threads. Read what you need in `main`, such as the home folder, and pass it along in the job.
 
 `main` provides `std.tasks.PoolTasks` next to `ichor.desktop.Mac`. It starts two workers around the window, and calls `run_jobs` in place of `run`:
 
@@ -984,6 +988,8 @@ fn keys(mut ui: ichor.Ui) {
 }
 ```
 
+A key without a character goes by its name, such as `.Name(.Backspace)`. A key that counts only in one part of the window needs a tag: declare `const LIST: ichor.input.Tag = ichor.input.Tag { id: 1 }`, call `ui.tag(LIST)` in that container, and pass `.Some(LIST)` to `ui.bind` as the third argument, without a label. The key then works while the focus is in there.
+
 The system's dialog is open for as long as the view calls `ui.save_file`:
 
 ```blood lab/guide_files/main.blood
@@ -1119,6 +1125,10 @@ A `git checkout` or a formatter can change a file while it is open in your app. 
 ui.on_active() { active =>
     me.awake = active
     me.watch(0)
+    if active {
+        me.files.follow(mut me.asks)
+        me.renew_names()
+    } else { me.names_old = true }
 }?
 ```
 
@@ -1144,6 +1154,10 @@ What follows depends on the tab:
 - Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
 - With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
 - When the file is gone, the text stays and counts as unsaved. It also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
+
+**The tree looks only when the window gets the keyboard.** `me.files.follow` has a worker read the folders that are open, and a closed one is read when it opens. This is one job for all of them, so a file that the user opens meanwhile does not wait behind a hundred others. A row keeps its key as long as its file is there, so what is open, chosen and in view stays. A folder that could not be read is left out of the answer and keeps its rows. When nothing has changed, nothing is drawn.
+
+**The names in the palette wait until somebody needs them.** Finding them takes a walk through all folders. So the app only notes that the window was away, and `me.renew_names` reads them again when the palette opens the next time. Until the answer is here, the palette finds the old ones.
 
 In a test, `s.wait(1_000)` lets the pause pass, `s.finish` answers the look, and `s.leave()` and `s.come_back()` take the keyboard away and give it back.
 
@@ -1468,7 +1482,7 @@ test "whatever the user does, no rule breaks" {
 }
 ```
 
-It also answers jobs late, or with an error. You can add rules of your own for what must always be true in your app. [How an Ichor app is tested](../research/11-verification.md) shows how.
+It also answers jobs late, or with an error. You can add rules of your own for what must always be true on the screen. **A rule sees only the screen**, and neither your state nor that the window has closed. So it cannot find lost work. For that, write a test that takes random steps from `s.now().choices(..)` and looks at `s.state()` and `s.closed()` after each. [How an Ichor app is tested](../research/11-verification.md) shows how.
 
 ## 19. Ask the window why it looks as it does
 
@@ -1746,6 +1760,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`, or the outermost view its `try` and `catch`. |
 | `type_mismatch: the operand of ? is a call that can fail` | There is a `?` after a container. Take it out. |
 | `block_expand: a block that raises an uncaught failure cannot be called inside a closure` | A component passes its block on to `ui.column` or another container. [Open the container by hand](#a-component-around-other-content). |
+| `unhandled_failure: the callee forwards its caller's failures` | A component that takes a block lacks `@inline`. |
 | `call_aliases: this call's arguments alias one another` | A handler uses `ui`. It can only change the state. |
 | `aliased_loop_source: cannot mutate me while iterating over it` | A handler changes the `Vec` that the loop around it goes through. Loop over `0..me.all.len()`. |
 | `cannot_mutate_immutable_borrow` | The component takes its state without `mut`. |

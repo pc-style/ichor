@@ -1,4 +1,5 @@
-/// The files of the folder as a tree. A worker reads each folder when it opens.
+/// The files of the folder as a tree. A worker reads each folder when it opens, and those that are open again when the
+/// window gets the keyboard.
 namespace studio
 
 /// A file or a folder. Its place in `Files.all` never changes, so that is its key.
@@ -21,6 +22,8 @@ struct Files {
     tree: ichor.Outline
     /// The file to show as soon as the folders around it have been read.
     wanted: Option<str> = .None
+    /// Looking at the open folders for what other programs did.
+    following: ichor.work.Fetch<bool> = .Idle
 }
 
 fn Files.new(root: str) -> Files { Files { root: root.clone(), all: [Entry { path: "", folder: true }], tree: ichor.Outline.new() } }
@@ -30,25 +33,44 @@ priv fn inside(all: Vec<Entry>, folder: Option<u64>, mut out: Vec<ichor.Child>) 
     for k in all[folder ?? 0].inside { out.push(ichor.Child { key: k, branch: all[k].folder }) }
 }
 
+priv fn full_path(all: Vec<Entry>, root: str, k: u64) -> str { if k == 0 { root.clone() } else { "$root/${all[k].path}" } }
+
 /// Asks for what is in a folder.
-priv fn ask_for(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, k: u64) {
-    all[k].reading.ask(mut asks, .Look(if k == 0 { root.clone() } else { "$root/${all[k].path}" }))
-}
+priv fn ask_for(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, k: u64) { all[k].reading.ask(mut asks, .Look(full_path(all, root, k))) }
 
 fn Files.pick(mut f: Files, mut asks: ichor.work.Asks<Job>, p: ichor.Pick) {
     f.tree.pick(p) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
 }
 
-/// Says what is in a folder that opens, and has it read, unless that was done or a worker is at it.
+/// Says what is in a folder that opens, as far as anybody knows, and has it read unless a worker is at it.
 priv fn look_in(mut all: Vec<Entry>, mut asks: ichor.work.Asks<Job>, root: str, folder: Option<u64>, mut out: Vec<ichor.Child>) {
     let k = folder ?? 0
-    if !(all[k].reading is .Waiting(_) | .Ready(.None)) { ask_for(mut all, mut asks, root, k) }
+    if !all[k].reading.waiting() { ask_for(mut all, mut asks, root, k) }
     inside(all, folder, mut out)
 }
 
 /// Reads every folder again that was read before. What is open stays open.
 fn Files.refresh(mut f: Files, mut asks: ichor.work.Asks<Job>) {
+    f.following.cancel(mut asks)
     for k in 0..f.all.len() { if f.all[k].reading is .Ready(_) { ask_for(mut f.all, mut asks, f.root, k) } }
+}
+
+/// Has a worker look at the folders that show what is in them. The others are read when they open.
+fn Files.follow(mut f: Files, mut asks: ichor.work.Asks<Job>) {
+    let shown: Vec<u64> = [0]
+    for i in 0..f.tree.len() { if f.tree.row(i).open == .Some(true) { shown.push(f.tree.row(i).key) } }
+    let folders: Vec<(u64, str)> = [(k, full_path(f.all, f.root, k)) for k in shown if f.all[k].reading is .Ready(_)]
+    if !folders.is_empty() { f.following.ask(mut asks, .Follow(folders)) }
+}
+
+/// Takes in what `follow` found. A folder that could not be read is not in there, and keeps its rows.
+fn Files.catch_up(mut f: Files, mut asks: ichor.work.Asks<Job>, ticket: ichor.state.Ticket, move found: Vec<(u64, Folder)>) {
+    if !f.following.land(ticket, true) { return }
+    // A folder that is being read has a newer answer on its way.
+    found.retain { one => !f.all[one.0].reading.waiting() }
+    for (k, _) in found { f.all[k].reading = .Ready(.None) }
+    f.put(found)
+    f.seek(mut asks)
 }
 
 /// Takes in what a worker found, if it was asked for here.
@@ -56,25 +78,29 @@ fn Files.land(mut f: Files, mut asks: ichor.work.Asks<Job>, ticket: ichor.state.
     let problem: Option<str> = if answer is .Err(why) { .Some(why.clone()) } else { .None }
     for k in 0..f.all.len() {
         if !f.all[k].reading.land(ticket, problem.clone()) { continue }
-        if answer is .Ok(found) { f.put(k, found.inside) }
+        if answer is .Ok(found) { f.put([(k, found.clone())]) }
+        // What `follow` finds may be older than this.
+        if f.following.waiting() { f.follow(mut asks) }
         f.seek(mut asks)
         return
     }
 }
 
-/// Notes what is in a folder now. What was there before keeps its key, and so stays open or chosen.
-fn Files.put(mut f: Files, folder: u64, found: Vec<Found>) {
-    let old = Map.new<str, u64>()
-    for k in f.all[folder].inside { old.insert(f.all[k].path.clone(), k) }
-    f.all[folder].inside.clear()
-    for one in found {
-        let path = if folder == 0 { one.name.clone() } else { "${f.all[folder].path}/${one.name}" }
-        let k = old.get(path) ?? f.all.len()
-        if k == f.all.len() || f.all[k].folder != one.folder {
-            k = f.all.len()
-            f.all.push(Entry { path, folder: one.folder })
+/// Notes what is in some folders now. What was there before keeps its key, and so stays open or chosen.
+fn Files.put(mut f: Files, folders: [(u64, Folder)]) {
+    for (k, folder) in folders {
+        let old = Map.new<str, u64>()
+        for one in f.all[k].inside { old.insert(f.all[one].path.clone(), one) }
+        f.all[k].inside.clear()
+        for found in folder.inside {
+            let path = if k == 0 { found.name.clone() } else { "${f.all[k].path}/${found.name}" }
+            let one = old.get(path) ?? f.all.len()
+            if one == f.all.len() || f.all[one].folder != found.folder {
+                one = f.all.len()
+                f.all.push(Entry { path, folder: found.folder })
+            }
+            f.all[k].inside.push(one)
         }
-        f.all[folder].inside.push(k)
     }
     f.tree.fill() { folder, out => inside(f.all, folder, mut out) }
 }
@@ -89,7 +115,7 @@ fn Files.show(mut f: Files, mut asks: ichor.work.Asks<Job>, path: str) {
 priv fn Files.seek(mut f: Files, mut asks: ichor.work.Asks<Job>) {
     let path = f.wanted.clone() ?? return
     let there = f.tree.show({ k => way(f.all[k].path, path) }) { folder, out => look_in(mut f.all, mut asks, f.root, folder, mut out) }
-    if !there && f.all.any({ e => e.reading.waiting() }) { return }
+    if !there && (f.following.waiting() || f.all.any({ e => e.reading.waiting() })) { return }
     f.wanted = .None
     // No folder has it, such as a file that Git ignores.
     if !there { f.pick(mut asks, .Nothing) }
