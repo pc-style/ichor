@@ -1,0 +1,73 @@
+/// What a terminal of 200 by 60 cells costs on the main thread, without a shell and without a GPU:
+/// `blood build --release --lto full lab.terminal.costs.main -o /tmp/costs && /tmp/costs`
+namespace lab.terminal.costs
+
+/// 200 columns of 8 points and 60 lines of 18.
+const ROOM: ichor.Size = ichor.Size { w: 1608.0, h: 1088.0 }
+const COLS: u64 = 200
+const ROWS: u64 = 60
+
+struct Stage { ui: ichor.Ui, app: lab.terminal.App, scene: ichor.scene.Scene, plan: ichor.scene.DrawList }
+
+/// The parts of one frame in nanoseconds: `vt` with the snapshot, the view with its layout, and the picture for the GPU.
+@derive(Copy)
+struct Took { read: u64, build: u64, paint: u64 }
+
+fn frame(mut s: Stage, bytes: [u8]) -> Took {
+    let a = std.perf.now_ns()
+    s.app.term.take_in(bytes)
+    let b = std.perf.now_ns()
+    s.ui.build(mut s.app, lab.terminal.window)
+    let c = std.perf.now_ns()
+    s.ui.paint(mut s.scene)
+    s.plan.build(s.scene, 2.0)
+    s.ui.textures.clear()
+    Took { read: b - a, build: c - b, paint: std.perf.now_ns() - c }
+}
+
+/// A screen on which every line is another one than before, in words that each have a color.
+fn screen_of(n: u64) -> str {
+    let s = "\u{1b}[H"
+    for row in 0..ROWS {
+        s.push("\u{1b}[${row + 1};1H")
+        let col: u64 = 0
+        while col + 9 <= COLS {
+            let word = "${(n * 7919 + row * 104_729 + col * 31) % 99_999_999}         "
+            s.push("\u{1b}[38;5;${17 + (n + row + col) % 200}m${word[..9]}")
+            col += 9
+        }
+    }
+    s
+}
+
+/// What `yes` writes: many short lines.
+fn yes(n: u64) -> str { "y\r\n".repeat(n / 3) }
+
+/// Long lines, as of a file without spaces.
+fn long(n: u64) -> str {
+    let s = ""
+    while s.len() < n { s.push("${s.len() * 7919}abc") }
+    s
+}
+
+fn middle(all: Vec<u64>) -> f64 {
+    let v = all.clone()
+    v.sort()
+    v[v.len() / 2].to_f64() / 1000.0
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, ichor.text.FontError } {
+    let s = Stage { ui: ichor.Ui.new(ROOM, 2.0, true), app: lab.terminal.App.new(lab.terminal.Term.new(pty.WinSize.new(24, 80))), scene: ichor.scene.Scene.new(ROOM), plan: ichor.scene.DrawList.new() }
+    s.ui.add_font(.Mono, 400, std.sys.Fs.read("pkg/text/fonts/JetBrainsMono-Regular.ttf")?)?
+    s.ui.build(mut s.app, lab.terminal.window)
+    std.sys.Stdio.eprintln("${s.app.term.screen.cols()} by ${s.app.term.screen.rows()} cells; microseconds, the middle one of 100")
+    let screens = [screen_of(n) for n in 0..110]
+    for (name, texts) in [("every letter and color", screens), ("one letter", ["x"]), ("nothing", [""]), ("64 KiB of yes", [yes(65_536)]), ("64 KiB of long lines", [long(65_536)])] {
+        let (read, build, paint) = (Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>())
+        for i in 0..110 {
+            let t = frame(mut s, std.bytes.of_str(texts[i % texts.len()]))
+            if i >= 10 { read.push(t.read); build.push(t.build); paint.push(t.paint) }
+        }
+        std.sys.Stdio.eprintln("$name: vt ${middle(read)}, view ${middle(build)}, picture ${middle(paint)}")
+    }
+}
