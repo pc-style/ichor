@@ -1,6 +1,9 @@
 /// Selecting text that is there to be read. The window keeps what is selected, and no code of the application runs for
 /// it: a drag marks other letters without a run of the view. Each end of the selection is a node and a place in its
 /// label, so scrolling does not move it.
+///
+/// A list draws only the rows in view and those with an end. What lies between two rows that are not next to each other
+/// is a `Hole`. The view draws its rows once more when their text is needed.
 namespace ichor
 
 /// Lets the user select the text in the container around this call and copy it. `selection` is the color behind the
@@ -13,9 +16,13 @@ namespace ichor
 /// }
 /// ```
 ///
-/// That is what `text`, `write`, `paragraph` and `link` show. Not in it are the names of buttons and of other controls,
-/// fields and editors, lists, tables and trees, and what opens in front, such as a popover, which can call this itself. If
-/// one such container is inside another, they are one.
+/// That is what `text`, `write`, `paragraph` and `link` show, also in the rows of a `ui.list`. Not in it are the names of
+/// buttons and of other controls, fields and editors, tables, trees and lists with an `on_pick` around them, and what opens
+/// in front, such as a popover, which can call this itself. If one such container is inside another, they are one.
+///
+/// In a list the selection goes on over rows that are out of view, and a copy has the text of all of them. For that the
+/// view draws those rows once more. If the row with an end is removed, the selection ends at the next row that is left. A
+/// list with `follow` stays where it is while the button is down on its text.
 ///
 /// A link or a container with `on_click` still takes a click. A press there that moves by some points selects instead.
 /// What has `on_pointer` keeps its presses. A press on the text takes the focus from a field, and `Edit.Copy` and
@@ -54,6 +61,20 @@ struct TextHold {
     over: bool = false
 }
 
+/// Rows of a list between two texts that are not drawn, from the first to before the second.
+@derive(Copy, Eq)
+struct Hole {
+    list: ichor.core.NodeId
+    from: u64
+    to: u64
+    /// How many entries of `Reading.spans` come before it.
+    at: u64 = 0
+}
+
+/// A place in a list, in front of the row with this index.
+@derive(Copy, Eq)
+struct RowPlace { list: ichor.core.NodeId, index: u64 }
+
 struct Reading {
     /// As of the last build.
     readers: Vec<Readable> = []
@@ -61,6 +82,12 @@ struct Reading {
     hold: Option<TextHold> = .None
     /// What is selected in each label, in reading order.
     spans: Vec<Span> = []
+    /// The rows that are selected and not drawn.
+    holes: Vec<Hole> = []
+    /// The caret comes before the anchor.
+    back: bool = false
+    /// Where the rows with the anchor and with the caret were, if this build left them out.
+    lost: [Option<RowPlace>; 2] = [.None, .None]
     /// The labels with the anchor and with the caret, as they were when the ends were put there.
     priv anchored: str = ""
     priv careted: str = ""
@@ -104,9 +131,8 @@ priv fn Ui.is_prose(ui: Ui, slot: u32) -> bool { ui.nodes[slot.to_u64()].flow is
 priv fn Ui.keeps_words(ui: Ui, slot: u32) -> bool {
     let (i, role) = (slot.to_u64(), ui.role_of(slot))
     if ui.nodes[i].layer.starts() || role.is_pressed() && !(role is .Link) || role is .TextField | .Slider | .Splitter | .Progress | .Table | .Tree { return true }
-    if !ui.nodes[i].style.scroll_y { return false }
-    for k in 0..ui.lists.len() { if ui.lists[k].id.slot == slot { return true } }
-    false
+    // A press on a row of such a list chooses it.
+    ui.nodes[i].style.scroll_y && ui.list_at(ui.tree.id_at(slot)).is_some() && ui.table_around(slot).is_some()
 }
 
 /// The next text behind `slot` that is in `top`, or `NONE`.
@@ -122,6 +148,49 @@ priv fn Ui.next_prose(ui: Ui, top: u32, slot: u32) -> u32 {
         at = ui.after(at)
     }
     ichor.tree.NONE
+}
+
+/// The same, and adds the rows on the way that are not drawn to `holes`. With `past` it leaves out what is in `slot`. It
+/// gets no further than `stop`.
+priv fn Ui.next_with_holes(ui: Ui, top: u32, slot: u32, mut holes: Vec<Hole>, past: bool = false, stop: u32 = ichor.tree.NONE) -> u32 {
+    let at = slot
+    let over = past
+    loop {
+        let next = if over { ichor.tree.NONE } else { ui.tree.first_child(at) }
+        while next == ichor.tree.NONE {
+            if at == top { return next }
+            next = ui.tree.next_sibling(at)
+            if next != ichor.tree.NONE { break }
+            // Behind the last row that is drawn.
+            let row = at
+            at = ui.tree.parent_of(at)
+            if ui.prose_list(at) is .Some(k) { ui.push_hole(k, row, true, mut holes) }
+        }
+        at = next
+        if at == stop { return ichor.tree.NONE }
+        if ui.prose_list(ui.tree.parent_of(at)) is .Some(k) { ui.push_hole(k, at, false, mut holes) }
+        over = ui.keeps_words(at)
+        if !over && ui.is_prose(at) { return at }
+    }
+}
+
+/// The list that the node in `slot` is, if it is one.
+priv fn Ui.prose_list(ui: Ui, slot: u32) -> Option<u64> {
+    if ui.nodes[slot.to_u64()].style.scroll_y { ui.list_at(ui.tree.id_at(slot)) } else { .None }
+}
+
+/// Adds the rows that are not drawn right before the one in `slot`, or behind it.
+priv fn Ui.push_hole(ui: Ui, k: u64, slot: u32, behind: bool, mut holes: Vec<Hole>) {
+    let list = ui.lists[k].id
+    let from: u64 = 0
+    for r in ui.lists[k].rows {
+        if r.id.slot == slot {
+            let (a, b) = if behind { (r.index + 1, ui.lists[k].count) } else { (from, r.index) }
+            if a < b { holes.push(Hole { list, from: a, to: b }) }
+            return
+        }
+        from = r.index + 1
+    }
 }
 
 /// Whether `a` comes before `b` in reading order. Both are in `top`.
@@ -322,6 +391,7 @@ priv fn beyond(p: f32, start: f32, size: f32) -> f32 { if p < start { -STRIDE } 
 /// Goes on with a drag that is beyond the edge.
 fn Ui.pull_prose(mut ui: Ui, p: ichor.event.Pointer) {
     if ui.way_on(p.at) is .Some((id, to)) { ui.put_scroll(id, to) }
+    // A row of a list that is not drawn yet has its turn at the next step.
     ui.drag_prose(p)
 }
 
@@ -347,10 +417,15 @@ priv fn Ui.pick(mut ui: Ui, to: Option<Picked>) {
 
 /// Lists what is selected in each label. Returns whether it came by both ends. Without one of them nothing is selected.
 priv fn Ui.list_spans(mut ui: Ui) -> bool {
-    let copied = !ui.reading.spans.is_empty()
-    let whole = ui.find_spans()
-    if !whole { ui.reading.spans.clear() }
-    if copied == ui.reading.spans.is_empty() {
+    let copied = ui.has_prose()
+    let holes = std.mem.take(mut ui.reading.holes)
+    let whole = ui.find_spans(mut holes)
+    ui.reading.holes = move holes
+    if !whole {
+        ui.reading.spans.clear()
+        ui.reading.holes.clear()
+    }
+    if copied != ui.has_prose() {
         // "Copy" has something to do now, or nothing any more.
         ui.menus.stale = true
         ui.settle_entries()
@@ -358,16 +433,24 @@ priv fn Ui.list_spans(mut ui: Ui) -> bool {
     whole
 }
 
-priv fn Ui.find_spans(mut ui: Ui) -> bool {
+/// Whether there is something to copy.
+priv fn Ui.has_prose(ui: Ui) -> bool { !ui.reading.spans.is_empty() || !ui.reading.holes.is_empty() }
+
+priv fn Ui.find_spans(mut ui: Ui, mut holes: Vec<Hole>) -> bool {
     ui.reading.spans.clear()
+    holes.clear()
     let p = ui.reading.picked ?? return false
     let color = ichor.Color {}
     for r in ui.reading.readers { if r.node == p.within { color = r.color } }
-    let (first, last) = (false, false)
+    let (first, last, back) = (false, false, false)
     let at = p.within.slot
     loop {
-        at = ui.next_prose(p.within.slot, at)
+        let n = holes.len()
+        at = ui.next_with_holes(p.within.slot, at, mut holes)
         if at == ichor.tree.NONE { return false }
+        // Only between the ends.
+        if first == last { holes.truncate(n) }
+        for i in n..holes.len() { holes[i].at = ui.reading.spans.len() }
         let id = ui.tree.id_at(at)
         let (is_first, is_last) = (id == p.anchor.node, id == p.caret.node)
         if !is_first && !is_last && first == last { continue }
@@ -377,13 +460,17 @@ priv fn Ui.find_spans(mut ui: Ui) -> bool {
             to = std.num.max(p.anchor.byte, p.caret.byte)
         } else if is_first || is_last {
             let byte = if is_first { p.anchor.byte } else { p.caret.byte }
+            if !first && !last { back = is_last }
             // It ends here if the other end came before.
             if first || last { to = byte } else { from = byte }
         }
         first = first || is_first
         last = last || is_last
         if from < to { ui.reading.spans.push(Span { node: id, from, to, breaks: false, color }) }
-        if first && last { return true }
+        if first && last {
+            ui.reading.back = back
+            return true
+        }
     }
 }
 
@@ -406,9 +493,10 @@ fn Ui.settle_prose(mut ui: Ui) {
         .None => match hold { .Some(h) => (h.within, h.from.node), .None => return }
     }
     if hold is .Some(h) && h.over && picked is .None { return }
-    if !ui.listens(within, .Read) || !ui.tree.contains(anchor) { return ui.drop_prose() }
+    let lost = ui.reading.lost[0].is_some() && picked.is_some()
+    if !ui.listens(within, .Read) || !ui.tree.contains(anchor) && !lost { return ui.drop_prose() }
     let i = anchor.slot.to_u64()
-    if ui.labels[i] != ui.reading.anchored {
+    if !lost && ui.labels[i] != ui.reading.anchored {
         if picked is .Some(p) { picked = .Some(Picked { anchor: TextEnd { byte: moved_end(ui.reading.anchored, ui.labels[i], p.anchor.byte), ..p.anchor }, ..p }) }
         if hold is .Some(h) && h.from.node == anchor {
             let from = moved_end(ui.reading.anchored, ui.labels[i], h.from.byte)
@@ -426,11 +514,151 @@ fn Ui.settle_prose(mut ui: Ui) {
     ui.reading.hold = hold
     ui.reading.picked = picked
     if picked is .None { return }
-    if ui.list_spans() { return }
-    if hold is .Some(h) && h.selects && !h.over && ui.input.state.pointer is .Some(at) && ui.end_near(within, at) is .Some((to, _)) {
-        return ui.pick(.Some(Picked { within, anchor: (picked ?? return).anchor, caret: to }))
+    if lost || ui.list_spans() { return }
+    if ui.go_to_pointer() { return }
+    // `mend_prose` looks for another end.
+    if ui.reading.lost[1] is .None { ui.drop_prose() }
+}
+
+/// Puts the end that the pointer holds at the text that is under it. Returns whether it holds one.
+priv fn Ui.go_to_pointer(mut ui: Ui) -> bool {
+    let h = ui.reading.hold ?? return false
+    let p = ui.reading.picked ?? return false
+    if !h.selects || h.over { return false }
+    let at = ui.input.state.pointer ?? return false
+    let (to, _) = ui.end_near(h.within, at) ?? return false
+    ui.reading.lost[1] = .None
+    ui.pick(.Some(Picked { caret: to, ..p }))
+    true
+}
+
+// ---- Rows that are not drawn
+
+/// The nodes that a list has to keep: those with the anchor and the caret, and the one that the button is down on.
+fn Ui.text_ends(ui: Ui) -> [Option<ichor.core.NodeId>; 3] {
+    let p = ui.reading.picked
+    [p.map { move p => p.anchor.node }, p.map { move p => p.caret.node }, ui.reading.hold.map { move h => h.from.node }]
+}
+
+/// After a build that left out the row with an end: goes on to the nearest text that is left between the two, or drops
+/// the selection if there is none.
+fn Ui.mend_prose<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let lost = ui.reading.lost
+    ui.reading.lost = [.None, .None]
+    let p = ui.reading.picked ?? return
+    let run = ui.run
+    let back = ui.reading.back
+    let holds = ui.reading.hold is .Some(h) && h.selects && !h.over
+    let ends = [Option.Some(p.anchor), .Some(p.caret)]
+    for n in 0..2u64 {
+        let .Some(at) = lost[n] else { continue }
+        // The pointer has the caret.
+        if ends[n] is .None || n == 1 && holds { continue }
+        ends[n] = ui.nearest_end(mut state, at, p.within, back == (n == 0), view)
+        // Its row stays from here on.
+        if n == 0 && ends[0] is .Some(a) { ui.reading.picked = .Some(Picked { anchor: a, ..p }) }
     }
-    ui.drop_prose()
+    let (a, c) = (ends[0], ends[1])
+    if a is .Some(a) && c is .Some(c) {
+        if a.node != p.anchor.node && ui.reading.hold is .Some(h) { ui.reading.hold = .Some(TextHold { from: a, to: a.byte, ..h }) }
+        ui.reading.picked = .None
+        ui.pick(.Some(Picked { within: p.within, anchor: a, caret: c }))
+        if holds && lost[1].is_some() {
+            ui.reading.picked = .Some(Picked { within: p.within, anchor: a, caret: a })
+            let _ = ui.go_to_pointer()
+        } else if ui.reading.back != back && a.node != c.node {
+            // They went past each other, so nothing is left between them.
+            ui.drop_prose()
+        }
+    } else { ui.drop_prose() }
+    if ui.run != run { ui.run_rows(mut state, view) }
+}
+
+/// The start of the first text behind a place in a list, or with `back` the end of the last one before it.
+priv fn Ui.nearest_end<S: std.Storable>(mut ui: Ui, mut state: S, at: RowPlace, within: ichor.core.NodeId, back: bool, view: fn(mut Ui, mut S) -> ()) -> Option<TextEnd> {
+    let k = ui.list_at(at.list)?
+    let rest = if back { Hole { list: at.list, from: 0, to: at.index } } else { Hole { list: at.list, from: at.index, to: ui.lists[k].count } }
+    let node = match ui.text_in(mut state, rest, back, view) {
+        .Some(id) => id
+        .None => ui.text_from(mut state, within, at.list, back, view)?
+    }
+    .Some(TextEnd { node, byte: if back { ui.labels[node.slot.to_u64()].len().to_u32() } else { 0 } })
+}
+
+/// The first text of these rows, or with `back` the last one. Its row is drawn then.
+priv fn Ui.text_in<S: std.Storable>(mut ui: Ui, mut state: S, rows: Hole, back: bool, view: fn(mut Ui, mut S) -> ()) -> Option<ichor.core.NodeId> {
+    let (from, to) = (rows.from, rows.to)
+    // Most often the first row has some.
+    let some: u64 = 8
+    while from < to {
+        let n = std.num.min(to - from, some)
+        some = BRIDGE
+        let (low, high) = if back { (to - n, to) } else { (from, from + n) }
+        ui.skim(mut state, rows.list, low, high, view)
+        let k = ui.list_at(rows.list)?
+        let found: Option<ichor.core.NodeId> = .None
+        for r in ui.lists[k].rows {
+            if r.index < low || r.index >= high { continue }
+            let at = ui.next_prose(r.id.slot, r.id.slot)
+            while at != ichor.tree.NONE {
+                found = .Some(ui.tree.id_at(at))
+                if !back { return found }
+                at = ui.next_prose(r.id.slot, at)
+            }
+        }
+        if found.is_some() { return found }
+        if back { to = low } else { from = high }
+    }
+    .None
+}
+
+/// The first text in `within` that is behind the node `from`, or with `back` the last one before it. From `within` itself
+/// it is the first or the last of all. If a list has not drawn its row, it does so.
+priv fn Ui.text_from<S: std.Storable>(mut ui: Ui, mut state: S, within: ichor.core.NodeId, from: ichor.core.NodeId, back: bool, view: fn(mut Ui, mut S) -> ()) -> Option<ichor.core.NodeId> {
+    let holes: Vec<Hole> = []
+    let found: Option<ichor.core.NodeId> = .None
+    if back {
+        let stop = if from == within { ichor.tree.NONE } else { from.slot }
+        let at = within.slot
+        loop {
+            at = ui.next_with_holes(within.slot, at, mut holes, false, stop)
+            if at == ichor.tree.NONE { break }
+            found = .Some(ui.tree.id_at(at))
+            holes.clear()
+        }
+        holes.reverse()
+    } else {
+        let at = ui.next_with_holes(within.slot, from.slot, mut holes, from != within)
+        if at != ichor.tree.NONE { found = .Some(ui.tree.id_at(at)) }
+    }
+    for h in holes { if ui.text_in(mut state, h, back, view) is .Some(id) { return .Some(id) } }
+    found
+}
+
+/// Adds the text of rows that are not drawn to `out`. `last` is the text before them, and then the list.
+priv fn Ui.copy_rows<S: std.Storable>(mut ui: Ui, mut state: S, rows: Hole, mut out: str, mut last: Option<ichor.core.NodeId>, view: fn(mut Ui, mut S) -> ()) {
+    let from = rows.from
+    while from < rows.to {
+        let to = std.num.min(from + BRIDGE, rows.to)
+        ui.skim(mut state, rows.list, from, to, view)
+        let k = ui.list_at(rows.list) ?? return
+        for r in ui.lists[k].rows {
+            if r.index < from || r.index >= to { continue }
+            let at = ui.next_prose(r.id.slot, r.id.slot)
+            while at != ichor.tree.NONE {
+                let i = at.to_u64()
+                if !ui.labels[i].is_empty() {
+                    if last is .Some(l) { out.push(ui.gap_between(l.slot, at)) }
+                    out.push(ui.labels[i])
+                    last = .Some(ui.tree.id_at(at))
+                }
+                at = ui.next_prose(r.id.slot, at)
+            }
+        }
+        // The next run lets go of these rows. What follows is in another row, or behind the list.
+        if last is .Some(l) && ui.holds(rows.list.slot, l.slot) { last = .Some(rows.list) }
+        from = to
+    }
 }
 
 /// Where a place in the text `was` is in the text `now`. What both begin with and what both end with stays as it is. A
@@ -477,39 +705,51 @@ fn Ui.prose_answer(ui: Ui, node: ichor.core.NodeId, action: ActionCode) -> Optio
     if ui.reading.readers.is_empty() || !ui.listens(node, .Read) { return .None }
     // Behind a menu, as in a table, nobody sees what it does.
     if action == code_of(Edit.SelectAll) { return .Some(Answer { node, action, behind: true, prose: true }) }
-    if action != code_of(Edit.Copy) || ui.reading.spans.is_empty() { return .None }
+    if action != code_of(Edit.Copy) || !ui.has_prose() { return .None }
     if ui.reading.picked is .Some(p) && ui.reader_of(node.slot) == .Some(p.within) { .Some(Answer { node, action, prose: true }) } else { .None }
 }
 
 /// Does it.
-fn Ui.act_on_prose(mut ui: Ui, node: ichor.core.NodeId, action: ActionCode) {
-    if action == code_of(Edit.Copy) {
-        let out = ""
-        for k in 0..ui.reading.spans.len() {
-            let s = ui.reading.spans[k]
-            if k > 0 { out.push(ui.gap_between(ui.reading.spans[k - 1].node.slot, s.node.slot)) }
-            out.push(ui.labels[s.node.slot.to_u64()][s.from.to_u64()..s.to.to_u64()])
-        }
-        ui.copied = .Some(out)
-        return
-    }
-    let within = ui.reader_of(node.slot) ?? return
-    let first = ui.next_prose(within.slot, within.slot)
-    let last = first
-    let next = first
-    while next != ichor.tree.NONE {
-        last = next
-        next = ui.next_prose(within.slot, next)
-    }
-    // A drag that goes on would begin at the old place.
-    ui.drop_prose()
-    if first == ichor.tree.NONE { return }
-    let end = TextEnd { node: ui.tree.id_at(last), byte: ui.labels[last.to_u64()].len().to_u32() }
-    ui.pick(.Some(Picked { within, anchor: TextEnd { node: ui.tree.id_at(first), byte: 0 }, caret: end }))
+fn Ui.act_on_prose<S: std.Storable>(mut ui: Ui, mut state: S, node: ichor.core.NodeId, action: ActionCode, view: fn(mut Ui, mut S) -> ()) {
+    let run = ui.run
+    if action == code_of(Edit.Copy) { ui.copy_prose(mut state, view) } else if ui.reader_of(node.slot) is .Some(within) { ui.select_prose(mut state, within, view) }
+    // The rows that were drawn only for their text go again.
+    if ui.run != run { ui.run_build(mut state, view) }
 }
 
-/// What a copy has between two texts: a tab before a cell, a space between texts side by side in a row, and a line
-/// break everywhere else.
+priv fn Ui.copy_prose<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    let out = ""
+    let last: Option<ichor.core.NodeId> = .None
+    let hole: u64 = 0
+    for n in 0..ui.reading.spans.len() + 1 {
+        while hole < ui.reading.holes.len() && ui.reading.holes[hole].at == n {
+            ui.copy_rows(mut state, ui.reading.holes[hole], mut out, mut last, view)
+            hole += 1
+        }
+        if n == ui.reading.spans.len() { break }
+        let s = ui.reading.spans[n]
+        if last is .Some(l) { out.push(ui.gap_between(l.slot, s.node.slot)) }
+        out.push(ui.labels[s.node.slot.to_u64()][s.from.to_u64()..s.to.to_u64()])
+        last = .Some(s.node)
+    }
+    if !out.is_empty() { ui.copied = .Some(out) }
+}
+
+/// Selects all text in the container.
+priv fn Ui.select_prose<S: std.Storable>(mut ui: Ui, mut state: S, within: ichor.core.NodeId, view: fn(mut Ui, mut S) -> ()) {
+    // A drag that goes on would begin at the old place.
+    ui.drop_prose()
+    let .Some(first) = ui.text_from(mut state, within, within, false, view) else { return }
+    let start = TextEnd { node: first, byte: 0 }
+    // So that its row stays.
+    ui.reading.picked = .Some(Picked { within, anchor: start, caret: start })
+    let last = ui.text_from(mut state, within, within, true, view) ?? first
+    ui.reading.picked = .None
+    ui.pick(.Some(Picked { within, anchor: start, caret: TextEnd { node: last, byte: ui.labels[last.slot.to_u64()].len().to_u32() } }))
+}
+
+/// What a copy has between two texts: a tab before a cell, a space between what is side by side in a row, and a line break
+/// everywhere else. It does not go by where they are, because a row that is not drawn is nowhere.
 priv fn Ui.gap_between(ui: Ui, a: u32, b: u32) -> str {
     // The largest node around `b` that `a` is not in.
     let at = b
@@ -518,10 +758,7 @@ priv fn Ui.gap_between(ui: Ui, a: u32, b: u32) -> str {
         at = up
         up = ui.tree.parent_of(at)
     }
-    if !(ui.nodes[up.to_u64()].flow is .Row | .Wrap) { return "\n" }
-    if ui.role_of(at) is .Cell { return "\t" }
-    let (x, y) = (ui.boxes[a.to_u64()], ui.boxes[b.to_u64()])
-    if x.y < y.y + y.h && y.y < x.y + x.h { " " } else { "\n" }
+    if !(ui.nodes[up.to_u64()].flow is .Row | .Wrap) { "\n" } else if ui.role_of(at) is .Cell { "\t" } else { " " }
 }
 
 // ---- What it looks like
