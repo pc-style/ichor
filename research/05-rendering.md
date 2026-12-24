@@ -254,6 +254,17 @@ Damaged files, all verified with `lab/render_icons`:
 - Positions are rounded to 1/256 of a pixel, because an outline that moves by whole pixels lands on almost the same part of one, but seldom on exactly the same. No pixel of the 200 icons changed at seven sizes.
 - A list draws the same whatever it drew before: 300 random histories gave the same slots, patches and bytes as a new list (verified, `kept_tests.blood`).
 
+## macOS 15 and 26 have all that we call
+
+The same programs ran on macOS 15.8.5 and 26.7.4 as on 27.3.1, on virtual Macs with Apple silicon, and behaved the same (verified, `lab/render_systems`):
+
+- **No call is missing.** `run.sh` looks up the 241 AppKit and Metal calls and 203 symbols that we use. All three systems have every one. AppKit stops a program at a missing call only when it gets there, so run this again after new bindings.
+- **An app packed on macOS 27 runs on 15 and 26**: it starts, draws, scrolls, and takes keys, dead keys and clicks. One packed on 15 or 26 runs there too.
+- Every picture of `lab.render_metal` is within 1 of 255 of the CPU, and Metal's API validation has no complaint. `render_glyphs check`, `render_failures`, `access_mac` and `platform_ranges` find nothing wrong.
+- `apps.sh` drives menus, the menu bar, both file dialogs, light and dark, unsaved work, a window edge, full screen and Studio. Nothing differed from what we expect, except for the looks of macOS itself.
+- **Packing an app needs Xcode 16.3 or newer**, also on macOS 15. With 15.4 to 16.2, `blood build --release` works and `--lto full` fails with `undefined value '@llvm.fshr.i64'`: Blood calls that function without a declaration, which only newer versions of clang accept.
+- Not tried: a Mac with a real GPU or display on any of the three, macOS 15 before 15.8, and VoiceOver itself.
+
 ## Shapes that a view paints
 
 A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`.
