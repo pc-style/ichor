@@ -325,7 +325,7 @@ So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). 
 
 `pkg/platform/x11.blood` was tried on Xvfb with openbox, with Mesa's Vulkan on the CPU and its validation layer on, which reported nothing. `xdotool` played the user. No real graphics card, trackpad or desktop has seen it.
 
-- 34 programs with a window build and open. Books, the login form, several windows, the code editor and the terminal were used with pointer and keys.
+- 34 programs with a window build, and 30 of them opened. Two of the others read a font that only macOS has, and two were started without the argument they need. Books, the login form, several windows, the code editor and the terminal were used with pointer and keys.
 - Accents of dead keys, a Polish layout with AltGr, shortcuts on a Russian layout, key repeat, and 1 MB pasted from another program arrive whole.
 - An idle window and a minimized one use no measurable CPU time in 5 s and 2 s.
 - 300 clicks as fast as `xdotool` sends them all count, and 40 single ones each showed within 120 ms.
