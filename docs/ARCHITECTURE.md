@@ -1,6 +1,6 @@
 # Architecture
 
-This records what is decided, what is a hypothesis, and what is open. The lead thread owns it.
+This records what is decided, what is a hypothesis, and what is open.
 
 ## Decided
 

@@ -1,0 +1,490 @@
+/// What the app knows, and what it does when the user or a worker says something.
+namespace jot
+
+/// What the last job for a note was about, besides saving, which its `TextFile` does.
+@derive(Eq, Hash)
+enum Doing { Nothing, Moving(str), Trashing }
+
+@derive(Eq, Hash)
+pub struct Note {
+    id: u64
+    /// The path, and the text in the editor once somebody has opened the note. Until then the text is empty.
+    file: ichor.file.TextFile
+    opened: bool = false
+    /// The state of the file that `body` comes from. Without it there is no file yet.
+    version: Option<Version> = .None
+    /// What the file says, for the list and the filter.
+    body: str = ""
+    readable: bool = true
+    doing: Doing = .Nothing
+    /// Renaming the file, or moving it to the Trash.
+    job: ichor.work.Fetch<bool> = .Idle
+    /// Save as soon as nothing else happens to the file.
+    again: bool = false
+    to_text: ichor.FocusTarget = ichor.FocusTarget.new()
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Sort { Name, Newest }
+
+@derive(Eq, Hash)
+pub struct Jot {
+    /// The folder, once one has been read.
+    pub folder: Option<str> = .None
+    pub notes: Vec<Note> = []
+    next: u64 = 1
+    query: str = ""
+    sort: Sort = .Name
+    /// The notes to show, by their place in `notes`, and what they were looked up for.
+    shown: Vec<u64> = []
+    looked_up: Option<(str, Sort)> = .None
+    chosen: ichor.Chosen = ichor.Chosen.new()
+    /// Reading a folder. `path` is what was asked for.
+    looking: ichor.work.Fetch<bool> = .Idle
+    path: str = ""
+    /// Files have changed since the folder was asked for, so its answer is too old.
+    stale: bool = false
+    /// What to read once no job for a note runs.
+    look_again: Option<str> = .None
+    /// Another folder, which waits for the user to decide about unsaved notes.
+    next_folder: Option<Listing> = .None
+    dropped: bool = false
+    choosing: bool = false
+    /// The user types a new name for the chosen note.
+    renaming: bool = false
+    new_name: str = ""
+    trashing: bool = false
+    leaving: ichor.Leaving = .No
+    problem: str = ""
+    showing: ichor.work.Fetch<bool> = .Idle
+    side: f32 = 250.0
+    size: f32 = 15.0
+    to_filter: ichor.FocusTarget = ichor.FocusTarget.new()
+    menu: Option<(u64, ichor.Point)> = .None
+    asks: ichor.work.Asks<Job>
+}
+
+pub fn Jot.new() -> Jot { Jot { asks: ichor.work.Asks.new() } }
+
+/// The name without folder and ending.
+pub fn Note.name(n: Note) -> str {
+    let file = leaf(n.file.path)
+    let dot: u64 = 0
+    for i in 0..file.len() { if file.byte(i) == '.' { dot = i } }
+    file[0..dot].clone()
+}
+
+/// The ending with its dot.
+fn Note.ending(n: Note) -> str {
+    let file = leaf(n.file.path)
+    file[n.name().len()..].clone()
+}
+
+/// Something would be lost if this note went away now. What is on its way into the file is not, and a new note without
+/// any text is nothing to lose.
+pub fn Note.unsaved(n: Note) -> bool { n.opened && !n.file.is_safe() && (n.file.seen != 0 || n.file.text.text().len() > 0) }
+
+/// A worker is doing something to the file.
+fn Note.waits(n: Note) -> bool { n.job.waiting() || n.file.saving() is .Running }
+
+/// The first line that says something, without the marks of Markdown.
+fn Note.preview(n: Note) -> str {
+    for line in n.body.split("\n") {
+        let from: u64 = 0
+        while from < line.len() && (line.byte(from) == '#' || line.byte(from) == ' ' || line.byte(from) == '>') { from += 1 }
+        let rest = line[from..].trim()
+        if rest.is_empty() || rest == n.name() { continue }
+        return rest[0..rest.floor_char_boundary(std.num.min(rest.len(), 120))].clone()
+    }
+    if n.readable { "Empty" } else { "Not a text file" }
+}
+
+// Finding notes
+
+pub fn Jot.place(me: Jot, id: u64) -> Option<u64> { me.notes.find_index({ n => n.id == id }) }
+
+/// The place of the note in the editor.
+pub fn Jot.front(me: Jot) -> Option<u64> { if me.chosen.len() == 0 { .None } else { me.place(me.chosen.keys()[0]) } }
+
+pub fn Jot.unsaved(me: Jot) -> u64 {
+    let n: u64 = 0
+    for x in me.notes { if x.unsaved() { n += 1 } }
+    n
+}
+
+/// A worker is doing something to a file, or will be.
+fn Jot.busy(me: Jot) -> bool { me.notes.any({ n => n.waits() || n.again }) }
+
+fn Jot.save_state(me: Jot) -> ichor.Saving {
+    if me.busy() { return .Running }
+    if me.notes.any({ n => n.unsaved() && n.file.saving() is .Failed }) { .Failed } else { .Idle }
+}
+
+/// What would be lost, for `ui.before_close`.
+fn Jot.work(me: Jot) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for n in me.notes { if n.unsaved() { out.push((n.id, n.file.text.stamp())) } }
+    out
+}
+
+/// Looks the notes up again if somebody asked for something else or they have changed.
+fn Jot.search(mut me: Jot) {
+    if me.looked_up is .Some(l) && l.0 == me.query && l.1 == me.sort { return }
+    let query = std.text.ascii_lower_str(me.query.trim())
+    me.shown.clear()
+    for i in 0..me.notes.len() {
+        if query.is_empty() || std.text.ascii_lower_str(me.notes[i].name()).contains(query) || std.text.ascii_lower_str(me.notes[i].body).contains(query) { me.shown.push(i) }
+    }
+    let notes = me.notes.view_of()
+    match me.sort {
+        .Name => me.shown.sort_by({ a, b => Ord.cmp(std.text.ascii_lower_str(notes[a].file.path), std.text.ascii_lower_str(notes[b].file.path)) })
+        .Newest => me.shown.sort_by({ a, b => Ord.cmp(when(notes[b]), when(notes[a])) })
+    }
+    me.looked_up = .Some((me.query.clone(), me.sort))
+}
+
+priv fn when(n: Note) -> i64 { if n.version is .Some(v) { v.ns } else { std.i64.MAX } }
+
+// Choosing
+
+/// Opens a note in the editor. The filter goes if it hides the note.
+fn Jot.choose(mut me: Jot, id: u64) {
+    me.search()
+    if !me.shown.any({ i => me.notes[i].id == id }) {
+        me.query.clear()
+        me.looked_up = .None
+        me.search()
+    }
+    for row in 0..me.shown.len() { if me.notes[me.shown[row]].id == id { return me.pick(.Only(row)) } }
+}
+
+fn Jot.pick(mut me: Jot, p: ichor.Pick) {
+    // A press below the last row would leave the editor empty.
+    if p is .Nothing { return }
+    me.chosen.pick(p, me.shown.len()) { row => me.notes[me.shown[row]].id }
+    me.open_front()
+    if p is .Open { me.write_in() }
+}
+
+fn Jot.find(mut me: Jot, word: str) -> bool {
+    let found = me.chosen.find(word, me.shown.len(), { row => me.notes[me.shown[row]].name() }) { row => me.notes[me.shown[row]].id }
+    me.open_front()
+    found
+}
+
+/// Gives the chosen note a document if it has none.
+priv fn Jot.open_front(mut me: Jot) {
+    let .Some(i) = me.front() else { return }
+    if !me.notes[i].opened && me.notes[i].readable {
+        let body = me.notes[i].body.clone()
+        me.notes[i].file = ichor.file.TextFile.new(me.notes[i].file.path, ichor.edit.Document.new(body), ichor.file.name_text(body))
+        me.notes[i].opened = true
+    }
+}
+
+/// Puts the keyboard into the text.
+fn Jot.write_in(mut me: Jot) { if me.front() is .Some(i) { me.notes[i].to_text.focus() } }
+
+/// The arrow keys in the filter go through the notes.
+fn Jot.filter_key(mut me: Jot, k: ichor.event.Key) -> bool {
+    if k.is_press(.Enter) { me.write_in(); return true }
+    if k.is_press(.Escape) && !me.query.is_empty() { me.query.clear(); return true }
+    if !k.down || k.mods != (ichor.event.Mods {}) || !(k.name is .Up | .Down) || me.shown.is_empty() { return false }
+    let row: Option<u64> = if me.front() is .Some(f) { me.shown.find_index({ i => i == f }) } else { .None }
+    me.pick(.Only(match row {
+        .None => 0
+        .Some(r) => if k.name is .Up { r.saturating_sub(1) } else { std.num.min(r + 1, me.shown.len() - 1) }
+    }))
+    true
+}
+
+/// Asks for a new name of the chosen note.
+fn Jot.ask_name(mut me: Jot) {
+    if me.front() is .Some(i) { me.new_name = me.notes[i].name(); me.renaming = true }
+}
+
+// Files
+
+/// Goes to a folder, or to a file and the folder around it.
+pub fn Jot.visit(mut me: Jot, path: str) {
+    let known: Vec<Known> = []
+    for n in me.notes {
+        // Of a file that a save has found changed, the text is needed in any case.
+        if n.version is .Some(v) && !(n.file.problem is .Some(.Changed)) { known.push(Known { path: n.file.path.clone(), version: v }) }
+    }
+    me.path = path.clone()
+    me.stale = false
+    me.looking.ask(mut me.asks, .Look { path: path.clone(), known: move known })
+}
+
+/// Looks whether another program has changed the folder.
+fn Jot.refresh(mut me: Jot) {
+    if me.looking.waiting() || me.next_folder is .Some(_) { return }
+    if me.folder is .Some(f) { me.visit(f.clone()) }
+}
+
+fn Jot.has_path(me: Jot, path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    me.notes.any({ n => std.text.ascii_lower_str(n.file.path) == low })
+}
+
+/// A path in the folder that no note has, such as "Untitled 2.md".
+fn Jot.free_path(me: Jot, name: str, ending: str) -> str {
+    let folder = me.folder.clone() ?? ""
+    let k: u64 = 2
+    let path = "$folder/$name$ending"
+    while me.has_path(path) {
+        path = "$folder/$name $k$ending"
+        k += 1
+    }
+    path
+}
+
+fn Jot.create(mut me: Jot) {
+    if me.folder is .None { return }
+    let id = me.next
+    me.next += 1
+    // `lost` says that no file has this text yet, so that the empty note gets one at once.
+    let file = ichor.file.TextFile.new(me.free_path("Untitled", ".md"), ichor.edit.Document.new(""))
+    file.lost = true
+    me.notes.push(Note { id, file: move file, opened: true })
+    me.looked_up = .None
+    me.write(me.notes.len() - 1)
+    me.choose(id)
+    me.write_in()
+}
+
+fn Jot.ask(mut me: Jot, i: u64, move doing: Doing, move job: Job) {
+    if me.looking.waiting() { me.stale = true }
+    me.notes[i].doing = move doing
+    me.notes[i].job.ask(mut me.asks, move job)
+}
+
+priv fn Jot.write(mut me: Jot, i: u64, anyway: bool = false) {
+    if me.looking.waiting() { me.stale = true }
+    me.notes[i].file.save(mut me.asks, Job.Write, anyway: anyway)
+}
+
+/// Saves a note if it has to be. `anyway` goes over the problem that the user has just read about.
+pub fn Jot.save(mut me: Jot, i: u64, anyway: bool = false) {
+    if !me.notes[i].unsaved() { return }
+    // The file is about to have another name, or to go.
+    if me.notes[i].job.waiting() { me.notes[i].again = true } else { me.write(i, anyway) }
+}
+
+pub fn Jot.save_all(mut me: Jot) { for i in 0..me.notes.len() { me.save(i) } }
+
+/// Why the chosen note cannot be called this, or nothing.
+fn Jot.wrong_name(me: Jot, i: u64, name: str) -> str {
+    if name.is_empty() { return "" }
+    if name.contains("/") || name.contains(":") { return "A name cannot contain / or :" }
+    if name.starts_with(".") { return "A name cannot begin with a dot." }
+    if name.len() > 240 { return "This name is too long." }
+    let path = "${me.folder ?? ""}/$name${me.notes[i].ending()}"
+    if std.text.ascii_lower_str(path) != std.text.ascii_lower_str(me.notes[i].file.path) && me.has_path(path) { return "There is already a note with this name." }
+    ""
+}
+
+fn Jot.can_rename(me: Jot, i: u64, name: str) -> bool {
+    !name.is_empty() && me.wrong_name(i, name).is_empty() && !me.notes[i].waits()
+}
+
+fn Jot.rename(mut me: Jot, i: u64, name: str) {
+    if !me.can_rename(i, name) { return }
+    me.renaming = false
+    let to = "${me.folder ?? ""}/$name${me.notes[i].ending()}"
+    let from = me.notes[i].file.path.clone()
+    if from == to { return }
+    if me.notes[i].version is .None {
+        me.notes[i].file.path = move to
+        me.looked_up = .None
+    } else { me.ask(i, .Moving(to.clone()), .Move { from: move from, to: to.clone() }) }
+}
+
+fn Jot.trash(mut me: Jot, i: u64) {
+    me.trashing = false
+    if me.notes[i].waits() { return }
+    if me.notes[i].version is .None { me.forget(i) } else { me.ask(i, .Trashing, .Trash(me.notes[i].file.path.clone())) }
+}
+
+/// Takes a note off the list, and chooses the one that comes after it.
+fn Jot.forget(mut me: Jot, i: u64) {
+    let was_front = me.front() == .Some(i)
+    me.search()
+    let row = me.shown.find_index({ k => k == i }) ?? 0
+    let _ = me.notes.remove(i) ?? return
+    me.looked_up = .None
+    me.search()
+    if !was_front { return }
+    me.renaming = false
+    me.trashing = false
+    if me.shown.is_empty() { me.chosen.pick(.Nothing, 0) { _ => 0 } } else { me.pick(.Only(std.num.min(row, me.shown.len() - 1))) }
+}
+
+// Answers
+
+impl ichor.work.Program<Job, Answer> for Jot {
+    fn take_asks(mut me: Jot) -> ichor.work.Asks<Job> { me.asks.take() }
+    fn land(mut me: Jot, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: Answer) {
+        if me.looking.land(ticket, true) {
+            match answer {
+                .Listed(l) => me.listed(l)
+                .Failed(why) => me.look_failed(why)
+                _ => {}
+            }
+        } else if me.showing.land(ticket, true) {
+            if answer is .Failed(why) { me.problem = why.clone() }
+        } else if answer is .Wrote { done, text, version } { me.wrote(ticket, done, text, version) } else {
+            for i in 0..me.notes.len() { if me.notes[i].job.land(ticket, true) { me.done(i, answer); break } }
+        }
+        me.go_on()
+    }
+}
+
+/// Takes in what became of a save.
+fn Jot.wrote(mut me: Jot, ticket: ichor.state.Ticket, done: Result<ichor.file.Wrote, ichor.file.Problem>, text: str, version: Option<Version>) {
+    for i in 0..me.notes.len() {
+        if !me.notes[i].file.land(mut me.asks, ticket, done, Job.Write) { continue }
+        if me.looking.waiting() { me.stale = true }
+        match done {
+            .Ok(_) => {
+                me.notes[i].version = version
+                me.notes[i].body = text.clone()
+                me.looked_up = .None
+                me.problem.clear()
+            }
+            // Reading the folder again tells whose file it is. See `merge`.
+            .Err(.Changed) => { me.look_again = me.folder.clone(); me.notes[i].again = true }
+            .Err(.Locked) => me.problem = "“${leaf(me.notes[i].file.path)}” was not saved, because it is read-only."
+            .Err(.Failed(why)) => me.problem = why.clone()
+        }
+        return
+    }
+}
+
+/// Takes in what became of another job for a note.
+fn Jot.done(mut me: Jot, i: u64, answer: Answer) {
+    if me.looking.waiting() { me.stale = true }
+    me.looked_up = .None
+    let doing = std.mem.replace(mut me.notes[i].doing, .Nothing)
+    if answer is .Failed(why) {
+        me.problem = why.clone()
+        // The folder does not hold what the list says.
+        me.look_again = me.folder.clone()
+        return
+    }
+    me.problem.clear()
+    match doing {
+        .Moving(to) => me.notes[i].file.path = to.clone()
+        .Trashing => me.forget(i)
+        .Nothing => {}
+    }
+}
+
+/// Does what had to wait for a job.
+fn Jot.go_on(mut me: Jot) {
+    if me.next_folder is .Some(_) && !me.busy() && (me.dropped || me.unsaved() == 0) { me.enter() }
+    if me.notes.any({ n => n.waits() }) || me.looking.waiting() { return }
+    if std.mem.take(mut me.look_again) is .Some(path) { return me.visit(path) }
+    for i in 0..me.notes.len() {
+        if me.notes[i].again { me.notes[i].again = false; me.save(i) }
+    }
+}
+
+fn Jot.look_failed(mut me: Jot, why: str) {
+    me.problem = why.clone()
+    // Without the folder nobody can tell where these belong, so the user has to decide.
+    for n in mut me.notes { n.again = false }
+}
+
+fn Jot.listed(mut me: Jot, l: Listing) {
+    if me.folder == .Some(l.folder.clone()) {
+        if me.stale || me.notes.any({ n => n.waits() }) { me.look_again = .Some(me.path.clone()) } else { me.merge(l) }
+        return
+    }
+    me.next_folder = .Some(l.clone())
+    me.dropped = false
+}
+
+/// Goes to the folder that has waited.
+priv fn Jot.enter(mut me: Jot) {
+    let .Some(l) = std.mem.take(mut me.next_folder) else { return }
+    me.folder = .Some(l.folder.clone())
+    me.look_again = .None
+    me.notes.clear()
+    me.query.clear()
+    me.chosen.pick(.Nothing, 0) { _ => 0 }
+    me.looked_up = .None
+    me.problem.clear()
+    me.merge(l)
+}
+
+/// Takes in what is in the folder now. What the user has written stays.
+fn Jot.merge(mut me: Jot, l: Listing) {
+    let front: Option<u64> = if me.front() is .Some(i) { .Some(me.notes[i].id) } else { .None }
+    for i in 0..me.notes.len() {
+        if !l.found.any({ f => f.path == me.notes[i].file.path }) {
+            // The file is gone. What is open stays, and counts as unsaved.
+            me.notes[i].version = .None
+            me.notes[i].file.seen = 0
+            me.notes[i].file.lost = true
+        }
+        if me.notes[i].file.problem is .Some(.Changed) { me.part(i) }
+    }
+    me.notes.retain({ n => n.version is .Some(_) || n.unsaved() || n.again })
+    for f in l.found {
+        let at = me.notes.find_index({ n => n.file.path == f.path })
+        if at is .Some(i) {
+            if me.notes[i].version == .Some(f.version) { continue }
+            let same = f.body is .Text(body) && ichor.file.name_text(body) == me.notes[i].file.seen
+            if same || !me.notes[i].unsaved() {
+                me.notes[i].take(f)
+                continue
+            }
+            me.part(i)
+        }
+        let new = Note { id: me.next, file: ichor.file.TextFile.new(f.path, ichor.edit.Document.new("")) }
+        me.next += 1
+        new.take(f)
+        me.notes.push(move new)
+    }
+    me.path = l.folder.clone()
+    me.looked_up = .None
+    me.search()
+    if l.file is .Some(file) {
+        if me.notes.find_index({ n => n.file.path == file }) is .Some(i) {
+            me.choose(me.notes[i].id)
+            return me.write_in()
+        }
+        me.problem = "“${leaf(file)}” is not a Markdown file."
+    }
+    if front is .Some(id) && me.place(id) is .Some(_) { return me.open_front() }
+    if me.shown.is_empty() { me.chosen.pick(.Nothing, 0) { _ => 0 } } else { me.pick(.Only(0)) }
+}
+
+/// Gives the user's text a file of its own, because another program has changed the one it was in. That one comes in as a
+/// new note.
+priv fn Jot.part(mut me: Jot, i: u64) {
+    let old = me.notes[i].name()
+    me.notes[i].file.path = me.free_path(old, me.notes[i].ending())
+    me.notes[i].file.seen = 0
+    me.notes[i].file.lost = true
+    me.notes[i].file.problem = .None
+    me.notes[i].version = .None
+    me.problem = "Another program changed “$old”, so your text is now “${me.notes[i].name()}”."
+}
+
+/// Takes over what a file says. A text that the user has not saved stays if only the time of the file is another one.
+priv fn Note.take(mut n: Note, f: Found) {
+    n.version = .Some(f.version)
+    match f.body {
+        .Same => {}
+        .Unreadable => { n.readable = false; n.opened = false; n.body = "" }
+        .Text(body) => {
+            n.readable = true
+            n.body = body.clone()
+            let seen = ichor.file.name_text(body)
+            if n.opened && n.file.seen != seen { n.file.take(body, seen) }
+        }
+    }
+}
