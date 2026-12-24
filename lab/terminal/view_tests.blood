@@ -1,0 +1,347 @@
+/// The view of a terminal without a shell. `Term.unsent` is what the shell would hear.
+namespace lab.terminal.tests
+
+/// Room for 40 letters in each of 10 lines. Without a font a letter is 7 points wide here and a line is 19 high.
+const ROOM: ichor.Size = ichor.Size { w: 288.0, h: 198.0 }
+
+struct Desk { ui: ichor.Ui, app: lab.terminal.App }
+
+/// A terminal in which `text` was written.
+fn desk(text: str, mac: bool = true) -> Desk {
+    let d = Desk { ui: ichor.Ui.new(ROOM, 1.0, mac), app: lab.terminal.App.new(lab.terminal.Term.new(pty.WinSize.new(24, 80))) }
+    d.ui.build(mut d.app, lab.terminal.window)
+    d.write(text)
+    d
+}
+
+fn Desk.write(mut d: Desk, text: str) {
+    d.app.term.take_in(std.bytes.of_str(text))
+    d.ui.build(mut d.app, lab.terminal.window)
+}
+
+fn Desk.send(mut d: Desk, e: ichor.event.WindowEvent) { d.ui.handle(mut d.app, 0, e, lab.terminal.window) }
+
+/// What the shell would hear since the last time.
+fn Desk.heard(mut d: Desk) -> str {
+    let all = d.app.term.unsent()
+    d.app.term.out.clear()
+    all
+}
+
+fn Desk.press(mut d: Desk, name: ichor.event.KeyName, base: str = "", text: str = "", mods: ichor.event.Mods = ichor.event.Mods {}) {
+    for down in [true, false] { d.send(.Key(ichor.event.Key { down, name, base: base.clone(), text: if down { text.clone() } else { "" }, mods })) }
+}
+
+/// A point in a cell: 0.0 is its left edge, or the middle of its height.
+fn Desk.at(d: Desk, col: f32, row: f32) -> ichor.Point {
+    ichor.Point { x: lab.terminal.EDGE + col * d.app.term.cell.w, y: lab.terminal.EDGE + (row + 0.5) * d.app.term.cell.h }
+}
+
+fn Desk.mouse(mut d: Desk, kind: ichor.event.PointerKind, col: f32, row: f32, mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.send(.Pointer(ichor.event.Pointer { kind, at: d.at(col, row), mods }))
+}
+
+/// Holds the button at one place, moves to the other and lets go.
+fn Desk.drag(mut d: Desk, from: (f32, f32), to: (f32, f32), mods: ichor.event.Mods = ichor.event.Mods {}) {
+    d.mouse(.Down { button: .Left, clicks: 1 }, from.0, from.1, mods)
+    d.mouse(.Move, to.0, to.1, mods)
+    d.mouse(.Up { button: .Left }, to.0, to.1, mods)
+}
+
+fn Desk.click(mut d: Desk, col: f32, row: f32, clicks: u8) {
+    for n in 1..clicks.to_u64() + 1 {
+        d.mouse(.Down { button: .Left, clicks: n.to_u8() }, col, row)
+        d.mouse(.Up { button: .Left }, col, row)
+    }
+}
+
+/// What the key for copying puts on the clipboard, or "-".
+fn Desk.copied(mut d: Desk) -> str {
+    d.ui.copied = .None
+    d.press(.Char, "c", "", ichor.event.Mods { meta: d.ui.mac_keys, ctrl: !d.ui.mac_keys })
+    d.ui.copied.clone() ?? "-"
+}
+
+fn Desk.wheel(mut d: Desk, dy: f32, unit: ichor.event.WheelUnit = .Points) {
+    d.send(.Wheel(ichor.event.Wheel { at: d.at(2.5, 1.0), dx: 0.0, dy, unit, phase: .Moved }))
+}
+
+/// The boxes of a color behind the letters, in columns and rows: where they begin, and how large they are. The canvas
+/// that paints them counts from its own corner.
+fn Desk.boxes(mut d: Desk, color: u32) -> Vec<(f32, f32, f32, f32)> {
+    let scene = ichor.scene.Scene.new(ROOM)
+    d.ui.paint(mut scene)
+    let cell = d.app.term.cell
+    [(q.x / cell.w, q.y / cell.h, q.w / cell.w, q.h / cell.h) for q in scene.quads if q.fill is .Solid(c) && c == ichor.Color.hex(color)]
+}
+
+test "a terminal has the keyboard from the start and as many cells as fit" {
+    let d = desk("")
+    assert d.app.term.screen.cols() == 40 && d.app.term.screen.rows() == 10
+    d.send(.Commit("a"))
+    assert d.heard() == "a"
+    d.send(.Resized(ichor.event.Metrics { size: ichor.Size { w: 8.0 + 7.0 * 25.0 + 6.0, h: 8.0 + 19.0 * 4.0 + 18.0 }, scale: 1.0 }))
+    assert d.app.term.screen.cols() == 25 && d.app.term.screen.rows() == 4
+}
+
+test "every key reaches the program, also those that move the focus elsewhere" {
+    let ctrl = ichor.event.Mods { ctrl: true }
+    let shift = ichor.event.Mods { shift: true }
+    let alt = ichor.event.Mods { alt: true }
+    for mac in [true, false] {
+        let d = desk("", mac)
+        for (name, base, text, mods, want) in [
+            (ichor.event.KeyName.Char, "a", "a", ichor.event.Mods {}, "a"), (.Char, "a", "A", shift, "A"), (.Char, "é", "é", ichor.event.Mods {}, "é"), (.Char, " ", " ", ichor.event.Mods {}, " ")
+            (.Enter, "", "", ichor.event.Mods {}, "\r"), (.Tab, "", "", ichor.event.Mods {}, "\t"), (.Tab, "", "", shift, "\u{1b}[Z"), (.Escape, "", "", ichor.event.Mods {}, "\u{1b}"), (.Backspace, "", "", ichor.event.Mods {}, "\u{7f}")
+            (.Up, "", "", ichor.event.Mods {}, "\u{1b}[A"), (.Left, "", "", ctrl, "\u{1b}[1;5D"), (.Home, "", "", ichor.event.Mods {}, "\u{1b}[H"), (.Delete, "", "", ichor.event.Mods {}, "\u{1b}[3~"), (.PageUp, "", "", ichor.event.Mods {}, "\u{1b}[5~"), (.Function(5), "", "", ichor.event.Mods {}, "\u{1b}[15~")
+            (.Char, "c", "", ctrl, "\u{3}"), (.Char, "d", "", ctrl, "\u{4}"), (.Char, "b", if mac { "∫" } else { "b" }, alt, if mac { "∫" } else { "\u{1b}b" })
+        ] {
+            d.press(name, base, text, mods)
+            let got = d.heard()
+            assert got == want
+        }
+        // In a program such as `vim` the arrows are others.
+        d.write("\u{1b}[?1h")
+        d.press(.Up)
+        assert d.heard() == "\u{1b}OA"
+    }
+    // What goes with Command is for the window.
+    let d = desk("")
+    d.press(.Char, "k", "", ichor.event.Mods { meta: true })
+    assert d.heard() == ""
+}
+
+test "only a program that asked for it hears where pasted text begins and ends" {
+    let d = desk("")
+    d.send(.Paste("ls\npwd"))
+    assert d.heard() == "ls\rpwd"
+    d.write("\u{1b}[?2004h")
+    d.send(.Paste("ls\npwd"))
+    assert d.heard() == "\u{1b}[200~ls\npwd\u{1b}[201~"
+    // Text that claims to be the end of itself runs nothing.
+    d.send(.Paste("a\u{1b}[201~\nrm x"))
+    let text = d.heard()
+    assert text.ends_with("\u{1b}[201~") && std.text.split(text, "\u{1b}[201~").len() == 2
+}
+
+test "only a program that asked for it hears that the window lost the keyboard or got it" {
+    let d = desk("")
+    d.send(.Focused(false))
+    d.send(.Focused(true))
+    assert d.heard() == ""
+    d.write("\u{1b}[?1004h")
+    d.send(.Focused(false))
+    assert d.heard() == "\u{1b}[O"
+    d.send(.Focused(true))
+    assert d.heard() == "\u{1b}[I"
+}
+
+test "unfinished text of the input method shows at the cursor, and only the finished text is sent" {
+    let d = desk("ab")
+    d.send(.Compose(ichor.event.Composition { text: "にほ", from: 0, to: 6 }))
+    assert d.heard() == "" && d.ui.rect(d.ui.find(.Text, "にほ") ?? d.ui.tree.root()).x == d.at(2.0, 0.0).x
+    d.send(.Commit("日本"))
+    assert d.heard() == "日本" && d.ui.find(.Text, "にほ").is_none()
+}
+
+test "a drag, a double click and a triple click select what the key then copies" {
+    let d = desk("one two\r\ncd ~/src/a.b now\r\n漢字 end")
+    assert d.copied() == "-" && d.heard() == ""
+    d.drag((4.0, 0.0), (2.0, 1.0))
+    assert d.copied() == "two\ncd" && d.boxes(0x35507a) == [(4.0, 0.0, 36.0, 1.0), (0.0, 1.0, 2.0, 1.0)]
+    d.drag((2.0, 1.0), (4.0, 0.0))
+    assert d.copied() == "two\ncd"
+    // Half a letter counts as the nearer edge.
+    d.drag((4.4, 0.0), (6.6, 0.0))
+    assert d.copied() == "two"
+    d.click(5.5, 1.0, 2)
+    assert d.copied() == "~/src/a.b"
+    d.click(5.5, 1.0, 3)
+    assert d.copied().trim_end() == "cd ~/src/a.b now"
+    d.click(1.5, 2.0, 2)
+    assert d.copied() == "漢字"
+    // Another line does not take it away, and a click or typing does.
+    d.write("\r\nmore")
+    assert d.copied() == "漢字"
+    d.click(5.0, 0.0, 1)
+    assert d.copied() == "-"
+    d.click(5.5, 1.0, 2)
+    d.press(.Char, "x", "x")
+    assert d.heard() == "x" && d.copied() == "-"
+}
+
+test "Ctrl+C stops the program also while text is selected" {
+    let d = desk("one two", false)
+    d.click(1.0, 0.0, 2)
+    d.press(.Char, "c", "", ichor.event.Mods { ctrl: true })
+    assert d.heard() == "\u{3}" && d.ui.copied.is_none()
+}
+
+test "a selection stays on its text while the text moves up and out of sight" {
+    let d = desk("first\r\nsecond")
+    d.click(1.0, 1.0, 2)
+    for i in 0..30 { d.write("\r\n$i") }
+    assert d.copied() == "second" && d.boxes(0x35507a).is_empty()
+}
+
+/// 100 lines.
+fn hundred() -> str {
+    let s = ""
+    for i in 1..101 { s.push(if i == 1 { "1" } else { "\r\n$i" }) }
+    s
+}
+
+/// The first line that shows.
+fn Desk.top(d: Desk) -> str {
+    let s = ""
+    for r in d.app.term.shown.rows[0].runs { s.push(r.text) }
+    s.trim_end()
+}
+
+test "the wheel goes through what was written, by whole lines, and typing goes back" {
+    let d = desk(hundred())
+    assert d.top() == "91"
+    d.wheel(3.0, .Lines)
+    assert d.top() == "88"
+    // A line is 19 points high, and what is left over counts the next time.
+    d.wheel(12.0)
+    assert d.top() == "88"
+    d.wheel(12.0)
+    assert d.top() == "87"
+    d.wheel(13.0)
+    assert d.top() == "87"
+    d.wheel(2.0)
+    assert d.top() == "86"
+    d.wheel(-9000.0)
+    assert d.top() == "91"
+    d.wheel(90000.0)
+    assert d.top() == "1" && d.heard() == ""
+    // New output does not move what the user reads.
+    d.write("\r\n101")
+    assert d.top() == "1"
+    d.press(.Char, "x", "x")
+    assert d.top() == "92"
+}
+
+test "a drag past the top or the bottom goes on through what was written" {
+    let d = desk(hundred())
+    d.wheel(3.0, .Lines)
+    // Lines 88 to 97 show.
+    d.mouse(.Down { button: .Left, clicks: 1 }, 0.0, 1.0)
+    for y in [-1.0f32, -1.5, -1.0] { d.mouse(.Move, 0.0, y) }
+    d.mouse(.Up { button: .Left }, 0.0, -1.0)
+    assert d.top() == "85" && d.copied() == "85\n86\n87\n88"
+    d.mouse(.Down { button: .Left, clicks: 1 }, 0.0, 9.0)
+    for y in [10.6f32, 11.5] { d.mouse(.Move, 2.0, y) }
+    d.mouse(.Up { button: .Left }, 2.0, 11.5)
+    assert d.top() == "87" && d.copied() == "94\n95\n96"
+}
+
+test "Shift and a page key go through what was written, and only at a prompt" {
+    let shift = ichor.event.Mods { shift: true }
+    let d = desk(hundred())
+    d.press(.PageUp, "", "", shift)
+    assert d.app.term.screen.viewport_offset() > 5 && d.heard() == ""
+    d.press(.PageDown, "", "", shift)
+    assert d.app.term.screen.viewport_offset() == 0
+    d.write("\u{1b}[?1049h")
+    d.press(.PageUp, "", "", shift)
+    assert d.app.term.screen.viewport_offset() == 0 && d.heard() == "\u{1b}[5;2~"
+}
+
+test "a program that wants the mouse gets it, and Shift selects all the same" {
+    let d = desk("one two")
+    // `less` fills the window and does not ask for the mouse, so the wheel presses arrows.
+    d.write("\u{1b}[?1049h\u{1b}[Hone two")
+    d.wheel(-2.0, .Lines)
+    assert d.heard() == "\u{1b}[B\u{1b}[B"
+    d.write("\u{1b}[?1002h\u{1b}[?1006h")
+    d.wheel(1.0, .Lines)
+    assert d.heard() == "\u{1b}[<64;3;2M"
+    d.mouse(.Down { button: .Left, clicks: 1 }, 2.5, 0.0)
+    // Two steps inside one cell are no news.
+    d.mouse(.Move, 3.2, 1.0)
+    d.mouse(.Move, 3.6, 1.0)
+    d.mouse(.Up { button: .Left }, 3.6, 1.0)
+    assert d.heard() == "\u{1b}[<0;3;1M\u{1b}[<32;4;2M\u{1b}[<0;4;2m" && d.copied() == "-"
+    d.drag((0.0, 0.0), (3.0, 0.0), ichor.event.Mods { shift: true })
+    assert d.heard() == "" && d.copied() == "one"
+}
+
+test "colors, lines and the cursor are in the cells of their letters" {
+    let d = desk("ab\u{1b}[48;2;1;2;3mcd\u{1b}[0m \u{1b}[4;38;2;4;5;6mef\u{1b}[0m")
+    assert d.boxes(0x010203) == [(2.0, 0.0, 2.0, 1.0)]
+    let line = [b for b in d.boxes(0x040506) if b.2 == 2.0]
+    assert line.len() == 1 && line[0].0 == 5.0 && line[0].1 > 0.8 && line[0].1 < 1.0
+    let cursor = hex(d.app.term.screen.palette_color(.Cursor))
+    assert d.boxes(cursor).contains((7.0, 0.0, 1.0, 1.0))
+    // It is hollow while another window has the keyboard, and gone while a program hides it.
+    d.send(.Focused(false))
+    assert !d.boxes(cursor).contains((7.0, 0.0, 1.0, 1.0))
+    d.send(.Focused(true))
+    assert d.boxes(cursor).contains((7.0, 0.0, 1.0, 1.0))
+    d.write("\u{1b}[?25l")
+    assert !d.boxes(cursor).contains((7.0, 0.0, 1.0, 1.0))
+}
+
+test "reversed and hidden letters, and those in the cursor, have the colors that they should" {
+    // Dark red on dark blue, then the same reversed, then hidden.
+    let d = desk("\u{1b}[38;2;80;0;0;48;2;0;0;80mab\u{1b}[7mcd\u{1b}[0;8;38;2;0;90;0mef\u{1b}[0m")
+    assert d.boxes(0x000050).contains((0.0, 0.0, 2.0, 1.0)) && d.boxes(0x500000).contains((2.0, 0.0, 2.0, 1.0))
+    assert d.boxes(0x005a00).is_empty()
+    let (ink, back) = (d.app.term.screen.palette_color(.Cursor), d.app.term.screen.palette_color(.Background))
+    let (cursor, ground) = (hex(ink), hex(back))
+    // The cursor is on a letter in the middle of a run, and then as wide as a wide one. A letter in it has the color of
+    // the empty screen, although this one is on another ground.
+    let boxes = [("\u{1b}[2J\u{1b}[H\u{1b}[48;2;0;0;80mabc\u{1b}[0m\u{1b}[1;2H", (1.0f32, 0.0f32, 1.0f32, 1.0f32)), ("\u{1b}[2J\u{1b}[H漢字漢\u{1b}[1;3H", (2.0, 0.0, 2.0, 1.0))]
+    for (text, at) in boxes {
+        d.write(text)
+        let cell = d.app.term.cell
+        assert d.boxes(cursor).contains(at)
+        // It is the second letter both times. Without a font a wide one is a block like any other, inside a cell.
+        let inside = [b for b in d.boxes(ground) if b.3 < 1.0]
+        assert inside.len() == 1 && (inside[0].0 - lab.terminal.EDGE / cell.w - 1.1).abs() < 0.01
+    }
+}
+
+fn hex(c: vt.Rgb) -> u32 { c.r.to_u32() * 65536 + c.g.to_u32() * 256 + c.b.to_u32() }
+
+test "every letter is at the column that the program put it in" (seed: u64) {
+    // Letters of one and two cells, one with a mark, a pair that is one picture, and a frame.
+    let parts = ["a", "xy ", "漢", "e\u{301}", "\u{1f469}\u{200d}\u{1f4bb}", "─", "z"]
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 50) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(12) + 1 { text.push(parts[t.pick(parts.len())]) }
+        let d = desk(text)
+        for r in d.app.term.shown.rows[0].runs {
+            // A plain run may be part of a longer paragraph, and of equal ones only the first is found.
+            if !r.pinned || std.text.split(text, r.text).len() != 2 { continue }
+            let box = d.ui.rect(d.ui.find(.Text, r.text) ?? d.ui.tree.root())
+            if box.x != d.at(r.start_col.to_f32(), 0.0).x || box.w != (r.end_col - r.start_col).to_f32() * d.app.term.cell.w { return false }
+        }
+        true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn idle(mut d: Desk, mut scene: ichor.scene.Scene) {
+    d.ui.build(mut d.app, lab.terminal.window)
+    d.ui.paint(mut scene)
+}
+
+test "a frame in which nothing changed allocates nothing" {
+    let d = desk("one \u{1b}[31mtwo\u{1b}[0m 漢字\r\n${hundred()}")
+    let scene = ichor.scene.Scene.new(ROOM)
+    for _ in 0..3 { d.ui.build(mut d.app, lab.terminal.window); d.ui.paint(mut scene) }
+    idle(mut d, mut scene)
+    assert !scene.quads.is_empty()
+}
+
+test "typing during a flood of output is neither lost nor swapped" {
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let steps: Vec<(str, str)> = []
+    for i in 0..letters.len() { steps.push(("y", letters[i..i + 1].clone())) }
+    steps.push(("y", "\r"))
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } { play("stty -echo; yes & read a; kill $$!; echo \"<$$a>\"", steps, nothing)? }
+    assert me.term.ended && screen(me.term).contains("<$letters>")
+}
