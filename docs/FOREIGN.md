@@ -19,6 +19,7 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
 | `lab/render_failures/gpu.blood`, the `KERNELS` string | Metal Shading Language | Two small kernels, to see what Metal reports about work that fails. Evidence for `research/05-rendering.md`. |
 | `pty.c` of Blood's package `pty`, fetched and not copied | C | Starts the shell of `lab/terminal` on a pseudo-terminal: between `fork` and `exec` only a few C calls are safe, and Blood code is not among them. Only `lab/terminal` depends on it, so no app built with Ichor contains it. |
+| `site/pages.mjs`, `blume.config.ts`, `pages/index.astro`, `theme.css` | JavaScript, TypeScript, Astro, CSS | The website. Blume, which builds it, runs on Node. No app contains any of it. |
 
 These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`.
 
