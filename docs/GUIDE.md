@@ -1075,7 +1075,7 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
     match move done {
         .Ok((stamp, seen)) => {
             t.seen = seen
-            t.astray = false
+            t.left = .All
             t.text.mark_saved(stamp)
             t.saving = .Idle
             if move next is .Some(text) { t.write(mut asks, move text, false) }
@@ -1119,7 +1119,7 @@ What follows depends on the tab:
 
 - Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
 - With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
-- When the file is gone, the text stays and counts as unsaved. The same goes for a file that is suddenly empty, because `make > log` empties it long before it writes anything.
+- When the file is gone, the text stays and counts as unsaved. It also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
 
 In a test, `s.wait(1_000)` lets the pause pass, `s.finish` answers the look, and `s.leave()` and `s.come_back()` take the keyboard away and give it back.
 
