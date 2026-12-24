@@ -1,0 +1,107 @@
+/// Files that the user opens with the program from outside, from the platform to the window that gets them.
+namespace ichor.app.tests
+
+priv fn opens(at: u64, path: str) needs { ichor.platform.HeadlessControl } { ichor.platform.HeadlessControl.send(.App { at: at * 1_000, what: .OpenFiles([path.clone()]) }) }
+
+priv fn hits(at: u64, n: u32, name: ichor.event.KeyName) needs { ichor.platform.HeadlessControl } { user(at, n, .Key(ichor.event.Key { down: true, name })) }
+
+/// It opens files once the user has pressed Enter, and then shows their paths.
+struct Porch { ready: bool = false, got: Vec<str> = [] }
+
+fn porch(mut ui: ichor.Ui, mut me: Porch) {
+    try {
+        ui.on_key() { k => if k.is_press(.Enter) { me.ready = true }; true }?
+        if me.ready { ui.on_open_files() { paths => me.got.push(std.text.join(paths.to_vec(), "+")) }? }
+        ui.text(std.text.join(me.got, " "))
+    } catch { ichor.Done {} => {} }
+}
+
+/// Returns what the view got, how many letters each picture had, and whether the window was brought to the front.
+priv fn on_porch(ready: bool) -> (Vec<str>, Vec<u64>, bool) needs { ichor.platform.Platform, ichor.platform.HeadlessControl, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let letters: Vec<u64> = []
+    let end = ichor.app.run(PAPER, Porch { ready }, porch, ichor.app.Setup {}) { _, scene, _, _, _ =>
+        letters.push(scene.quads.len())
+        .Shown
+    }?
+    (end.got, letters, ichor.platform.HeadlessControl.raised().is_some())
+}
+
+test "a file that starts the program is in its first picture" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        opens(0, "/a.txt")
+        assert on_porch(true)? == (["/a.txt"], [6], true)
+    }
+}
+
+test "files wait until the view asks for them, and arrive together" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        opens(0, "/a")
+        opens(1, "/b")
+        hits(2, 1, .Enter)
+        let (got, _, raised) = on_porch(false)?
+        assert got == ["/a+/b"] && !raised
+    }
+}
+
+/// A window that may open files, and may have a question in front.
+struct Room { id: u64, opens: bool = true, asks: bool = false }
+struct Rooms { all: Vec<Room>, own: bool = false, got: Vec<(u64, str)> = [] }
+
+impl ichor.app.Windows<u64> for Rooms {
+    fn list_windows(me: Rooms, mut out: Vec<ichor.app.OpenWindow<u64>>) { for r in me.all { out.push(ichor.app.OpenWindow { at: r.id, options: PAPER }) } }
+    fn view_window(mut me: Rooms, mut ui: ichor.Ui, at: u64) {
+        let i = std.slice.find_index(me.all, { r => r.id == at }) ?? return
+        try {
+            if me.all[i].opens {
+                ui.on_open_files() { paths =>
+                    me.got.push((at, std.text.join(paths.to_vec(), "+")))
+                    if me.own { me.all.push(Room { id: me.all.len() + 1 }) }
+                }?
+            }
+            if me.all[i].asks { ui.modal("Sure?") { ui => ui.on_dismiss() { me.all[i].asks = false }? } }
+        } catch { ichor.Done {} => {} }
+    }
+    fn close_window(mut me: Rooms, at: u64) { me.all.retain { r => r.id != at } }
+}
+
+/// Returns which window got which files, and the number of the window that was brought to the front last, or 0.
+priv fn in_rooms(move me: Rooms) -> (Vec<(u64, str)>, u32) needs { ichor.platform.Platform, ichor.platform.HeadlessControl, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+    let end = ichor.app.run_windows<Rooms, u64>(move me, ichor.app.Setup {}) { _, _, _, _, _ => .Shown }?
+    (end.got, if ichor.platform.HeadlessControl.raised() is .Some(id) { id.slot + 1 } else { 0 })
+}
+
+test "the window that the user used last gets the files, if its view opens any" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        // The third opened last, and has no call.
+        opens(1, "/a")
+        user(2, 1, .Focused(true))
+        opens(3, "/b")
+        user(4, 1, .Focused(false))
+        user(4, 3, .Focused(true))
+        opens(5, "/c")
+        assert in_rooms(Rooms { all: [Room { id: 1 }, Room { id: 2 }, Room { id: 3, opens: false }] })? == ([(2, "/a"), (1, "/b"), (1, "/c")], 1)
+    }
+}
+
+test "a window with a question in front leaves the files to another one, and gets those that nobody could take" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 1, .Focused(true))
+        opens(2, "/a")
+        assert in_rooms(Rooms { all: [Room { id: 1, asks: true }, Room { id: 2 }] })? == ([(2, "/a")], 2)
+    }
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        user(1, 2, .Focused(true))
+        opens(2, "/a")
+        opens(3, "/b")
+        hits(4, 1, .Escape)
+        // The user sees the question of the second window, but has answered the one of the first.
+        assert in_rooms(Rooms { all: [Room { id: 1, asks: true }, Room { id: 2, asks: true }] })? == ([(1, "/a+/b")], 2)
+    }
+}
+
+test "a window that opens for the files comes to the front by itself" {
+    provide { ichor.platform.Platform.Headless(10), ichor.app.Tool.Off } {
+        opens(1, "/a")
+        assert in_rooms(Rooms { all: [Room { id: 1 }], own: true })? == ([(1, "/a")], 0)
+    }
+}

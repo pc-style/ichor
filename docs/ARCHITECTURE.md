@@ -64,6 +64,8 @@ Only the view of a whole window needs the `try`, because Blood does not let a st
 
 **A container can take over what Ichor does by itself.** `ui.on_wheel` hears the wheel before the container scrolls. `ui.on_resize` hears of the room inside the padding, before that is drawn. What it changes can give the container another size, so it runs at most four times in one event. Pasted text arrives as `Typed.Paste` and typed text as `Typed.Insert`, because a terminal must not run a pasted line. `Style.grid` puts text into cells of one width.
 
+**Files that the user opens from outside wait until a view can take them.** They arrive as `AppEvent.OpenFiles`, which belongs to no window, and the runtime keeps them. It hands them to `ui.on_open_files` once nothing is in front of such a call, in the window that the user used last. So files that start the app are in its first picture, and none is lost while the user signs in or answers a question.
+
 **A list draws only the rows near the viewport.** `ui.list(mut me, count, { me, i => key }) { ui, me, i => .. }` keeps no table of heights. It remembers one row in view and where that row sits, and lays out the others from there, so nothing that happens further up moves what the user reads. At its very top it holds the top instead of a row, so what comes in there shows, unless it has `follow`. With 100,000 rows a wheel step takes 0.3 ms and a jump to rows that were never shown takes 3 ms, mostly to shape their text (`lab/perf-controls`).
 
 - Two rows never share a key, and a key stays with its row when rows move.
