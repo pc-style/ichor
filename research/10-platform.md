@@ -76,6 +76,14 @@ Work that arrives late is not lost either (verified with `lab/platform_leave`, f
 - Under a dialog the entries of the program are disabled, and the Edit entries work in its name field. Jobs and frames go on. Its answer comes once, or an empty one after Cancel.
 - After a quit event under a dialog, the dialog stays. Once it was cancelled, the question about unsaved work showed, and "Save" there wrote the text and closed the window.
 
+**`types` limits a dialog in two ways, because `allowedContentTypes` fits only one of them** (verified, macOS 27.3.1, `lab/guide_photo` and `lab/platform_bar`, and with a plain Swift program where it says so):
+
+- To open, it is too loose: with txt it also takes md, py, log and csv, which macOS counts as plain text (Swift). So a delegate, `IchorChooser`, answers `panel:shouldEnableURL:` by the ending. It looks behind links and Finder aliases first, and the program gets the path of the real file. Folders stay open to the user, and packages such as an app are gray.
+- "Go to Folder" gets past the gray. `panel:validateURL:error:` stops that, and the dialog says "“b.md” is not a .png, .jpg or .jpeg file." and stays.
+- To save, `allowedContentTypes` adds the ending of the suggested name before AppKit asks about replacing a file. Without one in the suggestion, AppKit takes its own favorite, such as jpeg for jpg (Swift), so Ichor completes the suggestion first.
+- AppKit also accepts another ending of the same type, such as foo.jpeg for jpg (Swift). A test does not: there it becomes foo.jpeg.jpg.
+- When the user chooses a file, a link to it and an alias of it together, the program gets the same path three times.
+
 **Command-W and Command-M are in a Window menu of ours**, the last one in every bar. "Close" is there and not under File, because only the program knows which of its menus that is. System Settings and Calculator have it there too, TextEdit under File (verified, macOS 27.3). AppKit adds the list of windows, "Close All" and the entries for tiling by itself.
 
 Both keys go to the program before AppKit's menu sees them, and `Platform.leave_key` gives back those that nothing used or is bound to. The answer has to come inside AppKit's call, as with dropped files. Asking the program and not only its keymap keeps chords such as Command-K Command-W whole, and an `ui.on_key` that uses the key. Compared with a plain Swift app with the usual menus (verified, `lab/platform_close` and `lab/guide_files`):
