@@ -285,6 +285,20 @@ Verified on macOS 27.3 with `blood run ichor.bundle.main -- lab/guide`, which to
 - `exchange` swaps the new app for the old one in one step on APFS. A wrong entry or a broken icon leaves the old one whole and signed.
 - A zip with the mark of a download passes the mark on to the app. A double click then shows "Apple could not verify", with Move to Trash and Done. System Settings offers Open Anyway, asks once more, and then wants the password of an administrator. The satellite has no password we know, so we have not seen the app open after that.
 
+## Signing for other Macs is built, but no real certificate has tried it
+
+`blood run ichor.bundle.main -- FOLDER --notarize PROFILE` looks for the certificate, builds, signs with `codesign --options runtime --timestamp`, zips with `ditto`, sends the zip with `notarytool submit --wait`, and staples. The tests replace all tools (`pkg/bundle/bundle_tests.blood`).
+
+- The new app grows as `.Books.app.new/Books.app`. Apple's tools go by the name of the app, so it has its real one from the start.
+- `codesign` gets the SHA-1 of the certificate and not its name. Verified with a certificate we made ourselves. With a SHA-1 that it does not know, its message repeats it, so the command never shows what `codesign` or `notarytool` says when it was told who signs.
+- The command goes by `"status": "Accepted"` in the answer of `notarytool`, and not by its exit code. We found no page of Apple that says what the code is for a refused app.
+- An app with the hardened runtime opened, drew, and took keys and Japanese from the input method, without an entitlement (verified on macOS 27.3 with an ad hoc signature). It links only frameworks of the system. A zip made by `ditto` kept the signature.
+- `security find-identity -v` leaves out certificates that are not valid. We do not know whether it asks Apple about them.
+- The reworked folder was tried on macOS 27.3 without `--notarize`: a second build took the place of the first, and a build that failed left the old app whole and signed.
+- `stapler` asks Apple's server by the hash of the app (seen once, with the app of the guide, which has no answer there).
+
+Unverified, because it needs an account: whether Apple accepts the app, the form of what `notarytool` answers and logs, stapling, and the double click on a downloaded copy.
+
 ## A session can be replayed
 
 `Platform.Record` writes down every answer and event of a session as JSON, and `Platform.Replay` gives them back. A headless session replays exactly (verified, `pkg/platform/session_tests.blood`).

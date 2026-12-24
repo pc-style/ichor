@@ -1,0 +1,101 @@
+namespace ichor.bundle
+
+/// Who signs an app for other people's Macs. Neither text is ever printed, and nothing is that a tool says which was
+/// told one of them.
+pub struct Signing {
+    /// The name that the user gave to `xcrun notarytool store-credentials`. The rest is in the keychain.
+    pub profile: str
+    /// The SHA-1 of the certificate, from a user who has several.
+    pub certificate: Option<str> = .None
+}
+
+/// Reads what follows the folder on the command line. A mistake is not repeated in the message, because it can be a name.
+pub fn signing(args: [str]) -> Option<Signing> fails { Stopped } {
+    let profile: Option<str> = .None
+    let certificate: Option<str> = .None
+    let i = 0u64
+    while i < args.len {
+        let value = if i + 1 < args.len { args[i + 1].clone() } else { "" }
+        if args[i] == "--notarize" && value != "" && !value.starts_with("-") { profile = .Some(value) }
+        else if args[i] == "--certificate" && is_sha1(value) { certificate = .Some(std.text.ascii_upper_str(value)) }
+        else { fail Stopped { why: "after the folder can come --notarize with the name of your notarytool profile, and --certificate with the 40 digits and letters of a SHA-1" } }
+        i += 2
+    }
+    if profile is .Some(profile) { return .Some(Signing { profile, certificate }) }
+    if certificate.is_some() { fail Stopped { why: "--certificate goes with --notarize. Without it, the app is signed for this Mac only" } }
+    .None
+}
+
+/// The SHA-1 of the certificate to sign with. `codesign` takes it in place of the name.
+fn find_certificate(s: Signing) -> str needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let found = ask("security", ["find-identity", "-v", "-p", "codesigning"], .Capture)?
+    let all: Vec<str> = []
+    for line in found.stdout.split("\n") {
+        // Such as: 1) 0123456789ABCDEF0123456789ABCDEF01234567 "Developer ID Application: Ann Example (AB12CD34EF)"
+        if !line.contains("\"Developer ID Application: ") { continue }
+        for word in line.split(" ") {
+            if !is_sha1(word) { continue }
+            // One certificate can be in two keychains.
+            if !all.contains(word) { all.push(word.clone()) }
+            break
+        }
+    }
+    if s.certificate is .Some(one) {
+        if !all.contains(one) { fail Stopped { why: "your keychain has no valid \"Developer ID Application\" certificate with the SHA-1 after --certificate" } }
+        return one.clone()
+    }
+    if all.is_empty() { fail Stopped { why: "your keychain has no valid \"Developer ID Application\" certificate. Apple gives one to members of its Developer Program" } }
+    if all.len() > 1 {
+        fail Stopped { why: "your keychain has ${all.len()} \"Developer ID Application\" certificates. Name one with --certificate and the SHA-1 before it in: security find-identity -v -p codesigning" }
+    }
+    all[0].clone()
+}
+
+priv fn is_sha1(text: str) -> bool {
+    text.len == 40 && std.bytes.of_str(text).all({ b => is_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' })
+}
+
+/// Signs the app. Without a certificate it needs no key, and only keeps macOS from calling a downloaded app damaged.
+fn sign(app: str, certificate: Option<str>) needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let .Some(certificate) = certificate else {
+        run("codesign", ["--force", "--sign", "-", app.clone()], .Capture)?
+        return
+    }
+    // Apple takes only an app with the hardened runtime and the time from its own server. Ichor needs no entitlement.
+    let out = ask("codesign", ["--force", "--options", "runtime", "--timestamp", "--sign", certificate.clone(), app.clone()], .Capture)?
+    if !went_well(out) { fail Stopped { why: "codesign could not sign with your certificate. What it said is not shown, because it can name you. To see it, make the app without --notarize and sign that by hand" } }
+}
+
+/// What `notarytool submit` answers.
+@derive(std.Json)
+priv struct Verdict { id: str, status: str }
+
+/// What `notarytool log` answers. Without a problem, `issues` is null.
+@derive(std.Json)
+priv struct Log { issues: Option<Vec<Issue>> = .None }
+
+@derive(std.Json)
+priv struct Issue { path: Option<str> = .None, message: str }
+
+/// Has Apple check the app, and puts the answer into it, so that a Mac without a network can read it too.
+fn notarize(app: str, zip: str, s: Signing) needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    // This is how Apple says to pack an app. Another way can lose links and with them the signature.
+    run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app.clone(), zip.clone()], .Capture)?
+    let sent = ask("xcrun", ["notarytool", "submit", zip.clone(), "--keychain-profile", s.profile.clone(), "--wait", "--output-format", "json"], .Capture)?
+    let verdict = std.json.decode<Verdict>(sent.stdout) catch {
+        std.json.Bad { .. } => fail Stopped { why: "notarytool did not get an answer from Apple. What it said is not shown, because it can name you. See for yourself with: xcrun notarytool history --keychain-profile YOUR-PROFILE" }
+    }
+    if verdict.status != "Accepted" { fail Stopped { why: "Apple did not accept the app (${verdict.status})${problems(verdict.id, s)?}" } }
+    run("xcrun", ["stapler", "staple", app.clone()], .Capture)?
+}
+
+/// What Apple found, one problem on each line, or how to ask for it.
+priv fn problems(id: str, s: Signing) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let said = ask("xcrun", ["notarytool", "log", id.clone(), "--keychain-profile", s.profile.clone()], .Capture)?
+    let log = std.json.decode<Log>(said.stdout) catch { std.json.Bad { .. } => Log {} }
+    let out = ""
+    if log.issues is .Some(all) {
+        for i in all { out.push("\n  ${if i.path is .Some(p) { "$p: " } else { "" }}${i.message}") }
+    }
+    if out == "" { ". See why with: xcrun notarytool log $id --keychain-profile YOUR-PROFILE" } else { ":$out" }
+}
