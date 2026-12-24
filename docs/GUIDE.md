@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
+- `ui.editor` takes several carets, but no drag selects a column of text, and no key puts a caret into the line above or below. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
@@ -26,7 +26,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://ampcode.com/@pcstyle/ichor ichor
@@ -258,9 +258,13 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 **For code, set `indent` to what Tab writes**, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter begins the new line as far in as the one before. Without a selection, Tab writes spaces up to the next column. **To leave the editor with the keyboard, press Escape and then Tab** or Shift+Tab. Anything else that the user does there gives Tab back to the text. Nobody can guess that, so say it where your users look for help. `me.text.indent("    ")` does the same as Tab, for a menu.
 
+**The user can write in several places at once.** A click with Option, or Alt on Linux, adds a caret or takes away the one that is there. Cmd+D, or Ctrl+D on Linux, selects the word at the caret, and each further press adds the next place that reads exactly the same. What the user then types, deletes, indents or pastes happens at every caret, and one undo takes it back everywhere. A copy of several selections has a line for each, and a paste with as many lines as there are carets gives one to each. Escape goes back to the first caret before it goes outwards.
+
+For a menu, `me.text.select_next()` does what Cmd+D does. `me.text.place(byte, add: true)` adds a caret, `me.text.carets()` lists them all, and `me.text.selection()` is the newest. That is the one that the view follows and a screen reader hears. If your app binds Cmd+D to an action of its own, the editor does not get it.
+
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
 
@@ -643,6 +647,8 @@ A map, a chart or a terminal draws its own content, for example in a `ui.canvas`
 
 - `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
 - `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
+- `ui.cell_size(font: .Mono, text_size: 13.0)` is the room for one letter with `grid: true`. Divide what `on_resize` says by it to learn how many columns and lines fit.
+- `ui.focus_on(me.to_map)` gives this container the keyboard once for each `me.to_map.focus()`. To have it from the start, make that call where you make the state. A container that takes no keys is left alone.
 - `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
 - `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
@@ -1495,7 +1501,7 @@ If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a
 
 If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
 
-The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
 
 ### What people see who download it
 

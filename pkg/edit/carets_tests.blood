@@ -1,0 +1,391 @@
+/// Several carets against a plain list of characters.
+namespace ichor.edit_tests
+
+priv const CELLS: [str; 6] = ["a", "b", "é", " ", ",", "\n"]
+priv const BREAK: u64 = 5
+priv const SPACE: u64 = 3
+
+/// The carets are between the cells, in the order in which they were added.
+@derive(Eq)
+priv struct Many { cells: Vec<u64>, all: Vec<(u64, u64)> }
+
+priv fn ends(s: (u64, u64)) -> (u64, u64) { (std.num.min(s.0, s.1), std.num.max(s.0, s.1)) }
+
+priv fn text_of(cells: [u64]) -> str {
+    let out = ""
+    for c in cells { out.push(CELLS[c]) }
+    out
+}
+
+priv fn Many.byte(m: Many, i: u64) -> u32 { text_of(m.cells[0..i]).len().to_u32() }
+priv fn Many.ends_line(m: Many, i: u64) -> bool { i == m.cells.len() || m.cells[i] == BREAK }
+priv fn Many.is_word(m: Many, i: u64) -> bool { m.cells[i] < SPACE }
+priv fn Many.is_space(m: Many, i: u64) -> bool { i < m.cells.len() && m.cells[i] == SPACE }
+priv fn Many.start(m: Many, i: u64) -> u64 { let k = i; while k > 0 && m.cells[k - 1] != BREAK { k -= 1 }; k }
+priv fn Many.end(m: Many, i: u64) -> u64 { let k = i; while !m.ends_line(k) { k += 1 }; k }
+
+priv fn Many.reach(m: Many, from: u64, by: ichor.edit.Step) -> u64 {
+    let (i, n) = (from, m.cells.len())
+    match by {
+        .Back => i.saturating_sub(1)
+        .Forward => std.num.min(i + 1, n)
+        .Start => m.start(i)
+        .End => m.end(i)
+        .WordBack => {
+            while i > 0 && !m.is_word(i - 1) { i -= 1 }
+            while i > 0 && m.is_word(i - 1) { i -= 1 }
+            i
+        }
+        .WordForward => {
+            while i < n && !m.is_word(i) { i += 1 }
+            while i < n && m.is_word(i) { i += 1 }
+            i
+        }
+    }
+}
+
+/// Makes one of the first two that meet, until none do.
+priv fn Many.join(mut m: Many) {
+    // The newest selection in each says which way it goes, so each keeps the number of the one that it has that from.
+    let lead: Vec<u64> = [if m.all[i].0 == m.all[i].1 { 0 } else { i + 1 } for i in 0..m.all.len()]
+    loop {
+        let met: Option<(u64, u64)> = .None
+        let order = m.order()
+        for n in 1..order.len() {
+            let ((a, b), (c, d)) = (ends(m.all[order[n - 1]]), ends(m.all[order[n]]))
+            if met is .None && (c < b || c == b && (a == b || c == d)) { met = .Some((std.num.min(order[n - 1], order[n]), std.num.max(order[n - 1], order[n]))) }
+        }
+        let (k, j) = met ?? return
+        let ((a, b), (c, d)) = (ends(m.all[k]), ends(m.all[j]))
+        let one = if lead[k] > lead[j] { m.all[k] } else { m.all[j] }
+        m.all[j] = if one.1 < one.0 { (std.num.max(b, d), std.num.min(a, c)) } else { (std.num.min(a, c), std.num.max(b, d)) }
+        lead[j] = std.num.max(lead[j], lead[k])
+        let _ = try m.all.remove(k)
+        let _ = try lead.remove(k)
+    }
+}
+
+/// Which carets come first in the text.
+priv fn Many.order(m: Many) -> Vec<u64> {
+    let all = [(ends(m.all[k]).0, ends(m.all[k]).1, k) for k in 0..m.all.len()]
+    all.sort();
+    [it.2 for it in all]
+}
+
+/// Cuts `cuts[k]` out of the text for caret `k` and writes `adds[k]` where that began. Returns whether anything changed.
+priv fn Many.change(mut m: Many, cuts: Vec<(u64, u64)>, adds: Vec<Vec<u64>>) -> bool {
+    let out: Vec<u64> = []
+    let all = m.all.clone()
+    let order = [(cuts[k].0, cuts[k].1, k) for k in 0..cuts.len()]
+    order.sort()
+    for i in 0..m.cells.len() + 1 {
+        for (from, _, k) in order {
+            if from != i { continue }
+            for c in adds[k] { out.push(c) }
+            all[k] = (out.len(), out.len())
+        }
+        if i < m.cells.len() && !cuts.any({ it => it.0 <= i && i < it.1 }) { out.push(m.cells[i]) }
+    }
+    let changed = cuts.any({ it => it.0 < it.1 }) || adds.any({ it => !it.is_empty() })
+    if !changed { return false }
+    m.cells = move out
+    m.all = move all
+    m.join()
+    true
+}
+
+priv fn Many.selections(m: Many) -> Vec<(u64, u64)> { [ends(s) for s in m.all] }
+
+/// The next place that reads like the newest selection and overlaps none, or the words around the carets.
+priv fn Many.next(mut m: Many) -> bool {
+    if m.all.any({ s => s.0 == s.1 }) {
+        let found = false
+        for k in 0..m.all.len() {
+            let i = m.all[k].1
+            if m.all[k].0 != i { continue }
+            let (a, b) = (i, i)
+            while a > 0 && m.is_word(a - 1) { a -= 1 }
+            while b < m.cells.len() && m.is_word(b) { b += 1 }
+            if a < b { m.all[k] = (a, b); found = true }
+        }
+        m.join()
+        return found
+    }
+    let (from, to) = ends(m.all[m.all.len() - 1])
+    let n = to - from
+    for by in 0..m.cells.len() {
+        let x = (to + by) % m.cells.len()
+        if x + n > m.cells.len() || m.cells[x..x + n] != m.cells[from..to] || m.selections().any({ s => s.0 < x + n && x < s.1 }) { continue }
+        m.all.push((x, x + n))
+        return true
+    }
+    false
+}
+
+/// Moves lines in by two spaces, or out, or writes spaces up to the next even column at each caret.
+priv fn Many.indent(mut m: Many, back: bool) -> bool {
+    let whole = back || m.all.any({ s => !(ends(s).0 == ends(s).1 || m.start(ends(s).1) == m.start(ends(s).0) && (ends(s).0 > m.start(ends(s).0) || ends(s).1 < m.end(ends(s).1))) })
+    if !whole {
+        // One after the other, from the first on.
+        for k in m.order() {
+            let (from, to) = ends(m.all[k])
+            let n = 2 - (from - m.start(from)) % 2
+            let cells = m.cells[0..from].to_vec()
+            for _ in 0..n { cells.push(SPACE) }
+            for i in to..m.cells.len() { cells.push(m.cells[i]) }
+            m.cells = move cells
+            m.all[k] = (from + n, from + n)
+            for j in 0..m.all.len() { if j != k && ends(m.all[j]).0 >= to { m.all[j] = (m.all[j].0 + n + from - to, m.all[j].1 + n + from - to) } }
+        }
+        m.join()
+        return true
+    }
+    let starts: Vec<u64> = []
+    for i in 0..m.cells.len() + 1 {
+        if i > 0 && m.cells[i - 1] != BREAK { continue }
+        let end = m.end(i)
+        let takes = m.selections().any({ s => i <= s.1 && s.0 <= end && !(s.0 < s.1 && s.1 == i && s.0 < i) })
+        if takes && (if back { m.is_space(i) } else { i < end }) { starts.push(i) }
+    }
+    if starts.is_empty() { return false }
+    let old = m.all.clone()
+    let cells: Vec<u64> = []
+    let moved: Vec<u64> = []
+    let gone: u64 = 0
+    for i in 0..m.cells.len() + 1 {
+        if starts.contains(i) { if back { gone = if m.is_space(i + 1) { 2 } else { 1 } } else { cells.push(SPACE); cells.push(SPACE) } }
+        moved.push(cells.len())
+        if gone > 0 { gone -= 1 } else if i < m.cells.len() { cells.push(m.cells[i]) }
+    }
+    m.cells = move cells
+    for k in 0..old.len() {
+        let (from, to) = ends(old[k])
+        // From the start of a line on it still takes in the whole line.
+        let a = moved[from] - (if from < to && !back && starts.contains(from) { 2 } else { 0 })
+        m.all[k] = if old[k].0 <= old[k].1 { (a, moved[to]) } else { (moved[to], a) }
+    }
+    m.join()
+    true
+}
+
+priv fn same(m: Many, d: ichor.edit.Document) -> bool {
+    let want = [ichor.buffer.Selection { anchor: m.byte(s.0), caret: m.byte(s.1) } for s in m.all]
+    d.read() == text_of(m.cells) && d.carets() == want[..] && d.older.len() + 1 == want.len()
+}
+
+test "several carets do what each of them would do alone, and one undo takes it back for all" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 400) { mut t => many_alike(mut t) }
+}
+
+priv fn some_cells(mut t: std.Tape, most: u64) -> Vec<u64> { [t.pick(CELLS.len()) for _ in 0..t.pick(most + 1)] }
+
+priv fn many_alike(mut t: std.Tape) -> bool {
+    let steps = [ichor.edit.Step.Back, .Forward, .WordBack, .WordForward, .Start, .End]
+    let m = Many { cells: some_cells(mut t, 30), all: [(0, 0)] }
+    let d = ichor.edit.Document.new(text_of(m.cells))
+    t.show("text", text_of(m.cells))
+    let past: Vec<(Many, Many)> = []
+    let undone: Vec<(Many, Many)> = []
+    for _ in 0..t.pick(30) {
+        let was = m.clone()
+        let edited = false
+        let n = m.all.len()
+        match t.pick(16) {
+            0 | 1 | 2 | 3 => {
+                let (i, extend) = (t.pick(m.cells.len() + 1), t.pick(3) == 0)
+                t.show("add at", i)
+                t.show("extend", extend)
+                d.place(m.byte(i), extend: extend, add: true)
+                if extend { m.all[n - 1].1 = i } else { m.all.push((i, i)) }
+                m.join()
+            }
+            4 => {
+                let (i, extend) = (t.pick(m.cells.len() + 1), t.pick(3) == 0)
+                t.show("place at", i)
+                d.place(m.byte(i), extend: extend)
+                m.all = [(if extend { m.all[n - 1].0 } else { i }, i)]
+            }
+            5 | 6 => {
+                let (by, extend) = (steps[t.pick(6)], t.pick(2) == 0)
+                let back = by is .Back | .WordBack | .Start
+                t.show("go", by)
+                t.show("extend", extend)
+                d.go(by, extend)
+                for s in mut m.all {
+                    let (from, to) = ends(s)
+                    let start = if extend { s.1 } else if back { from } else { to }
+                    let at = if !extend && from != to && by is .Back | .Forward { start } else { was.reach(start, by) }
+                    s = (if extend { s.0 } else { at }, at)
+                }
+                m.join()
+            }
+            7 | 8 => {
+                // As many lines as carets, now and then.
+                let new = some_cells(mut t, 3)
+                if t.pick(3) == 0 {
+                    new.clear()
+                    for k in 0..n { if k > 0 { new.push(BREAK) }; for c in some_cells(mut t, 2) { if c != BREAK { new.push(c) } } }
+                }
+                let pasted = t.pick(2) == 0
+                t.show(if pasted { "paste" } else { "insert" }, text_of(new))
+                if pasted { d.paste(text_of(new)) } else { d.insert(text_of(new), t.pick(2) == 0) }
+                let lines: Vec<Vec<u64>> = [[]]
+                for c in new { if c == BREAK { lines.push([]) } else { lines[lines.len() - 1].push(c) } }
+                let adds = [new.clone() for _ in 0..n]
+                if lines.len() == n && pasted && new.len() != 1 {
+                    let order = m.order()
+                    for k in 0..n { adds[order[k]] = lines[k].clone() }
+                }
+                edited = m.change(m.selections(), adds)
+            }
+            9 => {
+                let indented = t.pick(2) == 0
+                t.show("enter", indented)
+                d.insert_break(indented)
+                let cuts = m.selections()
+                let adds: Vec<Vec<u64>> = [[BREAK] for _ in 0..n]
+                if indented { for k in 0..n {
+                    let start = m.start(cuts[k].0)
+                    let i = start
+                    while i < cuts[k].0 && m.cells[i] == SPACE { adds[k].push(m.cells[i]); i += 1 }
+                    if i == cuts[k].0 { cuts[k].0 = start }
+                } }
+                edited = m.change(cuts, adds)
+            }
+            10 => {
+                let by = steps[t.pick(6)]
+                t.show("delete", by)
+                let cuts = m.selections()
+                for k in 0..n {
+                    let at = cuts[k].0
+                    if at != cuts[k].1 { continue }
+                    let to = m.reach(at, by)
+                    if to == at { to = m.reach(at, if by is .Back | .WordBack | .Start { .Back } else { .Forward }) }
+                    cuts[k] = ends((at, to))
+                }
+                edited = m.change(cuts, [[] for _ in 0..n])
+                if d.delete(by) != edited { return false }
+            }
+            11 => {
+                let back = t.pick(2) == 0
+                t.show("indent, back", back)
+                d.indent("  ", back)
+                edited = m.indent(back)
+            }
+            12 => {
+                t.show("next", n)
+                if d.select_next() != m.next() { return false }
+            }
+            13 => {
+                t.show("back to one", n)
+                if d.keep_first() != (n > 1) { return false }
+                m.all.truncate(1)
+            }
+            14 => {
+                t.show("undo", past.len())
+                if d.undo() != !past.is_empty() { return false }
+                if past.is_empty() { continue }
+                let k = past.len() - 1
+                while !same(past[k].0, d) { if k == 0 { return false }; k -= 1 }
+                undone.push((past[k].0.clone(), past[past.len() - 1].1.clone()))
+                past.truncate(k)
+                m = undone[undone.len() - 1].0.clone()
+                continue
+            }
+            _ => {
+                t.show("redo", undone.len())
+                if d.redo() != !undone.is_empty() { return false }
+                if (try undone.pop()) is .Ok(step) {
+                    m = step.1.clone()
+                    if !same(m, d) { return false }
+                    past.push(step)
+                }
+                continue
+            }
+        }
+        if !same(m, d) {
+            t.show("want", "${text_of(m.cells)} ${m.all}")
+            t.show("got", "${d.read()} ${[(s.anchor, s.caret) for s in d.carets()]}")
+            return false
+        }
+        // In the order of the text, and without the carets that have nothing selected.
+        let (parts, any) = ("", false)
+        for k in m.order() {
+            let (a, b) = ends(m.all[k])
+            if a == b { continue }
+            if any { parts.push("\n") }
+            parts.push(text_of(m.cells[a..b]))
+            any = true
+        }
+        if d.selected_text() != parts || d.has_selection() != any { t.show("copies", d.selected_text()); return false }
+        if edited {
+            past.push((move was, m.clone()))
+            undone.clear()
+        }
+    }
+    true
+}
+
+priv fn all_of(d: ichor.edit.Document) -> Vec<(u32, u32)> { [(s.anchor, s.caret) for s in d.carets()] }
+
+test "no caret gets between a letter and its accent" {
+    let d = ichor.edit.Document.new("e e\u{301} e")
+    // The one in the middle is another letter.
+    assert d.select_next() && all_of(d) == [(0, 1)]
+    assert d.select_next() && all_of(d) == [(0, 1), (6, 7)]
+    assert !d.select_next()
+    let d = ichor.edit.Document.new("\u{301}a\n\u{301}b")
+    d.place(4, add: true)
+    d.insert("e", true)
+    assert d.read() == "e\u{301}a\ne\u{301}b" && all_of(d) == [(3, 3), (8, 8)]
+}
+
+test "the first caret is as it was before there were others" {
+    for before in [false, true] {
+        let (d, alone) = (ichor.edit.Document.new("one two"), ichor.edit.Document.new("one two"))
+        d.place(3, before: before)
+        alone.place(3, before: before)
+        d.place(5, before: !before, add: true)
+        let other = ichor.edit.Document.new("one two")
+        other.place(3, before: !before)
+        other.place(5, before: !before, add: true)
+        assert d != alone && d != other && d.keep_first() && d == alone
+    }
+}
+
+test "of two selections that touch, the newest is taken away" {
+    let d = ichor.edit.Document.new("one two")
+    d.place(0)
+    d.place(3, extend: true)
+    d.place(6, add: true)
+    d.place(3, extend: true, add: true)
+    assert all_of(d) == [(0, 3), (6, 3)] && d.drop_caret(3) && all_of(d) == [(0, 3)]
+    assert !d.drop_caret(3)
+}
+
+test "a change by the program moves all carets along, and a text that is replaced keeps the newest" {
+    let d = ichor.edit.Document.new("one two")
+    d.place(1)
+    d.place(5, add: true)
+    d.edit([ichor.buffer.Edit { at: 0, add: "x" }])
+    assert d.read() == "xone two" && all_of(d) == [(2, 2), (6, 6)]
+    assert d.undo() && all_of(d) == [(1, 1), (5, 5)]
+    d.replace("one! two")
+    assert all_of(d) == [(6, 6)]
+}
+
+test "the way to the next note begins at the newest caret, which is then the only one" {
+    let d = ichor.edit.Document.new("one two")
+    assert d.put_notes([ichor.edit.Note { from: 2, to: 3 }, ichor.edit.Note { from: 5, to: 6 }], d.stamp())
+    d.place(0)
+    d.place(4, add: true)
+    assert d.go_to_note() && all_of(d) == [(5, 5)]
+}
+
+test "a paste gives each caret its line also in a text with the line breaks of Windows" {
+    let d = ichor.edit.Document.new("a\r\nb")
+    d.place(3)
+    d.place(0, add: true)
+    d.paste("1\n2")
+    assert d.read() == "1a\r\n2b"
+}

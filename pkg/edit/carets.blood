@@ -1,0 +1,320 @@
+/// Several carets in one document. Each command works out what every caret does from the same text, and the buffer makes
+/// one change of it, so one undo takes back the step for all. A document with one caret comes through none of this.
+namespace ichor.edit
+
+/// A caret with the other end of its selection. `before` says that it belongs to the text before it.
+@derive(Copy)
+struct Spot { anchor: u32, caret: u32, before: bool }
+
+/// What one caret changes: the text from `from` to `to` becomes `add`.
+struct Swap { from: u32, to: u32, add: str }
+
+fn Spot.ends(s: Spot) -> (u32, u32) { if s.anchor < s.caret { (s.anchor, s.caret) } else { (s.caret, s.anchor) } }
+
+/// All carets in the order in which they were added. The last is the newest: the view follows it, and `selection` returns
+/// it.
+pub fn Document.carets(d: Document) -> [ichor.buffer.Selection] from { d } { d.carets.view_of() }
+
+/// Goes back to the caret that was there first. Returns whether there were several. `ui.editor` does this for Escape.
+pub fn Document.keep_first(mut d: Document) -> bool {
+    if d.carets.len() == 1 { return false }
+    d.before = d.older[0]
+    d.carets.truncate(1)
+    d.older.clear()
+    d.went += 1
+    d.shown = .None
+    true
+}
+
+/// Takes away the newest caret that is at a place or has it selected, unless it is the only one. Returns whether it did.
+fn Document.drop_caret(mut d: Document, at: u32) -> bool {
+    let spots = d.spots()
+    let k = spots.len()
+    while spots.len() > 1 && k > 0 {
+        k -= 1
+        let (from, to) = spots[k].ends()
+        if at < from || at > to { continue }
+        d.put_spots([spots[j] for j in 0..spots.len() if j != k])
+        d.shown = .None
+        return true
+    }
+    false
+}
+
+/// Selects the word that the caret is in. When something is selected, it adds a caret that selects the next place which
+/// reads the same, and goes on at the start of the text after the last one. Returns whether there was a word or such a
+/// place. `ui.editor` does this for Ctrl+D, or Command+D on macOS.
+pub fn Document.select_next(mut d: Document) -> bool {
+    let spots = d.spots()
+    let (bare, any) = (false, false)
+    for s in mut spots {
+        if s.anchor != s.caret { continue }
+        bare = true
+        let (from, to) = d.word_near(s.caret)
+        if from == to { continue }
+        s = Spot { anchor: from, caret: to, before: true }
+        any = true
+    }
+    if bare {
+        if any { d.put_spots(spots); d.went += 1; d.shown = .None }
+        return any
+    }
+    let (from, to) = d.selected()
+    let what = d.part_text(from, to)
+    // From behind the newest one to the end, and then from the start.
+    let at = to
+    let round = false
+    loop {
+        let found = d.buffer.text().find(what, at)
+        if found is .None || round && found is .Some(x) && x >= from {
+            if round { return false }
+            round = true
+            at = 0
+            continue
+        }
+        let x = found ?? return false
+        let end = x + to - from
+        let taken: Option<u32> = .None
+        for s in spots { if s.ends().0 < end && x < s.ends().1 { taken = .Some(s.ends().1) } }
+        if taken is .Some(past) { at = past; continue }
+        // Not the letter of an accent, for example.
+        if d.settled(x) != x || d.settled(end) != end { at = x + 1; continue }
+        spots.push(Spot { anchor: x, caret: end, before: true })
+        d.put_spots(spots)
+        d.went += 1
+        d.shown = .None
+        return true
+    }
+}
+
+/// The word that ends or begins at a place or is around it, or nothing.
+priv fn Document.word_near(mut d: Document, at: u32) -> (u32, u32) {
+    let p = d.buffer.text().place(at)
+    let start = d.look_at(p.line)
+    for before in [false, true] {
+        let (from, to) = word_at(d.scratch, p.column, before)
+        if from < to && kind_at(d.scratch, from.to_u64()) is .Word { return (start + from, start + to) }
+    }
+    (at, at)
+}
+
+fn Document.part_text(d: Document, from: u32, to: u32) -> str {
+    let out = ""
+    out.reserve((to - from).to_u64())
+    d.buffer.text().read(from, to, mut out)
+    out
+}
+
+fn Document.spot(d: Document, k: u64) -> Spot {
+    let s = d.carets[k]
+    Spot { anchor: s.anchor, caret: s.caret, before: if k == d.older.len() { d.before } else { d.older[k] } }
+}
+
+fn Document.spots(d: Document) -> Vec<Spot> { [d.spot(k) for k in 0..d.carets.len()] }
+
+/// Puts carets in place of all that there are. Those that meet become one.
+fn Document.put_spots(mut d: Document, spots: Vec<Spot>) {
+    let all = joined(spots)
+    d.carets.clear()
+    d.older.clear()
+    for k in 0..all.len() {
+        d.carets.push(ichor.buffer.Selection { anchor: all[k].anchor, caret: all[k].caret })
+        if k + 1 < all.len() { d.older.push(all[k].before) } else { d.before = all[k].before }
+    }
+}
+
+/// Which of `spots` come first in the text.
+priv fn in_order(spots: Vec<Spot>) -> Vec<u64> {
+    let all: Vec<(u32, u32, u64)> = [(spots[k].ends().0, spots[k].ends().1, k) for k in 0..spots.len()]
+    all.sort();
+    [it.2 for it in all]
+}
+
+/// Selections that overlap, or an empty one with what it is at the end of.
+priv struct Joint { from: u32, to: u32, newest: u64, lead: Option<u64> }
+
+/// Those that overlap become one, and so does a caret with the selection that it is at the end of. Two selections that
+/// only touch stay two. The one takes the place of the newest of them in the list, and its caret is at the end where the
+/// newest that has something selected has its own.
+priv fn joined(spots: Vec<Spot>) -> Vec<Spot> {
+    let all: Vec<Joint> = []
+    for k in in_order(spots) {
+        let (from, to) = spots[k].ends()
+        let lead: Option<u64> = if from < to { .Some(k) } else { .None }
+        let n = all.len()
+        if n > 0 && (from < all[n - 1].to || from == all[n - 1].to && (from == to || all[n - 1].from == all[n - 1].to)) {
+            all[n - 1].to = std.num.max(all[n - 1].to, to)
+            all[n - 1].newest = std.num.max(all[n - 1].newest, k)
+            if lead.is_some() && !(all[n - 1].lead is .Some(j) && j > k) { all[n - 1].lead = lead }
+            continue
+        }
+        all.push(Joint { from, to, newest: k, lead })
+    }
+    all.sort_by_key({ it => it.newest })
+    let out: Vec<Spot> = []
+    for it in all {
+        let back = it.lead is .Some(k) && spots[k].caret < spots[k].anchor
+        let (anchor, caret) = if back { (it.to, it.from) } else { (it.from, it.to) }
+        out.push(Spot { anchor, caret, before: if caret == spots[it.newest].caret { spots[it.newest].before } else { !back } })
+    }
+    out
+}
+
+/// Changes one part of the text for each caret, in the order of `carets`, and puts each caret behind its own. Where two
+/// parts overlap, the later one begins where the earlier one ends. Returns whether there was anything to change.
+fn Document.change_all(mut d: Document, parts: Vec<Swap>, how: ichor.buffer.Kind) -> bool {
+    let order: Vec<(u32, u32, u64)> = [(parts[k].from, parts[k].to, k) for k in 0..parts.len()]
+    order.sort()
+    let edits: Vec<ichor.buffer.Edit> = []
+    let ends: Vec<u32> = Vec.filled(parts.len(), 0u32)
+    let (done, added, cut) = (0u32, 0u32, 0u32)
+    for (_, _, k) in order {
+        let from = std.num.max(parts[k].from, done)
+        let to = std.num.max(parts[k].to, from)
+        let n = parts[k].add.len().to_u32()
+        if from < to || n > 0 { edits.push(ichor.buffer.Edit { at: from, cut: to - from, add: parts[k].add.clone() }) }
+        added += n
+        ends[k] = from - cut + added
+        cut += to - from
+        done = to
+    }
+    if edits.is_empty() { return false }
+    d.buffer.apply(edits, how, mut d.carets)
+    d.shown = .None
+    d.move_notes()
+    let spots: Vec<Spot> = []
+    for at in ends {
+        let to = d.settled(at)
+        spots.push(Spot { anchor: to, caret: to, before: true })
+    }
+    d.put_spots(spots)
+    d.buffer.put_carets(d.carets)
+    true
+}
+
+/// Keeps every caret at a place where one can be, after a change that was not theirs.
+fn Document.carry_all(mut d: Document, move spots: Vec<Spot>) {
+    for s in mut spots {
+        s.anchor = d.settled(s.anchor)
+        s.caret = d.settled(s.caret)
+    }
+    d.put_spots(spots)
+    d.buffer.put_carets(d.carets)
+}
+
+/// `insert` for several carets. With `share`, as many lines as there are carets go to one each.
+fn Document.insert_all(mut d: Document, new: str, how: ichor.buffer.Kind, share: bool) {
+    let new = if is_plain(new) { new.clone() } else { with_breaks(new, d.buffer.text().line_break()) }
+    let spots = d.spots()
+    let lines: Vec<str> = []
+    if share {
+        let from: u64 = 0
+        let at: u64 = 0
+        let bytes: [u8] = new
+        while at < bytes.len {
+            let end = at
+            if bytes[at] == '\n' {
+                if at > from && bytes[at - 1] == '\r' { end -= 1 }
+                lines.push(new[from..end].clone())
+                from = at + 1
+            }
+            at += 1
+        }
+        lines.push(new[from..].clone())
+    }
+    let parts: Vec<Swap> = [Swap { from: s.ends().0, to: s.ends().1, add: "" } for s in spots]
+    let n: u64 = 0
+    for k in in_order(spots) {
+        parts[k].add = if lines.len() == spots.len() { lines[n].clone() } else { new.clone() }
+        n += 1
+    }
+    let _ = d.change_all(parts, how)
+}
+
+fn Document.break_all(mut d: Document, indented: bool) {
+    let parts: Vec<Swap> = []
+    for s in d.spots() {
+        let (from, to) = s.ends()
+        let (at, new) = d.line_break_at(from, indented)
+        parts.push(Swap { from: at, to, add: move new })
+    }
+    let _ = d.change_all(parts, .Typing)
+}
+
+/// Deletes what is selected, and for a caret without a selection what is between it and its place in `to`.
+fn Document.delete_all(mut d: Document, to: Vec<u32>, back: bool) -> bool {
+    let spots = d.spots()
+    let parts: Vec<Swap> = []
+    for k in 0..spots.len() {
+        let (from, end) = d.part_to_delete(spots[k], to[k], back)
+        parts.push(Swap { from, to: end, add: "" })
+    }
+    d.change_all(parts, if back { .DeleteBack } else { .DeleteForward })
+}
+
+/// `indent` for several carets. `step` goes in at each if none has whole lines selected. Otherwise all of their lines
+/// move, and a line with several carets moves once.
+fn Document.indent_all(mut d: Document, step: str, back: bool) {
+    let spots = d.spots()
+    let order = in_order(spots)
+    let whole = back
+    for s in spots { if !d.is_within_line(s) { whole = true } }
+    if !whole {
+        let parts: Vec<Swap> = [Swap { from: s.ends().0, to: s.ends().1, add: "" } for s in spots]
+        // The line as it will be up to where it is read, because what goes in there moves the columns behind it.
+        let (built, line, upto) = ("", std.u32.MAX, 0u32)
+        for k in order {
+            let p = d.buffer.text().place(parts[k].from)
+            let start = d.look_at(p.line)
+            if p.line != line {
+                built.clear()
+                line = p.line
+                upto = 0
+            }
+            built.push(d.scratch[upto.to_u64()..p.column.to_u64()])
+            let new = to_next_column(built, step)
+            built.push(new)
+            upto = parts[k].to - start
+            parts[k].add = move new
+        }
+        let _ = d.change_all(parts, .Other)
+        return
+    }
+    let edits: Vec<ichor.buffer.Edit> = []
+    let next: u32 = 0
+    for k in order {
+        let (first, last) = d.lines_of_spot(spots[k])
+        for line in std.num.max(first, next)..last + 1 { if d.edit_of_line(line, step, back) is .Some(e) { edits.push(move e) } }
+        next = std.num.max(next, last + 1)
+    }
+    if edits.is_empty() { return }
+    let now: Vec<Spot> = []
+    for s in spots {
+        let (from, to) = s.ends()
+        // From the start of a line on it still takes in the whole line.
+        let keeps = from < to && d.buffer.text().place(from).column == 0
+        let to_from = place_after(edits, from, keeps)
+        let to_end = place_after(edits, to, false)
+        now.push(if s.anchor <= s.caret { Spot { anchor: to_from, caret: to_end, ..s } } else { Spot { anchor: to_end, caret: to_from, ..s } })
+    }
+    d.buffer.apply(edits, .Other, mut d.carets)
+    d.shown = .None
+    d.move_notes()
+    d.carry_all(move now)
+}
+
+/// What the carets have selected, from the first in the text to the last, with a line break between two of them. One that
+/// has nothing selected does not count.
+fn Document.all_selected_text(d: Document) -> str {
+    let out = ""
+    let any = false
+    let spots = d.spots()
+    for k in in_order(spots) {
+        let (from, to) = spots[k].ends()
+        if from == to { continue }
+        if any { out.push(d.buffer.text().line_break()) }
+        d.buffer.text().read(from, to, mut out)
+        any = true
+    }
+    out
+}
