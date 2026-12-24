@@ -233,7 +233,7 @@ Layout and drawing:
 - In a grid, columns after Arabic can still shift, and an ambiguous character such as ① is shrunk to one cell.
 - Fractions need the `frac` feature turned on. A fraction slash alone does not start one as it does in HarfBuzz (verified with 1⁄2 in Inter), and a font's `numr` and `dnom` forms are not used.
 - Right-to-left text mirrors brackets and other characters that have a mirrored partner in Unicode. A font's own mirrored glyphs for the rest (`rtlm`) are not used.
-- A `Ui` label has one style, and cannot turn on `grid`.
+- A `Ui` label has one style. `ui.paragraph` has several. Both can turn on `grid`.
 
 HarfBuzz 15 places some stacked marks differently from 10.2. We match 10.2, and did not find out whether the change is deliberate.
 

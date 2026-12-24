@@ -73,6 +73,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refus
 
 `main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
 
+For a title that follows the state, such as the name of the open file, the view calls `ui.window_title(me.file)`. It counts instead of the `title` in the options for as long as every run of the view calls it. A test reads it with `s.see(.Window, "notes.txt")`.
+
 The program is a package, and this is all of its `package.blood`. Give yours another `name`, and change `entry` together with the `namespace` in `main.blood`:
 
 ```blood lab/guide_window/package.blood
@@ -638,6 +640,15 @@ pub fn card(mut ui: ichor.Ui, body: (mut ichor.Ui) -> () fails E) fails E {
 ```
 
 With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because Blood calls no block that can fail inside another one. A handler such as that of a button makes the block one that can fail.
+
+### A box that does everything itself
+
+A map, a chart or a terminal draws its own content, for example in a `ui.canvas`, and also has to work out for itself what other controls leave to Ichor. These calls belong to the container around them, like `ui.on_key`:
+
+- `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
+- `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
+- `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
+- `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
 ### Light and dark
 
