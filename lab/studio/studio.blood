@@ -1,6 +1,16 @@
 /// What is open in the editor, and what the user can do with it.
 namespace studio
 
+/// What a file has left of the text that was read from it or written into it.
+@derive(Copy, Eq, Hash)
+enum Left {
+    All
+    /// It is empty, and most likely a program is about to write into it.
+    Nothing
+    /// The file itself is gone.
+    Gone
+}
+
 /// A file in a tab.
 @derive(Eq, Hash)
 struct Tab {
@@ -9,6 +19,10 @@ struct Tab {
     text: ichor.edit.Document
     /// Names what the file said when it was last read or written.
     seen: u64 = 0
+    /// Names the file as the last look found it. See `mark_of`.
+    mark: u64 = 0
+    /// Unless it is all, the whole text counts as unsaved.
+    left: Left = .All
     /// The answer is why the file could not be read. Nobody can edit the text before it is here.
     reading: ichor.work.Fetch<Option<str>> = .Idle
     /// The answer is why the file could not be saved. It stays until the next try. Nobody gives this job up, because
@@ -33,6 +47,10 @@ pub struct Studio {
     /// The paths of all files in the folder, for the palette.
     names: Vec<str> = []
     listing: ichor.work.Fetch<bool> = .Idle
+    /// Looking at the open files for what other programs did.
+    watching: ichor.work.Fetch<bool> = .Idle
+    /// The window has the keyboard.
+    awake: bool = false
     /// The user is choosing another folder.
     choosing: bool = false
     /// How wide the files are.
@@ -111,7 +129,10 @@ fn Tab.write(mut t: Tab, mut asks: ichor.work.Asks<Job>, move text: str, over: b
 }
 
 /// Whether all of the text is in the file, or on its way there.
-fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.text.is_saved() } }
+fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.is_saved() } }
+
+/// Whether the file has this text, as far as anybody knows.
+fn Tab.is_saved(t: Tab) -> bool { t.left is .All && t.text.is_saved() }
 
 fn Tab.save_state(t: Tab) -> ichor.Saving { match t.saving { .Idle => .Idle, .Waiting(_) => .Running, .Ready(_) => .Failed } }
 
@@ -121,6 +142,7 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
     match move done {
         .Ok((stamp, seen)) => {
             t.seen = seen
+            t.left = .All
             t.text.mark_saved(stamp)
             t.saving = .Idle
             if move next is .Some(text) { t.write(mut asks, move text, false) }
@@ -162,6 +184,10 @@ impl ichor.work.Program<Job, Reply> for Studio {
                 me.names = move names
                 me.finder.forget()
             }
+            .Checked(news) => if me.watching.land(ticket, true) {
+                for n in move news { me.take_news(move n) }
+                me.watch(PAUSE)
+            }
             .Looked(found) => {
                 let problem: Option<str> = if found is .Err(why) { .Some(why.clone()) } else { .None }
                 if me.opening.land(ticket, problem) { if found is .Ok(folder) { me.show_folder(folder) } } else { me.files.land(mut me.asks, ticket, found) }
@@ -170,12 +196,18 @@ impl ichor.work.Program<Job, Reply> for Studio {
                 let i = std.slice.find_index(me.tabs, { t => t.reading.awaits(ticket) }) ?? return
                 match move found {
                     .Ok(file) => me.take_in(i, move file)
-                    .Err(why) => me.tabs[i].reading = .Ready(.Some(move why))
+                    // A text that is here stays, whatever has become of its file.
+                    .Err(why) => if me.tabs[i].seen == 0 { me.tabs[i].reading = .Ready(.Some(move why)) } else {
+                        me.tabs[i].reading = .Ready(.None)
+                        me.tabs[i].lose(move why)
+                    }
                 }
+                me.watch(PAUSE)
             }
             .Wrote(done) => {
                 if std.slice.find_index(me.tabs, { t => t.saving.awaits(ticket) }) is .Some(i) {
                     me.tabs[i].end_save(mut me.asks, move done)
+                    me.watch(PAUSE)
                     if me.closing == .Some(me.tabs[i].id) && me.tabs[i].is_safe() { me.drop_tab(i) }
                     return
                 }
@@ -197,6 +229,7 @@ fn Studio.take_in(mut me: Studio, i: u64, move file: File) {
     let new = me.tabs[i].seen == 0
     me.tabs[i].seen = seen
     me.tabs[i].reading = .Ready(.None)
+    me.tabs[i].agree()
     if new { me.tabs[i].text = move text } else {
         me.tabs[i].text.replace(text.read())
         me.tabs[i].text.mark_saved(me.tabs[i].text.stamp())
