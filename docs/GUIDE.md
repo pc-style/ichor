@@ -1125,6 +1125,10 @@ A `git checkout` or a formatter can change a file while it is open in your app. 
 ui.on_active() { active =>
     me.awake = active
     me.watch(0)
+    if active {
+        me.files.follow(mut me.asks)
+        me.renew_names()
+    } else { me.names_old = true }
 }?
 ```
 
@@ -1150,6 +1154,10 @@ What follows depends on the tab:
 - Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
 - With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
 - When the file is gone, the text stays and counts as unsaved. It also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
+
+**The tree looks only when the window gets the keyboard.** `me.files.follow` has a worker read the folders that are open, and a closed one is read when it opens. This is one job for all of them, so a file that the user opens meanwhile does not wait behind a hundred others. A row keeps its key as long as its file is there, so what is open, chosen and in view stays. A folder that could not be read is left out of the answer and keeps its rows. When nothing has changed, nothing is drawn.
+
+**The names in the palette wait until somebody needs them.** Finding them takes a walk through all folders. So the app only notes that the window was away, and `me.renew_names` reads them again when the palette opens the next time. Until the answer is here, the palette finds the old ones.
 
 In a test, `s.wait(1_000)` lets the pause pass, `s.finish` answers the look, and `s.leave()` and `s.come_back()` take the keyboard away and give it back.
 
