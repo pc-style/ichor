@@ -137,6 +137,147 @@ test "text longer than the field scrolls to keep the caret in sight" {
     assert d.caret() == .Some(0.0)
 }
 
+/// Lets the pointer rest at `x` until nothing is due. Returns how wide the part of the selection in sight is, and how many
+/// times the drag went on.
+priv fn Writer.rest(mut d: Writer, shown: str, x: f32) -> (f32, u64) {
+    let now: u64 = 0
+    d.point(shown, .Move, x)
+    let steps: u64 = 0
+    while d.ui.next_wake() is .Some(at) && steps < 100 {
+        assert at > now && at - now <= 50_000_000
+        now = at
+        d.ui.wake(mut d.me, at, form)
+        steps += 1
+    }
+    d.ui.rebase(now)
+    let marked = d.drawn(MARKED, 15.0)
+    (if marked.is_empty() { 0.0 } else { marked[0].w }, steps)
+}
+
+/// What is selected, as Copy hands it out.
+priv fn Writer.selected(mut d: Writer) -> str {
+    d.ui.copied = .None
+    d.ask("c")
+    d.ui.copied.clone() ?? ""
+}
+
+test "a drag beyond the edge of a field goes on while the pointer rests there, up to the end of the text" {
+    let long = "0123456789".repeat(20)
+    let d = writer(Form { name: long.clone() })
+    d.click(long, 0.0)
+    d.press(.Home)
+    d.point(long, down(), 10.0)
+    d.point(long, .Move, 99.0)
+    assert d.ui.next_wake() is .None && d.selected().len() == 18
+    // The letter at the edge is wider than what the caret leaves of it, so the caret alone would not bring the next.
+    let (wide, steps) = d.rest(long, 100.0)
+    assert d.selected() == long[2..] && wide > 95.0
+    assert steps > 20 && steps < 60
+    // Above or below, there is nothing to go on to.
+    let box = d.ui.rect(field_of(d, long))
+    d.send(mouse(.Move, box.x + 50.0, box.y + 200.0))
+    assert d.ui.next_wake() is .None
+    let (_, steps) = d.rest(long, -1.0)
+    assert d.selected() == "01" && steps > 20 && steps < 60
+    // A hand that is not quite still does not put it off, and letting go ends it.
+    d.point(long, .Move, 100.0)
+    let due = d.ui.next_wake()
+    d.ui.handle(mut d.me, 20_000_000, mouse(.Move, box.x + 101.0, box.y + 5.0), form)
+    assert due == .Some(50_000_000) && d.ui.next_wake() == due
+    d.point(long, .Up { button: .Left }, 100.0)
+    assert d.ui.next_wake() is .None
+}
+
+test "a resting drag of words goes on by words, and one that has all of the text or none does not" {
+    let words = "one two ".repeat(20)
+    let d = writer(Form { name: words.clone() })
+    d.click(words, 0.0)
+    d.press(.Home)
+    d.point(words, down(2), 22.0)
+    let _ = d.rest(words, 104.0)
+    assert d.selected() == words[4..]
+    d.point(words, .Up { button: .Left }, 104.0)
+    // After three clicks everything stays selected. The text moves so that the user sees the rest of it.
+    d.point(words, down(3), 50.0)
+    for x in [-5.0f32, 105.0] {
+        let (_, steps) = d.rest(words, x)
+        assert steps > 20 && steps < 60 && d.selected() == words
+    }
+    d.point(words, .Up { button: .Left }, 105.0)
+    // A text that fits has nothing to go on to.
+    d.me.city = "short"
+    d.ui.build(mut d.me, form)
+    d.point("short", down(), 5.0)
+    assert d.rest("short", 120.0) == (20.0, 0)
+    d.point("short", .Up { button: .Left }, 5.0)
+    // The name in an empty field is not its text.
+    d.me.name = ""
+    d.me.wide = 10.0
+    d.ui.build(mut d.me, form)
+    d.point("Name", down(), 5.0)
+    d.point("Name", .Move, 12.0)
+    assert d.ui.kept(0).pull is .None
+}
+
+test "in a secret field a resting drag goes on up to the last dot" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Vault { password: "p\u{E9}ssword".repeat(20) }
+    ui.build(mut me, vault)
+    vault_click(mut ui, mut me, 5.0)
+    ui.handle(mut me, 0, key(ichor.event.Key { down: true, name: .Home }), vault)
+    ui.handle(mut me, 0, mouse(down(), 6.0, 5.0), vault)
+    ui.handle(mut me, 0, mouse(.Move, 104.0, 5.0), vault)
+    let steps: u64 = 0
+    while ui.next_wake() is .Some(at) && steps < 200 {
+        ui.wake(mut me, at, vault)
+        steps += 1
+    }
+    assert steps > 20 && steps < 200
+    ui.handle(mut me, ui.now, mouse(.Up { button: .Left }, 104.0, 5.0), vault)
+    ui.handle(mut me, ui.now, key(ichor.event.Key { down: true, name: .Backspace }), vault)
+    assert me.password == "p"
+}
+
+/// A field in a box that shows only 80 points of it.
+fn cut_form(mut ui: ichor.Ui, mut me: Form) {
+    try {
+        ui.column(text_size: 10.0, width: .Fixed(80.0), height: .Fixed(40.0), scroll_x: true) { ui =>
+            ui.field("Name", mut me.name, style: ichor.Style { width: .Fixed(130.0) })?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a drag goes on at the edge of what shows of the field" {
+    let ui = ichor.Ui.new(WINDOW)
+    let me = Form { name: "0123456789".repeat(40) }
+    ui.build(mut me, cut_form)
+    ui.handle(mut me, 0, mouse(down(), 10.0, 5.0), cut_form)
+    ui.handle(mut me, 0, mouse(.Move, 79.0, 5.0), cut_form)
+    assert ui.kept(0).pull is .None
+    ui.handle(mut me, 0, mouse(.Move, 80.0, 5.0), cut_form)
+    assert ui.kept(0).pull is .Some(_)
+}
+
+test "a resting drag is over when its field is disabled or loses the focus" {
+    let long = "0123456789".repeat(20)
+    let d = writer(Form { name: long.clone() })
+    d.point(long, down(), 10.0)
+    d.point(long, .Move, 105.0)
+    assert d.ui.next_wake().is_some()
+    d.me.locked = true
+    d.ui.build(mut d.me, form)
+    d.ui.wake(mut d.me, 50_000_000, form)
+    assert d.ui.next_wake() is .None
+    d.point(long, .Up { button: .Left }, 105.0)
+    // The other field does not go on instead.
+    d.me = Form { name: long.clone(), city: "abcdefghij".repeat(20) }
+    d.ui.build(mut d.me, form)
+    d.point(long, down(), 10.0)
+    d.press(.Tab)
+    d.point(long, .Move, 105.0)
+    assert d.ui.kept(0).pull is .None
+}
+
 test "the caret starts at the end of the text, and a press puts it where the pointer is" {
     let d = writer(Form { name: "0123456789", city: "abc", wide: 30.0 })
     let row = d.ui.tree.id_at(d.ui.tree.first_child(field_of(d, "0123456789").slot))
