@@ -26,7 +26,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://ampcode.com/@pcstyle/ichor ichor
@@ -945,7 +945,7 @@ ui.on_action(Act.SaveAs) { me.naming = true }?
 
 `bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
 
-**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing.
+**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing. Ctrl-Cmd-F and Globe-F switch full screen. macOS takes these two before `ui.on_key` hears them, unless an entry of your own menus shows the key.
 
 An app that needs one of these keys binds it, for example Cmd-W to close a tab. The key is then the app's, also while there is no tab to close, and the user closes the window by its button or from the Window menu. Give the action an entry in the menu bar as well. Otherwise "Close" still shows Cmd-W next to it.
 
@@ -1502,7 +1502,7 @@ If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a
 
 If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
 
-The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
 
 ### What people see who download it
 
