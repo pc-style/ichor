@@ -1,32 +1,38 @@
 namespace lab.render_metal
 
+/// Why the GPU did not draw.
+priv struct Refused { reason: str }
+/// Nanoseconds for one picture. On Linux the time of the GPU counts from the moment it gets the work.
+@derive(Copy)
+priv struct Cost { encode_ns: u64, gpu_ns: u64 }
+
 priv fn save(path: str, p: ichor.render.Picture) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
     std.sys.Fs.write(path, image.png_encode(image.Image { w: p.w, h: p.h, pixels: p.pixels.clone() })?)?
 }
 
-/// Draws `s` with both renderers and reports how far apart the pictures are.
-priv fn compare(name: str, mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene, u: ichor.scene.TextureUpdates, scale: f32)
-    needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, image.Error, ichor.render.MetalError }
+/// Draws `s` with the CPU and the GPU and reports how far apart the pictures are.
+priv fn compare(name: str, draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene, u: ichor.scene.TextureUpdates, scale: f32)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, image.Error, Refused }
 {
-    compare_with(mut ichor.scene.DrawList.new(), name, mut gpu, mut cpu, s, u, scale)?
+    compare_with(mut ichor.scene.DrawList.new(), name, draw, mut cpu, s, u, scale)?
 }
 
 /// Like `compare`, with a list that may have drawn other frames before.
-priv fn compare_with(mut d: ichor.scene.DrawList, name: str, mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene, u: ichor.scene.TextureUpdates, scale: f32)
-    needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, image.Error, ichor.render.MetalError }
+priv fn compare_with(mut d: ichor.scene.DrawList, name: str, draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene, u: ichor.scene.TextureUpdates, scale: f32)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, image.Error, Refused }
 {
     d.build(s, scale)
     let want = ichor.render.Picture {}
     let got = ichor.render.Picture {}
     cpu.update(u)
     cpu.render(s, d, mut want)
-    let _ = gpu.render(s, d, u, mut got)?
+    let _ = draw(s, d, u, mut got)?
     let exact = got.difference(want, 0)
     let one = got.difference(want, 1)
     let drawn = want.difference(ichor.render.Picture.new(want.w, want.h), 0).beyond
     std.sys.Stdio.write_out("$name: ${want.w} x ${want.h}, $drawn pixels drawn, largest difference ${exact.largest} of 255 at (${exact.x}, ${exact.y}), ${exact.beyond} pixels differ, ${one.beyond} by more than 1\n")?
     save(".amp/in/artifacts/$name-cpu.png", want)?
-    save(".amp/in/artifacts/$name-metal.png", got)?
+    save(".amp/in/artifacts/$name-gpu.png", got)?
 }
 
 /// Boxes and letters that have one color at every pixel, which the shaders draw without any work for each, and a
@@ -64,26 +70,26 @@ priv fn wide(mut s: ichor.scene.Scene) {
 }
 
 /// Compares that scene with the CPU, and with what the same GPU draws when every box is whole.
-priv fn split(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene) needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, image.Error, ichor.render.MetalError } {
+priv fn split(draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, mut cpu: ichor.render.CpuRenderer, s: ichor.scene.Scene) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, image.Error, Refused } {
     let nothing = ichor.scene.TextureUpdates.new()
     for (name, scale) in [("wide-boxes", 2.0f32), ("wide-boxes-1.5x", 1.5), ("wide-boxes-1x", 1.0)] {
-        compare(name, mut gpu, mut cpu, s, nothing, scale)?
+        compare(name, draw, mut cpu, s, nothing, scale)?
         let d = ichor.scene.DrawList.new()
         let (apart, whole) = (ichor.render.Picture {}, ichor.render.Picture {})
         d.build(s, scale)
         let plain: u32 = 0
         for b in d.batches { if b.kind is .Plain { plain += b.count } }
-        let _ = gpu.render(s, d, nothing, mut apart)?
+        let _ = draw(s, d, nothing, mut apart)?
         d.build_in_order(s, scale)
-        let _ = gpu.render(s, d, nothing, mut whole)?
+        let _ = draw(s, d, nothing, mut whole)?
         let off = apart.difference(whole, 0)
-        std.sys.Stdio.write_out("$name: with $plain middles drawn apart, ${off.beyond} pixels differ from whole boxes on Metal, by at most ${off.largest}\n")?
+        std.sys.Stdio.write_out("$name: with $plain middles drawn apart, ${off.beyond} pixels differ from whole boxes on the GPU, by at most ${off.largest}\n")?
     }
 }
 
 /// Cuts and fades the blocks: by a clip that ends between pixels, by a rounded one, and in a group. The first
 /// two also have a clip along pixels inside the other and around it.
-priv fn cuts(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRenderer) needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, image.Error, ichor.render.MetalError } {
+priv fn cuts(draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, mut cpu: ichor.render.CpuRenderer) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, image.Error, Refused } {
     let s = ichor.scene.Scene.new(ichor.Size {})
     let nothing = ichor.scene.TextureUpdates.new()
     let even = ichor.Rect { x: 12.0, y: 6.0, w: 70.0, h: 45.0 }
@@ -95,7 +101,7 @@ priv fn cuts(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRende
         blocks(mut s, s.clipped(inside, ichor.Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, ichor.scene.Corners {}))
         let around = s.clipped(s.translated(at, 230.0, 0.0), ichor.Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }, ichor.scene.Corners {})
         blocks(mut s, s.clipped(around, r, radii))
-        compare(name, mut gpu, mut cpu, s, nothing, 2.0)?
+        compare(name, draw, mut cpu, s, nothing, 2.0)?
     }
     s.begin(ichor.Size { w: 360.0, h: 80.0 })
     let at = s.translated(ichor.scene.ScopeId.window(), 10.0, 10.0)
@@ -106,12 +112,12 @@ priv fn cuts(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRende
     s.begin_group(0.7)
     blocks(mut s, s.clipped(s.translated(at, 230.0, 0.0), even, ichor.scene.Corners {}))
     s.end_group()
-    compare("group-of-blocks", mut gpu, mut cpu, s, nothing, 2.0)?
+    compare("group-of-blocks", draw, mut cpu, s, nothing, 2.0)?
 }
 
 /// Shows real icon files, each twice, in frames that keep the coverage of the one before: still, moved by
 /// a whole pixel, and by a part of one.
-priv fn icons(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRenderer) needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, std.Malformed, image.Error, ichor.render.MetalError, ichor.scene.SvgError } {
+priv fn icons(draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, mut cpu: ichor.render.CpuRenderer) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, image.Error, Refused, ichor.scene.SvgError } {
     let files: Vec<ichor.scene.Scene> = []
     for name in ["lucide-settings", "lucide-palette", "lucide-git-branch", "feather-layers", "heroicons-cog-6-tooth", "mdi-home", "phosphor-bell-ringing-duotone", "tabler-brand-github", "octicons-mark-github-16"] {
         files.push(ichor.scene.Scene.svg(std.sys.Fs.read_text("lab/render_icons/icons/$name.svg")?)?)
@@ -127,28 +133,28 @@ priv fn icons(mut gpu: ichor.render.MetalRenderer, mut cpu: ichor.render.CpuRend
                 s.place(at, files[i], .Some(ichor.Color.hex(if row == 0 { 0xffffff } else { 0x33aaff })))
             }
         }
-        compare_with(mut d, name, mut gpu, mut cpu, s, nothing, 2.0)?
+        compare_with(mut d, name, draw, mut cpu, s, nothing, 2.0)?
     }
 }
 
 /// Gives the GPU the textures of a scene that is about to be timed.
-priv fn load(mut gpu: ichor.render.MetalRenderer, u: ichor.scene.TextureUpdates) needs { ichor.render.MetalCalls } fails { ichor.render.MetalError } {
+priv fn load(draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, u: ichor.scene.TextureUpdates) fails { Refused } {
     let s = ichor.scene.Scene.new(ichor.Size { w: 1.0, h: 1.0 })
     let d = ichor.scene.DrawList.new()
     d.build(s, 1.0)
     let out = ichor.render.Picture {}
-    let _ = gpu.render(s, d, u, mut out)?
+    let _ = draw(s, d, u, mut out)?
 }
 
 /// Times warm frames of a large scene: what the CPU does to make one, and what the GPU does to draw it.
-priv fn time(name: str, mut gpu: ichor.render.MetalRenderer, u: ichor.scene.TextureUpdates, fill: (mut ichor.scene.Scene) -> ())
-    needs { std.sys.Stdio, ichor.render.MetalCalls } fails { std.sys.IoError, ichor.render.MetalError }
+priv fn time(name: str, draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>, u: ichor.scene.TextureUpdates, fill: (mut ichor.scene.Scene) -> ())
+    needs { std.sys.Stdio } fails { std.sys.IoError, Refused }
 {
     let s = ichor.scene.Scene.new(ichor.Size {})
     let d = ichor.scene.DrawList.new()
     let out = ichor.render.Picture {}
     let nothing = ichor.scene.TextureUpdates.new()
-    load(mut gpu, u)?
+    load(draw, u)?
     let best: [u64; 4] = [std.u64.MAX; 4]
     let filled: u64 = 0
     let drawn: u64 = 0
@@ -160,7 +166,7 @@ priv fn time(name: str, mut gpu: ichor.render.MetalRenderer, u: ichor.scene.Text
         filled = std.perf.heap_allocs() - before
         d.build(s, 2.0)
         let c = std.perf.now_ns()
-        let t = gpu.render(s, d, nothing, mut out)?
+        let t = draw(s, d, nothing, mut out)?
         drawn = std.perf.heap_allocs() - before - filled
         best[0] = std.num.min(best[0], b - a)
         best[1] = std.num.min(best[1], c - b)
@@ -170,60 +176,78 @@ priv fn time(name: str, mut gpu: ichor.render.MetalRenderer, u: ichor.scene.Text
     std.sys.Stdio.write_out("$name at ${out.w} x ${out.h}: fill ${best[0] / 1000} us, plan ${best[1] / 1000} us, encode ${best[2] / 1000} us, GPU ${best[3] / 1000} us, ${[b.count for b in d.batches].fold(0u32) { a, n => a + n }} instances, ${d.slots.len()} slots, ${d.batches.len()} draw calls, $filled allocations to fill, $drawn to plan and draw\n")?
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, ichor.render.MetalError, ichor.text.FontError } {
+priv fn run(draw: (ichor.scene.Scene, ichor.scene.DrawList, ichor.scene.TextureUpdates, mut ichor.render.Picture) -> Result<Cost, Refused>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, Refused, ichor.text.FontError } {
     std.sys.Fs.make_dir_all(".amp/in/artifacts")?
-    let start = std.perf.now_ns()
-    let gpu = ichor.render.MetalRenderer.new()?
-    defer ichor.render.MetalRenderer.release(move gpu)
-    std.sys.Stdio.write_out("shaders compiled in ${(std.perf.now_ns() - start) / 1_000_000} ms\n")?
     let cpu = ichor.render.CpuRenderer.new()
     let nothing = ichor.scene.TextureUpdates.new()
     let s = ichor.scene.Scene.new(ichor.Size {})
     lab.render_gallery.paint(mut s)
-    compare("gallery", mut gpu, mut cpu, s, lab.render_gallery.textures(), 2.0)?
-    compare("gallery-1x", mut gpu, mut cpu, s, nothing, 1.0)?
-    compare("gallery-1.5x", mut gpu, mut cpu, s, nothing, 1.5)?
-    cuts(mut gpu, mut cpu)?
+    compare("gallery", draw, mut cpu, s, lab.render_gallery.textures(), 2.0)?
+    compare("gallery-1x", draw, mut cpu, s, nothing, 1.0)?
+    compare("gallery-1.5x", draw, mut cpu, s, nothing, 1.5)?
+    cuts(draw, mut cpu)?
     wide(mut s)
-    split(mut gpu, mut cpu, s)?
+    split(draw, mut cpu, s)?
     let font = std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")?
     let mail = open_inbox(font.clone())?
     mail.paint(mut s)
-    compare("inbox", mut gpu, mut cpu, s, mail.textures, 2.0)?
+    compare("inbox", draw, mut cpu, s, mail.textures, 2.0)?
     let ui = ichor.Ui.new(lab.first_view.WINDOW, 2.0)
     ui.opened_look(.Some(.Dark))
     ui.add_font(.Sans, 400, move font)?
     let app = lab.first_view.start()
     ui.build(mut app, ichor.view)
     ui.paint(mut s)
-    compare("first-view", mut gpu, mut cpu, s, ui.textures, 2.0)?
+    compare("first-view", draw, mut cpu, s, ui.textures, 2.0)?
     ui.textures.clear()
     // The next picture only adds glyphs to the atlas page that this one made.
     if ui.find(.Button, "Done") is .Some(id) { let _ = ui.click(mut app, id, ichor.view) }
     if ui.find(.Button, "Add") is .Some(id) { let _ = ui.click(mut app, id, ichor.view) }
     ui.paint(mut s)
-    compare("first-view-clicked", mut gpu, mut cpu, s, ui.textures, 2.0)?
+    compare("first-view-clicked", draw, mut cpu, s, ui.textures, 2.0)?
     ui.textures.clear()
     s.begin(ichor.Size { w: 64.0, h: 32.0 })
-    compare("empty", mut gpu, mut cpu, s, nothing, 2.0)?
-    icons(mut gpu, mut cpu)?
+    compare("empty", draw, mut cpu, s, nothing, 2.0)?
+    icons(draw, mut cpu)?
 
     // The timed runs name texels up to 800 across, and four images.
     let sheet = ichor.scene.TextureUpdates.new()
     sheet.create(ichor.scene.TextureId.mask_page(0), 1024, 1024)
     for i in 0..4u32 { sheet.create(ichor.scene.TextureId.image(i), 24, 24) }
     let glyphs = lab.render_cost.line()
-    time("10,000 quads in a grid", mut gpu, sheet) { mut s => lab.render_cost.grid(mut s) }?
-    time("10,000 quads in a pile", mut gpu, sheet) { mut s => lab.render_cost.pile(mut s) }?
-    time("the grid and 20,000 glyphs", mut gpu, sheet) { mut s => lab.render_cost.grid(mut s); lab.render_cost.page(mut s, glyphs) }?
-    time("the busy screen", mut gpu, sheet) { mut s => lab.render_cost.app(mut s, glyphs) }?
-    time("the gallery", mut gpu, lab.render_gallery.textures()) { mut s => lab.render_gallery.paint(mut s) }?
+    time("10,000 quads in a grid", draw, sheet) { mut s => lab.render_cost.grid(mut s) }?
+    time("10,000 quads in a pile", draw, sheet) { mut s => lab.render_cost.pile(mut s) }?
+    time("the grid and 20,000 glyphs", draw, sheet) { mut s => lab.render_cost.grid(mut s); lab.render_cost.page(mut s, glyphs) }?
+    time("the busy screen", draw, sheet) { mut s => lab.render_cost.app(mut s, glyphs) }?
+    time("the gallery", draw, lab.render_gallery.textures()) { mut s => lab.render_gallery.paint(mut s) }?
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, ichor.render.MetalError, ichor.text.FontError } {
-    if !(std.os.target() is .MacOs) {
-        std.sys.Stdio.write_out("Metal needs a Mac.\n")?
-        return
-    }
-    provide { ichor.render.MetalCalls } { run()? }
+priv fn on_metal() needs { std.sys.Stdio, std.sys.Fs, ichor.render.MetalCalls } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, Refused, ichor.text.FontError } {
+    let start = std.perf.now_ns()
+    let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail Refused { reason } }
+    defer ichor.render.MetalRenderer.release(move gpu)
+    std.sys.Stdio.write_out("Metal, ready in ${(std.perf.now_ns() - start) / 1_000_000} ms\n")?
+    run() { s, d, u, mut out =>
+        match try gpu.render(s, d, u, mut out) {
+            .Ok(t) => .Ok(Cost { encode_ns: t.encode_ns, gpu_ns: t.gpu_ns })
+            .Err(e) => .Err(Refused { reason: e.reason.clone() })
+        }
+    }?
+}
+
+priv fn on_vulkan() needs { std.sys.Stdio, std.sys.Fs, ichor.vulkan.VulkanCalls } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, Refused, ichor.text.FontError } {
+    let start = std.perf.now_ns()
+    let gpu = ichor.vulkan.VulkanRenderer.new() catch { ichor.vulkan.VulkanError { reason } => fail Refused { reason } }
+    defer ichor.vulkan.VulkanRenderer.release(move gpu)
+    std.sys.Stdio.write_out("Vulkan, ready in ${(std.perf.now_ns() - start) / 1_000_000} ms\n")?
+    run() { s, d, u, mut out =>
+        match try gpu.render(s, d, u, mut out) {
+            .Ok(t) => .Ok(Cost { encode_ns: t.encode_ns, gpu_ns: t.wait_ns })
+            .Err(e) => .Err(Refused { reason: e.reason.clone() })
+        }
+    }?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, ichor.scene.SvgError, image.Error, Refused, ichor.text.FontError } {
+    if std.os.target() is .MacOs { provide { ichor.render.MetalCalls } { on_metal()? } } else { provide { ichor.vulkan.VulkanCalls } { on_vulkan()? } }
 }

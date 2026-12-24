@@ -265,6 +265,16 @@ The same programs ran on macOS 15.8.5 and 26.7.4 as on 27.3.1, on virtual Macs w
 - **Packing an app needs Xcode 16.3 or newer**, also on macOS 15. With 15.4 to 16.2, `blood build --release` works and `--lto full` fails with `undefined value '@llvm.fshr.i64'`: Blood calls that function without a declaration, which only newer versions of clang accept.
 - Not tried: a Mac with a real GPU or display on any of the three, macOS 15 before 15.8, and VoiceOver itself.
 
+## Vulkan draws it too
+
+`lab/render_metal` compares the same pictures on Linux, where it uses `ichor.vulkan`. Verified on llvmpipe, Mesa's Vulkan driver that runs on the CPU (Mesa 25.0.7). **No real GPU has drawn any of it yet**, so nothing is known about its speed there.
+
+- Pictures from `ichor.Ui` and the icons are within 1 of 255. The gallery, the clips and the large boxes are within 3, and at most 0.2% of their pixels are off by more than 1.
+- In the gallery those pixels lie where soft shadows or other translucent layers overlap, and 87% of their channels are too dark. The likely reason is that this driver rounds down each time it blends, but only a real GPU can show it.
+- Khronos' validation layer has no complaint, also with its checks for synchronization. It reports a hazard at once when the order between two copies into a texture is taken out.
+- `pkg/vulkan/shader_tests.blood` holds the rows that the shaders read against the size of Blood's structs.
+- Not handled: a GPU that is lost. Then every later frame fails, and the program has to make a new renderer with all its textures.
+
 ## Shapes that a view paints
 
 A view cannot store a block, so `ui.canvas` runs its block at once and records what it paints as an ordinary `Scene`. `Ui` keeps that scene, compares it with the next one to see whether the window needs a new picture, and draws it with `Scene.place`.
