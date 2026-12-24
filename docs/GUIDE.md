@@ -26,7 +26,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://ampcode.com/@pcstyle/ichor ichor
@@ -264,7 +264,7 @@ For a menu, `me.text.select_next()` does what Cmd+D does. `me.text.place(byte, a
 
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
 
@@ -647,6 +647,8 @@ A map, a chart or a terminal draws its own content, for example in a `ui.canvas`
 
 - `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
 - `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
+- `ui.cell_size(font: .Mono, text_size: 13.0)` is the room for one letter with `grid: true`. Divide what `on_resize` says by it to learn how many columns and lines fit.
+- `ui.focus_on(me.to_map)` gives this container the keyboard once for each `me.to_map.focus()`. To have it from the start, make that call where you make the state. A container that takes no keys is left alone.
 - `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
 - `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
@@ -942,7 +944,7 @@ ui.on_action(Act.SaveAs) { me.naming = true }?
 
 `bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
 
-**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing.
+**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing. Ctrl-Cmd-F and Globe-F switch full screen. macOS takes these two before `ui.on_key` hears them, unless an entry of your own menus shows the key.
 
 An app that needs one of these keys binds it, for example Cmd-W to close a tab. The key is then the app's, also while there is no tab to close, and the user closes the window by its button or from the Window menu. Give the action an entry in the menu bar as well. Otherwise "Close" still shows Cmd-W next to it.
 
@@ -1527,7 +1529,7 @@ If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a
 
 If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
 
-The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
 
 ### What people see who download it
 

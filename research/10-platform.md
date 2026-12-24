@@ -188,6 +188,25 @@ During a live resize each frame has `live: true` and is presented with `presents
 
 Before every live frame went through the transaction, 2 of 268 recorded frames were wrong: one with a white gap, one with content wider than the window. In the app afterwards, the content reached the right edge within 2 points in all 199 recorded frames, at 117 widths (verified, `lab/window`). That script did not check the bottom edge.
 
+## Full screen and a second display need the picture in the same step
+
+AppKit resizes the view twice in one transaction when a window goes to or from full screen: once without its title bar, once to its new size. We presented a picture for each, and the first could stay for the whole animation, about 24 frames. Now nothing is drawn from `windowWillEnterFullScreen:` or `windowWillExitFullScreen:` until `windowDidEndLiveResize:`, which comes before the animation starts. If AppKit gives up, `windowDidFailToEnterFullScreen:` ends the wait. It passes the window itself and not a notice.
+
+When a window jumps to a display with another scale, `viewDidChangeBackingProperties` draws at once too. Before, the old picture showed at half or twice its size for about one refresh.
+
+| Verified with recordings of `lab.render_waits`, macOS 27.3 | Before | Now |
+|---|---|---|
+| Full screen changes with the old picture | 9 of 28 (thread 05), 4 of 4 entering in a second run | 0 of 20 (thread 05), 0 of 12 |
+| Jumps to a display with another scale with the old picture | 6 of 12 | 0 of 12 (thread 05) |
+
+In 2 of those 12 changes a single frame at the start had a gap of 7 points at the right edge. We have not looked for its cause.
+
+The second display was a virtual one of scale 1 beside the built-in one of scale 2. Dragged slowly over the border and back, a window changed its scale once each way, and every recorded picture had the size of its display. A still window that lay at the border drew nothing. Dragging an edge kept its pace, 215 to 221 frames for 4 seconds of dragging, against 218 to 241 before, and the first picture still comes with the window.
+
+Thread 05 saw the same on macOS 15.8.5 and 26.7.4: all 16 full screen changes were right on each. We have not seen AppKit fail to enter full screen. A test library called the delegate as AppKit would, and the picture came at once.
+
+**Control-Command-F** is in our Window menu. AppKit adds "Enter Full Screen" by itself, but then only Globe-F works. Unlike Command-W and Command-M, this key goes to the menu before the program hears it, unless a menu of the program shows it.
+
 ## Frames and idle time
 
 `request_frame` asks for one frame. A display link runs only while somebody asks (verified):
@@ -284,4 +303,4 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
 - A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out. Files dropped on the icon in the Dock do not arrive.
 - macOS asks before a program reads the Desktop. On the satellite it did not ask, even for a file that nobody had dropped, so we have not seen that a drop alone gives a `.app` the right to read.
-- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, and a person at the keyboard and trackpad.
+- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, a real second display, and a person at the keyboard and trackpad.
