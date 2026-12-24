@@ -7,33 +7,39 @@ priv const SMALLEST: str = "15.0"
 priv const OURS: str = "<key>IchorBundle</key>"
 
 /// Builds the app and returns its path. It grows beside the place where it will be, so that one that is there
-/// already stays whole until the new one is ready.
-pub fn build(a: About) -> str needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
+/// already stays whole until the new one is ready. With a `Signing`, it is signed for other Macs and Apple checks it.
+pub fn build(a: About, s: Option<Signing> = .None) -> str needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
     for p in a.files { check_file(p)? }
     if a.icon is .Some(p) { check_file(p)? }
     let app = "./${a.name}.app"
-    let new = "./.${a.name}.app.new"
-    for at in [app.clone(), new.clone()] {
-        if is_there(at) && !is_ours(at) { fail Stopped { why: "$at is there and this command did not make it. Move it away first" } }
+    // A folder around the new app, because Apple's tools go by the name of the app itself.
+    let stage = "./.${a.name}.app.new"
+    let new = "$stage/${a.name}.app"
+    for (at, inside) in [(app.clone(), app.clone()), (stage.clone(), new.clone())] {
+        if is_there(at) && !is_ours(inside) { fail Stopped { why: "$at is there and this command did not make it. Move it away first" } }
     }
     try {
         // What a run that was interrupted left behind.
-        if is_there(new) { std.sys.Fs.remove_tree(new)? }
+        if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
         let stopped: Option<str> = try {
+            // First, because a build takes long.
+            let certificate: Option<str> = if s is .Some(who) { .Some(find_certificate(who)?) } else { .None }
             fill(a, new)?
+            sign(new, certificate)?
+            if s is .Some(who) { notarize(new, "$stage/${a.name}.zip", who)? }
             .None
         } catch {
             Stopped { why } => .Some(why)
             std.sys.IoError { kind, path, .. } => .Some("$path: $kind")
         }
         if stopped is .Some(why) {
-            std.sys.Fs.remove_tree(new)?
+            if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
             fail Stopped { why }
         }
         if is_there(app) {
             std.sys.Fs.exchange(new, app)?
-            std.sys.Fs.remove_tree(new)?
         } else { std.sys.Fs.rename(new, app)? }
+        std.sys.Fs.remove_tree(stage)?
     } catch {
         std.sys.IoError { kind, path, .. } => fail Stopped { why: "$path: $kind" }
         Stopped { why } => fail Stopped { why }
@@ -54,8 +60,6 @@ priv fn fill(a: About, new: str) needs { std.sys.Fs, std.sys.Process } fails { S
     if a.icon is .Some(p) { icon("./$p", new)? }
     // After the icon, because this takes the longest and a bad picture should not wait for it.
     run("blood", ["build", "--release", "--lto", "full", a.entry.clone(), "-o", "$new/Contents/MacOS/${a.name}"], .Inherit)?
-    // With "-" for a name, it signs without any key. macOS calls a downloaded app without a signature damaged.
-    run("codesign", ["--force", "--sign", "-", new.clone()], .Capture)?
 }
 
 /// Has macOS make its icon file, which holds the picture at ten sizes.
@@ -72,15 +76,23 @@ priv fn icon(png: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { S
     std.sys.Fs.remove_tree(set)?
 }
 
-/// Runs a tool, and stops with what it said if it fails. Its arguments go to it one by one, never through a shell.
-priv fn run(tool: str, args: [str], says: std.sys.Stream) needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+/// Runs a tool, and stops with what it said if it fails. Not for one that is told who signs.
+fn run(tool: str, args: [str], says: std.sys.Stream) needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let out = ask(tool, args, says)?
+    let name = if tool == "xcrun" { args[0].clone() } else { tool.clone() }
+    if !went_well(out) { fail Stopped { why: "$name failed${if out.stderr == "" { "" } else { ": ${out.stderr.trim()}" }}" } }
+}
+
+/// Runs a tool and returns what came of it. Its arguments go to it one by one, never through a shell.
+fn ask(tool: str, args: [str], says: std.sys.Stream) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let c = std.sys.command(tool)
     for a in args { c.args.push(a.clone()) }
     c.stdout = says.clone()
     c.stderr = says.clone()
-    let out = std.sys.Process.run_status(c)?
-    if out.status != (std.sys.Exit.Code { code: 0 }) { fail Stopped { why: "$tool failed${if out.stderr == "" { "" } else { ": ${out.stderr.trim()}" }}" } }
+    std.sys.Process.run_status(c)?
 }
+
+fn went_well(out: std.sys.Output) -> bool { out.status == (std.sys.Exit.Code { code: 0 }) }
 
 priv fn check_file(p: str) needs { std.sys.Fs } fails { Stopped } {
     let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => fail Stopped { why: "bundle.json names $p, and there is no such file" } }
@@ -109,9 +121,26 @@ fn info_plist(a: About) -> str {
     ]
     if a.icon.is_some() { texts.push(("CFBundleIconFile", "Icon")) }
     for (key, text) in texts { out.push("    <key>$key</key><string>${escape(text)}</string>\n") }
+    if a.opens != (Opens {}) {
+        out.push("    <key>CFBundleDocumentTypes</key>\n    <array>\n")
+        if !a.opens.own.is_empty() { push_type(mut out, "Owner", "CFBundleTypeExtensions", a.opens.own, "${a.name} Document") }
+        if !a.opens.files.is_empty() { push_type(mut out, "Alternate", "CFBundleTypeExtensions", a.opens.files) }
+        if a.opens.folders { push_type(mut out, "Alternate", "LSItemContentTypes", ["public.folder"]) }
+        out.push("    </array>\n")
+    }
     // Without this, macOS draws the app at half the sharpness of a Retina display.
     out.push("    <key>NSHighResolutionCapable</key><true/>\n    $OURS<true/>\n</dict>\n</plist>\n")
     out
+}
+
+/// Adds the kinds of files that the app opens as well as others do, or as their "Owner". Finder shows `name` as the
+/// kind of a file.
+priv fn push_type(mut out: str, rank: str, key: str, kinds: Vec<str>, name: str = "") {
+    out.push("        <dict>\n            <key>CFBundleTypeRole</key><string>Editor</string>\n            <key>LSHandlerRank</key><string>$rank</string>\n")
+    if name != "" { out.push("            <key>CFBundleTypeName</key><string>${escape(name)}</string>\n") }
+    out.push("            <key>$key</key><array>")
+    for k in kinds { out.push("<string>${escape(k)}</string>") }
+    out.push("</array>\n        </dict>\n")
 }
 
 priv fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

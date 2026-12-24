@@ -72,24 +72,25 @@ pub fn mac_set_frame_size(this: Obj, cmd: objc.ObjcSel, move size: objc.CgSize) 
     provide { Cocoa } {
         // A super call names the class it is made from.
         if Cocoa.class_named(c"IchorView") is .Some(cls) { Cocoa.super_set_frame_size(this, cls, move size) }
-        mac_resized(this, true)
+        mac_resized(this)
     }
 }
 
+/// The scale changed. The picture has to change with it, or the old one shows at half or twice its size.
 @c_fn("ichor_mac_backing")
-pub fn mac_backing(this: Obj, cmd: objc.ObjcSel) { provide { Cocoa } { mac_resized(this, false) } }
+pub fn mac_backing(this: Obj, cmd: objc.ObjcSel) { provide { Cocoa } { mac_resized(this) } }
 
-priv fn mac_resized(view: Obj, live: bool) needs { Cocoa } {
+priv fn mac_resized(view: Obj) needs { Cocoa } {
     let slot = mac_slot(view)
     if slot == 0 { return }
     let .Some(window) = Cocoa.window(view) else { return }
     let metrics = mac_measure(window, view)
     let now = mac_now()
-    let layer = mac_with(slot) { mut s => mac_set_metrics(mut s, view, metrics, now, live) }
+    let layer = mac_with(slot) { mut s => mac_set_metrics(mut s, view, metrics, now) }
     let .Some((layer, changed)) = layer else { return }
     if !changed { return }
     Cocoa.set_contents_scale(layer, metrics.scale.to_f64())
-    if live { mac_deliver_live(slot, layer) }
+    mac_deliver_live(slot, layer)
 }
 
 /// Delivers a frame that has to reach the screen together with the window, or with its edge: the layer hands it
@@ -101,14 +102,14 @@ priv fn mac_deliver_live(slot: u64, layer: Obj) needs { Cocoa } {
 }
 
 /// Records the new size and queues what follows from it. The layer, and whether anything changed.
-priv fn mac_set_metrics(mut s: MacState, view: Obj, metrics: ichor.event.Metrics, now: u64, live: bool) -> Option<(Obj, bool)> {
+priv fn mac_set_metrics(mut s: MacState, view: Obj, metrics: ichor.event.Metrics, now: u64) -> Option<(Obj, bool)> {
     let .Some(i) = mac_find(s, view) else { return .None }
     let layer = s.windows[i].layer
     if s.windows[i].metrics == metrics { return .Some((layer, false)) }
     s.windows[i].metrics = metrics
     let id = mac_id(s, i)
     queue_push(mut s.queue, .Window { id, at: now, what: .Resized(metrics) })
-    if live && s.windows[i].visible { mac_queue_live(mut s, i, now) }
+    if s.windows[i].visible && !s.windows[i].switching { mac_queue_live(mut s, i, now) }
     .Some((layer, true))
 }
 
@@ -597,6 +598,42 @@ priv fn mac_queue_frame(mut s: MacState, link: Obj, target: u64, period: u64, no
     if target > s.windows[i].target { s.windows[i].target = target }
     let id = mac_id(s, i)
     queue_push(mut s.queue, .Window { id, at: now, what: .Frame(ichor.event.Frame { target: s.windows[i].target, period: s.windows[i].period, live }) })
+}
+
+/// The window starts to go to or from full screen. AppKit then resizes the view twice in one transaction: without its
+/// title bar, and to its new size. Of two pictures in one transaction the first one can stay for the whole
+/// animation, so there may be only one, for the last size.
+@c_fn("ichor_mac_switches")
+pub fn mac_switches(this: Obj, cmd: objc.ObjcSel, notice: Obj) {
+    provide { Cocoa } {
+        let slot = mac_slot(this)
+        if slot == 0 { return }
+        let window = Cocoa.notice_object(notice)
+        mac_with(slot) { mut s => if mac_find_window(s, window) is .Some(i) { s.windows[i].switching = true } }
+    }
+}
+
+/// AppKit ends its resizing before the animation starts, also when that was a full screen change. The notices of
+/// the end of the animation come here too, in case there was nothing to resize.
+@c_fn("ichor_mac_switched")
+pub fn mac_switched(this: Obj, cmd: objc.ObjcSel, notice: Obj) { provide { Cocoa } { mac_end_switch(this, Cocoa.notice_object(notice)) } }
+
+/// AppKit gave up on the change. It names the window itself here, and not in a notice.
+@c_fn("ichor_mac_switch_failed")
+pub fn mac_switch_failed(this: Obj, cmd: objc.ObjcSel, window: Obj) { provide { Cocoa } { mac_end_switch(this, window) } }
+
+/// Draws the one picture that a full screen change waited with. Does nothing after any other resizing.
+priv fn mac_end_switch(delegate: Obj, window: Obj) needs { Cocoa } {
+    let slot = mac_slot(delegate)
+    if slot == 0 { return }
+    let now = mac_now()
+    let layer: Option<Obj> = mac_with(slot) { mut s =>
+        if mac_find_window(s, window) is .Some(i) && std.mem.replace(mut s.windows[i].switching, false) && s.windows[i].visible {
+            mac_queue_live(mut s, i, now)
+            .Some(s.windows[i].layer)
+        } else { .None }
+    }
+    if layer is .Some(layer) { mac_deliver_live(slot, layer) }
 }
 
 @c_fn("ichor_mac_should_close")

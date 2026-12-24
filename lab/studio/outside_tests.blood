@@ -1,0 +1,254 @@
+namespace studio
+
+const LATER: u64 = PAUSE
+
+test "a tab without unsaved work goes along with its file, and undo brings the old text back" {
+    let s = show_files(["main.blood", "disk.blood"])
+    s.press("End")
+    s.wait(LATER)
+    s.finish("check /app/main.blood /app/disk.blood", .Done("zero\none"))
+    s.see(.Tab, "main.blood")
+    // The caret is still behind "one", and the keyboard still in the text.
+    s.type_text("!")
+    assert s.find(.TextField, "disk.blood").value == "zero\none!"
+    s.press("Main+z")
+    s.press("Main+z")
+    assert s.find(.TextField, "disk.blood").value == "one" && s.find(.Tab, "disk.blood, not saved").selected == .Some(true)
+    s.press("Main+s")
+    s.finish("write /app/disk.blood: one", .Done(""))
+    s.see(.Tab, "disk.blood")
+    s.gone(.Alert, "disk.blood has changed on the disk since it was read.")
+}
+
+test "a tab with unsaved work keeps it, and the user chooses" {
+    for again in [false, true] {
+        let s = show_files(["main.blood"])
+        s.type_text("a")
+        s.wait(LATER)
+        s.finish("check /app/main.blood", .Done("two"))
+        s.see(.Alert, "main.blood has changed on the disk since it was read.")
+        assert s.find(.TextField, "main.blood").value == "aone"
+        s.click(.Button, if again { "Read Again" } else { "Save Anyway" })
+        if again { s.finish("read /app/main.blood", .Done("two")) } else { s.finish("write over /app/main.blood: aone", .Done("")) }
+        s.gone(.Button, "Save Anyway")
+        assert s.find(.TextField, "main.blood").value == (if again { "two" } else { "aone" })
+        s.see(.Tab, "main.blood")
+    }
+}
+
+test "the question about a changed file goes away when there is nothing to choose any more" {
+    // The file says again what it said, or what the user wrote. Or the user takes back what they wrote.
+    for (does, says, reads) in [("", "one", "aone"), ("", "aone", "aone"), ("Main+z", "two", "two")] {
+        let s = show_files(["main.blood"])
+        s.type_text("a")
+        s.wait(LATER)
+        s.finish("check /app/main.blood", .Done("two"))
+        if !does.is_empty() { s.press(does) }
+        // The next look may have been asked for before that key.
+        for _ in 0..2 {
+            s.wait(LATER)
+            s.finish("check /app/main.blood", .Done(says.clone()))
+        }
+        s.gone(.Button, "Save Anyway")
+        assert s.find(.TextField, "main.blood").value == reads && s.entry("Save").enabled == (says == "one")
+    }
+}
+
+test "a deleted file keeps its text in the tab, which counts as unsaved" {
+    let s = show_files(["main.blood"])
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Failed("main.blood was moved or deleted."))
+    s.see(.Alert, "main.blood was moved or deleted.")
+    s.see(.Tab, "main.blood, not saved")
+    assert s.find(.TextField, "main.blood").value == "one"
+    // It is back, as after going to another branch and back again.
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Done("one"))
+    s.see(.Tab, "main.blood")
+    s.gone(.Alert, "main.blood was moved or deleted.")
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Failed("main.blood was moved or deleted."))
+    s.press("Main+w")
+    s.see(.Dialog, "Save changes to main.blood?")
+    s.press("Escape")
+    // Nobody but the tab has the text now, so another file does not take its place unasked.
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Done("two"))
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Done("three"))
+    assert s.find(.TextField, "main.blood").value == "one"
+    s.click(.Button, "Save Anyway")
+    s.finish("write over /app/main.blood: one", .Done(""))
+    s.see(.Tab, "main.blood")
+}
+
+test "a tab that waits for an answer before it closes needs none when its file is back" {
+    let s = show_files(["main.blood"])
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Failed("main.blood was moved or deleted."))
+    s.press("Main+w")
+    s.see(.Dialog, "Save changes to main.blood?")
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Done("one"))
+    s.gone(.Dialog, "Save changes to main.blood?")
+    assert s.state().live.app.tabs.is_empty()
+}
+
+test "a file that is gone when the user reads it again leaves the text where it is" {
+    let s = show_files(["main.blood"])
+    s.type_text("a")
+    s.press("Main+s")
+    s.finish("write /app/main.blood: aone", .Failed("changed"))
+    s.click(.Button, "Read Again")
+    s.finish("read /app/main.blood", .Failed("main.blood was moved or deleted."))
+    assert s.find(.TextField, "main.blood").value == "aone"
+    s.click(.Button, "Save Anyway")
+    s.finish("write /app/main.blood: aone", .Done(""))
+    s.see(.Tab, "main.blood")
+}
+
+test "a file that a program has just emptied keeps its text in the tab until there is another one" {
+    let s = show_files(["main.blood"])
+    for (says, now) in [("two", "two"), (EMPTY, "two"), ("three", "three"), (EMPTY, "three")] {
+        s.wait(LATER)
+        s.finish("check /app/main.blood", .Done(says.clone()))
+        assert s.find(.TextField, "main.blood").value == now
+        s.see(.Tab, if says == EMPTY { "main.blood, not saved" } else { "main.blood" })
+    }
+    s.click(.Button, "Read Again")
+    s.finish("read /app/main.blood", .Done(""))
+    assert s.find(.TextField, "main.blood").value == ""
+    s.see(.Tab, "main.blood")
+}
+
+test "the studio looks again and again while the window has the keyboard and a file is open" {
+    let s = show()
+    s.wait(10 * LATER)
+    assert s.now().pending.is_empty()
+    // One that could not be read has no text to compare with.
+    s.click(.Row, "main.blood")
+    s.finish("read /app/main.blood", .Failed("main.blood is no text."))
+    s.wait(10 * LATER)
+    assert s.now().pending.is_empty()
+    let s = show_files(["main.blood"])
+    s.wait(LATER - 1)
+    assert s.now().pending.is_empty()
+    s.wait(1)
+    s.finish("check /app/main.blood", .Done("one"))
+    // The worker reads a file again only when it has another mark.
+    assert s.state().live.app.tabs[0].mark == name_text("one")
+    s.leave()
+    s.wait(10 * LATER)
+    assert s.now().pending.is_empty()
+    // It looks at once when the user is back, and then goes on.
+    s.come_back()
+    s.finish("check /app/main.blood", .Done("two"))
+    assert s.find(.TextField, "main.blood").value == "two"
+    s.wait(LATER)
+    s.press("Main+w")
+    // The file is not open any more, so what this look finds means nothing, and it is the last one.
+    s.finish("check /app/main.blood", .Done("three"))
+    s.wait(10 * LATER)
+    assert s.now().pending.is_empty()
+}
+
+test "what a look finds while a save is on its way does not count" {
+    let s = show_files(["main.blood"])
+    s.wait(LATER)
+    s.type_text("a")
+    s.press("Main+s")
+    // The worker that looks can see the text before the one that writes it is done.
+    s.finish("check /app/main.blood", .Done("two"))
+    s.gone(.Button, "Save Anyway")
+    // One that begins before the save is done must not take the saved text for a change either.
+    s.wait(LATER)
+    s.finish("write /app/main.blood: aone", .Done(""))
+    s.type_text("b")
+    assert !waits(s, "check /app/main.blood")
+    s.wait(LATER)
+    s.finish("check /app/main.blood", .Done("aone"))
+    s.gone(.Button, "Save Anyway")
+    assert s.find(.TextField, "main.blood").value == "abone"
+}
+
+/// The files at these paths, as tabs know them that have just been read.
+fn known(paths: [str]) -> Vec<Known> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Known> = []
+    for path in paths { out.push(Known { id: out.len() + 1, path: path.clone(), seen: name_text(std.sys.Fs.read_text(path)?), mark: 0 }) }
+    out
+}
+
+/// Looks once, notes the marks as the studio does, and says what the look found: "same", the text, or why there is none.
+fn look_at(mut files: Vec<Known>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let out: Vec<str> = []
+    for n in check(files, stop) {
+        files[n.id - 1].mark = n.mark
+        out.push(match n.now { .Same => "same", .Says(file) => file.text.read(), .Lost(why) => why.clone() })
+    }
+    out
+}
+
+test "a look finds files that say something else, are new ones, or are gone, and reads each change once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("studio") { dir =>
+            let (file, link, still) = ("$dir/file", "$dir/link", "$dir/still")
+            for path in [file.clone(), still.clone()] { put(path, 0o644)? }
+            std.os.symlink("file", link)?
+            let files = known([link.clone(), still])?
+            assert look_at(mut files) == ["same", "same"] && look_at(mut files).is_empty()
+            // The studio's own way to write puts another file in the place of the old one.
+            assert write(link, "text", .None, false) is .Ok(_)
+            assert look_at(mut files) == ["text"] && look_at(mut files).is_empty()
+            // The same text again, as after a formatter that had nothing to do. The tab still thinks that it says "old".
+            files[0].seen = name_text("text")
+            assert write(link, "text", .None, false) is .Ok(_)
+            assert look_at(mut files) == ["same"]
+            std.sys.Fs.remove(file)?
+            assert look_at(mut files) == ["link was moved or deleted."] && look_at(mut files).is_empty()
+            put(file, 0o644)?
+            assert look_at(mut files) == ["old"]
+            // Another program can also write into the file itself, and as many bytes as were there.
+            let fd = std.sys.Fs.open(file, .WriteOnly)?
+            let wrote = try std.sys.Fs.write_at(fd, 0, std.bytes.of_str("new"))
+            std.sys.Fs.close(move fd)?
+            assert wrote == .Ok(3) && look_at(mut files) == ["new"]
+        }?
+    }
+}
+
+/// A disk on which another program goes on writing into each file that somebody has read.
+layer std.sys.Fs.Restless: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write(path, std.bytes.of_str("$text, more"))?
+        text
+    }
+    ..
+}
+
+test "a file that is only half written does not count" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("studio") { dir =>
+            put("$dir/file", 0o644)?
+            let files = known(["$dir/file"])?
+            files[0].seen = 1
+            provide { std.sys.Fs.Restless } { assert look_at(mut files).is_empty() && look_at(mut files).is_empty() }
+            assert look_at(mut files) == ["old, more, more"]
+        }?
+    }
+}
+
+test "a look that nobody waits for any more does not wait for a file to rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("studio") { dir =>
+            put("$dir/file", 0o644)?
+            let files = known(["$dir/file"])?
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            stop.cancel()
+            assert check(files, stop).is_empty()
+        }?
+    }
+}

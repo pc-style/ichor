@@ -1,0 +1,217 @@
+/// What the user does to a terminal: keys, text, the pointer and the wheel, and the bytes that a program hears for them.
+namespace lab.terminal
+
+/// The space around the letters.
+pub const EDGE: f32 = 4.0
+
+/// The room for one letter. It is whole points wide and high, so that boxes behind letters that touch leave no gap.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub w: f32
+    pub h: f32
+    /// The size of text that is as wide as that.
+    pub text: f32
+    /// The top of the line under a letter, from the top of the cell, and how thick that is.
+    pub under: f32
+    pub thick: f32
+}
+
+/// The cell for text of about `size` points in a font whose letters are `wide` times as wide as the text is large. The
+/// line below a letter stands where that of JetBrains Mono does.
+pub fn Cell.of(wide: f32, size: f32) -> Cell {
+    let w = std.f32.max((wide * size).round(), 1.0)
+    let text = w / wide
+    let h = (text * 1.32).ceil()
+    Cell { w, h, text, under: (h * 0.88).round(), thick: std.f32.max((text * 0.05).round(), 1.0) }
+}
+
+/// A press that selects text. Places count cells from the first one of the first line, and are between two cells.
+@derive(Copy)
+struct Hold { from: u64, to: u64, clicks: u8 }
+
+/// Sends a key to the program, and says whether it was one for it. What goes with Command is for the window.
+pub fn Term.press(mut t: Term, k: ichor.event.Key, mac: bool) -> bool {
+    if k.mods.meta { return false }
+    let key: vt.Key = match k.name {
+        .Char => match first(k.base) { .Some(c) => .Char(c), .None => return false }
+        .Enter => .Enter
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Escape => .Escape
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Insert => .Insert
+        .Function(n) => .F(n)
+        _ => return false
+    }
+    if k.mods == (ichor.event.Mods { shift: true }) && k.name is .PageUp | .PageDown && t.screen.modes().screen is .Primary {
+        if k.down { t.look_back(if k.name is .PageUp { .PageUp } else { .PageDown }) }
+        return true
+    }
+    let bytes = t.screen.encode_key(vt.KeyEvent {
+        key
+        mods: mods_of(k.mods)
+        action: if !k.down { .Release } else if k.repeat { .Repeat } else { .Press }
+        text: k.text.clone()
+        shifted_key: first(k.shifted)
+    }, if mac { .None } else { .Both })
+    if !bytes.is_empty() { t.type_in(bytes.view_of()) }
+    true
+}
+
+priv fn first(text: str) -> Option<u32> {
+    for c in text.chars() { return .Some(c) }
+    .None
+}
+
+priv fn mods_of(m: ichor.event.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.alt, ctrl: m.ctrl, super_key: m.meta } }
+
+/// Sends what the user typed, and goes back to where that shows.
+priv fn Term.type_in(mut t: Term, bytes: [u8]) {
+    t.screen.clear_selection()
+    if t.screen.viewport_offset() > 0 { t.look_back(.Bottom) }
+    t.send(bytes)
+}
+
+priv fn Term.look_back(mut t: Term, to: vt.ScrollTarget) {
+    t.screen.scroll(to)
+    t.show()
+}
+
+/// The window got the keyboard or lost it. A program that asked for it hears of that: `vim` then looks at its files again.
+pub fn Term.come(mut t: Term, active: bool) {
+    t.active = active
+    t.send(t.screen.encode_focus(active).view_of())
+}
+
+/// Sends text from the input method or the clipboard. A program that asked for it hears where pasted text begins and ends,
+/// and so does not run it line by line.
+pub fn Term.hear(mut t: Term, what: ichor.Typed) {
+    match what {
+        .Insert(text) => {
+            t.composed = ""
+            let out = std.bytes.Bytes.new()
+            vt.encode_paste_into(text, false, mut out)
+            t.type_in(out.view_of())
+        }
+        .Paste(text) => { let out = t.screen.encode_paste(text); t.type_in(out.view_of()) }
+        .Compose(c) => { t.composed = c.text.clone() }
+    }
+}
+
+/// Goes through what was written before, or hands the wheel to a program that wants it.
+pub fn Term.turn(mut t: Term, w: ichor.event.Wheel) -> bool {
+    let lines = t.turned + if w.unit is .Lines { w.dy } else { w.dy / t.cell.h }
+    let whole = lines.trunc()
+    t.turned = lines - whole
+    if whole == 0.0 { return true }
+    let modes = t.screen.modes()
+    if modes.mouse_tracking is .None {
+        if modes.screen is .Primary { t.look_back(.Delta(whole.to_i64())) } else if modes.alt_scroll {
+            // `less` and others that fill the window know the wheel as arrows. `encode_mouse` would send three for a line.
+            let arrow = t.screen.encode_key(vt.KeyEvent { key: if whole > 0.0 { .Up } else { .Down } }, .None)
+            for _ in 0..std.num.min(whole.abs().to_u64(), t.screen.rows()) { t.send(arrow.view_of()) }
+        }
+        return true
+    }
+    let (row, col) = t.cell_at(w.at)
+    let button: vt.MouseButton = if whole > 0.0 { .WheelUp } else { .WheelDown }
+    for _ in 0..std.num.min(whole.abs().to_u64(), t.screen.rows()) { t.report(vt.MouseEvent { button, mods: mods_of(w.mods), col, row }) }
+    true
+}
+
+priv fn Term.report(mut t: Term, e: vt.MouseEvent) {
+    let bytes = t.screen.encode_mouse(e)
+    if !bytes.is_empty() { t.send(bytes.view_of()) }
+}
+
+/// Selects text, or hands the press to a program that wants it. With Shift it always selects.
+pub fn Term.point(mut t: Term, p: ichor.Press) {
+    if p.kind is .Down { t.hold = .None }
+    if t.hold.is_none() && !(t.screen.modes().mouse_tracking is .None) && !p.mods.shift {
+        let (row, col) = t.cell_at(p.at)
+        if p.kind is .Drag && t.pointed == .Some((row, col)) { return }
+        t.pointed = .Some((row, col))
+        t.report(vt.MouseEvent { button: .Left, action: match p.kind { .Down => .Press, .Drag => .Move, .Up | .Cancel => .Release }, mods: mods_of(p.mods), col, row })
+        return
+    }
+    let (from, to) = t.piece_at(p.at, p.clicks)
+    if p.kind is .Down {
+        t.hold = .Some(Hold { from, to, clicks: p.clicks })
+        t.pick(from, to)
+    } else if p.kind is .Drag && t.hold is .Some(h) { t.pick(std.num.min(h.from, from), std.num.max(h.to, to)) }
+}
+
+/// Goes a line on in what was written while a drag that selects rests above the letters or below them, and says whether
+/// there was one.
+pub fn Term.pull(mut t: Term, way: ichor.Point) -> bool {
+    if t.hold.is_none() || way.y == 0.0 { return false }
+    let was = t.screen.viewport_offset()
+    t.look_back(.Delta(if way.y < 0.0 { 1 } else { -1 }))
+    t.screen.viewport_offset() != was
+}
+
+/// The cell at a point of the box, or the one nearest to it.
+fn Term.cell_at(t: Term, at: ichor.Point) -> (u64, u64) {
+    let row = std.f32.max((at.y - EDGE) / t.cell.h, 0.0).to_u64()
+    let col = std.f32.max((at.x - EDGE) / t.cell.w, 0.0).to_u64()
+    (std.num.min(row, t.screen.rows() - 1), std.num.min(col, t.screen.cols() - 1))
+}
+
+/// What one, two or three clicks at a point of the box select: the place between two letters, a word or a line.
+priv fn Term.piece_at(t: Term, at: ichor.Point, clicks: u8) -> (u64, u64) {
+    let (row, col) = t.cell_at(at)
+    let cols = t.screen.cols()
+    let line = (t.first_row() + row) * cols
+    if clicks >= 3 { return (line, line + cols) }
+    if clicks == 2 {
+        let kind = t.kind_at(row, col)
+        let (from, to) = (col, col + 1)
+        while from > 0 && t.kind_at(row, from - 1) == kind { from -= 1 }
+        while to < cols && t.kind_at(row, to) == kind { to += 1 }
+        return (line + from, line + to)
+    }
+    let near = std.num.min(std.f32.max((at.x - EDGE) / t.cell.w + 0.5, 0.0).to_u64(), cols)
+    (line + near, line + near)
+}
+
+/// 0 for a space, 1 for what a word is made of, also in a path, and 2 for anything else.
+priv fn Term.kind_at(t: Term, row: u64, col: u64) -> u8 {
+    let c = t.screen.cell(row, col)
+    // The second half of a wide letter.
+    if c.width() is .WideTail && col > 0 { return t.kind_at(row, col - 1) }
+    let code = c.codepoint()
+    if c.is_empty() || code == 32 { return 0 }
+    if code >= 128 || code >= '0' && code <= '9' || code >= 'a' && code <= 'z' || code >= 'A' && code <= 'Z' || code == '_' || code == '-' || code == '.' || code == '/' || code == '~' { 1 } else { 2 }
+}
+
+/// The number of the first line that shows.
+fn Term.first_row(t: Term) -> u64 { t.screen.scrollback_len() - t.screen.viewport_offset() }
+
+/// Selects the cells from one place to another.
+priv fn Term.pick(mut t: Term, from: u64, to: u64) {
+    if from >= to { return t.screen.clear_selection() }
+    let cols = t.screen.cols()
+    t.screen.set_selection(vt.Selection { anchor: vt.AbsPoint.new(from / cols, from % cols), focus: vt.AbsPoint.new((to - 1) / cols, (to - 1) % cols), kind: .Char })
+}
+
+/// Whether there is something to copy.
+pub fn Term.selects(t: Term) -> bool { t.screen.selection().is_some() }
+
+pub fn Term.selected(t: Term) -> str { t.screen.selected_text() }
+
+/// Makes the terminal as large as the room for it.
+pub fn Term.fit(mut t: Term, room: ichor.Size, cell: Cell) {
+    t.cell = cell
+    let rows = std.num.clamp((room.h / t.cell.h).to_u64(), 1, 1000)
+    let cols = std.num.clamp((room.w / t.cell.w).to_u64(), 2, 1000)
+    t.hold = .None
+    t.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+}

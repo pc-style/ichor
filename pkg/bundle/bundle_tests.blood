@@ -1,12 +1,29 @@
 namespace ichor.bundle.tests
 
-struct Seen { commands: Vec<str>, breaks: str }
+struct Seen { commands: Vec<str>, breaks: str, answers: Vec<(str, str)> }
 
-/// Notes every command, and can make one tool fail.
-shareable service Tape { fn commands() -> Vec<str>; fn break_tool(tool: str); fn note(line: str, tool: str) -> bool }
+/// Notes every command, can make one tool fail, and holds what a tool answers. Those of `xcrun` go by their own names.
+shareable service Tape {
+    fn commands() -> Vec<str>
+    fn break_tool(tool: str)
+    fn note(line: str, tool: str) -> bool
+    fn answer(tool: str, text: str)
+    fn answer_of(tool: str) -> str
+    fn forget()
+}
 
 layer Noted: Tape {
-    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { commands: [], breaks: "" })
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen { commands: [], breaks: "", answers: [] })
+    fn answer(tool: str, text: str) { std.sync.Shared.with_mutex(seen, { mut s => s.answers.push((tool.clone(), text.clone())) }) }
+    /// The last one given.
+    fn answer_of(tool: str) -> str {
+        std.sync.Shared.with_mutex(seen) { mut s =>
+            let out = ""
+            for (t, text) in s.answers { if t == tool { out = text.clone() } }
+            out
+        }
+    }
+    fn forget() { std.sync.Shared.with_mutex(seen, { mut s => s.commands.clear() }) }
     fn commands() -> Vec<str> { std.sync.Shared.with_mutex(seen, { mut s => s.commands.clone() }) }
     fn break_tool(tool: str) { std.sync.Shared.with_mutex(seen, { mut s => s.breaks = tool.clone() }) }
     fn note(line: str, tool: str) -> bool {
@@ -20,12 +37,22 @@ layer Noted: Tape {
 /// Runs no tool. It writes the file that the tool would write, so that a missing folder shows.
 layer Tools: std.sys.Process needs { Tape, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let tool = if cmd.program == "xcrun" && cmd.args[0] == "notarytool" { cmd.args[1].clone() } else if cmd.program == "xcrun" { cmd.args[0].clone() } else { cmd.program.clone() }
         // A bar between arguments, so that one with a space in it differs from two.
-        let broken = Tape.note("${cmd.program}|${std.text.join(cmd.args, "|")}", cmd.program)
-        if broken { return std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "it broke\n" } }
+        let broken = Tape.note("${cmd.program}|${std.text.join(cmd.args, "|")}", tool)
+        // Like the real ones, a tool that was told who signs says so in its complaint.
+        let told = cmd.args.contains("--timestamp") || cmd.args.contains("--keychain-profile")
+        if broken { return std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "it broke${if told { " for Ann Example: ${std.text.join(cmd.args, " ")}" } else { "" }}\n" } }
         let last = cmd.args[cmd.args.len() - 1].clone()
-        std.sys.Fs.write(if cmd.program == "codesign" { "$last/Contents/signed" } else { last }, std.bytes.of_str("by ${cmd.program}"))?
-        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "", stderr: "" }
+        if tool == "ditto" { let _ = std.sys.Fs.stat("${cmd.args[4]}/Contents/signed")? }
+        let writes: Option<str> = match tool {
+            "security" | "submit" | "log" => .None
+            "codesign" => .Some("$last/Contents/signed")
+            "stapler" => .Some("$last/Contents/stapled")
+            _ => .Some(last)
+        }
+        if writes is .Some(path) { std.sys.Fs.write(path, std.bytes.of_str("by $tool"))? }
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: Tape.answer_of(tool), stderr: "" }
     }
     fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
     fn pid() -> u32 { 1 }
@@ -45,10 +72,11 @@ fn project(json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// What the command says when it makes no app, or "" if it made one.
-fn why_not(json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn why_not(json: str, args: Vec<str> = []) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     project(json)?
     try {
-        let _ = ichor.bundle.build(ichor.bundle.read("app/bundle.json")?)?
+        let s = ichor.bundle.signing(args)?
+        let _ = ichor.bundle.build(ichor.bundle.read("app/bundle.json")?, s)?
         ""
     } catch { ichor.bundle.Stopped { why } => why }
 }
@@ -62,7 +90,7 @@ fn names(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 /// What `why_not` answers when one field says `text` instead.
 fn with(field: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let parts: Vec<str> = []
-    for (name, value) in [("name", "\"Books\""), ("id", "\"com.example.books\""), ("version", "\"1.0\""), ("entry", "\"books.main\""), ("icon", "null"), ("files", "[]")] {
+    for (name, value) in [("name", "\"Books\""), ("id", "\"com.example.books\""), ("version", "\"1.0\""), ("entry", "\"books.main\""), ("icon", "null"), ("files", "[]"), ("opens", "{}")] {
         parts.push("\"$name\": ${if name == field { text } else { value }}")
     }
     why_not("{ ${std.text.join(parts, ", ")} }")?
@@ -72,7 +100,7 @@ test "an app holds the program, its files, its icon and what macOS wants to know
     provide { std.sys.MemFs, Noted, Tools } {
         assert why_not(ALL)? == ""
         let app = "Tom & Ann's <Books>.app"
-        let new = "./.$app.new"
+        let new = "./.$app.new/$app"
         ichor.testing.golden(std.text.join(Tape.commands(), "\n"), """
             sips|-z|16|16|./art/icon one.png|--out|$new/Icon.iconset/icon_16x16.png
             sips|-z|32|32|./art/icon one.png|--out|$new/Icon.iconset/icon_16x16@2x.png
@@ -118,6 +146,43 @@ test "an app holds the program, its files, its icon and what macOS wants to know
     }
 }
 
+test "an app names the files that it opens, and only its own ones count as its" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert with("opens", "{ \"files\": [\"txt\", \"md\"], \"own\": [\"books\"], \"folders\": true }")? == ""
+        let plist = std.sys.Fs.read_text("Books.app/Contents/Info.plist")?
+        let from = std.text.find(plist, "    <key>CFBundleDocumentTypes")?
+        ichor.testing.golden(plist[from..std.text.find(plist, "    <key>NSHighResolutionCapable")?], """
+                <key>CFBundleDocumentTypes</key>
+                <array>
+                    <dict>
+                        <key>CFBundleTypeRole</key><string>Editor</string>
+                        <key>LSHandlerRank</key><string>Owner</string>
+                        <key>CFBundleTypeName</key><string>Books Document</string>
+                        <key>CFBundleTypeExtensions</key><array><string>books</string></array>
+                    </dict>
+                    <dict>
+                        <key>CFBundleTypeRole</key><string>Editor</string>
+                        <key>LSHandlerRank</key><string>Alternate</string>
+                        <key>CFBundleTypeExtensions</key><array><string>txt</string><string>md</string></array>
+                    </dict>
+                    <dict>
+                        <key>CFBundleTypeRole</key><string>Editor</string>
+                        <key>LSHandlerRank</key><string>Alternate</string>
+                        <key>LSItemContentTypes</key><array><string>public.folder</string></array>
+                    </dict>
+                </array>
+
+            """)
+        assert with("opens", "{ \"files\": [\"txt\"] }")? == ""
+        let plist = std.sys.Fs.read_text("Books.app/Contents/Info.plist")?
+        assert !plist.contains("Owner") && !plist.contains("public.folder")
+        for bad in ["", ".txt", "a b", "*", "<"] {
+            assert with("opens", "{ \"own\": [\"$bad\"] }")? == "app/bundle.json: the ending \"$bad\" has to be letters and digits without a dot, such as txt"
+        }
+        assert with("opens", "{ \"types\": [] }")?.contains("field `types`: expected a known field")
+    }
+}
+
 test "a new app takes the place of the one before, and one that fails leaves it whole" {
     provide { std.sys.MemFs, Noted, Tools } {
         assert with("version", "\"1.0\"")? == ""
@@ -130,8 +195,8 @@ test "a new app takes the place of the one before, and one that fails leaves it 
             assert names(".")? == "Books.app LICENSE app art fonts"
         }
         // As a run leaves it that was stopped from outside.
-        std.sys.Fs.make_dir_all("./.Books.app.new/Contents/old")?
-        std.sys.Fs.write("./.Books.app.new/Contents/Info.plist", std.sys.Fs.read("Books.app/Contents/Info.plist")?)?
+        std.sys.Fs.make_dir_all("./.Books.app.new/Books.app/Contents/old")?
+        std.sys.Fs.write("./.Books.app.new/Books.app/Contents/Info.plist", std.sys.Fs.read("Books.app/Contents/Info.plist")?)?
         Tape.break_tool("")
         assert with("version", "\"3.0\"")? == ""
         assert names("Books.app/Contents")? == "Info.plist MacOS Resources signed"
@@ -178,5 +243,94 @@ test "a mistake in bundle.json is told with its line" {
         assert why_not("{\n  \"name\": \"Books\",\n  \"fonts\": []\n}")? == "app/bundle.json, line 3: field `fonts`: expected a known field"
         assert why_not("{\n  \"name\": \"Books\",\n")? == "app/bundle.json, line 3: expected str"
         assert why_not("{ \"name\": \"Books\" }")? == "app/bundle.json, line 1: field `id`: expected str"
+    }
+}
+
+const ONE: str = "0123456789ABCDEF0123456789ABCDEF01234567"
+const TWO: str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF"
+const BOOKS: str = "{ \"name\": \"Books\", \"id\": \"com.example.books\", \"version\": \"1.0\", \"entry\": \"books.main\" }"
+
+/// What `notarytool submit` and `notarytool log` answer.
+const ACCEPTED: str = "{\"id\":\"11-22\",\"status\":\"Accepted\"}"
+const INVALID: str = "{\"id\":\"11-22\",\"status\":\"Invalid\"}"
+const LOG: str = "{\"status\":\"Invalid\",\"issues\":[{\"severity\":\"error\",\"code\":null,\"path\":\"Books.zip/Books.app/Contents/MacOS/Books\",\"message\":\"The signature does not include a secure timestamp.\"},{\"path\":null,\"message\":\"Another.\"}]}"
+
+/// A keychain as `security` shows it. Only certificates for a Developer ID can sign for other Macs.
+fn keychain(ids: [str]) needs { Tape } {
+    let out = "  1) FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF \"Apple Development: Ann Example (ZZ99YY88XX)\"\n"
+    for id in ids { out.push("  2) $id \"Developer ID Application: Ann Example (AB12CD34EF)\"\n") }
+    Tape.answer("security", "$out     ${ids.len + 1} valid identities found\n")
+}
+
+test "an app for other Macs is signed, checked by Apple and stapled, in this order" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        // The same certificate can be in two keychains.
+        keychain([ONE, ONE])
+        Tape.answer("submit", "{\"id\":\"11-22\",\"message\":\"Processing complete\",\"status\":\"Accepted\"}")
+        assert why_not(BOOKS, ["--notarize", "my profile"])? == ""
+        let new = "./.Books.app.new/Books.app"
+        ichor.testing.golden(std.text.join(Tape.commands(), "\n"), """
+            security|find-identity|-v|-p|codesigning
+            blood|build|--release|--lto|full|books.main|-o|$new/Contents/MacOS/Books
+            codesign|--force|--options|runtime|--timestamp|--sign|$ONE|$new
+            ditto|-c|-k|--sequesterRsrc|--keepParent|$new|./.Books.app.new/Books.zip
+            xcrun|notarytool|submit|./.Books.app.new/Books.zip|--keychain-profile|my profile|--wait|--output-format|json
+            xcrun|stapler|staple|$new
+            """)
+        assert names("Books.app/Contents")? == "Info.plist MacOS Resources signed stapled"
+        assert names(".")? == "Books.app LICENSE app art fonts"
+        // With several, the user says which. Letters of either size are the same number.
+        keychain([ONE, TWO])
+        Tape.forget()
+        assert why_not(BOOKS, ["--certificate", std.text.ascii_lower_str(TWO), "--notarize", "p"])? == ""
+        assert Tape.commands()[2].contains("|--sign|$TWO|")
+    }
+}
+
+test "when signing for others fails, the app before stays, and nothing names the user" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert why_not(BOOKS)? == ""
+        // Certificates, the tool that breaks, what Apple answers, its log, the message, and how many commands ran.
+        let cases: Vec<(Vec<str>, str, str, str, str, u64)> = [
+            ([], "", ACCEPTED, "", "your keychain has no valid \"Developer ID Application\" certificate. Apple gives one to members of its Developer Program", 1)
+            ([ONE], "security", ACCEPTED, "", "your keychain has no valid \"Developer ID Application\" certificate. Apple gives one to members of its Developer Program", 1)
+            ([ONE, TWO], "", ACCEPTED, "", "your keychain has 2 \"Developer ID Application\" certificates. Name one with --certificate and the SHA-1 before it in: security find-identity -v -p codesigning", 1)
+            ([ONE], "blood", ACCEPTED, "", "blood failed: it broke", 2)
+            ([ONE], "codesign", ACCEPTED, "", "codesign could not sign with your certificate. What it said is not shown, because it can name you. To see it, make the app without --notarize and sign that by hand", 3)
+            ([ONE], "ditto", ACCEPTED, "", "ditto failed: it broke", 4)
+            ([ONE], "submit", ACCEPTED, "", "notarytool did not get an answer from Apple. What it said is not shown, because it can name you. See for yourself with: xcrun notarytool history --keychain-profile YOUR-PROFILE", 5)
+            // It goes by the answer and not by the exit code, which is 0 here.
+            ([ONE], "", INVALID, LOG, "Apple did not accept the app (Invalid):\n  Books.zip/Books.app/Contents/MacOS/Books: The signature does not include a secure timestamp.\n  Another.", 6)
+            ([ONE], "", INVALID, "{\"issues\":null}", "Apple did not accept the app (Invalid). See why with: xcrun notarytool log 11-22 --keychain-profile YOUR-PROFILE", 6)
+            ([ONE], "log", INVALID, LOG, "Apple did not accept the app (Invalid). See why with: xcrun notarytool log 11-22 --keychain-profile YOUR-PROFILE", 6)
+            ([ONE], "stapler", ACCEPTED, "", "stapler failed: it broke", 6)
+        ]
+        for (ids, tool, answer, issues, why, ran) in cases {
+            keychain(ids)
+            Tape.break_tool(tool)
+            Tape.answer("submit", answer)
+            Tape.answer("log", issues)
+            Tape.forget()
+            let said = why_not(BOOKS.replace("1.0", "2.0"), ["--notarize", "my-profile"])?
+            ichor.testing.golden(said, why)
+            for secret in ["Ann", "AB12CD34EF", ONE, TWO, "my-profile"] { assert !said.contains(secret) }
+            assert Tape.commands().len() == ran
+            assert std.sys.Fs.read_text("Books.app/Contents/Info.plist")?.contains("<string>1.0</string>")
+            assert names(".")? == "Books.app LICENSE app art fonts"
+        }
+        keychain([ONE])
+        Tape.break_tool("")
+        assert why_not(BOOKS, ["--notarize", "p", "--certificate", TWO])? == "your keychain has no valid \"Developer ID Application\" certificate with the SHA-1 after --certificate"
+    }
+}
+
+test "a mistake after the folder is refused before anything runs, and not repeated" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        let refused: Vec<Vec<str>> = [["--notarize"], ["--notarize", ""], ["--notarize", "--certificate"], ["my-profile"], ["--notarise", "my-profile"], ["--notarize", "p", "--certificate", "Ann Example"], ["--notarize", "p", "my-profile"]]
+        for bad in refused {
+            assert why_not(BOOKS, bad)? == "after the folder can come --notarize with the name of your notarytool profile, and --certificate with the 40 digits and letters of a SHA-1"
+        }
+        assert why_not(BOOKS, ["--certificate", ONE])? == "--certificate goes with --notarize. Without it, the app is signed for this Mac only"
+        assert Tape.commands().is_empty()
     }
 }
