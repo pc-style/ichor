@@ -123,7 +123,7 @@ Handlers are not stored. Blood can keep a named function beside a payload, but r
 
 **Identity** is the parent, the call site and a key inside loops. `@caller site: std.Site` supplies the site. The compiler supports it but its `std` does not declare the types yet, so `ichor.site` does.
 
-- Calls on one source line share a site and match in order. So do all calls in an `@inline` function that takes a block or a `@caller site`, because they have the site of the call to that function. The VM test engine tells them apart, so it can hide a mistake.
+- Calls on one source line share a site on Linux and match in order. On a Mac each has its own, so nothing may rely on it. Everywhere, all calls share one in an `@inline` function that takes a block or a `@caller site`, and match in order: they have the site of the call to that function. The VM test engine tells them apart, so it can hide a mistake.
 - Only calls of one kind match, because a node keeps the focus, a caret or an open menu, and a text must not get those from a field. `site_of(site, .Field)` puts the kind into the upper 16 bits of the address. Every new control needs an entry in `Kind`, `site_of` on its outermost node, and a line in `draw` of `kind_tests.blood`. Nothing reports a missing one.
 - A site is an address: good within a run, never saved.
 - `--strip-blame` makes every site equal without an error, so the runtime compares two known sites when it starts and stops if they match.
