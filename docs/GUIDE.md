@@ -73,6 +73,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refus
 
 `main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
 
+For a title that follows the state, such as the name of the open file, the view calls `ui.window_title(me.file)`. It counts instead of the `title` in the options for as long as every run of the view calls it. A test reads it with `s.see(.Window, "notes.txt")`.
+
 The program is a package, and this is all of its `package.blood`. Give yours another `name`, and change `entry` together with the `namespace` in `main.blood`:
 
 ```blood lab/guide_window/package.blood
