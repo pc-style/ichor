@@ -1067,7 +1067,7 @@ fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 ```
 
-**This also changes a read-only file**, because `write` puts a new file in the place of the old one. An editor should ask first. [`disk.blood`](../lab/studio/disk.blood) opens the file for writing to find out, and its app then offers "Save Anyway".
+**This also changes a read-only file**, because `write` puts a new file in the place of the old one. An editor should ask first. For a text that the user edits in `ui.editor`, use [`ichor.file`](#save-several-files): it does all of this and asks.
 
 **`main` starts one worker for this**, with `serve(1, ..)`. With two, the older of two quick saves could be written last, and the file would hold the older text.
 
@@ -1148,45 +1148,54 @@ s.choose("beach.jpg", within: "Open Recent")
 
 ### Save several files
 
-[`lab/studio`](../lab/studio) is an editor with tabs. It has three workers, so that a long search holds up no save. Two saves of one file could then end in the wrong order, and the older text would stay. So each tab has only one save on its way, and keeps the next text until that one is done:
+An `ichor.file.TextFile` is a document together with its file. It does what every app with files needs:
 
-```blood lab/studio/studio.blood
-/// Saves a tab if it has to be. Without `over` it stops when somebody else has changed the file.
-fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
-    if me.tabs[i].is_safe() { return }
-    let text = me.tabs[i].text.read()
-    me.tabs[i].sent = me.tabs[i].text.stamp()
-    if me.tabs[i].saving.waiting() { me.tabs[i].then = .Some(move text) } else { me.tabs[i].write(mut me.asks, move text, over) }
-}
+- It has only one save on its way. A text that the user saves meanwhile goes after that, so an older text never ends up over a newer one.
+- It overwrites nothing that another program wrote, unless the user says so.
+- The file keeps its mode, and a link stays a link.
+- It knows what `ui.before_close` has to hear.
+
+Add `Dep { name: "ichor.file" }` to your `package.blood`. [`lab/studio`](../lab/studio) is an editor with tabs, and each tab has one of these. A worker writes the file, and the app only says what to tell the user when the disk refuses:
+
+```blood lab/studio/disk.blood
+.Write(w) => .Wrote(w.run() catch { std.sys.IoError { .. } => .Err(.Failed("Could not save ${name_of(w.path)}.")) })
 ```
 
-`write` asks for the job. `sent` is the stamp of the text that was saved last, and says whether closing the tab would lose anything:
+`Job.Write` holds an `ichor.file.Write`, and `Reply.Wrote` a `Result<ichor.file.Wrote, ichor.file.Problem>`. Saving asks for that job:
 
 ```blood lab/studio/studio.blood
-/// Whether all of the text is in the file, or on its way there.
-fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.is_saved() } }
+fn Studio.save(mut me: Studio, i: u64, anyway: bool = false) { me.tabs[i].file.save(mut me.asks, Job.Write, anyway: anyway) }
 ```
 
-When the answer lands, the next text goes on its way. After an error it does not, because it would most likely fail too:
+The answer goes to each file until one says that it was meant. `land` also needs `Job.Write`, because the next save may start there:
 
 ```blood lab/studio/studio.blood
-/// Takes in what became of a save, and starts the next one if there is one.
-fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u64, u64), Trouble>) {
-    let next = std.mem.take(mut t.then)
-    match move done {
-        .Ok((stamp, seen)) => {
-            t.seen = seen
-            t.left = .All
-            t.text.mark_saved(stamp)
-            t.saving = .Idle
-            if move next is .Some(text) { t.write(mut asks, move text, false) }
-        }
-        .Err(why) => t.saving = .Ready(move why)
-    }
-}
+for i in 0..me.tabs.len() {
+    if !me.tabs[i].file.land(mut me.asks, ticket, done, Job.Write) { continue }
 ```
 
-**A tab can close while its save is on its way, but its `Fetch` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
+Before the window closes, each file says whether something would be lost. `is_safe` is also true for a text that is on its way into the file:
+
+```blood lab/studio/view.blood
+let (unsaved, stamp, saving) = (!me.tabs[i].file.is_safe(), me.tabs[i].file.text.stamp(), me.tabs[i].file.saving())
+ui.keyed(me.tabs[i].id) { ui => ui.before_close(mut me.tabs[i].leaving, unsaved, stamp, saving) }
+```
+
+**After you have read a file, say what it said.** `TextFile.new(path, document, ichor.file.name_text(text))` begins with that, and `file.take(text, ..)` takes in a text that you read later. Without a name there must be no such file yet, and a save stops at one that is there.
+
+**`file.problem` says why a save did not go on.** The text is still in the document then, and counts as unsaved:
+
+| Problem | What to offer |
+|---|---|
+| `.Locked`: the user may only read the file | "Save Anyway" |
+| `.Changed`: the file says something else than when it was last read or written | "Save Anyway", and to read it again |
+| `.Failed(why)`: the disk refused | To save again |
+
+For "Save Anyway", call `save` with `anyway: true`. It goes over the problem that the user has read, and over no other.
+
+**A tab can close while its save is on its way, but its `TextFile` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
+
+**To save a text under another name, make it a new file.** Wait until `saving` is not `.Running`, set `file.path`, `file.seen = 0` and `file.lost = true`, and save. `lost` says that the file has nothing of the text, so all of it counts as unsaved. If there is a file with that name already, the answer is `.Changed`.
 
 ### Notice what other programs write
 
