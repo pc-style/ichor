@@ -1,0 +1,113 @@
+namespace lab.terminal.tests
+
+struct App {
+    asks: ichor.work.Asks<lab.terminal.Job>
+    term: lab.terminal.Term
+}
+
+impl ichor.work.Program<lab.terminal.Job, lab.terminal.Reply> for App {
+    fn take_asks(mut me: App) -> ichor.work.Asks<lab.terminal.Job> {
+        me.term.ask(mut me.asks)
+        me.asks.take()
+    }
+    fn land(mut me: App, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: lab.terminal.Reply) {
+        let _ = me.term.land(ticket, move answer)
+    }
+}
+
+/// Every row that shows, without the empty ones at the end.
+fn screen(t: lab.terminal.Term) -> str {
+    let s = ""
+    for r in 0..t.screen.rows() { s.push("${t.screen.row_text(r)}\n") }
+    s.trim_end()
+}
+
+/// Runs `/bin/sh -c command` in a window of 24 by 80. For each step it waits until the screen has the first text and then
+/// types the second. It returns once the shell has ended, or after ten seconds.
+fn play(command: str, steps: [(str, str)], act: fn(mut lab.terminal.Term, u64) -> ()) -> App needs { pty.PtySys, std.os.Libc, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let size = pty.WinSize.new(24, 80)
+    let me = App { asks: ichor.work.Asks.new(), term: lab.terminal.Term.new(size) }
+    provide { ichor.platform.Platform.Headless(10) } {
+        let shell = lab.terminal.start("/bin/sh", ["-c", command.clone()], size)?
+        ichor.work.staff<lab.terminal.Job, lab.terminal.Reply, ()>({ orders, done =>
+            ichor.work.serve(2, orders, done) { move job, stop => lab.terminal.carry_out(shell, move job, stop) }
+        }) { desk =>
+            let kept = ichor.state.Locals.new()
+            let until = std.perf.now_ns() + 10_000_000_000
+            let next: u64 = 0
+            while !me.term.ended && std.perf.now_ns() < until {
+                for a in move desk.answers() { let (t, r) = move a; ichor.work.Program.land(mut me, mut kept, t, move r) }
+                if next < steps.len() && screen(me.term).contains(steps[next].0) {
+                    act(mut me.term, next)
+                    me.term.send(steps[next].1)
+                    next += 1
+                }
+                desk.hand_out(ichor.work.Program.take_asks(mut me), mut kept, 0)
+            }
+        }
+        let _ = lab.terminal.hang_up(move shell)
+    }
+    me
+}
+
+fn nothing(mut t: lab.terminal.Term, step: u64) {}
+
+test "what a shell writes shows, with its colors" {
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } { play("printf 'hi \\033[1;31mbold\\033[0m'", [], nothing)? }
+    assert me.term.ended && screen(me.term) == "hi bold"
+    assert me.term.shown.rows[0].runs.len() == 2
+}
+
+test "a program reads what the user types, in order" {
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } { play("read a; read b; echo \"<$$b$$a>\"", [("", "one\r"), ("one", "two\r")], nothing)? }
+    assert screen(me.term) == "one\ntwo\n<twoone>"
+}
+
+test "the shell hears of a new size before what is typed after it" {
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        play("stty size; read a; stty size", [("24 80", "\r")], { mut t, _ => t.resize(pty.WinSize.new(30, 100)) })?
+    }
+    assert screen(me.term) == "24 80\n\n30 100"
+}
+
+test "a long output comes whole and in order" {
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } { play("seq 1 9000", [], nothing)? }
+    let t = me.term.screen
+    assert t.total_rows() == 9001
+    let wrong: u64 = 0
+    for i in 0..t.scrollback_len() { if t.scrollback_row_text(i) != "${i + 1}" { wrong += 1 } }
+    assert wrong == 0 && t.row_text(22) == "9000"
+}
+
+test "Ctrl+C ends a program that never stops writing" {
+    let me = provide { pty.PtySys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        play("trap : INT; yes; echo stopped", [("y", "\u{3}")], nothing)?
+    }
+    assert me.term.ended && screen(me.term).contains("stopped")
+}
+
+/// Text of every width, marks, colors, questions to the terminal, and a title.
+const MIXED: str = "\u{1b}]2;Caf\u{e9}\u{7}plain \u{1b}[1;38;2;10;20;30mbold\u{1b}[0m e\u{301} \u{4f60}\u{597d} \u{1f469}\u{200d}\u{1f4bb}\r\n\u{1b}[6n\u{1b}[c\u{1b}[5;7Hthere\u{1b}[6n\u{1b}[?1049h\u{1b}[2Jother\u{1b}[?1049l\u{1b}[?2004h end"
+
+/// All that the user sees and the shell hears. The keys and the marks for changed rows in a snapshot count the steps.
+fn outcome(t: lab.terminal.Term) -> str {
+    let s = "${t.title} ${t.unsent()} ${t.shown.cursor} ${t.screen.modes()}"
+    for r in t.shown.rows { s.push("\n${r.wrapped} ${r.bg_spans} ${r.runs}") }
+    s
+}
+
+test "it does not matter where the output is cut" {
+    let size = pty.WinSize.new(6, 30)
+    let (whole, bytes) = (lab.terminal.Term.new(size), std.bytes.of_str(MIXED))
+    whole.take_in(bytes)
+    assert whole.title == "Caf\u{e9}" && whole.unsent().starts_with("\u{1b}[2;1R") && whole.unsent().ends_with("\u{1b}[5;12R")
+    for cut in 0..bytes.len() + 1 {
+        let two = lab.terminal.Term.new(size)
+        two.take_in(bytes[0..cut])
+        two.take_in(bytes[cut..bytes.len()])
+        assert outcome(two) == outcome(whole)
+    }
+    let single = lab.terminal.Term.new(size)
+    for i in 0..bytes.len() { single.take_in(bytes[i..i + 1]) }
+    assert outcome(single) == outcome(whole)
+}
