@@ -1,11 +1,11 @@
-/// An editor against a plain list of characters, with lines that are cut after every tenth one.
+/// An editor against a plain list of characters, with lines that are cut after every tenth one, or not at all.
 namespace ichor.editor_tests
 
 priv const LETTERS: [str; 5] = ["a", "é", " ", ",", "\n"]
 priv const BREAK: u64 = 4
 priv const FIT: u64 = 10
 
-struct Plain { cells: Vec<u64>, anchor: u64 = 0, caret: u64 = 0, before: bool = false, goal: Option<(u64, u32)> = .None }
+struct Plain { cells: Vec<u64>, anchor: u64 = 0, caret: u64 = 0, before: bool = false, goal: Option<(u64, u32)> = .None, fit: u64 = FIT }
 
 /// A line on the screen: the characters in it, and whether the text line goes on in the next one.
 @derive(Copy)
@@ -29,9 +29,9 @@ fn Plain.lines(p: Plain) -> Vec<Shown> {
     let line: u64 = 0
     for i in 0..p.cells.len() + 1 {
         if i < p.cells.len() && p.cells[i] != BREAK { continue }
-        while i - from > FIT {
-            out.push(Shown { from, to: from + FIT, goes_on: true, line })
-            from += FIT
+        while i - from > p.fit {
+            out.push(Shown { from, to: from + p.fit, goes_on: true, line })
+            from += p.fit
         }
         out.push(Shown { from, to: i, goes_on: false, line })
         from = i + 1
@@ -101,6 +101,7 @@ priv fn shows(mut d: Pad, p: Plain) -> str {
     let all = p.lines()
     let top: f32 = 1000.0
     let bottom: f32 = -1000.0
+    let right = d.sideways()
     let first: u64 = 0
     let last: u64 = 0
     for r in d.ui.lists[0].rows {
@@ -117,6 +118,15 @@ priv fn shows(mut d: Pad, p: Plain) -> str {
     if last + 1 < text.lines().to_u64() && bottom < d.me.tall + d.me.rim.bottom { return "nothing is drawn below" }
     if bottom < d.me.tall && !(first == 0 && top == 0.0) { return "scrolled past the end" }
     if !numbers_fit(mut d) { return "numbers" }
+    // It scrolls to the end of every line that is drawn, and never further than the longest one there ever was.
+    let (longest, reaches): (u64, u64) = (0, 0)
+    for s in all {
+        longest = std.num.max(longest, s.to - s.from)
+        if s.line >= first && s.line <= last { reaches = std.num.max(reaches, s.to - s.from) }
+    }
+    d.me.longest = std.num.max(d.me.longest, longest)
+    let end = d.ui.within_ends(d.list(), ichor.Point { x: 100_000.0 }).x
+    if right > end || end < beyond_view(reaches) || end > beyond_view(d.me.longest) { return "scrolls to $end" }
     // Where the caret and the selection are drawn.
     let above: u64 = 0
     while above < all.len() && all[above].line < first { above += 1 }
@@ -125,8 +135,9 @@ priv fn shows(mut d: Pad, p: Plain) -> str {
     let (k, column) = p.place(p.caret, p.before)
     let y = y_of + k.to_f32() * 15.0
     if p.anchor == p.caret {
-        let near = y > -15.0 && y < d.me.tall
-        if near && caret != .Some((column.to_f32() * 5.0, y)) { return "caret" }
+        let x = column.to_f32() * 5.0 - right
+        let near = y > -15.0 && y < d.me.tall && x > -1.5 && x < 51.5
+        if near && caret != .Some((x, y)) { return "caret" }
         if near { return "" }
     } else if caret.is_some() { return "a caret beside a selection" }
     let want: Vec<(f32, f32, f32)> = []
@@ -139,14 +150,18 @@ priv fn shows(mut d: Pad, p: Plain) -> str {
         let top = y_of + i.to_f32() * 15.0
         // A line break is 3 points wide, in one box with the letters before it.
         let breaks = !s.goes_on && from <= s.to && to > s.to
-        if a < b || breaks { want.push(((std.num.min(a, b) - s.from).to_f32() * 5.0, top, (b - std.num.min(a, b)).to_f32() * 5.0 + (if breaks { 3.0 } else { 0.0 }))) }
+        if a < b || breaks { want.push(((std.num.min(a, b) - s.from).to_f32() * 5.0 - right, top, (b - std.num.min(a, b)).to_f32() * 5.0 + (if breaks { 3.0 } else { 0.0 }))) }
     }
     // What is far out of view is not drawn at all.
     let got = d.marked()
-    for w in want { if w.1 > -15.0 && w.1 < d.me.tall && !got.contains(w) { return "selection is not drawn" } }
+    for w in want { if w.1 > -15.0 && w.1 < d.me.tall && w.0 + w.2 > 0.0 && w.0 < 51.5 && !got.contains(w) { return "selection is not drawn" } }
     for g in got { if !want.contains(g) { return "too much is selected" } }
     ""
 }
+
+/// How far lines of so many characters scroll sideways.
+priv fn beyond_view(n: u64) -> f32 { std.f32.max(n.to_f32() * 5.0 - 50.0, 0.0) }
+fn Pad.sideways(d: Pad) -> f32 { d.ui.drawn_scrolls[d.list().slot].x }
 
 /// Whether each row that can be seen has the digits of its number beside its first line, and no other one has.
 priv fn numbers_fit(mut d: Pad) -> bool {
@@ -176,6 +191,12 @@ fn edits_alike(mut t: std.Tape) -> bool {
     let numbers = t.pick(2) == 1
     t.show("numbers", numbers)
     let d = pad(p.text(), if padded { RIM } else { ichor.Edges {} }, numbers)
+    if t.pick(2) == 1 {
+        t.show("no wrapping", true)
+        d.me.wrap = false
+        p.fit = 1000
+        d.ui.build(mut d.me, note)
+    }
     d.press(.Tab)
     d.ui.mac_keys = false
     for _ in 0..t.pick(40) {
@@ -243,7 +264,7 @@ fn edits_alike(mut t: std.Tape) -> bool {
                 t.show("extend", extend)
                 d.press(if end { .End } else { .Home }, mods)
                 let (k, _) = p.place(if extend { p.caret } else if end { to } else { from }, p.before)
-                let (at, before) = p.at_column(k, if end { FIT } else { 0 })
+                let (at, before) = p.at_column(k, if end { p.fit } else { 0 })
                 p.put(at, before, extend)
             }
             11 => {
@@ -281,8 +302,9 @@ fn edits_alike(mut t: std.Tape) -> bool {
             }
             13 => {
                 let by = t.pick(200).to_f32() - 100.0
-                t.show("wheel", by.to_i64())
-                d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: by, unit: .Points, phase: .Notch }))
+                let across: f32 = if t.pick(2) == 1 { t.pick(200).to_f32() - 100.0 } else { 0.0 }
+                t.show("wheel", (across.to_i64(), by.to_i64()))
+                d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: across, dy: by, unit: .Points, phase: .Notch }))
                 follows = false
             }
             14 => {
@@ -329,6 +351,8 @@ fn edits_alike(mut t: std.Tape) -> bool {
             t.show("wrong", wrong)
             return false
         }
+        // Nothing scrolls when all is selected, because then nobody asked for the end of the text.
+        if p.ends() == (0, p.cells.len()) && p.cells.len() > 0 { follows = false }
         if follows && !in_view(mut d, p) {
             t.show("the caret is out of view", true)
             return false
@@ -360,17 +384,18 @@ priv fn under(d: Pad, p: Plain, column: u64, y: f32) -> (u64, bool) {
             i += 1
         }
     }
-    p.at_column(k, column)
+    p.at_column(k, std.f32.floor(column.to_f32() + d.sideways() / 5.0 + 0.5).to_u64())
 }
 
-/// Whether the whole line of the caret is in the editor, and not in its padding.
+/// Whether the caret and the whole height of its line are in the editor, and not in its padding.
 priv fn in_view(mut d: Pad, p: Plain) -> bool {
-    let (k, _) = p.place(p.caret, p.before)
+    let (k, column) = p.place(p.caret, p.before)
     let r = d.ui.lists[0].rows[0]
     let above: u64 = 0
     for s in p.lines() { if s.line < r.index { above += 1 } }
     let y = d.row(r.id).y + (k.to_f32() - above.to_f32()) * 15.0
-    y >= 0.0 && y + 15.0 <= d.me.tall
+    let x = column.to_f32() * 5.0 - d.sideways()
+    y >= 0.0 && y + 15.0 <= d.me.tall && x >= 0.0 && x <= 50.0
 }
 
 /// The first line that begins in view, or the last one before that, and where it is.

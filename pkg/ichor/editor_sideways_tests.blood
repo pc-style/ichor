@@ -1,0 +1,135 @@
+/// An editor whose lines do not wrap. `editor_model_tests` has the rest of what a user does there.
+namespace ichor.editor_tests
+
+priv const WIDE: str = "0123456789abcdefghijABCDEFGHIJ0123456789"
+
+/// Shows 10 letters of a line, beside its number.
+priv fn code(text: str) -> Pad {
+    let d = pad(text, RIM, true)
+    d.me.wrap = false
+    d.ui.build(mut d.me, note)
+    d.press(.Tab)
+    d
+}
+
+/// The digits of line numbers that are drawn, from the corner of the text.
+priv fn Pad.digits(mut d: Pad) -> Vec<(f32, f32)> {
+    d.ui.paint(mut d.scene)
+    let box = d.inner();
+    [(q.x - box.x, q.y - box.y) for q in d.scene.quads if q.fill == .Solid(GRAY)]
+}
+
+/// Lets the time go on until nothing pulls any more, and returns how often something did.
+priv fn Pad.wait(mut d: Pad) -> u64 {
+    let n: u64 = 0
+    while d.ui.kept(d.now).pull is .Some(_) {
+        d.now = d.ui.next_wake() ?? d.now
+        d.ui.wake(mut d.me, d.now, note)
+        n += 1
+        assert n < 100
+    }
+    n
+}
+
+test "the numbers stay where they are, and the text and the bar end beside them" {
+    let d = code("$WIDE\nb\nc\nd\ne\nf")
+    let (digits, box) = (d.digits(), d.inner())
+    d.me.bar = ichor.Color.hex(0x123456)
+    d.press(.End)
+    assert d.caret() == .Some((50.0, 0.0)) && d.sideways() == 150.0 && d.digits() == digits
+    // The text goes on behind the padding as far as the middle between the numbers and where it begins.
+    let pane = d.ui.clip(d.list())
+    assert pane.x == box.x - 5.0 && pane.x + pane.w == box.x + 51.5 + RIM.right
+    for q in d.scene.quads { if q.fill == .Solid(ichor.LIGHT.at(ichor.TEXT)) && q.y < box.y + 60.0 { assert d.scene.clip_bounds[d.scene.scopes[q.scope.raw].clip.raw].x0 == pane.x } }
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 40.0, y: 20.0 }, dx: 40.0, dy: 0.0, unit: .Points, phase: .Notch }))
+    assert d.sideways() == 110.0
+    d.ui.paint(mut d.scene, .Some(d.now + 300_000_000))
+    let bars = [q for q in d.scene.quads if q.w > q.h && q.h < 10.0]
+    assert bars.len() == 1 && bars[0].x > pane.x && bars[0].x + bars[0].w < pane.x + pane.w
+    // A press on a number goes to the start of its line, and not to the letter behind it.
+    d.click(-10.0, 3.0)
+    assert d.me.body.selection().caret == 0 && d.sideways() == 0.0
+}
+
+test "a drag beyond a side goes on to the end of the line, and back to its start" {
+    let d = code("$WIDE\nb")
+    d.click(20.0, 3.0)
+    d.point(.Down { button: .Left, clicks: 1 }, 20.0, 3.0)
+    // The text is moved a little further each time, also when the pointer is only just beyond it.
+    d.point(.Move, 52.0, 3.0)
+    assert d.wait() > 5 && d.me.body.selected() == (4, 40) && d.sideways() == 150.0
+    d.point(.Move, -2.0, 3.0)
+    assert d.wait() == 0
+    d.point(.Move, -8.0, 3.0)
+    assert d.wait() > 5 && d.me.body.selected() == (0, 4) && d.sideways() == 0.0
+    d.point(.Up { button: .Left }, -8.0, 3.0)
+}
+
+test "all of a found place comes into view, from either side, and so does the letter of a note" {
+    let d = code("$WIDE\nb")
+    for from in [0u32, 30, 12, 34, 3, 20] {
+        d.me.body.place(from)
+        d.me.body.place(from + 6, extend: true)
+        d.ui.build(mut d.me, note)
+        let marked = d.marked()
+        assert marked.len() == 1 && marked[0].0 >= 0.0 && marked[0].0 + marked[0].2 <= 50.0 && marked[0].2 == 30.0
+    }
+    // Of one that is too wide it shows the caret.
+    d.me.body.place(2)
+    d.me.body.place(38, extend: true)
+    d.ui.build(mut d.me, note)
+    assert d.marked() == [(10.0 - d.sideways(), 0.0, 180.0)] && 190.0 - d.sideways() <= 50.0
+    d.me.body.place(41)
+    d.ui.build(mut d.me, note)
+    assert d.sideways() == 0.0
+    let _ = d.me.body.put_notes([ichor.edit.Note { from: 33, to: 36, message: "Here" }], d.me.body.stamp())
+    assert d.me.body.go_to_note()
+    d.ui.build(mut d.me, note)
+    assert d.caret() is .Some(at) && at.0 >= 0.0 && at.0 <= 50.0 && d.ui.find(.Alert, "").is_some()
+}
+
+/// How far it can be scrolled sideways.
+priv fn Pad.end(d: Pad) -> f32 { d.ui.within_ends(d.list(), ichor.Point { x: 1000.0 }).x }
+
+test "how far it scrolls follows the widest line that was drawn, until that one gets shorter" {
+    let d = code("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nt\nu\nv\nw\n$WIDE")
+    // Nobody has laid out the last line yet.
+    assert d.end() == 0.0
+    d.me.body.place(d.me.body.text().len())
+    d.ui.build(mut d.me, note)
+    assert d.end() == 150.0
+    d.me.body.place(0)
+    d.me.bar = ichor.Color.hex(0x123456)
+    d.ui.build(mut d.me, note)
+    assert d.end() == 150.0
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 40.0, y: 20.0 }, dx: -30.0, dy: 0.0, unit: .Points, phase: .Notch }))
+    d.ui.paint(mut d.scene, .Some(d.now + 300_000_000))
+    assert d.sideways() == 30.0 && d.scene.quads.any({ q => q.w > q.h && q.h < 10.0 })
+    // A line above moves it, and is no other one.
+    d.write("x\n")
+    let n = d.me.body.text().len()
+    d.me.body.edit([ichor.buffer.Edit { at: n - 20, cut: 20 }])
+    d.ui.build(mut d.me, note)
+    d.me.body.place(n - 20)
+    d.ui.build(mut d.me, note)
+    assert d.end() == 50.0
+    d.me.wrap = true
+    d.ui.build(mut d.me, note)
+    assert d.end() == 0.0 && d.sideways() == 0.0
+}
+
+test "text that gets smaller scrolls less far, also when its widest line is out of view" {
+    let text = ""
+    for _ in 0..40 { text.push("a\n") }
+    let d = sheet(Page { body: ichor.edit.Document.new("$text$WIDE"), options: ichor.EditorOptions { wrap: false, focus: true, style: ichor.Style { width: .Fixed(51.5), height: .Fixed(60.0) } } })
+    d.build()
+    for at in [d.me.body.text().len(), 0] {
+        d.me.body.place(at)
+        d.build()
+    }
+    let list = d.ui.tree.id_at(d.ui.tree.first_child(d.editor().slot))
+    assert d.ui.within_ends(list, ichor.Point { x: 1000.0 }).x == 150.0
+    d.me.options.style.text_size = 8.0
+    d.build()
+    assert d.ui.within_ends(list, ichor.Point { x: 1000.0 }).x == 0.0
+}

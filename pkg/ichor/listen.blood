@@ -1,11 +1,13 @@
-/// Handlers for keys, text and the pointer. Each runs in the container that it is called in, and ends
-/// the pass like `on_click`.
+/// Handlers for keys, text, the pointer, the wheel and the size. Each runs in the container that it is called in, and
+/// ends the pass like `on_click`.
 ///
 /// ```text
 /// ui.row() { ui =>
 ///     ui.on_key() { k => list.move_by(k) }?
 ///     ui.on_text(caret) { t => line.edit(t) }?
 ///     ui.on_pointer() { p => slider.set(p.at.x) }?
+///     ui.on_wheel() { w => slider.turn(w) }?
+///     ui.on_resize() { size => slider.fit(size) }?
 /// }
 /// ```
 namespace ichor
@@ -13,8 +15,12 @@ namespace ichor
 /// Text for the node that has the focus.
 @derive(Eq)
 pub enum Typed {
-    /// Insert this. It was typed, pasted, or is what a composition became. It may hold line breaks.
+    /// Insert this. It was typed, or is what a composition became. It may hold line breaks.
     Insert(str)
+    /// Insert this too: it is from the clipboard. `if t is .Insert(s)` loses it, so write
+    /// `match t { .Insert(s) | .Paste(s) => .., .Compose(c) => .. }` unless the two differ, as in a terminal, where a
+    /// pasted line must not run by itself.
+    Paste(str)
     /// The unfinished text of the input method, in place of the one before. Empty text ends the
     /// composition and leaves nothing behind.
     Compose(ichor.event.Composition)
@@ -101,7 +107,7 @@ pub fn Ui.on_key(mut ui: Ui, act: (ichor.event.Key) -> bool) fails { Done } {
     if ui.takes(id, .Key) { ui.answer_key(act(ui.key))? }
 }
 
-/// Ends the pass after a handler for keys. It ends also when the handler did not use the key, because the
+/// Ends the pass after a handler for keys or the wheel. It ends also when the handler did not use it, because the
 /// handler may still have changed what the rest of the view has already looked at.
 fn Ui.answer_key(mut ui: Ui, used: bool) fails { Done } {
     ui.declined = !used
@@ -138,6 +144,90 @@ pub fn Ui.on_pointer(mut ui: Ui, button: ichor.event.Button = .Left, act: (Press
     }
 }
 
+/// Runs `act` for the wheel and the trackpad over the container around this call, and ends the pass. `act` returns
+/// whether it used the event. If it did not, the container scrolls if it can, and then the containers further out hear
+/// of it. A box with `scroll_y` or `scroll_x` needs no handler to scroll.
+///
+/// `at` counts from the top-left corner of the box. `dx` and `dy` are in lines for a wheel with notches and in points for a
+/// trackpad, by `unit`. A trackpad moves by parts of a point, so add them up. Once a container has used an event of a
+/// gesture, the rest of it comes here too, also what goes on after the fingers have left, whatever `act` returns.
+@inline
+pub fn Ui.on_wheel(mut ui: Ui, act: (ichor.event.Wheel) -> bool) fails { Done } {
+    let id = ui.tree.current()
+    if ui.takes(id, .Wheel) { ui.answer_key(act(ui.wheel))? }
+}
+
+/// Hands the wheel to the handler of a node, if it has one, and returns whether that used it.
+fn Ui.turn_wheel<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeId, w: ichor.event.Wheel, view: fn(mut Ui, mut S) -> ()) -> bool {
+    if !ui.listens(id, .Wheel) { return false }
+    // Fingers that only rest there are not yet a gesture for anybody.
+    if w.dx == 0.0 && w.dy == 0.0 && !ui.input.owns_wheel(id) { return false }
+    let box = ui.rect(id)
+    ui.wheel = ichor.event.Wheel { at: ichor.Point { x: w.at.x - box.x, y: w.at.y - box.y }, ..w }
+    ui.deliver(mut state, id, .Wheel, view)
+}
+
+/// What a node with `on_resize` was told last, and `Ui.run` when it had the handler.
+@derive(Copy)
+struct Sized { node: ichor.core.NodeId, run: u32, told: ichor.Size }
+
+/// How often one container hears of its size in one event.
+priv const SIZE_RUNS: u32 = 4
+
+/// Runs `act` with the room inside the container around this call, and ends the pass. It runs once the room is known,
+/// and again whenever it has changed, before that is drawn. The room is the size without the padding.
+///
+/// This is for what layout cannot do for the view, such as telling a shell how many letters fit into a line. A
+/// container that has no room, or is in a popover or a tooltip that does not show, hears of it when that changes.
+///
+/// What `act` changes can give the container another size. Then `act` runs again, but at most 4 times in one event,
+/// so a view that never comes to rest is drawn as it is by then.
+@inline
+pub fn Ui.on_resize(mut ui: Ui, act: (ichor.Size) -> ()) fails { Done } {
+    let id = ui.tree.current()
+    if ui.pass is .Build { ui.note_sized(id) }
+    if ui.hears(id, .Resize) {
+        act(ui.room(id.slot.to_u64()))
+        ui.done()?
+    }
+}
+
+fn Ui.note_sized(mut ui: Ui, id: ichor.core.NodeId) {
+    for k in 0..ui.sized.len() {
+        if ui.sized[k].node == id {
+            ui.sized[k].run = ui.run
+            return
+        }
+    }
+    ui.sized.push(Sized { node: id, run: ui.run, told: ichor.Size {} })
+}
+
+/// Tells the containers with `on_resize` which room they have, if that is news to them. In each round every one of them
+/// has its turn, so one that never comes to rest does not keep the others from hearing of theirs.
+fn Ui.tell_sizes<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    for _ in 0..SIZE_RUNS {
+        let news = false
+        for k in 0..ui.sized.len() {
+            if !ui.has_new_size(k) { continue }
+            let id = ui.sized[k].node
+            ui.sized[k].told = ui.room(id.slot.to_u64())
+            news = true
+            let _ = ui.deliver(mut state, id, .Resize, view)
+            ui.settle_view(mut state, view)
+        }
+        if !news { break }
+    }
+    let run = ui.run
+    ui.sized.retain({ it => it.run == run })
+}
+
+priv fn Ui.has_new_size(ui: Ui, k: u64) -> bool {
+    let it = ui.sized[k]
+    if it.run != ui.run || !ui.tree.contains(it.node) { return false }
+    let room = ui.room(it.node.slot.to_u64())
+    room != it.told && room != ichor.Size {} && !ui.is_hidden(ui.layer_of(it.node.slot))
+}
+
 /// Whether the focus is on the node or inside it. The view runs again when the focus moves.
 pub fn Ui.has_focus(mut ui: Ui, id: ichor.core.NodeId) -> bool {
     if ui.pass is .Build { ui.follows_focus = true }
@@ -168,8 +258,8 @@ fn Ui.note_wants(mut ui: Ui, id: ichor.core.NodeId, bits: u16) {
     ui.wants[i].next |= bits
 }
 
-/// Clicks and actions have none, because `clicks` and `answers` hold them.
-fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256 } }
+/// Clicks, actions and sizes have none, because `clicks`, `answers` and `sized` hold them.
+fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256, .Wheel => 2048, .Resize => 0 } }
 
 /// A container with a handler for one of these can have the focus: `on_text` and `on_pick`.
 const TAKES_FOCUS: u16 = 8 | 128
@@ -337,7 +427,7 @@ priv fn Ui.press_by_key<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.cor
 
 /// Hands text from the input method or the clipboard to the innermost node that takes it.
 fn Ui.type_text<S: std.Storable>(mut ui: Ui, mut state: S, t: Typed, view: fn(mut Ui, mut S) -> ()) {
-    let unfinished: view str = match t { .Compose(c) => c.text, .Insert(_) => "" }
+    let unfinished: view str = match t { .Compose(c) => c.text, .Insert(_) | .Paste(_) => "" }
     // The end of a composition that a press or the focus has already ended.
     if t is .Compose(_) && unfinished.is_empty() && ui.composing is .None { return }
     ui.composing = .None
