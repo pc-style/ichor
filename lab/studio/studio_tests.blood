@@ -17,7 +17,7 @@ fn job_name(job: Job) -> str {
             for f in files { out.push(" ${f.path}") }
             out
         }
-        .Write { path, text, seen, unlock, .. } => "${if unlock { "unlock and " } else { "" }}${if seen is .Some(_) { "write" } else { "write over" }} $path: $text"
+        .Write(w) => "${if w.unlocked { "unlock and " } else { "" }}${if w.over { "write over" } else { "write" }} ${w.path}: ${w.text}"
     }
 }
 
@@ -37,7 +37,7 @@ fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
             .Follow(_) => .Followed([])
             .Read(_) => .Read(.Err(why))
             .Check(files) => .Checked([News { id: f.id, mark: GONE, now: .Lost(why.clone()) } for f in files if f.mark != GONE])
-            .Write { .. } => .Wrote(.Err(match why { "locked" => .Locked, "changed" => .Changed, _ => .Failed(why) }))
+            .Write(_) => .Wrote(.Err(match why { "locked" => .Locked, "changed" => .Changed, _ => .Failed(why) }))
         }
         .Done(text) => match move job {
             .List(_) => .Listed(text.lines())
@@ -52,9 +52,16 @@ fn answer(move job: Job, move reply: ichor.testing.Reply) -> Reply {
                 let mark = name_text(says)
                 .Checked([News { id: f.id, mark, now: if f.seen == mark { .Same } else { .Says(file_of(says)) } } for f in files if !text.is_empty() && f.mark != mark])
             }
-            .Write { text, stamp, .. } => .Wrote(.Ok((stamp, name_text(text))))
+            .Write(w) => .Wrote(.Ok(w.done()))
         }
     }
+}
+
+fn name_text(text: str) -> u64 { ichor.file.name_text(text) }
+
+/// Saves as a tab does that last saw `seen`, or over whatever is there.
+fn write(path: str, text: str, seen: Option<u64>, unlock: bool) -> Result<ichor.file.Wrote, ichor.file.Problem> needs { std.sys.Fs } {
+    ichor.file.Write { path: path.clone(), text: text.clone(), stamp: 0, seen: seen ?? 0, over: seen is .None, unlocked: unlock }.run() catch { std.sys.IoError { .. } => .Err(.Failed("")) }
 }
 
 fn file_of(text: str) -> File { File { text: ichor.edit.Document.new(text), seen: name_text(text) } }
@@ -568,6 +575,16 @@ test "a read-only file keeps its text until it is unlocked, and stays read-only"
             assert std.sys.Fs.read_text(file)? == "old"
             assert write(link, "text", .Some(name_text("old")), true) is .Ok(_)
             assert std.sys.Fs.read_text(file)? == "text" && mode_of(file)? == 0o444
+        }?
+    }
+}
+
+test "a file that nobody can read any more is not overwritten unasked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        std.test.with_temp_dir("studio") { dir =>
+            put("$dir/file", 0o200)?
+            assert write("$dir/file", "text", .Some(name_text("old")), false) == .Err(.Changed)
+            assert write("$dir/file", "text", .None, false) is .Ok(_)
         }?
     }
 }

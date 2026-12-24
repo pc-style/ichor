@@ -1,0 +1,120 @@
+/// A text and the file that it is kept in. A worker writes the file, and the user can go on meanwhile.
+namespace ichor.file
+
+/// Why the last save is not in the file.
+@derive(Eq, Hash)
+pub enum Problem {
+    /// The user may only read the file.
+    Locked
+    /// The file does not say what it said when it was last read or written, or there is one where none should be.
+    Changed
+    /// The disk refused. This is what the application says about that.
+    Failed(str)
+}
+
+/// A document and its file. The application has one for each file that is open.
+///
+/// ```text
+/// enum Job { Write(ichor.file.Write), .. }
+/// enum Reply { Wrote(Result<ichor.file.Wrote, ichor.file.Problem>), .. }
+///
+/// ui.on_action(Act.Save) { me.file.save(mut me.asks, Job.Write) }?
+/// ui.before_close(mut me.leaving, !me.file.is_safe(), me.file.text.stamp(), me.file.saving())
+///
+/// // A worker does this.
+/// .Write(w) => .Wrote(w.run() catch { std.sys.IoError { .. } => .Err(.Failed("Could not save ${w.path}.")) })
+///
+/// // And this is in `Program.land`.
+/// .Wrote(done) => { let _ = me.file.land(mut me.asks, ticket, done, Job.Write) }
+/// ```
+///
+/// Two jobs that write one file could end in the wrong order, so there is never more than one. A text that the user
+/// saves meanwhile goes on its way after that.
+///
+/// **Keep it until `saving` is not `.Running`**, also when the user closes the file. Without it nobody hears that the
+/// save failed.
+@derive(Eq, Hash)
+pub struct TextFile {
+    pub path: str
+    pub text: ichor.edit.Document
+    /// Names what the file said when it was last read or written, as `name_text` does. 0 means that there is no file yet.
+    pub seen: u64 = 0
+    /// The file has nothing of the text, although the document counts as saved: it is new, or another program has deleted
+    /// or emptied it. All of the text is unsaved then, until a save or `take`.
+    pub lost: bool = false
+    /// It stays until the next save. The application can also note one that it finds out in another way.
+    pub problem: Option<Problem> = .None
+    priv job: ichor.work.Fetch<bool> = .Idle
+    /// The stamp of the text that was saved last.
+    priv sent: u64 = 0
+    /// That text, while the one before it is still on its way.
+    priv then: Option<str> = .None
+    /// The user wants to write into the file although it is read-only.
+    priv unlocked: bool = false
+}
+
+pub fn TextFile.new(path: str, move text: ichor.edit.Document, seen: u64 = 0) -> TextFile { TextFile { path: path.clone(), text: move text, seen } }
+
+/// Names what a file says. It is never 0.
+pub fn name_text(text: str) -> u64 { Hash.hash(text) | 1 }
+
+/// Whether the file has this text, as far as anybody knows.
+pub fn TextFile.is_saved(f: TextFile) -> bool { !f.lost && f.text.is_saved() }
+
+/// Whether all of the text is in the file, or on its way there.
+pub fn TextFile.is_safe(f: TextFile) -> bool { if f.job.waiting() { f.sent == f.text.stamp() } else { f.is_saved() } }
+
+/// What `ui.before_close` has to hear. With `lost` it is `.Failed`, so that a "Don't Save" from before does not count: the
+/// user gave up what they wrote, and now all of the text would go.
+pub fn TextFile.saving(f: TextFile) -> ichor.Saving { if f.job.waiting() { .Running } else if f.lost || f.problem.is_some() { .Failed } else { .Idle } }
+
+@derive(Copy)
+pub struct SaveOptions {
+    /// The user has heard of `problem` and wants to save all the same. This goes over that one problem. If the file is
+    /// locked and has changed too, the user hears of the other one next.
+    pub anyway: bool = false
+}
+
+/// Saves the text as it is now, unless it is safe already. `job` makes a job of the application from this one.
+pub fn TextFile.save<J: std.Hash>(mut f: TextFile, mut asks: ichor.work.Asks<J>, job: (move Write) -> J, options: SaveOptions = SaveOptions {}) {
+    if f.is_safe() { return }
+    f.sent = f.text.stamp()
+    if f.job.waiting() {
+        f.then = .Some(f.text.read())
+        return
+    }
+    if options.anyway && f.problem is .Some(.Locked) { f.unlocked = true }
+    let over = options.anyway && f.problem is .Some(.Changed)
+    f.job.ask(mut asks, job(f.write(f.text.read(), over)))
+    f.problem = .None
+}
+
+priv fn TextFile.write(f: TextFile, move text: str, over: bool) -> Write { Write { path: f.path.clone(), text: move text, stamp: f.sent, seen: f.seen, over, unlocked: f.unlocked } }
+
+/// Takes in what became of a save, and starts the next one if there is one. After an error it does not, because that
+/// would most likely fail too. Returns whether this was the answer for this file.
+pub fn TextFile.land<J: std.Hash>(mut f: TextFile, mut asks: ichor.work.Asks<J>, ticket: ichor.state.Ticket, done: Result<Wrote, Problem>, job: (move Write) -> J) -> bool {
+    if !f.job.awaits(ticket) { return false }
+    f.job = .Idle
+    let next = std.mem.take(mut f.then)
+    match done {
+        .Ok(now) => {
+            f.seen = now.seen
+            f.lost = false
+            f.text.mark_saved(now.stamp)
+            if move next is .Some(text) { f.job.ask(mut asks, job(f.write(move text, false))) }
+        }
+        .Err(why) => f.problem = .Some(why.clone())
+    }
+    true
+}
+
+/// Takes in what the file says now, and `name_text` of that. The caret stays where it is, and the user can undo this and
+/// have back what they wrote.
+pub fn TextFile.take(mut f: TextFile, text: str, seen: u64) {
+    f.text.replace(text)
+    f.text.mark_saved(f.text.stamp())
+    f.seen = seen
+    f.lost = false
+    f.problem = .None
+}
