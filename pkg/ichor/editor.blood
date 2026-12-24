@@ -1,4 +1,4 @@
-/// An editor for text of any length, with lines that wrap. The application's state holds an
+/// An editor for text of any length, with lines that wrap or go on to the right. The application's state holds an
 /// `ichor.edit.Document`: the text, the caret and what can be undone. What the input method has not finished
 /// yet stays with the editor. The lines are the rows of a list, so only those near the viewport are drawn.
 namespace ichor
@@ -10,6 +10,10 @@ pub struct EditorOptions {
     pub placeholder: Option<str> = .None
     pub placeholder_color: ichor.Color = PLACEHOLDER
     pub selection: ichor.Color = SELECTION
+    /// A line that finds no room goes on below. Without it the text scrolls sideways, as code does, and the line numbers
+    /// stay in place. It scrolls as far as the widest line reaches of those that were drawn so far. So the bar can get
+    /// shorter on the way through a long text, because nobody lays all of it out to find the widest line.
+    pub wrap: bool = true
     /// What Tab writes, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter
     /// begins the new line as far in as the one before. Tab goes to the next control only after Escape, so that nobody who
     /// has no pointer is stuck here. Tell your users. Without it Tab always goes there.
@@ -76,6 +80,14 @@ struct Editor {
     /// The line of the caret, and where it is drawn, if it is.
     line: u32
     caret: Option<(ichor.core.NodeId, ichor.text.Position)>
+    /// The other end of the selection, if that is in the same line and lines do not wrap.
+    anchor: Option<u32> = .None
+    /// How far the text was scrolled sideways when the last press or drag found its place in it.
+    found_at: f32 = 0.0
+    wraps: bool = true
+    /// The nodes with the text of `lines`, if they do not wrap, and how it looks.
+    texts: Vec<ichor.core.NodeId> = []
+    look: TextStyle = TextStyle {}
     /// The caret has to come into view: in the editor, or in all that scrolls around it too.
     chase: bool
     chase_far: bool
@@ -190,9 +202,12 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
         // A line above changes the numbers of rows that stay as they are.
         ui.dirty = true
         if ui.tip is .Some(t) && t.editor == id { ui.tip = .None }
+        let k = if ui.editors[e].wraps { Option<u64>.None } else { ui.lines_list(id) }
         if doc.buffer.had(ui.editors[e].starts.revision, ui.editors[e].stamp) {
             ui.editors[e].starts.at.push(was)
+            if k is .Some(k) { ui.editors[e].starts.at.push(ui.lists[k].wide_at) }
             let _ = ui.editors[e].starts.follow(doc.buffer)
+            if k is .Some(k) { ui.lists[k].wide_at = text.line_start(text.place(ui.editors[e].starts.at.pop() ?? 0).line) }
             was = ui.editors[e].starts.at.pop() ?? 0
             ui.hold_line(e, text)
         } else {
@@ -204,6 +219,10 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
             }
             if ui.grip is .Some(g) && g.node == id { ui.grip = .None }
             was = std.u32.MAX
+            if k is .Some(k) {
+                ui.lists[k].wide = 0.0
+                ui.lists[k].wide_at = 0
+            }
             ui.editors[e].went = std.u64.MAX
         }
     }
@@ -215,6 +234,7 @@ priv fn Ui.meet_editor(mut ui: Ui, doc: ichor.edit.Document, mut kept: Unfinishe
     ui.editors[e].selection = now
     ui.editors[e].line = text.place(now.caret).line
     ui.editors[e].caret = .None
+    ui.editors[e].anchor = .None
     ui.editors[e].lines.clear()
     ui.editors[e].starts.at.clear()
     ui.editors[e].starts.revision = text.revision
@@ -247,7 +267,7 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, mut doc: ic
     // The border has no color here, and only keeps the lines off the one around them.
     let style = Style {
         width: .Fill(1.0), height: if hugs { .Hug } else { .Fill(1.0) }, max_height: options.style.max_height
-        pad: options.style.pad, border: options.style.border, radius: options.style.radius, bar: options.style.bar
+        pad: options.style.pad, border: options.style.border, radius: options.style.radius, bar: options.style.bar, scroll_x: !options.wrap
     }
     let numbers: Option<TextStyle> = if options.numbers { .Some(TextStyle { color: options.number_color, ..ui.letters.styles[ui.here().slot.to_u64()] }) } else { .None }
     if ui.editors[e].numbers != numbers { ui.dirty = true }
@@ -255,7 +275,9 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, mut doc: ic
     let column: f32 = if numbers is .Some(look) { ui.letters.column(text.lines(), look) } else { 0.0 }
     let list = ui.open_list(site, text.lines().to_u64(), ListOptions { style })
     defer ui.close_list(move list)
-    ui.lists[ui.open_lists[ui.open_lists.len() - 1]].plain = true
+    let k = ui.open_lists[ui.open_lists.len() - 1]
+    ui.lists[k].plain = true
+    ui.ready_width(e, k, options.wrap, if column == 0.0 { 0.0 } else { options.style.pad.left + column - ui.letters.digits.cell })
     let caret = text.place(doc.selection().caret)
     let tells = ui.editors[e].tells.map { move at => (at, text.place(at).line) }
     let empty = text.len() == 0 && kept.composed.is_empty()
@@ -276,8 +298,9 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, mut doc: ic
             shown.push(kept.composed)
             text.read(start + caret.column, end, mut shown)
         } else { text.read(start, end, mut shown) }
-        let style = Style { width: .Fill(1.0), color: if empty { options.placeholder_color } else { ichor.Color {} }, pad: ichor.Edges { left: column, right: CARET } }
+        let style = Style { width: if options.wrap || empty { .Fill(1.0) } else { .Hug }, color: if empty { options.placeholder_color } else { ichor.Color {} }, pad: ichor.Edges { left: column, right: CARET } }
         let id = ui.leaf(site, Node { role: .Text, flow: .Measured, style }, shown)
+        if !options.wrap { ui.editors[e].texts.push(id) }
         let gap: (u32, u32) = if line == caret.line { (start + caret.column, kept.composed.len().to_u32()) } else { (0, 0) }
         ui.note_line(id, doc, line, start, end, gap, options.note_colors)
         if tells is .Some((at, of)) && of == line { ui.editors[e].said = .Some(Said { layer: id, label: id, byte: std.num.min(at, end) - start }) }
@@ -285,6 +308,8 @@ priv fn Ui.draw_lines(mut ui: Ui, e: u64, site: std.Site, name: str, mut doc: ic
         if line == caret.line {
             let m = marks_in_line(id, caret.column, doc, kept, options.selection)
             ui.editors[e].caret = .Some((id, m.caret))
+            let anchor = doc.selection().anchor
+            if !options.wrap && kept.composed.is_empty() && anchor >= start && anchor <= end { ui.editors[e].anchor = .Some(anchor - start) }
             if marked { ui.mark(m) }
         }
         if marked && doc.has_selection() { ui.mark_line(id, start, end, doc, options.selection) }
@@ -376,6 +401,8 @@ fn Ui.chase_carets(mut ui: Ui) {
         let pad = ui.nodes[list.to_u64()].style.pad
         let caret = ui.caret_box(node, at)
         let part = ichor.Rect { y: caret.y - pad.top, h: caret.h + pad.top + pad.bottom, ..caret }
+        if !ui.editors[e].wraps { ui.chase_sideways(e, node, caret, list) }
+        part.x = ui.caret_box(node, at).x
         ui.reveal_part(node, part, if ui.editors[e].chase_far { ichor.tree.NONE } else { list })
         ui.editors[e].chase = false
         ui.editors[e].chase_far = false
@@ -385,6 +412,83 @@ fn Ui.chase_carets(mut ui: Ui) {
 
 /// Scrolls a list further down, as far as it goes.
 priv fn Ui.scroll_list(mut ui: Ui, list: ichor.core.NodeId, by: f32) { ui.put_scroll(list, ui.drawn_on(list, ichor.Point { y: by })) }
+
+// ---- Lines that do not wrap
+
+/// How much of the text shows beside the caret after a move, as a multiple of the text size.
+priv const AHEAD: f32 = 2.0
+
+/// Readies an editor whose lines may not wrap for the rows of this build. `gutter` is what stays free for the numbers.
+priv fn Ui.ready_width(mut ui: Ui, e: u64, k: u64, wrap: bool, gutter: f32) {
+    let look = TextStyle { color: ichor.Color {}, ..ui.letters.styles[ui.editors[e].id.slot.to_u64()] }
+    if wrap || look != ui.editors[e].look { ui.lists[k].wide = 0.0 }
+    ui.editors[e].look = look
+    ui.lists[k].gutter = if wrap { 0.0 } else { gutter }
+    ui.editors[e].wraps = wrap
+    ui.editors[e].texts.clear()
+}
+
+/// Notes after layout how wide the widest line is of those that do not wrap. A line counts on when it is out of view,
+/// until it gets shorter in view.
+fn Ui.note_widths(mut ui: Ui) {
+    for e in 0..ui.editors.len() {
+        if ui.editors[e].wraps { continue }
+        let k = ui.lines_list(ui.editors[e].id) ?? continue
+        let (most, at): (f32, u32) = (0.0, 0)
+        let again = false
+        for j in 0..ui.editors[e].texts.len() {
+            let id = ui.editors[e].texts[j]
+            if !ui.layout.contains(id) { continue }
+            let w = ui.layout.rect(id).w
+            if ui.editors[e].starts.at[j] == ui.lists[k].wide_at { again = true }
+            if w > most { most = w; at = ui.editors[e].starts.at[j] }
+        }
+        let pad = ui.nodes[ui.lists[k].id.slot.to_u64()].style.pad
+        most += pad.left + pad.right
+        if !again && most <= ui.lists[k].wide { continue }
+        ui.lists[k].wide = most
+        ui.lists[k].wide_at = at
+    }
+}
+
+/// How wide the content of a node is that scrolls sideways.
+fn Ui.content_width(ui: Ui, id: ichor.core.NodeId) -> f32 {
+    let w = ui.layout.content_size(id).w
+    if ui.editors.is_empty() { return w }
+    if ui.list_at(id) is .Some(k) { std.f32.max(w, ui.lists[k].wide) } else { w }
+}
+
+/// How much of a node's left side does not scroll sideways with the rest, because line numbers are there.
+fn Ui.gutter_of(ui: Ui, id: ichor.core.NodeId) -> f32 {
+    if ui.editors.is_empty() { return 0.0 }
+    if ui.list_at(id) is .Some(k) { ui.lists[k].gutter } else { 0.0 }
+}
+
+/// The part of the box of a node that scrolls where its content shows.
+fn Ui.pane_of(ui: Ui, slot: u32, box: ichor.Rect) -> ichor.Rect { inside(box, ichor.Edges { left: std.f32.min(ui.gutter_of(ui.tree.id_at(slot)), box.w) }) }
+
+/// Scrolls a list sideways so that it shows the caret with some of the text beside it, and the other end of the
+/// selection if there is room for both.
+priv fn Ui.chase_sideways(mut ui: Ui, e: u64, node: ichor.core.NodeId, caret: ichor.Rect, list: u32) {
+    let id = ui.tree.id_at(list)
+    let pad = ui.nodes[list.to_u64()].style.pad
+    let frame = inside(ui.pane_of(list, ui.boxes[list.to_u64()]), ichor.Edges { left: if ui.gutter_of(id) > 0.0 { ui.letters.digits.cell } else { pad.left }, right: pad.right })
+    let ahead = std.f32.max(std.f32.min(AHEAD * ui.letters.styles[node.slot.to_u64()].size, (frame.w - CARET) * 0.25), 0.0)
+    let (from, to) = (caret.x, caret.x + CARET)
+    // During a drag the text has to go on however little the pointer is beyond the edge.
+    let drags = ui.grip is .Some(g) && g.node == ui.editors[e].id
+    if !drags && ui.editors[e].anchor is .Some(byte) {
+        let x = ui.caret_box(node, ichor.text.Position { byte, side: .After }).x
+        let (a, b) = (std.f32.min(from, x), std.f32.max(to, x + CARET))
+        if b - a <= frame.w {
+            from = a
+            to = b
+            ahead = std.f32.min(ahead, (frame.w - to + from) * 0.5)
+        }
+    }
+    let by = distance_into(from - ahead, to - from + ahead * 2.0, frame.x, frame.w)
+    if by != 0.0 { ui.put_scroll(id, ui.drawn_on(id, ichor.Point { x: by })) }
+}
 
 // ---- What the user does
 
@@ -479,7 +583,9 @@ priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinis
 priv fn Ui.look_of_lines(ui: Ui) -> Option<Look> {
     let k = ui.lines_list(ui.here()) ?? return .None
     if ui.lists[k].rows.is_empty() { return .None }
-    .Some(ui.look_of(ui.tree.first_child(ui.lists[k].rows[0].id.slot).to_u64()))
+    let look = ui.look_of(ui.tree.first_child(ui.lists[k].rows[0].id.slot).to_u64())
+    if ui.nodes[ui.lists[k].id.slot.to_u64()].style.scroll_x { look.width = std.f32.INFINITY }
+    .Some(look)
 }
 
 /// Whether the caret is in a line that runs from right to left.
@@ -501,6 +607,7 @@ priv fn Ui.end_of_line(mut ui: Ui, doc: ichor.edit.Document, at: u32, end: bool)
     let look = ui.look_of_lines() ?? return (if end { text.line_end(p.line) } else { start }, end)
     let line = std.mem.take(mut ui.scratch)
     text.line(p.line, mut line)
+    look = ui.letters.hug(line, look)
     let c = ui.letters.caret(line, look, ichor.text.Position { byte: p.column, side: if doc.before { .Before } else { .After } })
     let far = if end != ui.letters.is_rtl(line, look) { std.f32.INFINITY } else { -std.f32.INFINITY }
     let to = ui.letters.hit(line, look, ichor.Point { x: far, y: c.top + c.height * 0.5 })
@@ -510,13 +617,14 @@ priv fn Ui.end_of_line(mut ui: Ui, doc: ichor.edit.Document, at: u32, end: bool)
 
 /// Moves the caret by one line on the screen, or by a page, and keeps it as far from the left as it was.
 priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished, down: bool, extend: bool, page: bool) {
-    let look = ui.look_of_lines() ?? return
+    let any = ui.look_of_lines() ?? return
     let text = doc.text()
     let (from, to) = doc.selected()
     let at = if extend { doc.selection().caret } else if down { to } else { from }
     let line = std.mem.take(mut ui.scratch)
     let p = text.place(at)
     text.line(p.line, mut line)
+    let look = ui.letters.hug(line, any)
     let c = ui.letters.caret(line, look, ichor.text.Position { byte: p.column, side: if doc.before { .Before } else { .After } })
     let x = if kept.goal is .Some(x) && kept.left_at == at { x } else { c.x }
     let far = if page { ui.turn_page(c.height) } else { c.height }
@@ -530,6 +638,7 @@ priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinishe
             if now == 0 { goes = .Some((0, false)); break }
             now -= 1
             text.line(now, mut line)
+            look = ui.letters.hug(line, any)
             height = ui.letters.height(line, look)
             y += height
         } else if y >= height {
@@ -537,6 +646,7 @@ priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinishe
             y -= height
             now += 1
             text.line(now, mut line)
+            look = ui.letters.hug(line, any)
             height = ui.letters.height(line, look)
         } else {
             let to = ui.letters.hit(line, look, ichor.Point { x, y })
@@ -575,7 +685,11 @@ priv fn Ui.press_text(mut ui: Ui, mut doc: ichor.edit.Document) -> bool {
     if !(p.button is .Left) { return false }
     if p.kind is .Up | .Cancel { return true }
     let box = ui.rect(ui.here())
-    let .Some((at, before)) = ui.place_at(doc, ichor.Point { x: box.x + p.at.x, y: box.y + p.at.y }) else { return true }
+    let x = p.at.x
+    // On a number, whatever part of the line is behind it.
+    if p.kind is .Down { .. } && ui.lines_list(ui.here()) is .Some(k) && x < ui.lists[k].gutter { x = -std.f32.INFINITY }
+    let .Some((at, before)) = ui.place_at(doc, ichor.Point { x: box.x + x, y: box.y + p.at.y }) else { return true }
+    if ui.editor_at(ui.here()) is .Some(e) && ui.lines_list(ui.here()) is .Some(k) { ui.editors[e].found_at = ui.drawn_scrolls[ui.lists[k].id.slot.to_u64()].x }
     let unit: ichor.edit.Unit = if p.clicks < 2 { .Place } else if p.clicks == 2 { .Word } else { .Line }
     doc.press(at, unit, before: before, extend: p.kind is .Drag || (unit is .Place && p.mods.shift))
     true
@@ -602,20 +716,27 @@ priv fn Ui.place_at(mut ui: Ui, doc: ichor.edit.Document, at: ichor.Point) -> Op
     .Some((text.line_start(r.index.to_u32()) + to.byte, to.side is .Before))
 }
 
-/// Notes a drag that went over the first or the last line in view of its editor. As long as there is more text
+/// Notes a drag that went over the first or the last line in view of its editor, or beyond its sides. As long as there is more text
 /// that way, `wake` goes on with it while the pointer stays.
 fn Ui.note_pull(mut ui: Ui, id: ichor.core.NodeId, p: ichor.event.Pointer) {
     ui.pull = .None
     // One that was disabled during the drag takes no more of it.
-    if !(p.kind is .Move) || ui.editor_at(id) is .None || !ui.listens(id, .Pointer) { return }
+    if !(p.kind is .Move) || !ui.listens(id, .Pointer) { return }
+    let e = ui.editor_at(id) ?? return
     let k = ui.lines_list(id) ?? return
     let list = ui.lists[k].id
     // From the padding on, because there may be nothing beyond the editor that the pointer can reach.
     let view = ui.text_view(k)
-    let by: f32 = if p.at.y < view.y { -1.0 } else if p.at.y >= view.y + view.h { 1.0 } else { return }
+    let left = std.f32.max(view.x, ui.boxes[list.slot.to_u64()].x + ui.lists[k].gutter)
+    let by = ichor.Point { x: way_to(p.at.x, left, view.x + view.w), y: way_to(p.at.y, view.y, view.y + view.h) }
     let at = ui.scrolls[list.slot.to_u64()]
-    if ui.within_ends(list, ichor.Point { x: at.x, y: at.y + by }) != at { ui.pull = .Some(Pull { pointer: p, at: ui.now + PULL }) }
+    // Once more at the end of the way, where something else is under the pointer now.
+    let moved = by.x != 0.0 && ui.drawn_scrolls[list.slot.to_u64()].x != ui.editors[e].found_at
+    if moved || ui.within_ends(list, ichor.Point { x: at.x + by.x, y: at.y + by.y }) != at { ui.pull = .Some(Pull { pointer: p, at: ui.now + PULL }) }
 }
+
+/// The way to a place that is not in `low..high`, or 0.
+priv fn way_to(at: f32, low: f32, high: f32) -> f32 { if at < low { -1.0 } else if at >= high { 1.0 } else { 0.0 } }
 
 /// Goes on with a drag beyond the edge if it is time to.
 fn Ui.pull_on<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
