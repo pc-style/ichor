@@ -666,8 +666,16 @@ For a color of your own, make a name with `ichor.Color.own` and say what it is i
 
 ```blood lab/guide/looks.blood
 const CARD: ichor.Color = ichor.Color.own(0)
-const DAY: ichor.Colors = ichor.LIGHT.with(CARD, ichor.Color.hex(0xe4ecfa))
-const NIGHT: ichor.Colors = ichor.DARK.with(CARD, ichor.Color.hex(0x22304a))
+```
+
+```blood lab/guide/looks.blood
+const DAY: ichor.Colors = ichor.LIGHT
+    .with(CARD, ichor.Color.hex(0xe4ecfa))
+```
+
+```blood lab/guide/looks.blood
+const NIGHT: ichor.Colors = ichor.DARK
+    .with(CARD, ichor.Color.hex(0x22304a))
 ```
 
 `.with` can also change a name of Ichor, such as `ichor.ACCENT`. Then change `ACCENT_HOVER` and `ACCENT_PRESSED` too, or a default button turns blue under the pointer. The first line of the view says which colors count:
@@ -694,6 +702,24 @@ The view runs again when the user changes the system. A test switches it too:
 s.system_look(.Dark)
 s.see(.Text, "Good night")
 ```
+
+### More contrast
+
+**Some users turn on "Increase contrast" in the accessibility settings of macOS, and Ichor then draws its own colors more clearly.** Pale text gets darker in a light window and lighter in a dark one, buttons and menu entries get an edge, and the ring around what has the focus gets wider. You need no code for that, and it changes while the app runs.
+
+A color of your own stays as it is, unless you say what it should be for these users:
+
+```blood lab/guide/looks.blood
+.with(HINT, ichor.Color.hex(0x5c6b82), contrast: .Some(ichor.Color.hex(0x35415a)))
+```
+
+Text needs a contrast of 7 to 1 with what is behind it to help them, and an edge 4.5 to 1. A box that only its fill sets apart can have an edge that nobody else sees:
+
+```blood lab/guide/looks.blood
+border: 1.0, border_color: ichor.CONTRAST_EDGE
+```
+
+In a test, `s.system_contrast(true)` turns it on. The test does not judge your colors, so look at your app once with the setting on.
 
 ## 11. Work in the background
 
