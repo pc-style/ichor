@@ -637,6 +637,7 @@ With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because B
 
 A map, a chart or a terminal draws its own content, for example in a `ui.canvas`, and also has to work out for itself what other controls leave to Ichor. These calls belong to the container around them, like `ui.on_key`:
 
+- `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
 - `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
 ### Light and dark
