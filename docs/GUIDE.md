@@ -260,7 +260,7 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
 
@@ -643,6 +643,7 @@ A map, a chart or a terminal draws its own content, for example in a `ui.canvas`
 
 - `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
 - `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
+- `ui.focus_on(me.to_map)` gives this container the keyboard once for each `me.to_map.focus()`. To have it from the start, make that call where you make the state. A container that takes no keys is left alone.
 - `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
 - `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
