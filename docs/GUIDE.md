@@ -1060,7 +1060,7 @@ fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
 
 ```blood lab/studio/studio.blood
 /// Whether all of the text is in the file, or on its way there.
-fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.text.is_saved() } }
+fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.is_saved() } }
 ```
 
 When the answer lands, the next text goes on its way. After an error it does not, because it would most likely fail too:
@@ -1072,6 +1072,7 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
     match move done {
         .Ok((stamp, seen)) => {
             t.seen = seen
+            t.astray = false
             t.text.mark_saved(stamp)
             t.saving = .Idle
             if move next is .Some(text) { t.write(mut asks, move text, false) }
@@ -1082,6 +1083,33 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
 ```
 
 **A tab can close while its save is on its way, but its `Fetch` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
+
+### Notice what other programs write
+
+A `git checkout` or a formatter can change a file while it is open in your app. [`outside.blood`](../lab/studio/outside.blood) has everything that `lab/studio` does about that. A worker looks at the open files every second. Each answer asks for the next look, so this needs no clock:
+
+```blood lab/studio/outside.blood
+if !files.is_empty() { me.watching.ask(mut me.asks, .Check(files), after: after) }
+```
+
+```blood lab/studio/studio.blood
+.Checked(news) => if me.watching.land(ticket, true) {
+    for n in move news { me.take_news(move n) }
+    me.watch(PAUSE)
+}
+```
+
+**A look reads no file that nobody has touched.** The worker compares only the size, the times and the number of the file with those of the look before. When one of them differs, it reads the file and compares the text with what the tab last read or wrote. So a save of your own is no news, and neither is a formatter that changed nothing.
+
+**A file counts only after it has rested.** Many programs write a file in several steps, or take it away and put a new one in its place. So the worker waits 0.3 seconds, reads, and drops the answer if anything has happened to the file since before the wait. The next look finds it again.
+
+What follows depends on the tab:
+
+- Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
+- With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
+- When the file is gone, the text stays and counts as unsaved. The same goes for a file that is suddenly empty, because `make > log` empties it long before it writes anything.
+
+In a test, `s.wait(1_000)` lets the pause pass, and `s.finish` answers the look.
 
 ### Find things by name
 
