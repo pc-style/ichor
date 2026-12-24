@@ -1,0 +1,334 @@
+/// The app with a disk that is a value, so that a test can go through what happens to files.
+namespace jot
+
+@derive(Eq, Hash)
+struct Sheet { path: str, text: str, ns: i64, locked: bool = false }
+
+/// What a worker did: the job, and why it failed if it did.
+@derive(Eq, Hash)
+struct Did { job: Job, wrong: Option<str> }
+
+@derive(Eq, Hash)
+struct Sim {
+    jot: Jot
+    disk: Vec<Sheet>
+    trash: Vec<str> = []
+    /// What was in a file or in the window and is in neither now, although nobody gave it up.
+    lost: str = ""
+}
+
+fn Sim.at(me: Sim, path: str) -> Option<u64> { me.disk.find_index({ f => f.path == path }) }
+
+fn Sheet.version(f: Sheet) -> Version { Version { ns: f.ns, len: f.text.len() } }
+
+fn wrote(w: ichor.file.Write, move done: Result<ichor.file.Wrote, ichor.file.Problem>, version: Option<Version>) -> Answer { .Wrote { done: move done, text: w.text.clone(), version } }
+
+/// Does a job as `work` does it.
+fn Sim.work(mut me: Sim, job: Job) -> Answer {
+    match job {
+        .Look { path, known } => {
+            let file = is_note(path)
+            let folder = if file { std.path.parent(path) ?? "/" } else { path.clone() }
+            if folder != "/a" && folder != "/b" { return .Failed("“${leaf(path)}” cannot be read.") }
+            let found: Vec<Found> = []
+            for f in me.disk {
+                if !f.path.starts_with("$folder/") { continue }
+                let same = known.any({ k => k.path == f.path && k.version == f.version() })
+                found.push(Found { path: f.path.clone(), version: f.version(), body: if same { .Same } else { .Text(f.text.clone()) } })
+            }
+            .Listed(Listing { folder, file: if file { .Some(path.clone()) } else { .None }, found })
+        }
+        .Write(w) => {
+            let at = me.at(w.path)
+            if at is .Some(i) {
+                if me.disk[i].locked && !w.unlocked { return wrote(w, .Err(.Locked), .None) }
+                if !w.over && ichor.file.name_text(me.disk[i].text) != w.seen { return wrote(w, .Err(.Changed), .None) }
+                me.disk[i].text = w.text.clone()
+                me.disk[i].ns += 1
+                return wrote(w, .Ok(w.done()), .Some(me.disk[i].version()))
+            }
+            me.disk.push(Sheet { path: w.path.clone(), text: w.text.clone(), ns: 1 })
+            wrote(w, .Ok(w.done()), .Some(me.disk[me.disk.len() - 1].version()))
+        }
+        .Move { from, to } => {
+            let i = me.at(from) ?? return .Failed("“${leaf(from)}” is not there any more.")
+            if me.at(to) is .Some(_) { return .Failed("There is already a file with this name.") }
+            me.disk[i].path = to.clone()
+            .Done
+        }
+        .Trash(path) => {
+            let i = me.at(path) ?? return .Failed("“${leaf(path)}” is not there any more.")
+            me.trash.push(me.disk[i].text.clone())
+            let _ = try me.disk.remove(i)
+            .Done
+        }
+        .Reveal(_) => .Done
+    }
+}
+
+/// Whether a text is still somewhere: in a file, in the Trash or in the window.
+fn Sim.holds(me: Sim, text: str) -> bool {
+    me.disk.any({ f => f.text == text }) || me.trash.contains(text) || me.jot.notes.any({ n => n.opened && n.file.text.read() == text })
+}
+
+/// What the user has written that is in no file, whatever the app believes.
+fn Sim.at_risk(me: Sim) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in me.jot.notes {
+        if !n.opened { continue }
+        let text = n.file.text.read()
+        if !text.is_empty() && text != n.body && !me.disk.any({ f => f.text == text }) { out.push(move text) }
+    }
+    out
+}
+
+impl ichor.work.Program<Job, Did> for Sim {
+    fn take_asks(mut me: Sim) -> ichor.work.Asks<Job> { me.jot.asks.take() }
+    fn land(mut me: Sim, mut kept: ichor.state.Locals, ticket: ichor.state.Ticket, move did: Did) {
+        // An answer takes nothing away, except after "Don't Save" and after somebody confirmed the Trash.
+        let had: Vec<str> = []
+        if !me.jot.dropped && !(did.job is .Trash(_)) { had = me.at_risk() }
+        if !(did.job is .Write(_)) { for f in me.disk { had.push(f.text.clone()) } }
+        let answer: Answer = if did.wrong is .Some(why) {
+            if did.job is .Write(w) { wrote(w, .Err(.Failed(why.clone())), .None) } else { .Failed(why.clone()) }
+        } else { me.work(did.job) }
+        ichor.work.Program.land(mut me.jot, mut kept, ticket, move answer)
+        for text in had { if !me.holds(text) { me.lost = "lost: $text" } }
+    }
+}
+
+/// The app, below a button with which another program changes the first file.
+fn sim(mut ui: ichor.Ui, mut me: Sim) {
+    try {
+        if me.disk.len() > 0 && me.disk[0].ns < 2 {
+            ui.button("Another program writes") { me.disk[0].text = "theirs"; me.disk[0].ns += 100 }?
+        }
+    } catch { ichor.Done {} => return }
+    if !me.lost.is_empty() { ui.text(me.lost) }
+    jot(mut ui, mut me.jot)
+}
+
+fn job_name(job: Job) -> str {
+    match job {
+        .Look { path, .. } => "look at $path"
+        .Write(w) => "write ${w.path}"
+        .Move { from, to } => "move $from to $to"
+        .Trash(path) => "trash $path"
+        .Reveal(path) => "show $path"
+    }
+}
+
+fn answer(move job: Job, move reply: ichor.testing.Reply) -> Did {
+    match move reply { .Done(_) => Did { job, wrong: .None }, .Failed(why) => Did { job, wrong: .Some(why) } }
+}
+
+fn disk() -> Vec<Sheet> {
+    [Sheet { path: "/a/Milk.md", text: "# Milk\nTwo litres", ns: 1 }, Sheet { path: "/a/Rent.md", text: "Pay it", ns: 1 }, Sheet { path: "/b/Trip.md", text: "Oslo", ns: 1 }]
+}
+
+fn start() -> Sim {
+    let jot = Jot.new()
+    jot.visit("/a")
+    Sim { jot, disk: disk() }
+}
+
+const SIZE: ichor.Size = ichor.Size { w: 900.0, h: 600.0 }
+
+fn opened() -> ichor.testing.Screen<ichor.testing.JobApp<Sim, Job, Did>, ichor.testing.Busy<Sim, Job>> needs { std.test.Asserts } {
+    let s = ichor.testing.show_jobs(sim, start(), job_name, answer, SIZE, keys)
+    s.finish("look at /a", .Done(""))
+    s
+}
+
+test "the folder shows, and typing filters names and texts" {
+    let s = opened()
+    s.see(.Row, "Milk")
+    s.see(.Text, "Two litres")
+    s.press("Main+f")
+    s.type_text("litres")
+    s.gone(.Row, "Rent")
+    s.see(.Text, "1 of 2 notes")
+    s.press("Enter")
+    s.press("Main+a")
+    s.type_text("Oat")
+    s.see(.Row, "Milk, not saved")
+    s.press("Main+s")
+    s.finish("write /a/Milk.md", .Done(""))
+    assert s.state().live.app.disk[0].text == "Oat"
+    s.gone(.Row, "Milk, not saved")
+}
+
+test "a new note can be written in at once, renamed and thrown away" {
+    let s = opened()
+    s.press("Main+n")
+    s.type_text("Hi")
+    s.finish("write /a/Untitled.md", .Done(""))
+    s.press("Main+s")
+    s.finish("write /a/Untitled.md", .Done(""))
+    s.press("Main+Shift+r")
+    s.press("Main+a")
+    s.type_text("Rent")
+    s.see(.Text, "There is already a note with this name.")
+    s.type_text("s")
+    s.press("Enter")
+    s.finish("move /a/Untitled.md to /a/Rents.md", .Done(""))
+    s.see(.Row, "Rents")
+    s.click(.Row, "Rents")
+    s.press("Main+Backspace")
+    s.finish("trash /a/Rents.md", .Done(""))
+    s.gone(.Row, "Rents")
+    assert s.state().live.app.trash == ["Hi"]
+}
+
+test "in the text, the key of the Trash deletes text and not the note" {
+    let s = opened()
+    s.press("Main+n")
+    s.finish("write /a/Untitled.md", .Done(""))
+    s.type_text("Hi there")
+    s.press("Main+Backspace")
+    assert !s.find(.TextField, "Text").value.contains("there")
+    assert s.state().live.app.jot.notes.len() == 3 && !s.state().live.app.jot.trashing
+}
+
+test "the window asks before it closes, and closes once all is saved" {
+    let s = opened()
+    s.click(.Row, "Milk")
+    s.press("Enter")
+    s.type_text("More")
+    s.close()
+    s.click(.Button, "Cancel")
+    assert !s.closed()
+    s.close()
+    s.press("Enter")
+    s.finish("write /a/Milk.md", .Failed("The disk is full."))
+    s.see(.Text, "The disk is full.", within: "Save changes?")
+    s.click(.Button, "Save", within: "Save changes?")
+    assert !s.closed()
+    s.finish("write /a/Milk.md", .Done(""))
+    assert s.closed()
+}
+
+test "Enter never answers Don't Save, also after a save that failed" {
+    let s = opened()
+    s.click(.Row, "Milk")
+    s.press("Enter")
+    s.type_text("More")
+    s.click(.Row, "Rent")
+    s.close()
+    for _k in 0..3 {
+        s.press("Enter")
+        s.finish("write /a/Milk.md", .Failed("The disk is full."))
+    }
+    assert !s.closed()
+}
+
+test "when another program has changed the note too, both texts stay" {
+    let s = opened()
+    s.click(.Row, "Milk")
+    s.press("Enter")
+    s.press("Main+a")
+    s.type_text("mine")
+    s.click(.Button, "Another program writes")
+    s.press("Main+s")
+    s.finish("write /a/Milk.md", .Done(""))
+    s.finish("look at /a", .Done(""))
+    s.finish("write /a/Milk 2.md", .Done(""))
+    assert s.state().live.app.holds("mine") && s.state().live.app.holds("theirs")
+    s.see(.Row, "Milk 2")
+}
+
+test "a read-only file is written only after the user says so" {
+    let start = start()
+    start.disk[0].locked = true
+    let s = ichor.testing.show_jobs(sim, move start, job_name, answer, SIZE, keys)
+    s.finish("look at /a", .Done(""))
+    s.click(.Row, "Milk")
+    s.press("Enter")
+    s.press("Main+a")
+    s.type_text("Oat")
+    s.press("Main+s")
+    s.finish("write /a/Milk.md", .Done(""))
+    s.see(.Row, "Milk, not saved")
+    s.click(.Button, "Save Anyway")
+    s.finish("write /a/Milk.md", .Done(""))
+    assert s.state().live.app.disk[0].text == "Oat"
+    s.gone(.Button, "Save Anyway")
+}
+
+test "a file from Finder brings its folder, after the question about unsaved notes" {
+    let s = opened()
+    s.click(.Row, "Rent")
+    s.press("Enter")
+    s.type_text("!")
+    s.open_files(["/b/Trip.md"])
+    s.finish("look at /b/Trip.md", .Done(""))
+    s.click(.Button, "Save", within: "Save changes?")
+    s.finish("write /a/Rent.md", .Done(""))
+    s.see(.Row, "Trip")
+    s.gone(.Row, "Rent")
+    assert s.find(.TextField, "Text").focused
+}
+
+fn sim_app() -> ichor.testing.JobApp<Sim, Job, Did> {
+    let app = ichor.testing.job_app(sim, job_name, answer, SIZE, "Jot", keys)
+    app.app.targets = { me, calls =>
+        calls.list(mut me.jot.chosen.show)
+        calls.field(mut me.jot.to_filter)
+        for n in mut me.jot.notes { calls.field(mut n.to_text) }
+    }
+    app
+}
+
+/// `Sim.land` writes on the screen what an answer took away.
+fn nothing_is_lost(_before: ichor.testing.Snapshot, _step: ichor.testing.Step, after: ichor.testing.Snapshot) -> Option<str> {
+    for n in after.nodes { if n.role is .Text && n.name.starts_with("lost: ") { return .Some(n.name.clone()) } }
+    .None
+}
+
+fn rules() -> Vec<ichor.testing.Rule> {
+    let all = ichor.testing.basics()
+    all.push(ichor.testing.Rule { name: "nothing is lost", check: nothing_is_lost })
+    all
+}
+
+fn ways() -> ichor.testing.Explore {
+    ichor.testing.Explore { states: 1_000, walks: 60, steps: 40, menus: true, closes: true, leaves: true, longest: 20, files: ["/b/Trip.md"], keys: ["Enter", "Escape", "Down"] }
+}
+
+/// The first note is open, and the keyboard is in its text.
+fn writing() -> ichor.testing.Busy<Sim, Job> needs { std.test.Asserts } {
+    let s = opened()
+    s.click(.Row, "Milk")
+    s.press("Enter")
+    s.state().to_owned()
+}
+
+test "whatever the user, the disk and another program do, no rule breaks" {
+    let _ = ichor.testing.explore(sim_app(), writing(), rules(), ways())
+}
+
+/// A rule sees the screen and not the state, and not that the window has closed. So this goes its own random ways and
+/// looks at the state: when the window closes, all that was in no file a step before is in one now, or the user gave it up.
+test "a window that has closed has lost nothing" (seed: u64) {
+    let rng = std.rand.seeded(seed.wrapping_mul(1_000_003))
+    for _k in 0..10 {
+        let s = ichor.testing.open(sim_app(), writing())
+        s.always(rules())
+        let gave_up = false
+        for _n in 0..60 {
+            let steps: Vec<ichor.testing.Step> = []
+            s.now().choices(ways(), mut steps)
+            if steps.is_empty() { break }
+            // Most steps are clicks somewhere. What matters here is typing, answers, leaving and closing.
+            let step = steps[rng.below(steps.len())].clone()
+            if step is .Click(_) | .Choose { .. } && rng.below(2) == 0 { step = steps[rng.below(steps.len())].clone() }
+            let had = s.state().live.app.at_risk()
+            if step is .Click(t) && t.name == "Don't Save" { gave_up = true }
+            s.step(move step)
+            if s.closed() {
+                if !gave_up { for text in had { if !s.state().live.app.disk.any({ f => f.text == text }) { s.fail("the window closed without \"$text\"") } } }
+                break
+            }
+        }
+    }
+}

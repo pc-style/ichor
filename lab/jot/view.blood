@@ -1,0 +1,274 @@
+/// What the window shows.
+namespace jot
+
+/// What the menu bar and the keys can ask for.
+@derive(Copy, ichor.Action)
+enum Act { New, Open, Save, SaveAll, Rename, Reveal, Trash, Find, ByName, ByNewest, Bigger, Smaller }
+
+/// The list has the keyboard.
+const LIST: ichor.input.Tag = ichor.input.Tag { id: 1 }
+
+/// Ties keys to the actions, with Cmd on a Mac and Ctrl elsewhere.
+pub fn keys(mut ui: ichor.Ui) {
+    let main = ichor.event.Mods { meta: ui.mac_keys, ctrl: !ui.mac_keys }
+    let more = ichor.event.Mods { shift: true, ..main }
+    ui.bind([ichor.input.Stroke { key: .Char('n'), mods: main }], Act.New)
+    ui.bind([ichor.input.Stroke { key: .Char('o'), mods: main }], Act.Open)
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: main }], Act.Save)
+    ui.bind([ichor.input.Stroke { key: .Char('s'), mods: ichor.event.Mods { alt: true, ..main } }], Act.SaveAll)
+    ui.bind([ichor.input.Stroke { key: .Char('r'), mods: more }], Act.Rename)
+    ui.bind([ichor.input.Stroke { key: .Char('f'), mods: main }], Act.Find)
+    ui.bind([ichor.input.Stroke { key: .Char('='), mods: main }], Act.Bigger)
+    ui.bind([ichor.input.Stroke { key: .Char('-'), mods: main }], Act.Smaller)
+    // In a text this key deletes to the start of the line.
+    ui.bind([ichor.input.Stroke { key: .Name(.Backspace), mods: main }], Act.Trash, .Some(LIST))
+}
+
+const SIDE: ichor.Color = ichor.Color.own(0)
+const LINE: ichor.Color = ichor.Color.own(1)
+const HOVER: ichor.Color = ichor.Color.own(2)
+const WARM: ichor.Color = ichor.Color.own(3)
+
+const DAY: ichor.Colors = ichor.LIGHT
+    .with(SIDE, ichor.Color.hex(0xf1f0ed)).with(LINE, ichor.Color.hex(0xdddbd6)).with(HOVER, ichor.Color.hex(0xe5e3de)).with(WARM, ichor.Color.hex(0xfbf0d0))
+    .with(ichor.WINDOW, ichor.Color.hex(0xffffff))
+    .with(ichor.ACCENT, ichor.Color.hex(0xa85a12)).with(ichor.ACCENT_HOVER, ichor.Color.hex(0x964f0f)).with(ichor.ACCENT_PRESSED, ichor.Color.hex(0x83440c))
+    .with(ichor.SELECTION, ichor.Color.hex(0xf6dfb8))
+const NIGHT: ichor.Colors = ichor.DARK
+    .with(SIDE, ichor.Color.hex(0x262523)).with(LINE, ichor.Color.hex(0x393734)).with(HOVER, ichor.Color.hex(0x32302d)).with(WARM, ichor.Color.hex(0x4a3b18))
+    .with(ichor.WINDOW, ichor.Color.hex(0x1c1b1a))
+    .with(ichor.ACCENT, ichor.Color.hex(0x9c5514)).with(ichor.ACCENT_HOVER, ichor.Color.hex(0x8b4b11)).with(ichor.ACCENT_PRESSED, ichor.Color.hex(0x7a410e))
+    .with(ichor.SELECTION, ichor.Color.hex(0x5a4116))
+
+pub fn jot(mut ui: ichor.Ui, mut me: Jot) {
+    ui.theme(.None, light: DAY, dark: NIGHT)
+    me.search()
+    let front = me.front()
+    ui.window_title(if front is .Some(i) { me.notes[i].name() } else if me.folder is .Some(f) { leaf(f) } else { "Jot" })
+    menus(mut ui, me)
+    try {
+        ui.on_open_files() { paths => me.visit(paths[0]) }?
+        ui.on_action(Act.Open) { me.choosing = true }?
+        if me.folder is .Some(_) {
+            ui.on_action(Act.New) { me.create() }?
+            ui.on_action(Act.Find) { me.to_filter.focus() }?
+        }
+        if front is .Some(i) {
+            if me.notes[i].unsaved() { ui.on_action(Act.Save) { me.save(i) }? }
+            if me.notes[i].version is .Some(_) { ui.on_action(Act.Reveal) { me.showing.ask(mut me.asks, .Reveal(me.notes[i].file.path.clone())) }? }
+            if !me.notes[i].waits() {
+                ui.on_action(Act.Rename) { me.ask_name() }?
+                ui.on_action(Act.Trash) { me.ask_trash(i) }?
+            }
+        }
+        if me.unsaved() > 0 { ui.on_action(Act.SaveAll) { me.save_all() }? }
+        ui.on_action(Act.ByName) { me.sort = .Name }?
+        ui.on_action(Act.ByNewest) { me.sort = .Newest }?
+        if me.size < 28.0 { ui.on_action(Act.Bigger) { me.size += 1.0 }? }
+        if me.size > 10.0 { ui.on_action(Act.Smaller) { me.size -= 1.0 }? }
+
+        ui.row(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
+            ui.on_active() { active => if active { me.refresh() } }?
+            ui.on_drop() { d => me.visit(d.paths[0]) }?
+            if me.folder is .None { welcome(mut ui, mut me)? } else {
+                ui.column(width: .Fixed(me.side), min_width: 180.0, max_width: 420.0, height: .Fill(1.0), fill: SIDE) { ui => side(mut ui, mut me)? }
+                ui.divider("Notes", mut me.side)?
+                ui.column(width: .Fill(1.0), min_width: 280.0, height: .Fill(1.0)) { ui => page(mut ui, mut me)? }
+            }
+        }
+        if me.choosing {
+            ui.open_files(folders: true) { paths =>
+                me.choosing = false
+                if paths.len() > 0 { me.visit(paths[0]) }
+            }?
+        }
+        let work = me.work()
+        ui.before_close(mut me.leaving, !work.is_empty(), work, me.save_state())
+        if front is .Some(i) {
+            if me.renaming { rename(mut ui, mut me, i)? }
+            if me.trashing { ask_to_trash(mut ui, mut me, i)? }
+        }
+        // These lie above whatever is open, so that Escape goes back to it. A window that is about to close asks nothing about
+        // a folder, and what is on its way into its file needs no question.
+        if me.next_folder is .Some(_) && me.unsaved() > 0 && !(me.leaving is .Yes) { ui.keyed("folder") { ui => ask_to_save(mut ui, mut me, false)? } }
+        if me.leaving is .Asks { ui.keyed("close") { ui => ask_to_save(mut ui, mut me, true)? } }
+    } catch { ichor.Done {} => {} }
+}
+
+fn menus(mut ui: ichor.Ui, me: Jot) {
+    ui.menu_bar() { bar =>
+        bar.menu("File") { bar =>
+            bar.entry("New Note", Act.New)
+            bar.entry("Open Folder…", Act.Open)
+            bar.line()
+            bar.entry("Save", Act.Save)
+            bar.entry("Save All", Act.SaveAll)
+            bar.line()
+            bar.entry("Rename…", Act.Rename)
+            bar.entry("Show in Finder", Act.Reveal)
+            bar.entry("Move to Trash", Act.Trash)
+        }
+        bar.edit()
+        bar.menu("View") { bar =>
+            bar.entry("Filter Notes", Act.Find)
+            bar.line()
+            bar.entry("Sort by Name", Act.ByName, checked: me.sort is .Name)
+            bar.entry("Newest First", Act.ByNewest, checked: me.sort is .Newest)
+            bar.line()
+            bar.entry("Bigger Text", Act.Bigger)
+            bar.entry("Smaller Text", Act.Smaller)
+        }
+    }
+}
+
+/// Before the first folder.
+fn welcome(mut ui: ichor.Ui, mut me: Jot) fails { ichor.Done } {
+    ui.column(width: .Fill(1.0), height: .Fill(1.0), align_x: .Center, align_y: .Center, gap: 12.0) { ui =>
+        ui.text("Where are your notes?", text_size: 22.0)
+        ui.text("Jot shows the Markdown files in a folder.", color: ichor.PLACEHOLDER)
+        ui.default_button("Open Folder…") { me.choosing = true }?
+        if !me.problem.is_empty() { ui.text(me.problem, color: ichor.NOTE_ERROR) }
+    }
+}
+
+// The list
+
+const PLUS: ichor.Style = ichor.Style { width: .Fixed(28.0), pad: ichor.Edges.xy(0.0, 4.0), text_size: 16.0, ..ichor.BUTTON }
+const ROW: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(50.0), pad: ichor.Edges.xy(10.0, 6.0), gap: 3.0, radius: 6.0, hover: ichor.Tint { fill: HOVER } }
+const CHOSEN: ichor.Style = ichor.Style { fill: ichor.ACCENT, color: ichor.ON_ACCENT, hover: ichor.Tint { fill: ichor.ACCENT }, ..ROW }
+const ONE_LINE: ichor.Style = ichor.Style { width: .Fill(1.0), min_width: 1.0, max_lines: 1 }
+
+fn side(mut ui: ichor.Ui, mut me: Jot) fails { ichor.Done } {
+    ui.row(width: .Fill(1.0), pad: ichor.Edges.all(10.0), gap: 6.0, align_y: .Center) { ui =>
+        ui.on_key() { k => me.filter_key(k) }?
+        ui.field("Filter", mut me.query, target: me.to_filter)?
+        ui.row() { ui =>
+            ui.tooltip("New note (${ui.shortcut(Act.New)})")
+            ui.button("+", style: PLUS, focus_on_click: false) { me.create() }?
+        }
+    }
+    ui.table("Notes", style: ichor.Style { width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.xy(8.0, 0.0) }) { ui =>
+        ui.tag(LIST)
+        ui.on_pick(one: true) { p => me.pick(p) }?
+        ui.on_letters() { word => me.find(word) }?
+        ui.list(mut me, me.shown.len(), { me, row => me.notes[me.shown[row]].id }, show: me.chosen.show) { ui, me, row => note_row(mut ui, mut me, me.shown[row])? }
+    }
+    ui.text(if me.shown.len() == me.notes.len() { "${me.notes.len()} notes" } else { "${me.shown.len()} of ${me.notes.len()} notes" }, color: ichor.PLACEHOLDER, text_size: 12.0, pad: ichor.Edges.xy(18.0, 8.0))
+}
+
+fn note_row(mut ui: ichor.Ui, mut me: Jot, i: u64) fails { ichor.Done } {
+    let (id, name, unsaved) = (me.notes[i].id, me.notes[i].name(), me.notes[i].unsaved())
+    let on = me.chosen.has(id)
+    let quiet = if on { ichor.ON_ACCENT } else { ichor.PLACEHOLDER }
+    ui.column(if on { CHOSEN } else { ROW }) { ui =>
+        ui.role(.Row, if unsaved { "$name, not saved" } else { name }, selected: .Some(on))
+        ui.on_pointer(.Right) { p => if p.kind is .Down { me.menu = .Some((id, p.at)) } }?
+        ui.row(width: .Fill(1.0), gap: 6.0, align_y: .Center) { ui =>
+            ui.text(name, ONE_LINE)
+            if unsaved { ui.text("●", text_size: 9.0, color: quiet) }
+        }
+        ui.text(me.notes[i].preview(), ichor.Style { color: quiet, text_size: 12.0, ..ONE_LINE })
+        if me.menu is .Some(m) && m.0 == id {
+            ui.popover(at: .Some(m.1), focus: true) { ui =>
+                ui.on_dismiss() { me.menu = .None }?
+                let waits = me.notes[i].waits()
+                ui.entry("Rename…", disabled: waits) { me.menu = .None; me.choose(id); me.ask_name() }?
+                ui.entry("Show in Finder", disabled: me.notes[i].version is .None) { me.menu = .None; me.showing.ask(mut me.asks, .Reveal(me.notes[i].file.path.clone())) }?
+                ui.entry("Move to Trash", disabled: waits) { me.menu = .None; me.choose(id); me.ask_trash(i) }?
+            }
+        }
+    }
+}
+
+// The note
+
+const TITLE: ichor.Style = ichor.Style { text_size: 20.0, fill: ichor.Color {}, pad: ichor.Edges.xy(6.0, 3.0), align_x: .Start, min_width: 1.0, max_lines: 1, ..ichor.BUTTON }
+const TEXT: ichor.Style = ichor.Style { width: .Fill(1.0), border: 0.0, radius: 0.0, fill: ichor.Color {}, ring: ichor.Color {}, pad: ichor.Edges { left: 30.0, top: 4.0, right: 30.0, bottom: 30.0 }, line_height: 1.55, ..ichor.EDITOR }
+
+fn page(mut ui: ichor.Ui, mut me: Jot) fails { ichor.Done } {
+    if !me.problem.is_empty() {
+        ui.row(width: .Fill(1.0), pad: ichor.Edges.xy(16.0, 8.0), gap: 10.0, align_y: .Center, fill: WARM) { ui =>
+            ui.text(me.problem, width: .Fill(1.0))
+            if me.front() is .Some(i) && me.notes[i].file.problem is .Some(.Locked) { ui.button("Save Anyway") { me.save(i, true) }? }
+            ui.close_button("Hide this message") { me.problem.clear() }?
+        }
+    }
+    let .Some(i) = me.front() else {
+        ui.column(width: .Fill(1.0), height: .Fill(1.0), align_x: .Center, align_y: .Center, gap: 10.0) { ui =>
+            ui.text(if me.notes.is_empty() { "No notes here yet" } else { "No note is chosen" }, color: ichor.PLACEHOLDER)
+            ui.button("New Note") { me.create() }?
+        }
+        return
+    }
+    ui.row(width: .Fill(1.0), pad: ichor.Edges { left: 24.0, top: 18.0, right: 24.0, bottom: 6.0 }, gap: 12.0, align_x: .Between, align_y: .Center) { ui =>
+        ui.button(me.notes[i].name(), style: TITLE, focus_on_click: false, disabled: me.notes[i].waits()) { me.ask_name() }?
+        let state = if me.notes[i].waits() { "Saving" } else if me.notes[i].unsaved() { "Not saved" } else { "Saved" }
+        ui.text(state, color: ichor.PLACEHOLDER, text_size: 12.0)
+    }
+    let (id, target, size) = (me.notes[i].id, me.notes[i].to_text, me.size)
+    let leaving = me.notes[i].doing is .Trashing
+    if me.notes[i].opened {
+        ui.keyed(id) { ui => ui.editor("Text", mut me.notes[i].file.text, placeholder: .Some("Write something"), target: target, disabled: leaving, style: ichor.Style { text_size: size, ..TEXT })? }
+    } else {
+        ui.text("This file is no text, or too large, so Jot does not open it.", color: ichor.PLACEHOLDER, pad: ichor.Edges.xy(30.0, 10.0))
+    }
+}
+
+// Questions
+
+@inline
+fn buttons(mut ui: ichor.Ui, body: (mut ichor.Ui) -> () fails E) fails E {
+    let box = ui.open(.Row, ichor.Style { width: .Fill(1.0), gap: 8.0, align_x: .End })
+    defer ui.close(move box)
+    body(mut ui)?
+}
+
+const QUESTION: ichor.Style = ichor.Style { width: .Fixed(380.0), ..ichor.MODAL }
+
+/// Before the window closes, or before another folder takes the place of this one.
+fn ask_to_save(mut ui: ichor.Ui, mut me: Jot, closes: bool) fails { ichor.Done } {
+    let n = me.unsaved()
+    ui.modal("Save changes?", style: QUESTION) { ui =>
+        ui.on_dismiss() { me.stay(closes) }?
+        ui.text(if n == 1 { "Save the changes to one note?" } else { "Save the changes to $n notes?" }, text_size: 16.0)
+        ui.text("They are lost if you don't save them.", color: ichor.PLACEHOLDER)
+        if !me.problem.is_empty() { ui.text(me.problem, color: ichor.NOTE_ERROR, width: .Fill(1.0)) }
+        buttons(mut ui) { ui =>
+            ui.button("Don't Save") { if closes { me.leaving = .Yes } else { me.dropped = true; me.go_on() } }?
+            ui.button("Cancel") { me.stay(closes) }?
+            ui.default_button("Save") { me.save_all() }?
+        }
+    }
+}
+
+fn Jot.stay(mut me: Jot, closes: bool) { if closes { me.leaving = .No } else { me.next_folder = .None } }
+
+fn rename(mut ui: ichor.Ui, mut me: Jot, i: u64) fails { ichor.Done } {
+    let name = me.new_name.clone()
+    ui.modal("Rename note", style: QUESTION) { ui =>
+        ui.on_dismiss() { me.renaming = false }?
+        ui.text("Rename “${me.notes[i].name()}”", text_size: 16.0)
+        ui.field("Name", mut me.new_name, focus: true)?
+        let wrong = me.wrong_name(i, name)
+        if !wrong.is_empty() { ui.text(wrong, color: ichor.NOTE_ERROR) }
+        buttons(mut ui) { ui =>
+            ui.button("Cancel") { me.renaming = false }?
+            ui.default_button("Rename", disabled: !me.can_rename(i, name)) { me.rename(i, name) }?
+        }
+    }
+}
+
+/// Files come back from the Trash, and what is not in a file does not.
+fn Jot.ask_trash(mut me: Jot, i: u64) { if me.notes[i].unsaved() { me.trashing = true } else { me.trash(i) } }
+
+fn ask_to_trash(mut ui: ichor.Ui, mut me: Jot, i: u64) fails { ichor.Done } {
+    ui.modal("Move to Trash?", style: QUESTION) { ui =>
+        ui.on_dismiss() { me.trashing = false }?
+        ui.text("Move “${me.notes[i].name()}” to the Trash?", text_size: 16.0)
+        ui.text("What you have not saved in it is lost.", color: ichor.PLACEHOLDER)
+        buttons(mut ui) { ui =>
+            ui.button("Cancel") { me.trashing = false }?
+            ui.button("Move to Trash") { me.trash(i) }?
+        }
+    }
+}
