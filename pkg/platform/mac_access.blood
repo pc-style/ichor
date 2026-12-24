@@ -160,6 +160,10 @@ priv struct MacAccess {
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
     says: Vec<str> = []
+    /// The alert that was said last, and when.
+    said: Option<(ichor.core.NodeId, u64)> = .None
+    /// The alert that typing cut off, and when to say it again.
+    again: Option<(ichor.core.NodeId, u64)> = .None
     /// The element that lost the focus because its node went, until the focus moves again.
     left: Option<Left> = .None
     /// Until when `mac_access_tell` waits for a tool to look up the new focus, or 0.
@@ -259,7 +263,10 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
                 }
             }
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
-            .Valued(id) => access_tell(h, id, SAY_VALUE)
+            .Valued(id) => {
+                access_tell(h, id, SAY_VALUE)
+                access_typed(slot, h, id)
+            }
             .Caret(id) => access_tell(h, id, SAY_CARET)
             .Selected(id) => if access_is_choice(access_role_of(h, id)) { access_tell(h, id, SAY_VALUE) } else { access_tell(h, access_parent(h, id), SAY_SELECTED) }
             .Expanded(id) => access_tell(h, id, if access_is_open(h, id) { SAY_EXPANDED } else { SAY_COLLAPSED })
@@ -275,7 +282,12 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
                 mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
             }
             .Said(id) => {
-                access_with(h) { mut a => a.says.push(a.mirror.message(id)) }
+                let now = mac_now()
+                access_with(h) { mut a =>
+                    a.says.push(a.mirror.message(id))
+                    a.said = .Some((id, now))
+                    a.again = .None
+                }
                 mac_with(slot) { mut s => s.tells = 0 }
             }
         }
@@ -320,6 +332,17 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
         // AppKit drops what is posted on a view that is no element itself.
         if arranged { CocoaAccess.announce(window, SAY_ARRANGED) }
         for text in says { CocoaAccess.say(window, access_text(text), PRIORITY_HIGH) }
+        if access_with(h, { mut a => a.again }) is .Some((id, at)) {
+            let now = mac_now()
+            if now < at { mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) } } else {
+                let text = access_with(h) { mut a =>
+                    a.again = .None
+                    a.said = .Some((id, now))
+                    if a.mirror.contains(id) { a.mirror.message(id) } else { "" }
+                }
+                if !text.is_empty() { CocoaAccess.say(window, access_text(text), PRIORITY_HIGH) }
+            }
+        }
         let .Some((id, at)) = access_with(h, { mut a => a.asks }) else { continue }
         if mac_now() < at {
             mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
@@ -334,6 +357,24 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
         text.push(access_answer(h, id))
         CocoaAccess.say(window, access_text(text), PRIORITY_MEDIUM)
     }
+}
+
+/// VoiceOver says each letter that the user types, and stops what it is saying. An alert that came less than this before may
+/// not be over then, in nanoseconds.
+priv const ALERT_TAKES: u64 = 1_500_000_000
+
+/// So it is said again once the user has not typed for this long.
+priv const AFTER_TYPING: u64 = 400_000_000
+
+/// The text of `id` is another one now.
+priv fn access_typed(slot: u64, h: u64, id: ichor.core.NodeId) needs { Cocoa } {
+    let now = mac_now()
+    let waits = access_with(h) { mut a =>
+        if a.mirror.focused() == id && a.again is .None && a.said is .Some((alert, at)) && now < at + ALERT_TAKES { a.again = .Some((alert, 0)) }
+        if a.mirror.focused() == id && a.again is .Some((alert, _)) { a.again = .Some((alert, now + AFTER_TYPING)) }
+        a.again.is_some()
+    }
+    if waits { mac_with(slot) { mut s => s.tells = std.num.min(s.tells, now + AFTER_TYPING) } }
 }
 
 /// The button in the dialog that has the focus, as the end of what the dialog asks. VoiceOver names it by itself when the
