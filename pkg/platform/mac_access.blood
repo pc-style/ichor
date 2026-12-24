@@ -30,6 +30,7 @@ pub extern service CocoaAccess {
     @objc("arrayByAddingObject:") priv fn with_one_more(list: Obj, o: Obj) -> Obj;
     @objc_super("accessibilityArrayAttributeCount:") priv fn super_count(o: Obj, cls: objc.ObjcClass, name: Obj) -> u64;
     @objc_super("accessibilityArrayAttributeValues:index:maxCount:") priv fn super_part(o: Obj, cls: objc.ObjcClass, name: Obj, from: u64, most: u64) -> Option<Obj>;
+    @objc("accessibilityRoleDescription") priv fn role_in_words(o: Obj) -> Option<Obj>;
     @objc("autorelease") priv fn autorelease(o: Obj) -> Obj;
     @objc("arrayWithObjects:count:") priv fn array_of(cls: objc.ObjcClass, @ptr items: [Obj], count: u64) -> Obj;
     @objc_class("NSNumber") priv fn ns_number() -> objc.ObjcClass;
@@ -61,6 +62,7 @@ priv extern service AccessNames {
     @c_symbol("NSAccessibilityDialogSubrole") fn dialog_subrole() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilitySplitterRole") fn splitter() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTextFieldRole") fn field() -> std.ffi.Ptr<Obj>;
+    @c_symbol("NSAccessibilityTextAreaRole") fn area() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityListRole") fn list() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityTableRole") fn table() -> std.ffi.Ptr<Obj>;
     @c_symbol("NSAccessibilityOutlineRole") fn outline() -> std.ffi.Ptr<Obj>;
@@ -158,6 +160,10 @@ priv struct MacAccess {
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
     says: Vec<str> = []
+    /// The alert that was said last, and when.
+    said: Option<(ichor.core.NodeId, u64)> = .None
+    /// The alert that typing cut off, and when to say it again.
+    again: Option<(ichor.core.NodeId, u64)> = .None
     /// The element that lost the focus because its node went, until the focus moves again.
     left: Option<Left> = .None
     /// Until when `mac_access_tell` waits for a tool to look up the new focus, or 0.
@@ -257,7 +263,10 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
                 }
             }
             .Named(id) => access_tell(h, id, if access_role_of(h, id) is .Text { SAY_VALUE } else { SAY_TITLE })
-            .Valued(id) => access_tell(h, id, SAY_VALUE)
+            .Valued(id) => {
+                access_tell(h, id, SAY_VALUE)
+                access_typed(slot, h, id)
+            }
             .Caret(id) => access_tell(h, id, SAY_CARET)
             .Selected(id) => if access_is_choice(access_role_of(h, id)) { access_tell(h, id, SAY_VALUE) } else { access_tell(h, access_parent(h, id), SAY_SELECTED) }
             .Expanded(id) => access_tell(h, id, if access_is_open(h, id) { SAY_EXPANDED } else { SAY_COLLAPSED })
@@ -273,7 +282,12 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
                 mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
             }
             .Said(id) => {
-                access_with(h) { mut a => a.says.push(a.mirror.message(id)) }
+                let now = mac_now()
+                access_with(h) { mut a =>
+                    a.says.push(a.mirror.message(id))
+                    a.said = .Some((id, now))
+                    a.again = .None
+                }
                 mac_with(slot) { mut s => s.tells = 0 }
             }
         }
@@ -318,6 +332,17 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
         // AppKit drops what is posted on a view that is no element itself.
         if arranged { CocoaAccess.announce(window, SAY_ARRANGED) }
         for text in says { CocoaAccess.say(window, access_text(text), PRIORITY_HIGH) }
+        if access_with(h, { mut a => a.again }) is .Some((id, at)) {
+            let now = mac_now()
+            if now < at { mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) } } else {
+                let text = access_with(h) { mut a =>
+                    a.again = .None
+                    a.said = .Some((id, now))
+                    if a.mirror.contains(id) { a.mirror.message(id) } else { "" }
+                }
+                if !text.is_empty() { CocoaAccess.say(window, access_text(text), PRIORITY_HIGH) }
+            }
+        }
         let .Some((id, at)) = access_with(h, { mut a => a.asks }) else { continue }
         if mac_now() < at {
             mac_with(slot) { mut s => s.tells = std.num.min(s.tells, at) }
@@ -328,8 +353,42 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
             a.asks = .None
             if a.mirror.contains(id) { a.mirror.message(id) } else { "" }
         }
-        if !text.is_empty() { CocoaAccess.say(window, access_text(text), PRIORITY_MEDIUM) }
+        if text.is_empty() { continue }
+        text.push(access_answer(h, id))
+        CocoaAccess.say(window, access_text(text), PRIORITY_MEDIUM)
     }
+}
+
+/// VoiceOver says each letter that the user types, and stops what it is saying. An alert that came less than this before may
+/// not be over then, in nanoseconds.
+priv const ALERT_TAKES: u64 = 1_500_000_000
+
+/// So it is said again once the user has not typed for this long.
+priv const AFTER_TYPING: u64 = 400_000_000
+
+/// The text of `id` is another one now.
+priv fn access_typed(slot: u64, h: u64, id: ichor.core.NodeId) needs { Cocoa } {
+    let now = mac_now()
+    let waits = access_with(h) { mut a =>
+        if a.mirror.focused() == id && a.again is .None && a.said is .Some((alert, at)) && now < at + ALERT_TAKES { a.again = .Some((alert, 0)) }
+        if a.mirror.focused() == id && a.again is .Some((alert, _)) { a.again = .Some((alert, now + AFTER_TYPING)) }
+        a.again.is_some()
+    }
+    if waits { mac_with(slot) { mut s => s.tells = std.num.min(s.tells, now + AFTER_TYPING) } }
+}
+
+/// The button in the dialog that has the focus, as the end of what the dialog asks. VoiceOver names it by itself when the
+/// dialog opens, but the question cuts that off, and the user has to know what Enter does.
+priv fn access_answer(h: u64, dialog: ichor.core.NodeId) -> str needs { Cocoa, CocoaAccess } {
+    let id = access_with(h) { mut a => a.mirror.focused() }
+    if !(access_role_of(h, id) is .Button) { return "" }
+    let at = id
+    while at != dialog {
+        let up = access_parent(h, at)
+        if up == at { return "" }
+        at = up
+    }
+    " ${access_with(h) { mut a => a.mirror.entry(id).name.clone() }} ${read_text(CocoaAccess.role_in_words(access_object(h, id)))}"
 }
 
 priv fn access_parent(h: u64, id: ichor.core.NodeId) -> ichor.core.NodeId { access_with(h) { mut a => a.mirror.parent(id) } }
@@ -583,7 +642,7 @@ priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Un
         .Slider => AccessNames.slider()
         .Splitter => AccessNames.splitter()
         .Progress => AccessNames.progress()
-        .TextField => AccessNames.field()
+        .TextField => if e.lines { AccessNames.area() } else { AccessNames.field() }
         .Table => AccessNames.table()
         .Tree => AccessNames.outline()
         .Row => AccessNames.row()
@@ -764,6 +823,31 @@ pub fn mac_access_part(this: Obj, cmd: objc.ObjcSel, move range: TextRange) -> O
     provide { Cocoa, CocoaAccess } {
         if access_entry(this) is .Some(e) && e.role is .TextField { .Some(access_text(access_part(e.text, range))) } else { .None }
     }
+}
+
+/// The line of the caret. With this and the range of a line VoiceOver reads only the line that the caret moved to, and
+/// otherwise the whole text. All parts of a line that wraps have its number, and its range is that of the part with the caret:
+/// VoiceOver asks for the range each time, also when the number is the same.
+@c_fn("ichor_mac_access_caret_line")
+pub fn mac_access_caret_line(this: Obj, cmd: objc.ObjcSel) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { line_at(e.text, e.selection.caret).to_i64() } else { 0 } }
+}
+
+@c_fn("ichor_mac_access_line_at")
+pub fn mac_access_line_at(this: Obj, cmd: objc.ObjcSel, at: i64) -> i64 {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { line_at(e.text, utf16_to_byte(e.text, std.num.max(at, 0).to_u64())).to_i64() } else { 0 } }
+}
+
+@c_fn("ichor_mac_access_line_range")
+pub fn mac_access_line_range(this: Obj, cmd: objc.ObjcSel, line: i64) -> TextRange {
+    provide { Cocoa } { if access_entry(this) is .Some(e) { access_line(e, std.num.max(line, 0).to_u64()) } else { TextRange { at: 0, len: 0 } } }
+}
+
+priv fn access_line(e: ichor.access.Entry, n: u64) -> TextRange {
+    let .Some(part) = e.caret_line else { return units_of_line(e.text, n) }
+    if line_at(e.text, part.from) != n { return units_of_line(e.text, n) }
+    // With the line break that ends it.
+    units_between(e.text, part.from, if e.text[part.to.to_u64()..].starts_with("\n") { part.to + 1 } else { part.to })
 }
 
 @c_fn("ichor_mac_access_set_value")
@@ -1161,6 +1245,7 @@ pub fn mac_access_allows(this: Obj, cmd: objc.ObjcSel, sel: objc.ObjcSel) -> boo
         // `NSAccessibilityElement` would take this and keep it to itself.
         if name == "setAccessibilitySelectedText:" { return false }
         if name == "accessibilityNumberOfCharacters" || name == "accessibilitySelectedTextRange" || name == "accessibilitySelectedText" || name == "accessibilityStringForRange:" { return e.role is .TextField }
+        if name == "accessibilityInsertionPointLineNumber" || name == "accessibilityLineForIndex:" || name == "accessibilityRangeForLine:" { return e.role is .TextField }
         if name == "isAccessibilitySelected" { return e.state.selected.is_some() }
         if name == "setAccessibilitySelected:" { return e.can.select }
         if name == "accessibilityIndex" { return e.role is .Row | .ColumnHeader }
@@ -1213,6 +1298,9 @@ priv extern service AccessMethods {
     @c_symbol("ichor_mac_access_set_range") fn set_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, TextRange) -> ()>;
     @c_symbol("ichor_mac_access_range") fn range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> TextRange>;
     @c_symbol("ichor_mac_access_marked") fn marked() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> Option<Obj>>;
+    @c_symbol("ichor_mac_access_caret_line") fn caret_line() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> i64>;
+    @c_symbol("ichor_mac_access_line_at") fn line_at() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, i64) -> i64>;
+    @c_symbol("ichor_mac_access_line_range") fn line_range() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, i64) -> TextRange>;
     @c_symbol("ichor_mac_access_part") fn part() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, TextRange) -> Option<Obj>>;
     @c_symbol("ichor_mac_access_modal") fn modal() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
     @c_symbol("ichor_mac_access_enabled") fn enabled() -> std.ffi.CFn<fn(Obj, objc.ObjcSel) -> bool>;
@@ -1297,6 +1385,9 @@ priv fn mac_access_element_methods(mut b: objc.ClassBuilder) needs { Methods, Ac
     mac_method(mut b, c"setAccessibilitySelectedTextRange:", AccessMethods.set_range(), "v@:$RANGE")
     mac_method(mut b, c"accessibilitySelectedText", AccessMethods.marked(), "@@:")
     mac_method(mut b, c"accessibilityStringForRange:", AccessMethods.part(), "@@:$RANGE")
+    mac_method(mut b, c"accessibilityInsertionPointLineNumber", AccessMethods.caret_line(), "q@:")
+    mac_method(mut b, c"accessibilityLineForIndex:", AccessMethods.line_at(), "q@:q")
+    mac_method(mut b, c"accessibilityRangeForLine:", AccessMethods.line_range(), "$RANGE@:q")
     mac_method(mut b, c"isAccessibilityModal", AccessMethods.modal(), "B@:")
     mac_method(mut b, c"isAccessibilityEnabled", AccessMethods.enabled(), "B@:")
     mac_method(mut b, c"isAccessibilitySelected", AccessMethods.selected(), "B@:")
