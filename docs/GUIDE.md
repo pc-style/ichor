@@ -14,7 +14,7 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` takes several carets, but no drag selects a column of text, and no key puts a caret into the line above or below. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
+- `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
@@ -258,13 +258,13 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 **For code, set `indent` to what Tab writes**, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter begins the new line as far in as the one before. Without a selection, Tab writes spaces up to the next column. **To leave the editor with the keyboard, press Escape and then Tab** or Shift+Tab. Anything else that the user does there gives Tab back to the text. Nobody can guess that, so say it where your users look for help. `me.text.indent("    ")` does the same as Tab, for a menu.
 
-**The user can write in several places at once.** A click with Option, or Alt on Linux, adds a caret or takes away the one that is there. Cmd+D, or Ctrl+D on Linux, selects the word at the caret, and each further press adds the next place that reads exactly the same. What the user then types, deletes, indents or pastes happens at every caret, and one undo takes it back everywhere. A copy of several selections has a line for each, and a paste with as many lines as there are carets gives one to each. Escape goes back to the first caret before it goes outwards.
+**The user can write in several places at once.** A click with Option, or Alt on Linux, adds a caret or takes away the one that is there. Cmd+D, or Ctrl+D on Linux, selects the word at the caret, and each further press adds the next place that reads exactly the same. Cmd+Option with Up or Down, or Shift+Alt on Linux, adds a caret in the line above or below. What the user then types, deletes, indents or pastes happens at every caret, and one undo takes it back everywhere. A copy of several selections has a line for each, and a paste with as many lines as there are carets gives one to each. Escape goes back to the first caret before it goes outwards.
 
 For a menu, `me.text.select_next()` does what Cmd+D does. `me.text.place(byte, add: true)` adds a caret, `me.text.carets()` lists them all, and `me.text.selection()` is the newest. That is the one that the view follows and a screen reader hears. If your app binds Cmd+D to an action of its own, the editor does not get it.
 
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, beginning with `ichor.FocusTarget.new()`, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
 
@@ -646,6 +646,7 @@ With `ui.column(CARD) { ui => body(mut ui)? }` this would not compile, because B
 A map, a chart or a terminal draws its own content, for example in a `ui.canvas`, and also has to work out for itself what other controls leave to Ichor. These calls belong to the container around them, like `ui.on_key`:
 
 - `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
+- `ui.on_pointer() { p => me.select_to(p.at) }?` hears a press, the drag that follows and its end. `ui.on_drag_beyond() { way => me.scroll_line(way.y) }?` beside it goes on while the user holds the button still beyond the edge: 20 times a second it scrolls one step, and after each step `on_pointer` hears the drag again. Return whether there was something to scroll, so that nothing runs at the end. `way.y` is -1 above the box and 1 below it.
 - `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
 - `ui.on_active() { active => if active { me.look_again() } }?` hears whether the window has the keyboard: once when the container appears, and then whenever the user goes to another window or comes back. Use it to look at files again that another program may have changed.
 - `ui.cell_size(font: .Mono, text_size: 13.0)` is the room for one letter with `grid: true`. Divide what `on_resize` says by it to learn how many columns and lines fit.
@@ -1131,7 +1132,7 @@ fn Studio.save(mut me: Studio, i: u64, over: bool = false) {
 
 ```blood lab/studio/studio.blood
 /// Whether all of the text is in the file, or on its way there.
-fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.text.is_saved() } }
+fn Tab.is_safe(t: Tab) -> bool { if t.saving.waiting() { t.sent == t.text.stamp() } else { t.is_saved() } }
 ```
 
 When the answer lands, the next text goes on its way. After an error it does not, because it would most likely fail too:
@@ -1143,6 +1144,7 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
     match move done {
         .Ok((stamp, seen)) => {
             t.seen = seen
+            t.left = .All
             t.text.mark_saved(stamp)
             t.saving = .Idle
             if move next is .Some(text) { t.write(mut asks, move text, false) }
@@ -1153,6 +1155,42 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
 ```
 
 **A tab can close while its save is on its way, but its `Fetch` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
+
+### Notice what other programs write
+
+A `git checkout` or a formatter can change a file while it is open in your app. [`outside.blood`](../lab/studio/outside.blood) has everything that `lab/studio` does about that. A worker looks at the open files when the window gets the keyboard, and then every second for as long as it has it:
+
+```blood lab/studio/view.blood
+ui.on_active() { active =>
+    me.awake = active
+    me.watch(0)
+}?
+```
+
+Each answer asks for the next look, so this needs no clock:
+
+```blood lab/studio/outside.blood
+if me.awake && !files.is_empty() { me.watching.ask(mut me.asks, .Check(files), after: after) }
+```
+
+```blood lab/studio/studio.blood
+.Checked(news) => if me.watching.land(ticket, true) {
+    for n in move news { me.take_news(move n) }
+    me.watch(PAUSE)
+}
+```
+
+**A look reads no file that nobody has touched.** The worker compares only the size, the times and the number of the file with those of the look before. When one of them differs, it reads the file and compares the text with what the tab last read or wrote. So a save of your own is no news, and neither is a formatter that changed nothing.
+
+**A file counts only after it has rested.** Many programs write a file in several steps, or take it away and put a new one in its place. So the worker waits 0.3 seconds, reads, and drops the answer if anything has happened to the file since before the wait. The next look finds it again.
+
+What follows depends on the tab:
+
+- Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
+- With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
+- When the file is gone, the text stays and counts as unsaved. It also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
+
+In a test, `s.wait(1_000)` lets the pause pass, `s.finish` answers the look, and `s.leave()` and `s.come_back()` take the keyboard away and give it back.
 
 ### Find things by name
 

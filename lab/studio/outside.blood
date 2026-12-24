@@ -1,0 +1,99 @@
+/// What other programs do to the open files. While the window has the keyboard, a worker looks at them again and again.
+namespace studio
+
+/// How long to wait between two looks, in milliseconds.
+const PAUSE: u64 = 1_000
+/// How long a file has to rest before what it says counts, in nanoseconds.
+priv const REST: u64 = 300_000_000
+/// The mark of a file that is not there.
+const GONE: u64 = 2
+
+/// An open file as its tab knows it.
+@derive(Eq, Hash)
+pub struct Known { id: u64, path: str, seen: u64, mark: u64 }
+
+/// What has become of the file in the tab `id`. `mark` names it as it is now.
+pub struct News { id: u64, mark: u64, now: Now }
+
+pub enum Now {
+    /// It says what it said when it was last read or written.
+    Same
+    Says(File)
+    /// There is no text in it any more. This is why.
+    Lost(str)
+}
+
+/// Finds the files that have another mark than their tab knows. For the others it reads nothing.
+fn check(files: Vec<Known>, stop: std.tasks.CancelSource) -> Vec<News> needs { std.sys.Fs, std.tasks.Tasks } {
+    let odd: Vec<(u64, u64)> = []
+    for i in 0..files.len() { if mark_of(files[i].path) is .Some(mark) && mark != files[i].mark { odd.push((i, mark)) } }
+    let news: Vec<News> = []
+    // Another program may be in the middle of writing, or about to put a new file in the place of the old one.
+    if odd.is_empty() || stop.token().wait_timeout(REST) { return news }
+    for (i, mark) in odd {
+        let now: Now = match move read(files[i].path) {
+            .Ok(file) => if file.seen == files[i].seen { .Same } else { .Says(move file) }
+            .Err(why) => .Lost(move why)
+        }
+        // Otherwise it has not rested, and the next look finds it again.
+        if mark_of(files[i].path) == .Some(mark) { news.push(News { id: files[i].id, mark, now: move now }) }
+    }
+    news
+}
+
+/// Names the file at a path and its last change, without reading it. It is never 0. None if nobody can tell now.
+priv fn mark_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(Hash.hash(((s.dev, s.inode, s.len), (s.modified.ns, s.changed.ns))) | 1)
+    } catch { std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .Some(GONE) } else { .None } }
+}
+
+/// Has a worker look at the open files in `after` milliseconds. Without the keyboard or an open file nobody looks.
+fn Studio.watch(mut me: Studio, after: u64) {
+    me.watching.cancel(mut me.asks)
+    let files: Vec<Known> = []
+    for t in me.tabs {
+        if t.seen == 0 { continue }
+        // The user was told that the file has changed, and has taken back their own changes since. Now the tab can go along.
+        let again = t.saving is .Ready(.Changed) && t.is_saved()
+        files.push(Known { id: t.id, path: t.path.clone(), seen: t.seen, mark: if again { 0 } else { t.mark } })
+    }
+    if me.awake && !files.is_empty() { me.watching.ask(mut me.asks, .Check(files), after: after) }
+}
+
+/// Takes in what a look found. A tab without unsaved work goes along with its file. Otherwise the user chooses.
+fn Studio.take_news(mut me: Studio, move news: News) {
+    let News { id, mark, now } = move news
+    let i = me.place(id) ?? return
+    // This may be the text that the save is about to answer for. The next look goes by that answer.
+    if me.tabs[i].saving.waiting() { return }
+    me.tabs[i].mark = mark
+    match move now {
+        .Same => me.tabs[i].agree()
+        .Says(file) => {
+            // While a file is gone, its text is only here, and another file does not take its place unasked.
+            let goes_along = me.tabs[i].text.is_saved() && !(me.tabs[i].left is .Gone)
+            // `make > log` empties the file long before it writes anything.
+            let empty = file.text.text().len() == 0
+            if goes_along && !empty || name_text(me.tabs[i].text.read()) == file.seen { me.take_in(i, move file) } else {
+                if goes_along { me.tabs[i].left = .Nothing }
+                me.tabs[i].saving = .Ready(.Changed)
+            }
+        }
+        .Lost(why) => me.tabs[i].lose(move why)
+    }
+    if me.closing == .Some(id) && me.tabs[i].is_safe() { me.drop_tab(i) }
+}
+
+/// The file and the tab know of each other again.
+fn Tab.agree(mut t: Tab) {
+    t.left = .All
+    if t.saving is .Ready(.Changed | .Lost(_)) { t.saving = .Idle }
+}
+
+/// The text is only in the tab now.
+fn Tab.lose(mut t: Tab, move why: str) {
+    t.left = .Gone
+    t.saving = .Ready(.Lost(move why))
+}

@@ -292,6 +292,75 @@ test "each caret keeps its own distance from the left, also where two selections
     }
 }
 
+/// With an arrow, on Linux: a caret in the line above or below.
+priv const LINE: ichor.event.Mods = ichor.event.Mods { alt: true, shift: true }
+
+test "keys add a caret in each line above or below, as far from the left, and Escape goes back to the first" {
+    for mac in [false, true] {
+        let d = on_linux("abcdef\na\nabcdef\nabcdefghijklmn")
+        d.ui.mac_keys = mac
+        let mods = if mac { ichor.event.Mods { alt: true, meta: true } } else { LINE }
+        d.me.body.place(5)
+        d.ui.build(mut d.me, note)
+        d.press(.Up, mods)
+        assert d.all() == [(5, 5)]
+        // Through a line that is too short, and into both parts of one that goes on below.
+        for n in [2u64, 3, 4, 5, 5] {
+            d.press(.Down, mods)
+            assert d.all() == [(p, p) for p in [5u32, 8, 14, 21, 30][..n]]
+        }
+        d.write("x")
+        assert d.me.body.read() == "abcdexf\nax\nabcdexf\nabcdexfghijklmnx"
+        assert d.me.body.undo()
+        d.press(.Escape)
+        assert d.all() == [(5, 5)] && d.me.sent == 0 && d.me.body.read() == "abcdef\na\nabcdef\nabcdefghijklmn"
+        // Then to the other side. The newest is where the user went last.
+        d.me.body.place(14)
+        d.ui.build(mut d.me, note)
+        for (name, n) in [(ichor.event.KeyName.Up, 2u64), (.Up, 3), (.Down, 4)] {
+            d.press(name, mods)
+            assert d.all() == [(p, p) for p in [14u32, 8, 5, 21][..n]]
+        }
+        // After Down, the only caret wants to be further right than it is.
+        d.me.body.place(5)
+        d.ui.build(mut d.me, note)
+        d.press(.Down)
+        d.press(.Down, mods)
+        assert d.all() == [(8, 8), (14, 14)]
+    }
+}
+
+test "a caret above or below a selection selects nothing, and goes on from the end that is on its side" {
+    let d = on_linux("abcdef\nabcdef\nabcdef\nabcdef")
+    for (from, to, down, all) in [(8u32, 10u32, true, [(8u32, 10u32), (17, 17)]), (8, 10, false, [(8, 10), (1, 1)]), (10, 8, true, [(10, 8), (17, 17)]), (8, 17, true, [(8, 17), (24, 24)]), (8, 17, false, [(8, 17), (1, 1)]), (1, 10, true, [(1, 10), (17, 17)])] {
+        d.me.body.place(from)
+        d.me.body.place(to, extend: true)
+        d.ui.build(mut d.me, note)
+        d.press(if down { .Down } else { .Up }, LINE)
+        assert d.all() == all
+    }
+    // There is no line above, and the start of a line above the caret does not count.
+    d.press(.Up, LINE)
+    assert d.all() == [(1, 10), (17, 17)]
+    d.press(.Escape)
+    d.press(.Up, LINE)
+    assert d.all() == [(1, 10)]
+}
+
+test "a new caret beyond the edge comes into view, and the only one does when there is no line for another" {
+    let d = on_linux(numbered(100))
+    d.me.body.place(2)
+    d.ui.build(mut d.me, note)
+    for _ in 0..20 { d.press(.Down, LINE) }
+    assert d.all().len() == 21 && d.seen().any({ it => it.1 == "21" }) && d.all_drawn().len() == 4
+    d.me.body.place(0)
+    d.ui.build(mut d.me, note)
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: -304.0, unit: .Points, phase: .Notch }))
+    assert d.caret() is .None
+    d.press(.Up, LINE)
+    assert d.all() == [(0, 0)] && d.caret() == .Some((0.0, 0.0))
+}
+
 test "all carets select up to the end of the text, and are one then" {
     let d = on_linux("abc\ndef\nghi")
     d.me.body.place(1)
@@ -325,16 +394,12 @@ priv fn go_alike(mut t: std.Tape) -> bool {
     let text = random_text(mut t, 200)
     let wrap = t.pick(2) == 0
     let d = on_linux(text)
-    let ones: Vec<Pad> = []
+    let ones: Vec<Alone> = []
     for k in 0..t.pick(4) + 2 {
         let p = ichor.edit.Document.new(text).text().len()
         let at = text.floor_char_boundary(t.pick(p.to_u64() + 1)).to_u32()
         d.me.body.place(at, add: k > 0)
-        let one = on_linux(text)
-        one.me.wrap = wrap
-        one.me.body.place(at)
-        one.ui.build(mut one.me, note)
-        ones.push(move one)
+        ones.push(alone(text, wrap, at, []))
     }
     d.me.wrap = wrap
     d.ui.build(mut d.me, note)
@@ -343,6 +408,14 @@ priv fn go_alike(mut t: std.Tape) -> bool {
     t.show("wraps", wrap)
     t.show("carets", d.all())
     for _ in 0..t.pick(20) {
+        if ones.len() < 12 && t.pick(4) == 0 {
+            let down = t.pick(2) == 0
+            t.show("add", if down { "below" } else { "above" })
+            d.press(if down { .Down } else { .Up }, LINE)
+            add_alone(mut ones, text, wrap, down)
+            if !goes_alike(mut d, ones, mut t) { return false }
+            continue
+        }
         let shift = t.pick(3) == 0
         let name = [ichor.event.KeyName.Up, .Down, .Up, .Down, .Left, .Right, .Home, .End, .PageUp, .PageDown][t.pick(10)]
         let mods = ichor.event.Mods { shift, ctrl: name is .Home | .End && t.pick(4) == 0 }
@@ -351,16 +424,65 @@ priv fn go_alike(mut t: std.Tape) -> bool {
         for one in mut ones { one.press(name, mods) }
         // Those that met are one now.
         if d.all().len() < ones.len() { return meets(ones) }
-        for k in 0..ones.len() {
-            if d.me.body.carets()[k] != ones[k].me.body.selection() || d.me.body.spot(k).before != ones[k].me.body.before { t.show("caret", k); t.show("goes to", d.all()); return false }
-        }
-        if meets(ones) { return false }
-        if !shows_each(mut d) { t.show("drawn", d.all_drawn()); t.show("marked", d.marked()); return false }
-        d.ui.dirty = false
-        d.ui.build(mut d.me, note)
-        if d.ui.dirty { t.show("dirty", true); return false }
+        if !goes_alike(mut d, ones, mut t) { return false }
     }
     true
+}
+
+/// One of several carets on its own: where it began, and the keys since then.
+priv struct Alone { at: u32, keys: Vec<(ichor.event.KeyName, ichor.event.Mods)>, pad: Pad }
+
+priv fn alone(text: str, wrap: bool, at: u32, keys: Vec<(ichor.event.KeyName, ichor.event.Mods)>) -> Alone {
+    let pad = on_linux(text)
+    pad.me.wrap = wrap
+    pad.me.body.place(at)
+    pad.ui.build(mut pad.me, note)
+    let one = Alone { at, keys: [], pad: move pad }
+    for (name, mods) in keys { one.press(name, mods) }
+    one
+}
+
+priv fn Alone.press(mut a: Alone, name: ichor.event.KeyName, mods: ichor.event.Mods) {
+    a.keys.push((name, mods))
+    a.pad.press(name, mods)
+}
+
+/// Adds one that went up or down for each that has a line there, unless it is where another one is.
+priv fn add_alone(mut ones: Vec<Alone>, text: str, wrap: bool, down: bool) {
+    let new: Vec<Alone> = []
+    for one in ones {
+        let s = one.pad.me.body.spot(0)
+        // In the same text with one more line at each end.
+        let wider = on_linux("a\n$text\na")
+        wider.me.wrap = wrap
+        wider.me.body.place(2 + (if down { s.ends().1 } else { s.ends().0 }), before: s.before)
+        wider.ui.build(mut wider.me, note)
+        wider.press(if down { .Down } else { .Up })
+        let at = wider.me.body.selection().caret
+        if at < 2 || at > wider.me.body.text().len() - 2 { continue }
+        let next = alone(text, wrap, one.at, one.keys)
+        next.press(if down { .Down } else { .Up }, ichor.event.Mods {})
+        let to = next.pad.me.body.selection().caret
+        if ones.any({ it => it.pad.me.body.selected().0 <= to && to <= it.pad.me.body.selected().1 }) { continue }
+        // The newest of those that meet stays.
+        for k in 0..new.len() { if new[k].pad.me.body.selection().caret == to { let _ = try { new.remove(k)? } catch { std.NotFound {} => break }; break } }
+        new.push(move next)
+    }
+    for one in move new { ones.push(one) }
+}
+
+/// Whether each caret is where it is alone, and all are drawn.
+priv fn goes_alike(mut d: Pad, ones: Vec<Alone>, mut t: std.Tape) -> bool {
+    if d.all().len() != ones.len() { t.show("carets", d.all()); return false }
+    for k in 0..ones.len() {
+        if d.me.body.carets()[k] != ones[k].pad.me.body.selection() || d.me.body.spot(k).before != ones[k].pad.me.body.before { t.show("caret", k); t.show("goes to", d.all()); return false }
+    }
+    if meets(ones) { return false }
+    if !shows_each(mut d) { t.show("drawn", d.all_drawn()); t.show("marked", d.marked()); return false }
+    d.ui.dirty = false
+    d.ui.build(mut d.me, note)
+    if d.ui.dirty { t.show("dirty", true) }
+    !d.ui.dirty
 }
 
 /// Whether the picture has every caret and every selection where it would be if it was the only one.
@@ -380,9 +502,9 @@ priv fn shows_each(mut d: Pad) -> bool {
 }
 
 /// Whether two of them would be one.
-priv fn meets(ones: Vec<Pad>) -> bool {
+priv fn meets(ones: Vec<Alone>) -> bool {
     for i in 0..ones.len() { for k in 0..i {
-        let ((a, b), (c, e)) = (ones[i].me.body.selected(), ones[k].me.body.selected())
+        let ((a, b), (c, e)) = (ones[i].pad.me.body.selected(), ones[k].pad.me.body.selected())
         if a < e && c < b || (a == b || c == e) && a <= e && c <= b { return true }
     } }
     false

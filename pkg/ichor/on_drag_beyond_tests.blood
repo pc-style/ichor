@@ -1,0 +1,163 @@
+/// `ui.on_drag_beyond`: a drag that goes on while the pointer rests beyond the edge of a box.
+namespace ichor.tests
+
+/// A box of 60 by 40 at 20, 10 with a padding of 5, that scrolls by itself from line 0 to line 3. `cut` lets only the
+/// upper part of it show.
+struct Reel { line: i64 = 0, log: str = "", goes_on: bool = true, there: bool = true, cut: f32 = 90.0, notes: bool = false, asked: u64 = 0 }
+
+fn reel(mut ui: ichor.Ui, mut me: Reel) {
+    try {
+        ui.column(pad: ichor.Edges { left: 20.0, top: 10.0 }) { ui =>
+            ui.column(width: .Fixed(80.0), height: .Fixed(me.cut), scroll_y: true) { ui =>
+                if me.there {
+                    ui.column(width: .Fixed(60.0), height: .Fixed(40.0), pad: ichor.Edges.all(5.0)) { ui =>
+                        ui.role(.Group, "Reel")
+                        ui.on_pointer() { p => me.log.push("${if p.kind is .Drag { "Drag" } else { "-" }}@${p.at.x},${p.at.y}:${me.line} ") }?
+                        if me.goes_on {
+                            ui.on_drag_beyond() { way =>
+                                me.asked += 1
+                                if me.notes { me.log.push("${way.x},${way.y} ") }
+                                let to = std.num.clamp(me.line + way.y.to_i64(), 0, 3)
+                                let moved = to != me.line
+                                me.line = to
+                                moved
+                            }?
+                        }
+                    }
+                }
+            }
+            ui.text("line ${me.line}, asked ${me.asked}")
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+priv struct Winder { ui: ichor.Ui, me: Reel, now: u64 = 0 }
+
+priv fn winder(move me: Reel) -> Winder {
+    let w = Winder { ui: ichor.Ui.new(WINDOW), me }
+    w.ui.build(mut w.me, reel)
+    w
+}
+
+/// An event at a place in the window.
+priv fn Winder.point(mut w: Winder, kind: ichor.event.PointerKind, x: f32, y: f32) {
+    w.ui.handle(mut w.me, w.now, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x, y } }), reel)
+}
+
+/// Holds the button inside the box and takes the pointer elsewhere.
+priv fn Winder.hold(mut w: Winder, x: f32, y: f32) {
+    w.point(.Down { button: .Left, clicks: 1 }, 50.0, 20.0)
+    w.point(.Move, x, y)
+    w.me.log = ""
+}
+
+/// Lets the pointer rest until nothing is due any more. Returns what the box heard in that time, and how long it took in
+/// milliseconds.
+priv fn Winder.rest(mut w: Winder) -> (str, u64) {
+    let from = w.now
+    for _ in 0..20 {
+        let due = w.ui.next_wake() ?? break
+        w.now = due
+        w.ui.wake(mut w.me, due, reel)
+    }
+    let out = w.me.log.trim_end()
+    w.me.log = ""
+    (out, (w.now - from) / 1_000_000)
+}
+
+test "a drag goes on every 50 ms with what has moved under the pointer, and is over at the end" {
+    let w = winder(Reel {})
+    w.hold(50.0, 60.0)
+    assert w.rest() == ("Drag@30.0,50.0:1 Drag@30.0,50.0:2 Drag@30.0,50.0:3", 200)
+    // What the last step changed shows, although it did not scroll.
+    assert w.ui.find(.Text, "line 3, asked 4").is_some()
+    // The pointer has to move for another try.
+    w.point(.Move, 50.0, 61.0)
+    assert w.rest() == ("Drag@30.0,51.0:3", 50)
+    w.point(.Move, 50.0, 0.0)
+    assert w.rest().1 == 200 && w.me.line == 0
+}
+
+test "the way leads out of the part that shows, and the padding counts as beyond" {
+    // The letters are from 25 to 75 and from 15 to 45.
+    for (x, y, way) in [(30.0f32, 20.0f32, ""), (74.0, 44.0, ""), (24.0, 20.0, "-1.0,0.0"), (75.0, 20.0, "1.0,0.0"), (30.0, 14.0, "0.0,-1.0"), (30.0, 45.0, "0.0,1.0"), (190.0, 0.0, "1.0,-1.0")] {
+        let w = winder(Reel { notes: true })
+        w.hold(x, y)
+        let heard = w.rest().0
+        assert if way.is_empty() { heard.is_empty() } else { heard.starts_with(way) }
+    }
+    // Of a box that is cut off at 30, what is below that is beyond.
+    let w = winder(Reel { cut: 20.0 })
+    w.hold(50.0, 29.0)
+    assert w.rest().1 == 0
+    w.point(.Move, 50.0, 31.0)
+    assert w.rest().1 == 200
+}
+
+test "nothing is due unless a drag of this box rests beyond it" {
+    let w = winder(Reel {})
+    // The pointer goes past without the button, and with one that went down elsewhere.
+    w.point(.Move, 50.0, 60.0)
+    assert w.ui.next_wake() is .None
+    w.point(.Down { button: .Left, clicks: 1 }, 150.0, 90.0)
+    w.point(.Move, 50.0, 60.0)
+    assert w.ui.next_wake() is .None
+    w.point(.Up { button: .Left }, 50.0, 60.0)
+    // It ends when the pointer is back, when the button is up, and when the system takes the pointer away.
+    w.hold(50.0, 60.0)
+    assert w.ui.next_wake() == .Some(50_000_000)
+    w.point(.Move, 50.0, 30.0)
+    assert w.ui.next_wake() is .None
+    for end in [ichor.event.PointerKind.Up { button: .Left }, .Cancel] {
+        w.hold(50.0, 60.0)
+        w.point(end, 50.0, 60.0)
+        assert w.ui.next_wake() is .None
+    }
+    // A view without the handler has nothing to wake up for.
+    let w = winder(Reel { goes_on: false })
+    w.hold(50.0, 60.0)
+    assert w.ui.next_wake() is .None
+}
+
+test "a hand that is not quite still does not put it off" {
+    let w = winder(Reel {})
+    w.hold(50.0, 60.0)
+    for i in 1..13u64 {
+        w.now = i * 10_000_000
+        if w.ui.next_wake() is .Some(due) && due <= w.now { w.ui.wake(mut w.me, w.now, reel) }
+        w.point(.Move, 50.0 + (i % 2).to_f32(), 60.0)
+    }
+    assert w.me.line == 2
+}
+
+test "a box that goes away, loses its handler or grows under the pointer during the drag ends it" {
+    for change in 0..3u64 {
+        let w = winder(Reel { cut: 20.0 })
+        w.hold(50.0, 31.0)
+        assert w.ui.next_wake().is_some()
+        match change { 0 => { w.me.there = false }, 1 => { w.me.goes_on = false }, _ => { w.me.cut = 90.0 } }
+        w.ui.build(mut w.me, reel)
+        let _ = w.rest()
+        assert w.me.asked == 0 && w.ui.next_wake() is .None
+    }
+}
+
+fn counts_steps(mut ui: ichor.Ui, mut n: u64) {
+    try { ui.column(width: .Fixed(50.0), height: .Fixed(20.0)) { ui =>
+        ui.on_pointer() { _ => n += 1 }?
+        ui.on_drag_beyond() { _ => n += 100; true }?
+    } } catch { ichor.Done {} => {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steps_warm(mut ui: ichor.Ui, mut n: u64) { for _ in 0..3 { ui.wake(mut n, ui.next_wake() ?? 0, counts_steps) } }
+
+test "going on with a drag allocates nothing once warm" {
+    let ui = ichor.Ui.new(WINDOW)
+    let n: u64 = 0
+    ui.build(mut n, counts_steps)
+    for (kind, y) in [(ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, 10.0f32), (.Move, 50.0)] { ui.handle(mut n, 0, .Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: 10.0, y } }), counts_steps) }
+    ui.wake(mut n, ui.next_wake() ?? 0, counts_steps)
+    steps_warm(mut ui, mut n)
+    assert n == 2 + 4 * 101
+}
