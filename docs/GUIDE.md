@@ -55,20 +55,22 @@ A program that uses Ichor is a view and a `main`:
 ```blood lab/guide_window/main.blood
 struct Books {}
 
-fn books(mut ui: ichor.Ui, mut _me: Books) {
-    ui.text("No books yet")
+impl ichor.View for Books {
+    fn view(mut _me: Books, mut ui: ichor.Ui) fails { ichor.Done } {
+        ui.text("No books yet")
+    }
 }
 
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
     let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 420.0, h: 360.0 } }
     provide { ichor.desktop.Mac } {
-        let _ = ichor.desktop.run(options, Books {}, books, move setup)?
+        let _ = ichor.desktop.run(options, Books {}, move setup)?
     }
 }
 ```
 
-`books` is the **view**, an ordinary function that says what the window shows. It gets the interface, `ui`, and the state of the app, `Books`, which is still empty.
+`Books` is the **state** of the app, which is still empty. Its `view` says what the window shows, and gets the interface, `ui`.
 
 `main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
 
@@ -96,25 +98,24 @@ The app keeps its data in one struct, and a button changes it:
 @derive(Eq, Hash)
 struct Books { titles: Vec<str> = [] }
 
-fn books(mut ui: ichor.Ui, mut me: Books) {
-    try {
+impl ichor.View for Books {
+    fn view(mut me: Books, mut ui: ichor.Ui) fails { ichor.Done } {
         ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.text("Books: ${me.titles.len()}")
             ui.button("Add") { me.titles.push("Untitled") }?
         }
-    } catch { ichor.Done {} => {} }
+    }
 }
 ```
 
 The block after `ui.button("Add")` is its **handler**. It changes `me` directly. Nothing has to be told that `me` changed, because after each handler Ichor runs the view again and draws the result.
 
-**A handler ends the run of the view.** Ichor calls `books` for two reasons. To draw, it runs the whole function and no handler. To deliver a click, it runs the function until it reaches the button that was clicked, runs the handler, and stops there. So the lines below a handler never see a state that changed halfway.
+**A handler ends the run of the view.** Ichor calls `view` for two reasons. To draw, it runs the whole function and no handler. To deliver a click, it runs the function until it reaches the button that was clicked, runs the handler, and stops there. So the lines below a handler never see a state that changed halfway.
 
-`?` is how the view stops. A button fails with `ichor.Done` after its handler ran, `?` passes that on, and the `catch` around the whole view ends it. Three rules follow:
+`?` is how the view stops. A button fails with `ichor.Done` after its handler ran, `?` passes that on, and Ichor ends it. Two rules follow:
 
 - Write `?` after everything that has a handler, such as `ui.button`, `ui.field` and `ui.on_key`.
 - Write no `?` after a container such as `ui.column`. It passes on what is inside it.
-- Write `try` and `catch` once, in the view that you give to `run`.
 
 A handler cannot use `ui`. It changes the state, and the view shows the result.
 
@@ -124,7 +125,7 @@ A handler cannot use `ui`. It changes the state, and the view shows the result.
 
 ```blood lab/guide/adding.blood
 test "each click adds a book" {
-    let s = ichor.testing.show(books, Books {})
+    let s = ichor.testing.show(ichor.view, Books {})
     s.see(.Text, "Books: 0")
     s.click(.Button, "Add")
     s.click(.Button, "Add")
@@ -153,8 +154,8 @@ fn Books.add(mut me: Books) {
     me.draft.clear()
 }
 
-fn books(mut ui: ichor.Ui, mut me: Books) {
-    try {
+impl ichor.View for Books {
+    fn view(mut me: Books, mut ui: ichor.Ui) fails { ichor.Done } {
         ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.on_key() { k =>
                 let enter = k.is_press(.Enter)
@@ -165,7 +166,7 @@ fn books(mut ui: ichor.Ui, mut me: Books) {
             ui.button("Add", focus_on_click: false, disabled: me.draft.is_empty()) { me.add() }?
             ui.text("Books: ${me.titles.len()}")
         }
-    } catch { ichor.Done {} => {} }
+    }
 }
 ```
 
@@ -205,8 +206,8 @@ fn Notes.save(mut me: Notes) {
     me.text.mark_saved(me.text.stamp())
 }
 
-fn notes(mut ui: ichor.Ui, mut me: Notes) {
-    try {
+impl ichor.View for Notes {
+    fn view(mut me: Notes, mut ui: ichor.Ui) fails { ichor.Done } {
         ui.column(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.on_key() { k =>
                 let saves = k.down && k.name is .Enter && (k.mods.ctrl || k.mods.meta)
@@ -216,7 +217,7 @@ fn notes(mut ui: ichor.Ui, mut me: Notes) {
             ui.editor("Notes", mut me.text, focus: true)?
             ui.button("Save", focus_on_click: false, disabled: me.text.is_saved()) { me.save() }?
         }
-    } catch { ichor.Done {} => {} }
+    }
 }
 ```
 
@@ -235,8 +236,8 @@ To mark what a compiler has found, call `me.text.put_notes(found, stamp)`. Each 
 The editor shows what a note says in a box beside its letter, once the pointer has rested there for half a second. `me.text.go_to_note()` takes the caret to the next note and shows that box too, and `go_to_note(true)` goes back to the one before. Bind a key to it. Here that is Cmd and ', as in Xcode, and Shift goes back:
 
 ```blood lab/guide/writing.blood
-fn source(mut ui: ichor.Ui, mut me: Source) {
-    try {
+impl ichor.View for Source {
+    fn view(mut me: Source, mut ui: ichor.Ui) fails { ichor.Done } {
         ui.column(width: .Fill(1.0), height: .Fill(1.0)) { ui =>
             ui.on_key() { k =>
                 let goes = k.down && k.base == "'" && (k.mods.ctrl || k.mods.meta)
@@ -245,7 +246,7 @@ fn source(mut ui: ichor.Ui, mut me: Source) {
             }?
             ui.editor("Source", mut me.text, focus: true, numbers: true, wrap: false, indent: "    ", style: ichor.Style { font: .Mono, border: 0.0, radius: 0.0, ring: ichor.Color {}, ..ichor.EDITOR })?
         }
-    } catch { ichor.Done {} => {} }
+    }
 }
 ```
 
@@ -372,7 +373,7 @@ The program for this section leaves out the text field, and is then small enough
 
 ```blood lab/guide/menu.blood
 test "no order of clicks and keys breaks a rule" {
-    let app = ichor.testing.app(books)
+    let app = ichor.testing.app(ichor.view)
     ichor.testing.prove(app, app.start(sample()), ichor.testing.basics())
 }
 ```
@@ -802,14 +803,14 @@ A worker can use files with `std.sys.Fs` and start programs with `std.sys.Proces
 ```blood lab/guide/books.blood
 let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
     ichor.work.serve(2, orders, done) { move job, stop => find_author(job, stop) }
-}) { desk => ichor.desktop.run_jobs(options, Books.new(), books, move setup, mut desk)? }
+}) { desk => ichor.desktop.run_jobs(options, Books.new(), move setup, mut desk)? }
 ```
 
 In a test no worker runs. The test gives the answers, in the order it likes:
 
 ```blood lab/guide/books.blood
 test "the answer lands at the book that it was asked for" {
-    let s = ichor.testing.show_jobs(books, sample(), job_name, answer)
+    let s = ichor.testing.show_jobs(ichor.view, sample(), job_name, answer)
     s.click(.Button, "More", within: "Dune")
     s.click(.Button, "Who wrote it?")
     s.see(.Text, "Looking it up", within: "Dune")
@@ -1558,7 +1559,7 @@ The whole app can add books without end, so no test can visit every screen. `exp
 
 ```blood lab/guide/books.blood
 test "whatever the user does, no rule breaks" {
-    let app = ichor.testing.job_app(books, job_name, answer)
+    let app = ichor.testing.job_app(ichor.view, job_name, answer)
     let _ = ichor.testing.explore(app, app.start(sample()), ichor.testing.basics(), states: 1_000, walks: 20)
 }
 ```
@@ -1838,7 +1839,7 @@ Mistakes that are easy to make in a view, with the start of each message:
 | Message | What it means |
 |---|---|
 | `unhandled_failure: ichor.Ui.button raises ichor.Done` | `?` is missing after the button. |
-| `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`, or the outermost view its `try` and `catch`. |
+| `unhandled_failure: ichor.Done is not handled here` | The component lacks `fails { ichor.Done }`. |
 | `type_mismatch: the operand of ? is a call that can fail` | There is a `?` after a container. Take it out. |
 | `block_expand: a block that raises an uncaught failure cannot be called inside a closure` | A component passes its block on to `ui.column` or another container. [Open the container by hand](#a-component-around-other-content). |
 | `unhandled_failure: the callee forwards its caller's failures` | A component that takes a block lacks `@inline`. |

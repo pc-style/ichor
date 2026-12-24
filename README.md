@@ -6,23 +6,23 @@ It has text fields, a code editor, long lists, tables, trees, menus, dialogs and
 
 ![A list of books with a text field and an open menu](lab/guide/books.png)
 
-A view is a function that draws the state, and a handler is a block that changes it:
+A view draws the state, and a handler is a block that changes it:
 
 ```blood lab/guide/adding.blood
-fn books(mut ui: ichor.Ui, mut me: Books) {
-    try {
+impl ichor.View for Books {
+    fn view(mut me: Books, mut ui: ichor.Ui) fails { ichor.Done } {
         ui.column(pad: ichor.Edges.all(16.0), gap: 12.0) { ui =>
             ui.text("Books: ${me.titles.len()}")
             ui.button("Add") { me.titles.push("Untitled") }?
         }
-    } catch { ichor.Done {} => {} }
+    }
 }
 ```
 
 A test finds controls by the names that a screen reader says, and runs without a window, also on Linux:
 
 ```blood lab/guide/adding.blood
-let s = ichor.testing.show(books, Books {})
+let s = ichor.testing.show(ichor.view, Books {})
 s.see(.Text, "Books: 0")
 s.click(.Button, "Add")
 ```
