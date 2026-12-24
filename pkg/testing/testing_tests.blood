@@ -134,6 +134,108 @@ test "exploring goes through menus and dialogs, and finds the short way to a fau
     assert b.rule == DIALOGS && b.steps == [Step.Choose { title: "Load…", within: "" }, Step.Pick([])]
 }
 
+/// Reads and writes notes. `types` is what its dialogs are limited to.
+@derive(Eq, Hash)
+struct Notes { types: Vec<str> = ["txt", "md"], opening: bool = false, saving: bool = false, got: Vec<str> = [] }
+
+fn notes(mut ui: ichor.Ui, mut me: Notes) {
+    try {
+        ui.button("Open") { me.opening = true }?
+        ui.button("Save") { me.saving = true }?
+        ui.text(std.text.join(me.got, "+"))
+        if me.opening { ui.open_files(many: true, types: me.types.clone()) { paths => me.opening = false; me.got = paths.to_vec() }? }
+        if me.saving { ui.save_file("Note.md", types: me.types.clone()) { path => me.saving = false; me.got = if path is .Some(p) { [p.clone()] } else { [] } }? }
+    } catch { ichor.Done {} => {} }
+}
+
+test "a dialog with types refuses other files, and adds an ending to a name" {
+    let s = show(notes, Notes {})
+    s.click(.Button, "Open")
+    assert s.try_step(.Pick(["/a.txt", "/b.png"])) == .Some("a dialog to open a .txt or .md file does not let the user choose \"/b.png\"")
+    assert s.state().app.opening
+    s.pick(["/a.txt", "/b.MD"])
+    s.see(.Text, "/a.txt+/b.MD")
+    s.click(.Button, "Save")
+    s.pick(["/c"])
+    s.see(.Text, "/c.md")
+    s.click(.Button, "Save")
+    s.pick(["/c.txt"])
+    s.see(.Text, "/c.txt")
+}
+
+test "a type with a dot is a fault as soon as the dialog opens" {
+    for (act, wrong) in [("Open", ".png"), ("Save", "image/png"), ("Open", "")] {
+        let s = show(notes, Notes { types: ["txt", wrong.clone()] })
+        assert s.try_step(.Click(Target { role: .Button, name: act.clone() })) == .Some("$TYPES: \"$wrong\" has to be letters and digits without a dot, such as txt")
+    }
+}
+
+test "exploring chooses the files that fit a dialog, and makes one up when none does" {
+    let tries: Vec<(Vec<str>, Vec<Step>)> = [
+        (["/a.txt", "/b.png", "/b.md"], [.Pick([]), .Pick(["/a.txt"]), .Pick(["/b.md"]), .Pick(["/a.txt", "/b.md"])])
+        (["/b.png"], [.Pick([]), .Pick(["/a.txt"])])
+        ([], [.Pick([])])
+    ]
+    for (files, picks) in tries {
+        let s = show(notes, Notes { opening: true })
+        let out: Vec<Step> = []
+        s.now().choices(Explore { files: files.clone() }, mut out)
+        assert out == picks
+    }
+}
+
+/// Shows one file at a time.
+@derive(Eq, Hash)
+struct Reader { path: str = "", asks: bool = false }
+
+fn reader(mut ui: ichor.Ui, mut me: Reader) {
+    ui.menu_bar() { bar => bar.menu("File") { bar => bar.recent_files() } }
+    if me.path != "" { ui.recent_file(me.path) }
+    try {
+        ui.on_open_files() { paths => me.path = paths[0].clone() }?
+        ui.button("Close") { me.path = "" }?
+        ui.button("Ask") { me.asks = true }?
+        ui.text(me.path)
+        if me.asks { ui.modal("Sure?") { ui => ui.on_dismiss() { me.asks = false }?; ui.button("Yes") { me.asks = false }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+/// What the menu bar has.
+priv fn files(s: Screen<App<Reader>, Live<Reader>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.now().menus { if p is .Entry(e) { out.push(e.title.clone()) } }
+    out
+}
+
+test "a test opens recent files from the menu bar, the last one first, and clears them" {
+    let s = show(reader, Reader {})
+    assert !s.entry("Clear Menu").enabled
+    s.open_files(["/a/x.txt"])
+    s.open_files(["/b.txt"])
+    s.open_files(["/c/x.txt"])
+    assert files(s) == ["x.txt — c", "b.txt", "x.txt — a", "Clear Menu"]
+    s.click(.Button, "Ask")
+    assert s.try_step(.Choose { title: "b.txt", within: "" }).is_some() && s.state().app.path == "/c/x.txt"
+    s.click(.Button, "Yes")
+    s.choose("b.txt", within: "Open Recent")
+    s.see(.Text, "/b.txt")
+    assert files(s) == ["b.txt", "x.txt — c", "x.txt — a", "Clear Menu"]
+    s.choose("Clear Menu")
+    assert files(s) == ["Clear Menu"] && s.state().app.path == "/b.txt"
+    // The list has at most ten.
+    for i in 0..12 { s.open_files(["/$i.txt"]) }
+    assert files(s).len() == 11 && files(s)[9] == "2.txt"
+}
+
+test "exploring opens recent files too, and finds a fault that only this shows" {
+    let app = app(reader)
+    prove(app, app.start(Reader {}), basics(), menus: true, files: ["/a", "/b"])
+    // Nothing but the menu brings a file back.
+    let seen = Rule { name: "closed", check: { _, step, now => if step is .Choose { .. } && now.find(Target { role: .Text, name: "/a" }) is .Some(_) { .Some("it came back") } else { .None } } }
+    let .Broken(b) = try_explore(app, app.start(Reader {}), [seen], Explore { menus: true, files: ["/a"] }) else { return assert false }
+    assert b.steps == [Step.OpenFiles(["/a"]), Step.Choose { title: "a", within: "" }]
+}
+
 /// Two questions, of which the first in the view can open last. `next` has the second bring another one when it closes.
 @derive(Eq, Hash)
 struct Asked { first: bool = false, second: bool = false, third: bool = false, next: bool = false, stuck: bool = false }

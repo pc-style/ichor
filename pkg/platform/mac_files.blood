@@ -11,7 +11,7 @@ priv fn mac_set_file_dialog(slot: u64, id: ichor.event.WindowId, dialog: Option<
         // Out of the state first, so that its block finds no window to answer.
         std.mem.take(mut s.windows[id.slot].panel)
     }
-    if panel is .Some(p) {
+    if panel is .Some((p, _)) {
         Cocoa.cancel(p, .None)
         Cocoa.release(p)
     }
@@ -28,23 +28,27 @@ priv fn mac_open_dialogs(slot: u64) needs { Cocoa } {
         let .Some((dialog, window)) = move asks else { continue }
         // AppKit owns it otherwise only while it shows.
         let panel = Cocoa.retain(mac_panel(dialog))
-        mac_with(slot) { mut s => s.windows[i].panel = .Some(panel) }
+        if dialog is .Open { folders: false, types, .. } && !types.is_empty() { Cocoa.set_delegate(panel, .Some(mac_with(slot) { mut s => s.chooser })) }
+        mac_with(slot) { mut s => s.windows[i].panel = .Some((panel, dialog.clone())) }
         Cocoa.show_sheet(panel, window)
     }
 }
 
 priv fn mac_panel(dialog: ichor.event.FileDialog) -> Obj needs { Cocoa } {
     match dialog {
-        .Open { many, folders } => {
+        .Open { many, folders, .. } => {
             let panel = Cocoa.open_panel(Cocoa.ns_open_panel())
             Cocoa.choose_many(panel, many)
             Cocoa.choose_files(panel, !folders)
             Cocoa.choose_folders(panel, folders)
             panel
         }
-        .Save { suggest } => {
+        .Save { suggest, types } => {
             let panel = Cocoa.save_panel(Cocoa.ns_save_panel())
-            let (folder, name) = split_path(suggest)
+            // AppKit adds the ending of this name to one that the user types without. If this had none, it would
+            // take one of its own, such as jpeg for jpg.
+            let (folder, name) = ichor.event.split_path(dialog.completed(suggest))
+            if !types.is_empty() { mac_limit(panel, types) }
             if folder != "" {
                 let text = ns_text(folder)
                 Cocoa.set_folder(panel, Cocoa.file_url(Cocoa.ns_url(), text, true))
@@ -58,6 +62,72 @@ priv fn mac_panel(dialog: ichor.event.FileDialog) -> Obj needs { Cocoa } {
     }
 }
 
+/// Lets AppKit add an ending, before it asks whether to replace a file.
+priv fn mac_limit(panel: Obj, types: Vec<str>) needs { Cocoa } {
+    let all = Cocoa.mutable_array(Cocoa.ns_mutable_array())
+    for t in types {
+        let text = ns_text(t)
+        if Cocoa.type_of_ending(Cocoa.ut_type(), text) is .Some(kind) { Cocoa.array_add(all, kind) }
+        Cocoa.release(text)
+    }
+    Cocoa.limit_types(panel, all)
+}
+
+/// The addresses of the functions below.
+priv extern service ChooserMethods {
+    @c_symbol("ichor_mac_can_choose") fn can_choose() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj) -> bool>;
+    @c_symbol("ichor_mac_may_open") fn may_open() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj, Obj, std.ffi.MutPtr<Obj>) -> bool>;
+}
+
+/// What `IchorChooser` has, the delegate of the dialogs to open. AppKit's own limit is no use there: with txt it also
+/// takes every other kind of plain text, such as a log.
+priv fn mac_chooser_methods(mut b: objc.ClassBuilder) needs { ChooserMethods, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    mac_method(mut b, c"panel:shouldEnableURL:", ChooserMethods.can_choose(), "B@:@@")
+    mac_method(mut b, c"panel:validateURL:error:", ChooserMethods.may_open(), "B@:@@^@")
+}
+
+/// What the user gets when they choose `url`: for an alias or a link, the file that it leads to.
+priv fn mac_behind(url: Obj) -> Obj needs { Cocoa } { Cocoa.behind_alias(Cocoa.ns_url(), url, ALIAS_QUIET, 0) ?? url }
+
+/// Why the dialog does not open `file`, or nothing.
+priv fn mac_refusal(chooser: Obj, panel: Obj, file: Obj) -> Option<str> needs { Cocoa } {
+    let slot = mac_slot(chooser)
+    if slot == 0 { return .None }
+    let path = read_text(Cocoa.path(file))
+    mac_with(slot) { mut s =>
+        let i = mac_asker(s, panel) ?? return .None
+        if s.windows[i].panel is .Some((_, d)) && !d.takes(path) { .Some("“${ichor.event.split_path(path).1}” is not ${d.kind()}.") } else { .None }
+    }
+}
+
+/// The user can go into a folder, but not into a package, such as an app. That looks like a file.
+@c_fn("ichor_mac_can_choose")
+pub fn mac_can_choose(this: Obj, cmd: objc.ObjcSel, panel: Obj, url: Obj) -> bool {
+    provide { Cocoa } {
+        let file = mac_behind(url)
+        if mac_refusal(this, panel, file) is .None { return true }
+        let path = Cocoa.path(file) ?? return false
+        Cocoa.is_folder(file) && !Cocoa.is_package(Cocoa.shared_workspace(Cocoa.ns_workspace()), path)
+    }
+}
+
+/// The user can name a gray file with "Go to Folder". AppKit asks here before it closes the dialog, and when it gets
+/// a reason, it shows that and leaves the dialog open.
+@c_fn("ichor_mac_may_open")
+pub fn mac_may_open(this: Obj, cmd: objc.ObjcSel, panel: Obj, url: Obj, error: std.ffi.MutPtr<Obj>) -> bool {
+    provide { std.Unsafe } { provide { Cocoa, CocoaAccess } {
+        let .Some(why) = mac_refusal(this, panel, mac_behind(url)) else { return true }
+        let (text, key, domain) = (ns_text(why), ns_text("NSLocalizedDescription"), ns_text("ichor"))
+        let info = CocoaAccess.dictionary_of(CocoaAccess.ns_dictionary(), [text], [key], 1)
+        if !error.is_null() { error.write(Cocoa.error(Cocoa.ns_error(), domain, 1, info)) }
+        for o in [text, key, domain] { Cocoa.release(o) }
+        false
+    } }
+}
+
+/// Finds the file behind an alias without asking the user for a password and without mounting a disk.
+priv const ALIAS_QUIET: u64 = 1 << 8 | 1 << 9
+
 /// A C function, because only those may provide what a block needs.
 @c_fn("ichor_mac_show_sheet")
 pub fn mac_show_sheet(panel: Obj, window: Obj) {
@@ -69,6 +139,12 @@ pub fn mac_show_sheet(panel: Obj, window: Obj) {
     } }
 }
 
+/// The window that shows the dialog, unless the program took that away.
+priv fn mac_asker(s: MacState, panel: Obj) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].panel is .Some((p, _)) && p == panel { return .Some(i) } }
+    .None
+}
+
 /// The user is done with a dialog. `answer` is 1 when they chose something. AppKit has a path in any case.
 @c_fn("ichor_mac_file_answer")
 pub fn mac_file_answer(panel: Obj, answer: i64) {
@@ -78,15 +154,11 @@ pub fn mac_file_answer(panel: Obj, answer: i64) {
         let slot = mac_slot(delegate)
         if slot == 0 { return }
         let id: Option<ichor.event.WindowId> = mac_with(slot) { mut s =>
-            for i in 0..s.windows.len() {
-                if !s.slots.open[i] || s.windows[i].panel != .Some(panel) { continue }
-                s.windows[i].panel = .None
-                s.windows[i].answered = true
-                return .Some(mac_id(s, i))
-            }
-            .None
+            let i = mac_asker(s, panel) ?? return .None
+            s.windows[i].panel = .None
+            s.windows[i].answered = true
+            .Some(mac_id(s, i))
         }
-        // The program took it away.
         let .Some(id) = id else { return }
         let paths: Vec<str> = []
         if answer == 1 {
