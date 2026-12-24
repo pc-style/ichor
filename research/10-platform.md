@@ -321,6 +321,17 @@ Unverified, because it needs an account: whether Apple accepts the app, the form
 
 So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). In 14 s the user typed, scrolled, wrote Japanese with the input method, dragged the window's corner through 79 sizes, switched to dark and back, copied, pasted and quit. On Linux the same program printed the same 9,300 bytes about it, and recording the replay gave the same file. The file is as the Mac wrote it.
 
+## The first windows on Linux
+
+`pkg/platform/x11.blood` was tried on Xvfb with openbox, with Mesa's Vulkan on the CPU and its validation layer on, which reported nothing. `xdotool` played the user. No real graphics card, trackpad or desktop has seen it.
+
+- 34 programs with a window build and open. Books, the login form, several windows, the code editor and the terminal were used with pointer and keys.
+- Accents of dead keys, a Polish layout with AltGr, shortcuts on a Russian layout, key repeat, and 1 MB pasted from another program arrive whole.
+- An idle window and a minimized one use no measurable CPU time in 5 s and 2 s.
+- 300 clicks as fast as `xdotool` sends them all count, and 40 single ones each showed within 120 ms.
+- `Xft.dpi` sets the scale, also while a program runs. Without a window manager the window takes the keyboard itself.
+- `xdotool type` loses letters that the layout lacks, because it changes the layout for each. `xdotool getwindowgeometry` is wrong by the title bar under openbox, so aim with `mousemove --window`.
+
 ## What Wayland and Win32 would need
 
 All of this section is unverified.

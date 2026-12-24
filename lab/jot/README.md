@@ -3,7 +3,7 @@
 A small Mac app for a folder of Markdown notes, built with the public API of Ichor only. Choose a folder, filter the notes by typing, and write. It creates, renames and trashes notes, opens a `.md` file from Finder, and asks before it closes with unsaved text.
 
 ```sh
-blood run jot.main                        # opens it, only on a Mac
+blood run jot.main                        # opens it
 blood test lab/jot                        # also on Linux
 blood run ichor.bundle.main -- lab/jot    # makes Jot.app in this folder, only on a Mac
 ```

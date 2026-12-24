@@ -1,0 +1,155 @@
+/// Showing frames in a window on X11: the pictures that the window and the GPU pass to each other.
+namespace ichor.vulkan
+
+priv const VK_CHANGED: i32 = 1_000_001_003
+priv const VK_TOO_OLD: i32 = -1_000_001_004
+priv const VK_NOT_READY: i32 = 1
+/// Nanoseconds to wait for a picture of the window. A window that nobody sees may never give one back.
+priv const VK_WINDOW_PATIENCE: u64 = 200_000_000
+
+/// A picture of the window. The screen waits for `drawn`, which stays with the picture, because nothing else says when
+/// the screen is done with it.
+@derive(Copy)
+priv struct VulkanShown { view: u64 = 0, framebuffer: u64 = 0, drawn: u64 = 0 }
+
+priv struct VulkanWindow {
+    window: u64 = 0
+    surface: u64 = 0
+    /// The swapchain, which has one size for its whole life.
+    chain: u64 = 0
+    w: u32 = 0
+    h: u32 = 0
+    pictures: Vec<VulkanShown> = []
+    /// For each of the `FRAMES` frames, what its picture is ready after.
+    ready: Vec<u64> = []
+    /// The window has changed since the swapchain was made.
+    old: bool = false
+}
+
+/// Applies `u` and shows `d` in a window of Xlib. The window outlives the renderer, or a call with another one.
+///
+/// Returns false when Vulkan refused something that the frame needs, or gave no picture of the window in time. The
+/// window then keeps what it shows. Pass `u` again, because it was not applied, but not at once.
+///
+/// While the window changes its size, it may be ahead of `d`. The picture then keeps its place at the top left, and the
+/// background fills the rest.
+pub fn VulkanRenderer.present(mut r: VulkanRenderer, display: u64, window: u64, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) -> bool needs { VulkanCalls } {
+    if d.width == 0 || d.height == 0 { return false }
+    match try r.show(display, window, s, d, u) {
+        .Ok(shown) => shown
+        .Err(_) => {
+            // A picture may be taken and never given back, and only a new swapchain forgets that.
+            if r.device != 0 && !r.late { r.drop_chain() }
+            false
+        }
+    }
+}
+
+/// How many nanoseconds the last `present` waited until the window had a picture to draw into. It does when frames come
+/// faster than the display shows them.
+pub fn VulkanRenderer.waited(r: VulkanRenderer) -> u64 { r.waited }
+
+priv fn VulkanRenderer.show(mut r: VulkanRenderer, display: u64, window: u64, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) -> bool needs { VulkanCalls } fails { VulkanError } {
+    r.collect()?
+    if r.shown.window != window { r.use_window(display, window)? }
+    let asked = std.perf.now_ns()
+    let set = r.frame % FRAMES
+    let index: u32 = 0
+    let code: i32 = VK_TOO_OLD
+    // The window may change again while its new pictures are made.
+    for _ in 0..3 {
+        if r.shown.chain == 0 || r.shown.old { r.new_chain()? }
+        // It has no pixels now.
+        if r.shown.chain == 0 { return false }
+        code = VulkanCalls.next_image(r.device, r.shown.chain, VK_WINDOW_PATIENCE, r.shown.ready[set], 0, mut index)
+        if code != VK_TOO_OLD { break }
+        r.shown.old = true
+    }
+    r.waited = std.perf.now_ns() - asked
+    if code == VK_TIMEOUT || code == VK_NOT_READY || code == VK_TOO_OLD { return false }
+    if code == VK_CHANGED { r.shown.old = true } else { vulkan_done(code, "get a picture of the window")? }
+    let picture = r.shown.pictures[index]
+    let commands = r.record(s, d, u, r.window_pass, picture.framebuffer, r.shown.w, r.shown.h)?
+    r.submit(commands, r.shown.ready[set], picture.drawn)?
+    r.room.used = 0
+    let waits = r.room.handles([picture.drawn])
+    let chains = r.room.handles([r.shown.chain])
+    let indices = r.room.words([index])
+    let code = VulkanCalls.present(r.queue, VulkanPresent { waits, chains, indices })
+    // The textures have changed, so this frame counts as shown even if the window could not take it any more. A new
+    // size brings the next one.
+    if code != 0 { r.shown.old = true }
+    true
+}
+
+priv fn VulkanRenderer.use_window(mut r: VulkanRenderer, display: u64, window: u64) needs { VulkanCalls } fails { VulkanError } {
+    r.drop_window()
+    vulkan_done(VulkanCalls.create_surface(r.instance, VulkanSurfaceInfo { display, window }, 0, mut r.shown.surface), "draw in the window")?
+    let can: u32 = 0
+    vulkan_done(VulkanCalls.can_present(r.gpu, r.family, r.shown.surface, mut can), "draw in the window")?
+    if can == 0 { fail VulkanError { reason: "this GPU cannot draw in a window of this display" } }
+    let formats: [u64; 64] = [0; 64]
+    let count: u32 = 64
+    let code = VulkanCalls.surface_formats(r.gpu, r.shown.surface, mut count, mut formats)
+    if code != 5 { vulkan_done(code, "draw in the window")? }
+    // The pipelines are made for this one, and every X server with 24 bits of color has it.
+    let known = false
+    for i in 0..count.to_u64() { if formats[i] == VK_FORMAT_BGRA8.to_u64() { known = true } }
+    if !known { fail VulkanError { reason: "the window has another color format than BGRA" } }
+    r.shown.window = window
+}
+
+/// Makes pictures of the window's size, in place of those it has.
+priv fn VulkanRenderer.new_chain(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    let limits = VulkanSurfaceLimits {}
+    vulkan_done(VulkanCalls.surface_limits(r.gpu, r.shown.surface, mut limits), "ask for the window's size")?
+    r.drop_chain()
+    if limits.w == 0 || limits.h == 0 { return }
+    // One more than it holds on to, so that one is free.
+    let count = if limits.most == 0 { limits.least + 1 } else { std.num.min(limits.least + 1, limits.most) }
+    // Opaque, or else whatever the window does by itself.
+    let alpha: u32 = if limits.alphas & 1 != 0 { 1 } else { 8 }
+    let info = VulkanChainInfo { surface: r.shown.surface, count, format: VK_FORMAT_BGRA8, w: limits.w, h: limits.h, turn: limits.turn, alpha, old: 0 }
+    vulkan_done(VulkanCalls.create_chain(r.device, info, 0, mut r.shown.chain), "make pictures of the window")?
+    r.shown.w = limits.w
+    r.shown.h = limits.h
+    let images: [u64; 16] = [0; 16]
+    let made: u32 = 16
+    vulkan_done(VulkanCalls.chain_images(r.device, r.shown.chain, mut made, mut images), "make pictures of the window")?
+    for i in 0..made.to_u64() {
+        r.shown.pictures.push(VulkanShown {})
+        vulkan_done(VulkanCalls.create_view(r.device, VulkanViewInfo { image: images[i], format: VK_FORMAT_BGRA8 }, 0, mut r.shown.pictures[i].view), "look at the window")?
+        r.room.used = 0
+        let views = r.room.handles([r.shown.pictures[i].view])
+        vulkan_done(VulkanCalls.create_framebuffer(r.device, VulkanFramebufferInfo { pass: r.window_pass, views, w: limits.w, h: limits.h }, 0, mut r.shown.pictures[i].framebuffer), "draw into the window")?
+        vulkan_done(VulkanCalls.create_semaphore(r.device, VulkanSemaphoreInfo {}, 0, mut r.shown.pictures[i].drawn), "make a semaphore")?
+    }
+    for i in 0..FRAMES {
+        r.shown.ready.push(0)
+        vulkan_done(VulkanCalls.create_semaphore(r.device, VulkanSemaphoreInfo {}, 0, mut r.shown.ready[i]), "make a semaphore")?
+    }
+}
+
+/// Lets go of the pictures, once nothing draws into them.
+priv fn VulkanRenderer.drop_chain(mut r: VulkanRenderer) needs { VulkanCalls } {
+    r.shown.old = false
+    if r.shown.chain == 0 { return }
+    let _ = VulkanCalls.wait_idle(r.device)
+    for p in r.shown.pictures {
+        VulkanCalls.destroy_framebuffer(r.device, p.framebuffer, 0)
+        VulkanCalls.destroy_view(r.device, p.view, 0)
+        VulkanCalls.destroy_semaphore(r.device, p.drawn, 0)
+    }
+    for x in r.shown.ready { VulkanCalls.destroy_semaphore(r.device, x, 0) }
+    r.shown.pictures.clear()
+    r.shown.ready.clear()
+    VulkanCalls.destroy_chain(r.device, r.shown.chain, 0)
+    r.shown.chain = 0
+}
+
+fn VulkanRenderer.drop_window(mut r: VulkanRenderer) needs { VulkanCalls } {
+    r.drop_chain()
+    if r.shown.surface != 0 { VulkanCalls.destroy_surface(r.instance, r.shown.surface, 0) }
+    r.shown.surface = 0
+    r.shown.window = 0
+}

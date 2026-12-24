@@ -13,7 +13,7 @@ It is made for code editors, terminals and other desktop apps with a lot on the 
 
 ## How far it is
 
-Ichor is an early version. Windows open only on a Mac with Apple silicon, and only Blood 0.0.19 is supported. Read [what it cannot do yet](/guide/limits) before you build something on it.
+Ichor is an early version. Windows open on a Mac with Apple silicon and, with fewer features, on Linux. Only Blood 0.0.21 is supported. Read [what it cannot do yet](/guide/limits) before you build something on it.
 
 ## License
 

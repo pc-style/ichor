@@ -1,22 +1,25 @@
 namespace ichor.desktop
 
-/// Everything `run` needs on macOS. Only the `main` of a program can provide it, because Blood lets no
+/// Everything `run` needs, on macOS and on Linux. Only the `main` of a program can provide it, because Blood lets no
 /// library decide that native code runs.
-pub bundle Mac = { ichor.platform.Mac, ichor.render.MetalCalls, ichor.app.Tool.Off }
+pub bundle Native = { ichor.platform.Native, Gpu, ichor.app.Tool.Off }
+
+/// The GPU's functions: those of Metal on macOS, and those of Vulkan on Linux.
+pub bundle Gpu = { ichor.render.MetalCalls, ichor.vulkan.VulkanCalls }
 
 /// Opens a window, shows the `ichor.View` of `state` in it, and returns the state once the user closed the window
 /// or quit.
 ///
 /// ```text
 /// pub fn main() fails { ichor.platform.Refused, ichor.text.FontError } {
-///     provide { ichor.desktop.Mac } { let _ = ichor.desktop.run(options, Counter {}, setup)? }
+///     provide { ichor.desktop.Native } { let _ = ichor.desktop.run(options, Counter {}, setup)? }
 /// }
 /// ```
 pub fn run<S: ichor.View + std.Storable>(
     options: ichor.platform.WindowOptions
     move state: S
     move setup: ichor.app.Setup
-) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> S needs { ichor.platform.Platform, Gpu, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     let screen = Screen.new()?
     defer Screen.release(move screen)
     ichor.app.run(options, move state, ichor.view, move setup) { surface, scene, textures, metrics, frame =>
@@ -28,7 +31,7 @@ pub fn run<S: ichor.View + std.Storable>(
 /// a view asks for it.
 ///
 /// ```text
-/// provide { std.tasks.PoolTasks, ichor.desktop.Mac } {
+/// provide { std.tasks.PoolTasks, ichor.desktop.Native } {
 ///     let end = ichor.work.staff<Job, Reply, App>({ orders, done =>
 ///         ichor.work.serve(4, orders, done) { move job, stop => work(move job, stop) }
 ///     }) { desk => ichor.desktop.run_jobs(options, App.new(), setup, mut desk)? }
@@ -39,7 +42,7 @@ pub fn run_jobs<S: ichor.View + ichor.work.Program<J, R> + std.Storable, J: std.
     move state: S
     move setup: ichor.app.Setup
     mut desk: ichor.work.Desk<J, R>
-) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> S needs { ichor.platform.Platform, Gpu, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     let screen = Screen.new()?
     defer Screen.release(move screen)
     ichor.app.run_jobs(options, move state, ichor.view, move setup, mut desk) { surface, scene, textures, metrics, frame =>
@@ -51,7 +54,7 @@ pub fn run_jobs<S: ichor.View + ichor.work.Program<J, R> + std.Storable, J: std.
 pub fn run_windows<S: ichor.app.Windows<W> + std.Storable, W: std.Eq + std.Clone + std.Storable>(
     move state: S
     move setup: ichor.app.Setup
-) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> S needs { ichor.platform.Platform, Gpu, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     let screens = Screens.new()?
     defer Screens.release(move screens)
     ichor.app.run_windows<S, W>(move state, move setup) { surface, scene, textures, metrics, frame =>
@@ -64,7 +67,7 @@ pub fn run_windows_jobs<S: ichor.app.Windows<W> + ichor.work.Program<J, R> + std
     move state: S
     move setup: ichor.app.Setup
     mut desk: ichor.work.Desk<J, R>
-) -> S needs { ichor.platform.Platform, ichor.render.MetalCalls, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
+) -> S needs { ichor.platform.Platform, Gpu, ichor.app.Tool } fails { ichor.platform.Refused, ichor.text.FontError } {
     let screens = Screens.new()?
     defer Screens.release(move screens)
     ichor.app.run_windows_jobs<S, W, J, R>(move state, move setup, mut desk) { surface, scene, textures, metrics, frame =>
@@ -72,17 +75,29 @@ pub fn run_windows_jobs<S: ichor.app.Windows<W> + ichor.work.Program<J, R> + std
     }?
 }
 
-/// What draws in one window.
+/// What draws in one window. Blood leaves out the code of the other system only behind `std.os.target()`, so everything
+/// that names a renderer asks.
 linear struct Screen {
-    gpu: ichor.render.MetalRenderer
+    /// One of the two has one renderer: the first on macOS, the second on Linux.
+    metal: Vec<ichor.render.MetalRenderer>
+    vulkan: Vec<ichor.vulkan.VulkanRenderer>
     list: ichor.scene.DrawList
-    /// The renderer knows the window's layer.
+    /// The Metal renderer knows the window's layer.
     attached: bool
 }
 
-fn Screen.new() -> Screen needs { ichor.render.MetalCalls } fails { ichor.platform.Refused } {
-    let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail ichor.platform.Refused { reason } }
-    Screen { gpu: move gpu, list: ichor.scene.DrawList.new(), attached: false }
+fn Screen.new() -> Screen needs { Gpu } fails { ichor.platform.Refused } {
+    if std.os.target() is .MacOs {
+        let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail ichor.platform.Refused { reason } }
+        let metal: Vec<ichor.render.MetalRenderer> = []
+        metal.push(move gpu)
+        Screen { metal: move metal, vulkan: [], list: ichor.scene.DrawList.new(), attached: false }
+    } else {
+        let gpu = ichor.vulkan.VulkanRenderer.new(true) catch { ichor.vulkan.VulkanError { reason } => fail ichor.platform.Refused { reason } }
+        let vulkan: Vec<ichor.vulkan.VulkanRenderer> = []
+        vulkan.push(move gpu)
+        Screen { metal: [], vulkan: move vulkan, list: ichor.scene.DrawList.new(), attached: false }
+    }
 }
 
 fn Screen.draw(
@@ -92,19 +107,29 @@ fn Screen.draw(
     textures: ichor.scene.TextureUpdates
     metrics: ichor.event.Metrics
     frame: ichor.event.Frame
-) -> ichor.app.Drawn needs { ichor.render.MetalCalls } {
-    let .Metal { layer } = surface.native() else { return .Shown }
-    if !s.attached { s.gpu.attach(layer) }
-    s.attached = true
+) -> ichor.app.Drawn needs { Gpu } {
     s.list.build(scene, metrics.scale)
-    if !s.gpu.present(layer, scene, s.list, textures, frame.live) { return .Failed }
-    // A drawable that is free comes at once, and one that is not with a refresh of the display.
-    if s.gpu.waited() > frame.period / 4 { .Waited } else { .Shown }
+    let (shown, waited): (bool, u64) = if std.os.target() is .MacOs {
+        let .Metal { layer } = surface.native() else { return .Shown }
+        if !s.attached { s.metal[0].attach(layer) }
+        s.attached = true
+        (s.metal[0].present(layer, scene, s.list, textures, frame.live), s.metal[0].waited())
+    } else {
+        let .X11 { display, window } = surface.native() else { return .Shown }
+        (s.vulkan[0].present(display, window, scene, s.list, textures), s.vulkan[0].waited())
+    }
+    if !shown { return .Failed }
+    // A picture of the window that is free comes at once, and one that is not with a refresh of the display.
+    if waited > frame.period / 4 { .Waited } else { .Shown }
 }
 
-fn Screen.release(move s: Screen) needs { ichor.render.MetalCalls } {
-    let Screen { gpu, .. } = move s
-    ichor.render.MetalRenderer.release(move gpu)
+/// Takes a renderer of the other system, which there never is.
+fn never<T: ?Discard>(move gpu: T) requires false { never(move gpu) }
+
+fn Screen.release(move s: Screen) needs { Gpu } {
+    let Screen { metal, vulkan, .. } = move s
+    for r in move metal { if std.os.target() is .MacOs { ichor.render.MetalRenderer.release(move r) } else { never(move r) } }
+    for r in move vulkan { if std.os.target() is .MacOs { never(move r) } else { ichor.vulkan.VulkanRenderer.release(move r) } }
 }
 
 /// A screen for each window. They cannot share one, because two windows use the same names for
@@ -115,8 +140,8 @@ linear struct Screens {
 }
 struct Owned { window: Option<ichor.event.WindowId>, screen: Screen }
 
-/// Makes the first screen, so that a machine without Metal is refused before a window opens.
-fn Screens.new() -> Screens needs { ichor.render.MetalCalls } fails { ichor.platform.Refused } {
+/// Makes the first screen, so that a machine without a GPU is refused before a window opens.
+fn Screens.new() -> Screens needs { Gpu } fails { ichor.platform.Refused } {
     let first = Screen.new()?
     let all: Vec<Owned> = []
     all.push(Owned { window: .None, screen: move first })
@@ -130,7 +155,7 @@ fn Screens.draw(
     textures: ichor.scene.TextureUpdates
     metrics: ichor.event.Metrics
     frame: ichor.event.Frame
-) -> ichor.app.Drawn needs { ichor.render.MetalCalls } {
+) -> ichor.app.Drawn needs { Gpu } {
     let id = surface.id()
     let i: u64 = 0
     while i < s.all.len() && !(s.all[i].window is .Some(w) && w == id) { i += 1 }
@@ -151,7 +176,7 @@ fn Screens.draw(
 }
 
 /// Frees the screen of the closed window that had this slot before.
-fn Screens.drop_closed(mut s: Screens, slot: u32) needs { ichor.render.MetalCalls } {
+fn Screens.drop_closed(mut s: Screens, slot: u32) needs { Gpu } {
     for i in 0..s.all.len() {
         if !(s.all[i].window is .Some(w) && w.slot == slot) { continue }
         match move s.all.try_remove(i) {
@@ -162,7 +187,7 @@ fn Screens.drop_closed(mut s: Screens, slot: u32) needs { ichor.render.MetalCall
     }
 }
 
-fn Screens.release(move s: Screens) needs { ichor.render.MetalCalls } {
+fn Screens.release(move s: Screens) needs { Gpu } {
     let Screens { all } = move s
     for o in move all {
         let Owned { screen, .. } = move o

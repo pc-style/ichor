@@ -6,10 +6,12 @@ This records what is decided, what is a hypothesis, and what is open.
 
 - Blood 0.0.21 is the only supported compiler.
 - One workspace with small packages. `ichor.core` holds geometry and identity and depends on nothing.
-- Every subsystem runs headless on Linux. Metal and Vulkan are backends behind the scene format, checked against a CPU reference renderer. Vulkan has a package of its own, because a program that names it does not link on a machine without the library, and tests must.
+- Every subsystem runs headless on Linux. Metal and Vulkan are backends behind the scene format, checked against a CPU reference renderer. Vulkan has a package of its own, so that what never draws does not link it.
 - `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).
 - `ichor.event` holds everything a platform can tell a program, as plain data that input, testing and replay share. `ichor.platform` is the service that delivers it. The program owns the loop and calls `Platform.pump` with a handler.
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.
+- One layer, `Platform.System`, serves macOS and Linux, and `ichor.desktop.Native` provides it with the GPU's functions, so a program reads the same on both. Each operation asks `std.os.target()`, because only behind that does Blood leave out what the other system would have to link. On Linux the libraries of X11 are needed to link anything that names `ichor.platform`, also a test.
+- Linux windows are X11 windows, also on Wayland through XWayland, because one implementation then covers every desktop. `pkg/platform/x11.blood` polls, and a timer at the display's rate answers `request_frame`. Renderers get a connection of their own: Vulkan waits for the server in its own thread, and on a shared one it takes events off the socket that the loop sleeps on.
 - A logout or restart waits until the `Platform` layer ends, so a program can save after its window closed. A program can also refuse, once its user says so (`research/10-platform.md`).
 - An application takes in Ichor as a Git submodule. Blood refuses `std.Unsafe` to every fetched package, so a Git dependency could not open a window (`research/09-api.md`).
 - Animation takes absolute time. Each frame samples its tracks at `Frame.target`, the time it is expected on screen, so any frame can be replayed alone.
