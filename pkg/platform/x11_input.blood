@@ -1,0 +1,205 @@
+/// The pointer and the keyboard on X11.
+namespace ichor.platform
+
+priv const X_SHIFT: u32 = 1
+priv const X_CTRL: u32 = 4
+priv const X_ALT: u32 = 8
+priv const X_NUM_LOCK: u32 = 16
+priv const X_SUPER: u32 = 64
+
+priv fn x_mods(state: u32) -> ichor.event.Mods {
+    ichor.event.Mods { shift: state & X_SHIFT != 0, ctrl: state & X_CTRL != 0, alt: state & X_ALT != 0, meta: state & X_SUPER != 0 }
+}
+
+// The pointer.
+
+/// Where the pointer is, in points. All events of the pointer have it in the same place.
+priv fn x_point(s: XState, e: XEvent) -> ichor.Point { ichor.Point { x: e.int(64).to_f32() / s.scale, y: e.int(68).to_f32() / s.scale } }
+
+priv fn x_tell_pointer(mut s: XState, i: u64, kind: ichor.event.PointerKind, state: u32) needs { Xlib } {
+    let at = s.windows[i].pointer
+    x_tell(mut s, i, .Pointer(ichor.event.Pointer { kind, at, mods: x_mods(state) }))
+}
+
+priv fn x_move(mut s: XState, i: u64, e: XEvent) needs { Xlib } {
+    s.windows[i].pointer = x_point(s, e)
+    s.windows[i].inside = true
+    // A mouse may report a thousand times a second. Of moves that nobody has heard of, only the last counts.
+    let last = s.queue.events.len()
+    let id = x_id(s, i)
+    if last > s.queue.head && s.queue.events[last - 1] is .Window { id: same, what: .Pointer(p), .. } && same == id && p.kind is .Move { let _ = s.queue.events.try_pop() }
+    x_tell_pointer(mut s, i, .Move, e.half(80))
+}
+
+priv fn x_cross(mut s: XState, i: u64, e: XEvent, enters: bool) needs { Xlib } {
+    s.windows[i].pointer = x_point(s, e)
+    let state = e.half(96)
+    if enters {
+        s.windows[i].inside = true
+        return x_tell_pointer(mut s, i, .Move, state)
+    }
+    s.windows[i].inside = false
+    // Another program took the pointer.
+    if e.half(80) == 1 { x_cancel(mut s, i) }
+    // A held button keeps the pointer, and `x_button` tells of the leave with the release.
+    if s.windows[i].pressed == 0 { x_tell_pointer(mut s, i, .Leave, state) }
+}
+
+/// Forgets the buttons that are held.
+priv fn x_cancel(mut s: XState, i: u64) needs { Xlib } {
+    if s.windows[i].pressed == 0 { return }
+    s.windows[i].pressed = 0
+    x_tell_pointer(mut s, i, .Cancel, 0)
+}
+
+priv fn x_button(mut s: XState, i: u64, e: XEvent, down: bool) needs { Xlib } {
+    let at = x_point(s, e)
+    s.windows[i].pointer = at
+    let (n, state): (u32, u32) = (e.half(84), e.half(80))
+    // A wheel is four buttons.
+    if n >= 4 && n <= 7 {
+        if !down { return }
+        let by = if n == 4 || n == 6 { NOTCH_LINES } else { -NOTCH_LINES }
+        // Shift turns a wheel sideways, which macOS does by itself.
+        let (dx, dy): (f32, f32) = if n >= 6 || state & X_SHIFT != 0 { (by, 0.0) } else { (0.0, by) }
+        return x_tell(mut s, i, .Wheel(ichor.event.Wheel { at, dx, dy, unit: .Lines, phase: .Notch, mods: x_mods(state) }))
+    }
+    let button: ichor.event.Button = match n { 1 => .Left, 2 => .Middle, 3 => .Right, _ => .Other((n - 5).to_u8()) }
+    let bit: u32 = 1 << (n & 31)
+    if down {
+        let time = e.word(56)
+        let w = s.windows[i]
+        let near = (at.x - w.clicked_at.x).abs() <= DOUBLE_NEAR && (at.y - w.clicked_at.y).abs() <= DOUBLE_NEAR
+        let again = w.button == n && near && time >= w.clicked && time - w.clicked <= DOUBLE_CLICK && w.clicks < 255
+        let clicks: u8 = if again { w.clicks + 1 } else { 1 }
+        s.windows[i].button = n
+        s.windows[i].clicks = clicks
+        s.windows[i].clicked = time
+        s.windows[i].clicked_at = at
+        s.windows[i].pressed |= bit
+        return x_tell_pointer(mut s, i, .Down { button, clicks }, state)
+    }
+    // The release of a press that was cancelled is not sent.
+    if s.windows[i].pressed & bit == 0 { return }
+    s.windows[i].pressed &= ~bit
+    x_tell_pointer(mut s, i, .Up { button }, state)
+    if s.windows[i].pressed == 0 && !s.windows[i].inside { x_tell_pointer(mut s, i, .Leave, state) }
+}
+
+// The keyboard.
+
+/// Lets the right one of the two contexts look at the keys: the input method of the user only while a field takes
+/// text, and never for a secret one. Accents work with both.
+priv fn x_use_context(mut s: XState, i: u64) needs { Xlib } {
+    let w = s.windows[i]
+    let right = if !w.keyed { 0 } else if w.typing && !w.secret && w.full != 0 { w.full } else { w.plain }
+    if right == w.context { return }
+    if w.context != 0 { Xlib.leave_context(w.context) }
+    if right != 0 { Xlib.focus_context(right) }
+    s.windows[i].context = right
+}
+
+priv fn x_set_typing(mut s: XState, id: ichor.event.WindowId, on: bool) needs { Xlib } {
+    if s.windows[id.slot].typing == on { return }
+    s.windows[id.slot].typing = on
+    // What the user began to compose does not go on in another field.
+    let context = s.windows[id.slot].context
+    if context != 0 {
+        let left = Xlib.reset_context(context)
+        if left != 0 { let _ = Xlib.release(left) }
+    }
+    x_use_context(mut s, id.slot.to_u64())
+}
+
+priv fn x_set_secret(mut s: XState, id: ichor.event.WindowId, on: bool) needs { Xlib } {
+    s.windows[id.slot].secret = on
+    x_use_context(mut s, id.slot.to_u64())
+}
+
+priv fn x_key(mut s: XState, i: u64, e: XEvent, down: bool) needs { Xlib } {
+    let (code, state): (u32, u32) = (e.half(84), e.half(80))
+    // An input method or an accent finished some text, and no key stands for it.
+    if code == 0 {
+        let text = if down { typed_text(x_typed(s, i, e)) } else { "" }
+        if text.is_empty() { return }
+        if s.windows[i].typing { return x_tell(mut s, i, .Commit(text)) }
+        x_tell(mut s, i, .Key(ichor.event.Key { down: true, name: .Char, text }))
+        return x_tell(mut s, i, .Key(ichor.event.Key { down: false, name: .Char }))
+    }
+    let bit: u64 = 1 << (code & 63).to_u64()
+    let place = (code >> 6 & 3).to_u64()
+    let held = s.held[place] & bit != 0
+    if down { s.held[place] |= bit } else { s.held[place] &= ~bit }
+    // The program gets no release for a press that it did not see.
+    if !down && !held { return }
+
+    let key = x_describe(s, code, state)
+    key.down = down
+    key.repeat = down && held
+    // The server says what was held before this key.
+    match key.name { .Shift => { key.mods.shift = down }, .Ctrl => { key.mods.ctrl = down }, .Alt => { key.mods.alt = down }, .Meta => { key.mods.meta = down }, _ => {} }
+    // Alt with a letter is a shortcut here. What types further characters is AltGr, which is another key.
+    if down && !key.mods.ctrl && !key.mods.alt && !key.mods.meta { key.text = typed_text(x_typed(s, i, e)) }
+    x_tell(mut s, i, .Key(move key))
+}
+
+/// The key that `code` is on the current layout.
+priv fn x_describe(s: XState, code: u32, state: u32) -> ichor.event.Key needs { Xlib } {
+    let usage = x_usage(code)
+    let mods = x_mods(state)
+    let group = (state >> 13) & 3
+    let symbol = x_symbol(s, code, group, 0)
+    // The number pad types digits or moves the caret.
+    if symbol >= 0xFF95 && symbol <= 0xFF9F && (state & X_NUM_LOCK != 0) != mods.shift { symbol = x_symbol(s, code, group, 1) }
+    if symbol_name(symbol) is .Some(name) { return ichor.event.Key { down: true, name, code: usage, mods } }
+    let base = x_character(symbol)
+    // An accent that waits for its letter is a character too.
+    if base.is_empty() && !(symbol >= 0xFE50 && symbol <= 0xFE93) { return ichor.event.Key { down: true, name: .Unknown, code: usage, mods } }
+    let shifted = x_character(x_symbol(s, code, group, 1))
+    if (mods.ctrl || mods.alt || mods.meta) && !base.is_empty() && base.byte(0) >= 0x80 {
+        // Shortcuts are written with Latin letters, which another layout of the user may have, or a US keyboard has.
+        let latin = latin_key(usage)
+        for g in 0..4u32 {
+            let other = x_character(x_symbol(s, code, g, 0))
+            if other.len() == 1 {
+                latin = other
+                break
+            }
+        }
+        if !latin.is_empty() {
+            base = latin.clone()
+            shifted = latin.upper()
+        }
+    }
+    ichor.event.Key { down: true, name: .Char, code: usage, base, shifted: if shifted.is_empty() { base.clone() } else { shifted }, mods }
+}
+
+priv fn x_symbol(s: XState, code: u32, group: u32, level: u32) -> u32 needs { Xlib } {
+    let found = Xlib.symbol(s.display, code.to_u8(), group, level)
+    // Keys that are the same on every layout have one group.
+    if found == 0 && group > 0 { Xlib.symbol(s.display, code.to_u8(), 0, level).to_u32() } else { found.to_u32() }
+}
+
+/// The character that a keysym stands for, or nothing.
+priv fn x_character(symbol: u32) -> str needs { Xlib } {
+    let c = Xlib.character(symbol)
+    if c < 0x20 || c == 0x7F { "" } else { std.text.from_scalar(c) }
+}
+
+/// The text of a press.
+priv fn x_typed(s: XState, i: u64, e: XEvent) -> str needs { Xlib } {
+    let context = s.windows[i].context
+    if context == 0 { return "" }
+    let symbol: u64 = 0
+    let status: i32 = 0
+    let bytes: Vec<u8> = [0u8 for _ in 0..64]
+    let n = Xlib.typed(context, e.words, mut bytes, 64, mut symbol, mut status)
+    // It was too long, and `n` says how long it is.
+    if status == -1 {
+        bytes = [0u8 for _ in 0..n.to_u64()]
+        n = Xlib.typed(context, e.words, mut bytes, n, mut symbol, mut status)
+    }
+    // 2 and 4 say that there is text.
+    if n <= 0 || !(status == 2 || status == 4) { return "" }
+    std.text.from_utf8_lossy(bytes[0..n.to_u64()])
+}

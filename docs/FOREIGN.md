@@ -24,7 +24,7 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `pty.c` of Blood's package `pty`, fetched and not copied | C | Starts the shell of `lab/terminal` on a pseudo-terminal: between `fork` and `exec` only a few C calls are safe, and Blood code is not among them. Only `lab/terminal` depends on it, so no app built with Ichor contains it. |
 | `site/pages.mjs`, `blume.config.ts`, `pages/index.astro`, `theme.css` | JavaScript, TypeScript, Astro, CSS | The website. Blume, which builds it, runs on Node. No app contains any of it. |
 
-These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`, and those for Vulkan in `pkg/vulkan`.
+These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`, those for Vulkan in `pkg/vulkan`, and those for X11 in `pkg/platform/x11_sys.blood`, which also names libxkbcommon for the character of a key.
 
 | File | Functions | Reason |
 |---|---|---|

@@ -1,4 +1,4 @@
-/// Registering our Objective-C classes, and the `Platform` layer over the pump and the windows.
+/// Registering our Objective-C classes, and what `Platform.System` does on macOS over the pump and the windows.
 namespace ichor.platform
 
 /// The addresses of the functions in `mac_view.blood`.
@@ -162,79 +162,35 @@ pub fn mac_type_key(code: u16, mods: u32, waiting: u32) -> TypedKey {
     } }
 }
 
-/// Everything a program needs to run on macOS: `provide { ichor.platform.Mac } { .. }`.
-pub bundle Mac = { Cocoa, CocoaAccess, MainQueue, Waker.MainQueue, Platform.AppKit }
-
-/// How the platform tells its waker that a wake arrived.
-pub shareable service WakeSeen { priv fn seen() }
-
-/// Wakes AppKit through the main dispatch queue, which also runs inside AppKit's own loops.
-pub layer Waker.MainQueue: Waker, WakeSeen needs { MainQueue } {
-    /// A wake is on its way, so another need not be sent.
-    let sent: Shared<Atomic<bool>> = Shared.new_atomic(false)
-
-    fn wake() {
-        if !Shared.with(sent, { a => a.swap(true, .SeqCst) }) { MainQueue.async(MainQueue.main_queue(), 0, MainQueue.on_wake()) }
-    }
-    fn seen() { Shared.with(sent, { a => a.store(false, .SeqCst) }) }
+priv fn mac_open_window(slot: u64, options: WindowOptions) -> (Window, Surface) needs { Cocoa } fails { Refused } {
+    let .Some((id, layer)) = mac_open(slot, options) else { fail Refused { reason: "AppKit made no window" } }
+    (Window { id }, Surface { id, native: .Metal { layer } })
 }
 
-pub layer Platform.AppKit: Platform needs { Cocoa, CocoaAccess, WakeSeen } {
-    let slot: u64 = mac_start()
-    defer mac_stop(slot)
+priv fn mac_name(slot: u64, id: ichor.event.WindowId, title: str) needs { Cocoa } {
+    let text = ns_text(title)
+    Cocoa.set_title(mac_get(slot, id).window, text)
+    Cocoa.release(text)
+}
 
-    fn open(options: WindowOptions) -> (Window, Surface) fails { Refused } {
-        let .Some((id, layer)) = mac_open(slot, options) else { fail Refused { reason: "AppKit made no window" } }
-        (Window { id }, Surface { id, native: .Metal { layer } })
-    }
-    fn close(move window: Window, move surface: Surface) {
-        let Window { id } = window
-        let Surface { id: same, .. } = surface
-        platform_check(id == same)
-        mac_close(slot, id)
-    }
-    fn metrics(window: Window) -> ichor.event.Metrics { mac_with(slot) { mut s => s.windows[window.id.slot].metrics } }
-    fn set_title(window: Window, title: str) {
-        let text = ns_text(title)
-        Cocoa.set_title(mac_get(slot, window.id).window, text)
-        Cocoa.release(text)
-    }
-    fn set_title_bar(window: Window, look: Option<ichor.event.Appearance>) { mac_set_title_bar(mac_get(slot, window.id).window, look) }
-    fn set_cursor(window: Window, cursor: ichor.event.Cursor) { mac_set_cursor(slot, window.id, cursor) }
-    fn set_text_input(window: Window, input: Option<TextInput>) { mac_set_text_input(slot, window.id, input) }
-    fn set_secret_input(window: Window, on: bool) {
-        mac_with(slot) { mut s => s.windows[window.id.slot].secret = on }
-        mac_hide_keys(slot)
-    }
-    fn set_menu_bar(window: Window, parts: Vec<ichor.input.MenuPart>) { mac_set_menu_bar(slot, window.id, parts) }
-    fn add_recent(path: str) { mac_add_recent(path) }
-    fn leave_key(window: Window, modal: bool) { mac_with(slot) { mut s => s.windows[window.id.slot].left_key = .Some(modal) } }
-    fn set_file_dialog(window: Window, dialog: Option<ichor.event.FileDialog>) { mac_set_file_dialog(slot, window.id, dialog) }
-    fn set_takes_files(window: Window, on: bool) { mac_with(slot) { mut s => s.windows[window.id.slot].takes_files = on } }
-    fn request_frame(window: Window) { mac_request_frame(slot, window.id) }
-    fn publish(window: Window, changes: ichor.access.Changes) { mac_access_publish(slot, mac_get(slot, window.id).view, changes) }
-    fn raise(window: Window) {
-        Cocoa.activate(mac_with(slot) { mut s => s.app }, true)
-        mac_show(slot, window.id)
-    }
-    fn show(window: Window) { mac_show(slot, window.id) }
-    fn refuse_quit() { mac_quit_refuse(mac_with(slot) { mut s => std.mem.take(mut s.quits) }) }
-    fn clipboard() -> Option<str> { mac_clipboard(slot) }
-    fn set_clipboard(text: str) { mac_set_clipboard(slot, text) }
-    fn appearance() -> ichor.event.Appearance { mac_with(slot) { mut s => s.appearance } }
-    fn reduce_motion() -> bool { mac_with(slot) { mut s => s.reduce_motion } }
-    fn increase_contrast() -> bool { mac_with(slot) { mut s => s.increase_contrast } }
-    fn mac_keys() -> bool { true }
-    fn now() -> u64 { mac_now() }
-    fn pump(until: u64, on: (ichor.event.Event) -> ()) {
-        Cocoa.pump(slot, until, { _ctx =>
-            while mac_take(slot) is .Some(e) {
-                // Before the handler reads what another thread left for it: a later wake counts again.
-                if e is .App { what: .Wake, .. } { WakeSeen.seen() }
-                on(e)
-            }
-        }, std.ffi.Ctx.null())
-    }
+priv fn mac_set_secret(slot: u64, id: ichor.event.WindowId, on: bool) needs { Cocoa } {
+    mac_with(slot) { mut s => s.windows[id.slot].secret = on }
+    mac_hide_keys(slot)
+}
+
+priv fn mac_raise(slot: u64, id: ichor.event.WindowId) needs { Cocoa } {
+    Cocoa.activate(mac_with(slot) { mut s => s.app }, true)
+    mac_show(slot, id)
+}
+
+priv fn mac_run(slot: u64, until: u64, on: (ichor.event.Event) -> ()) needs { Cocoa, WakeSeen } {
+    Cocoa.pump(slot, until, { _ctx =>
+        while mac_take(slot) is .Some(e) {
+            // Before the handler reads what another thread left for it: a later wake counts again.
+            if e is .App { what: .Wake, .. } { WakeSeen.seen() }
+            on(e)
+        }
+    }, std.ffi.Ctx.null())
 }
 
 /// The objects of one window, copied out so AppKit can be called with them.

@@ -1,0 +1,629 @@
+/// The Linux platform, on X11. Desktops that run Wayland show its windows through XWayland.
+///
+/// Nothing calls back into it: `x_pump` takes the events of the server, turns them into ours, and gives those to the
+/// program one by one. The server says when a window needs its picture again, and a timer at the rate of the display
+/// answers `Platform.request_frame`.
+///
+/// Left out so far: dialogs about files, which answer as if the user had cancelled, files dropped on a window,
+/// the look of the system, assistive tools, and text that an input method has not finished, which it shows itself.
+namespace ichor.platform
+
+priv struct XWindow {
+    window: u64
+    /// The content in device pixels.
+    w: u32
+    h: u32
+    metrics: ichor.event.Metrics
+    cursor: ichor.event.Cursor = .Arrow
+    pointer: ichor.Point = ichor.Point {}
+    /// The buttons the program thinks are held, by number, and whether the pointer is over the window.
+    pressed: u32 = 0
+    inside: bool = false
+    /// The last press: its button, how many came quickly in one place, and when and where the last one was.
+    button: u32 = 0
+    clicks: u8 = 0
+    clicked: u64 = 0
+    clicked_at: ichor.Point = ichor.Point {}
+    /// On the screen, under other windows only, and put away by the user.
+    mapped: bool = false
+    covered: bool = false
+    hidden: bool = false
+    /// What the program was last told of the three.
+    visible: bool = false
+    /// It has a new size, or lost its picture, and the program has not heard of it.
+    resized: bool = false
+    exposed: bool = false
+    wants_frame: bool = false
+    /// When the last frame went to the program, and what it was meant for.
+    last: u64 = 0
+    target: u64 = 0
+    /// A field takes the typed text, and it is a secret one.
+    typing: bool = false
+    secret: bool = false
+    keyed: bool = false
+    /// What turns keys into text: with the input method of the user, and with accents alone. `context` is the one in use.
+    full: u64 = 0
+    plain: u64 = 0
+    context: u64 = 0
+}
+
+/// Names that the server knows by number.
+@derive(Copy)
+priv struct XAtoms {
+    protocols: u64 = 0, close: u64 = 0, ping: u64 = 0, name: u64 = 0, utf8: u64 = 0, state: u64 = 0, hidden: u64 = 0, active: u64 = 0
+    manager: u64 = 0, variant: u64 = 0, clipboard: u64 = 0, targets: u64 = 0, text: u64 = 0, plain: u64 = 0, plain_utf8: u64 = 0
+    parts: u64 = 0, passing: u64 = 0, resources: u64 = 0
+}
+
+/// A cursor that the server has made.
+@derive(Copy)
+priv struct XCursor { cursor: ichor.event.Cursor, shape: u64 }
+
+priv struct XState {
+    /// 0 when there is no server.
+    display: u64
+    /// A connection for renderers. Vulkan waits for the server in a thread of its own, and would take our events from
+    /// the socket while `x_wait` sleeps on it.
+    drawing: u64 = 0
+    root: u64 = 0
+    atoms: XAtoms = XAtoms {}
+    /// A window that never shows. The clipboard belongs to it.
+    helper: u64 = 0
+    /// The input method of the user, and one that only composes accents.
+    full: u64 = 0
+    plain: u64 = 0
+    slots: Slots
+    windows: Vec<XWindow> = []
+    /// Those that are open and not on the screen yet, oldest first.
+    unseen: Vec<ichor.event.WindowId> = []
+    /// Closed ones. A renderer may still hold on to them, so they go with the platform.
+    dead: Vec<u64> = []
+    queue: Queue
+    scale: f32 = 1.0
+    period: u64 = 16_666_667
+    /// A window manager runs. Without one nobody else gives a window the keyboard.
+    managed: bool = false
+    cursors: Vec<XCursor> = []
+    /// Keys whose press the program saw, by the code of X.
+    held: [u64; 4] = [0; 4]
+    /// The server's time of the user's last action, which it wants to hear with some requests.
+    time: u64 = 0
+    /// What this program copied, while it has the clipboard.
+    copied: Option<str> = .None
+    pumping: bool = false
+    delivered: u64 = 0
+}
+
+/// Two presses count as a double click within this many milliseconds and points.
+priv const DOUBLE_CLICK: u64 = 400
+priv const DOUBLE_NEAR: f32 = 5.0
+/// How far one notch of a wheel moves the content, as in other programs on Linux.
+priv const NOTCH_LINES: f32 = 3.0
+
+priv const X_ATOM: u64 = 4
+priv const X_STRING: u64 = 31
+priv const X_CLASS: u64 = 67
+priv const X_NAME: u64 = 39
+
+/// Uses the state. `f` must not run the program's handler.
+priv fn x_with<R>(slot: u64, f: (mut XState) -> R from { f }) -> R { std.hot.with_box_mut<XState, R>(slot, f) }
+
+priv fn x_now() -> u64 needs { Xlib } {
+    let t: [i64; 2] = [0; 2]
+    let _ = Xlib.clock(1, mut t)
+    t[0].to_u64() * 1_000_000_000 + t[1].to_u64()
+}
+
+priv fn x_start() -> u64 needs { Xlib } {
+    let _ = Xlib.init_threads()
+    let d = Xlib.open_display(0)
+    let s = XState { display: d, slots: slots_new(), queue: queue_new() }
+    if d == 0 { return std.hot.box_new<XState>(move s) }
+    s.drawing = Xlib.open_display(0)
+    let _ = Xlib.on_error(Xlib.error_addr())
+    s.root = Xlib.root(d)
+    s.atoms = XAtoms {
+        protocols: Xlib.atom(d, c"WM_PROTOCOLS", 0), close: Xlib.atom(d, c"WM_DELETE_WINDOW", 0), ping: Xlib.atom(d, c"_NET_WM_PING", 0)
+        name: Xlib.atom(d, c"_NET_WM_NAME", 0), utf8: Xlib.atom(d, c"UTF8_STRING", 0), state: Xlib.atom(d, c"_NET_WM_STATE", 0)
+        hidden: Xlib.atom(d, c"_NET_WM_STATE_HIDDEN", 0), active: Xlib.atom(d, c"_NET_ACTIVE_WINDOW", 0)
+        manager: Xlib.atom(d, c"_NET_SUPPORTING_WM_CHECK", 0), variant: Xlib.atom(d, c"_GTK_THEME_VARIANT", 0)
+        clipboard: Xlib.atom(d, c"CLIPBOARD", 0), targets: Xlib.atom(d, c"TARGETS", 0), text: Xlib.atom(d, c"TEXT", 0)
+        plain: Xlib.atom(d, c"text/plain", 0), plain_utf8: Xlib.atom(d, c"text/plain;charset=utf-8", 0), parts: Xlib.atom(d, c"INCR", 0)
+        passing: Xlib.atom(d, c"ICHOR_CLIPBOARD", 0), resources: Xlib.atom(d, c"RESOURCE_MANAGER", 0)
+    }
+    // For the scale.
+    let _ = Xlib.select(d, s.root, X_PROPERTIES)
+    s.helper = Xlib.create_window(d, s.root, 0, 0, 1, 1, 0, 0, 0)
+    let _ = Xlib.select(d, s.helper, X_PROPERTIES)
+    s.scale = x_scale(s)
+    s.managed = x_property(s, s.root, s.atoms.manager, false).is_some()
+    let screen = Xlib.screen_info(d, s.root)
+    if screen != 0 {
+        let rate = Xlib.refresh_rate(screen)
+        if rate > 0 { s.period = 1_000_000_000 / rate.to_u64() }
+        Xlib.free_screen_info(screen)
+    }
+    // Without a locale, Xlib composes no accents and types no other letters.
+    let first: [u8; 2] = [0; 2]
+    let locale = Xlib.set_locale(0, c"")
+    if locale != 0 { Xlib.copy(mut first, locale, std.ffi.CSize.from_u64(2)) }
+    if first[0] == 0 || first == [67, 0] { let _ = Xlib.set_locale(0, c"C.UTF-8") }
+    let _ = Xlib.locale_modifiers(c"")
+    s.full = Xlib.open_method(d, 0, 0, 0)
+    let _ = Xlib.locale_modifiers(c"@im=none")
+    s.plain = Xlib.open_method(d, 0, 0, 0)
+    let can: i32 = 0
+    let _ = Xlib.repeat_without_release(d, 1, mut can)
+    std.hot.box_new<XState>(move s)
+}
+
+priv fn x_stop(slot: u64) needs { Xlib } {
+    let s = std.hot.box_into_inner<XState>(slot)
+    if s.display == 0 { return }
+    for w in s.dead { let _ = Xlib.destroy_window(s.display, w) }
+    for m in [s.full, s.plain] { if m != 0 { let _ = Xlib.close_method(m) } }
+    if s.drawing != 0 { let _ = Xlib.close_display(s.drawing) }
+    let _ = Xlib.close_display(s.display)
+}
+
+/// How many pixels a point has. Desktops set `Xft.dpi` to 96 times that.
+priv fn x_scale(s: XState) -> f32 needs { Xlib } {
+    let .Some((_, bytes)) = x_property(s, s.root, s.atoms.resources, false) else { return 1.0 }
+    dpi_scale(std.text.from_utf8_lossy(bytes))
+}
+
+/// The scale that the text of the X resources names, in steps of a quarter.
+priv fn dpi_scale(resources: str) -> f32 {
+    for line in resources.split("\n") {
+        if !line.starts_with("Xft.dpi:") { continue }
+        let dpi: f32 = 0.0
+        for c in line[8..].trim().chars() {
+            if c < '0' || c > '9' { break }
+            dpi = dpi * 10.0 + (c - '0').to_f32()
+        }
+        if dpi > 0.0 { return std.num.clamp((dpi / 24.0).round() / 4.0, 1.0, 8.0) }
+    }
+    1.0
+}
+
+/// The bytes of a property and the atom of their type.
+priv fn x_property(s: XState, window: u64, name: u64, take: bool) -> Option<(u64, Vec<u8>)> needs { Xlib } {
+    let sort: u64 = 0
+    let format: i32 = 0
+    let count: u64 = 0
+    let left: u64 = 0
+    let data: u64 = 0
+    if Xlib.property(s.display, window, name, 0, 0x1FFF_FFFF, if take { 1 } else { 0 }, 0, mut sort, mut format, mut count, mut left, mut data) != 0 { return .None }
+    // Xlib gives 32 bits as a whole word each.
+    let size = if format == 32 { count * 8 } else if format == 16 { count * 2 } else { count }
+    let out: Vec<u8> = [0u8 for _ in 0..size]
+    if size > 0 { Xlib.copy(mut out, data, std.ffi.CSize.from_u64(size)) }
+    if data != 0 { let _ = Xlib.release(data) }
+    if sort == 0 { .None } else { .Some((sort, move out)) }
+}
+
+priv fn x_set_text(s: XState, window: u64, name: u64, sort: u64, text: str) needs { Xlib } {
+    let bytes = std.bytes.of_str(text)
+    let _ = Xlib.set_bytes(s.display, window, name, sort, 8, 0, bytes, bytes.len().to_i32())
+}
+
+// Windows.
+
+priv fn x_open(mut s: XState, options: WindowOptions) -> Option<(ichor.event.WindowId, NativeSurface)> needs { Xlib } {
+    if s.display == 0 { return .None }
+    let d = s.display
+    let metrics = ichor.event.Metrics { size: options.size, scale: s.scale }
+    let (w, h) = metrics.pixels()
+    w = std.num.max(w, 1)
+    h = std.num.max(h, 1)
+    // What shows until the first picture, and beside the old one while the window grows.
+    let back: u64 = if options.appearance is .Some(.Dark) { 0x1E1E1E } else { 0xFFFFFF }
+    let window = Xlib.create_window(d, s.root, 0, 0, w, h, 0, 0, back)
+    if window == 0 { return .None }
+    // The old picture stays at the top left while the window changes its size.
+    let attributes: [u64; 14] = [0; 14]
+    attributes[4] = 1
+    let _ = Xlib.change_window(d, window, 1 << 4, attributes)
+    let _ = Xlib.select(d, window, X_LISTENS)
+    let _ = Xlib.set_protocols(d, window, [s.atoms.close, s.atoms.ping], 2)
+    let (min_w, min_h) = if options.resizable { ichor.event.Metrics { size: options.min_size, scale: s.scale }.pixels() } else { (w, h) }
+    // XSizeHints: its size, the least one, and the largest one for a window that keeps its size.
+    let hints: [u64; 10] = [0; 10]
+    hints[0] = if options.resizable { 8 | 16 } else { 8 | 16 | 32 }
+    hints[2] = x_pair(w, h)
+    hints[3] = x_pair(min_w, min_h)
+    hints[4] = x_pair(w, h)
+    Xlib.set_hints(d, window, hints)
+    x_set_title(s, window, options.title)
+    x_set_look(s, window, options.appearance)
+    // Its name in task bars and in rules of window managers is that of the program.
+    let name: [u8; 16] = [0; 16]
+    let _ = Xlib.program(16, mut name)
+    let n: u64 = 0
+    while n < 16 && name[n] != 0 { n += 1 }
+    let program = std.text.from_utf8_lossy(name[0..n])
+    x_set_text(s, window, X_CLASS, X_STRING, "$program\0$program\0")
+
+    let kept = XWindow { window, w, h, metrics }
+    if s.full != 0 { kept.full = x_context(s.full, window) }
+    if s.plain != 0 { kept.plain = x_context(s.plain, window) }
+    let id = slots_take(mut s.slots)
+    if id.slot < s.windows.len() { s.windows[id.slot] = kept } else { s.windows.push(kept) }
+    s.unseen.push(id)
+    queue_push(mut s.queue, .Window { id, at: x_now(), what: .Focused(false) })
+    // The other connection has to find the window.
+    let _ = Xlib.sync(d, 0)
+    .Some((id, .X11 { display: if s.drawing == 0 { d } else { s.drawing }, window }))
+}
+
+priv fn x_open_window(slot: u64, options: WindowOptions) -> (Window, Surface) needs { Xlib } fails { Refused } {
+    let opened = x_with(slot) { mut s => x_open(mut s, options) }
+    let .Some((id, native)) = opened else { fail Refused { reason: "there is no X server to open a window on: is DISPLAY set?" } }
+    (Window { id }, Surface { id, native })
+}
+
+priv fn x_pair(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32) }
+
+/// Keys become text, and the input method shows what is not finished in a window of its own.
+priv fn x_context(method: u64, window: u64) -> u64 needs { Xlib } { Xlib.create_context(method, c"inputStyle", 0x0408, c"clientWindow", window, 0) }
+
+priv fn x_close(mut s: XState, id: ichor.event.WindowId) needs { Xlib } {
+    slots_free(mut s.slots, id)
+    s.unseen.retain({ u => u != id })
+    let w = s.windows[id.slot]
+    for c in [w.full, w.plain] { if c != 0 { Xlib.destroy_context(c) } }
+    s.windows[id.slot].context = 0
+    let _ = Xlib.unmap(s.display, w.window)
+    let _ = Xlib.flush(s.display)
+    s.dead.push(w.window)
+}
+
+priv fn x_set_title(s: XState, window: u64, title: str) needs { Xlib } {
+    x_set_text(s, window, s.atoms.name, s.atoms.utf8, title)
+    x_set_text(s, window, X_NAME, s.atoms.utf8, title)
+}
+
+/// Window managers that know GTK's wish draw the title bar that way.
+priv fn x_set_look(s: XState, window: u64, look: Option<ichor.event.Appearance>) needs { Xlib } {
+    match look {
+        .Some(.Dark) => x_set_text(s, window, s.atoms.variant, s.atoms.utf8, "dark")
+        .Some(.Light) => x_set_text(s, window, s.atoms.variant, s.atoms.utf8, "light")
+        .None => { let _ = Xlib.delete_property(s.display, window, s.atoms.variant) }
+    }
+}
+
+/// Brings the window to the front, and with `keyboard` also takes the keyboard from other programs.
+priv fn x_raise(mut s: XState, id: ichor.event.WindowId, keyboard: bool) needs { Xlib } {
+    let window = s.windows[id.slot].window
+    // One that is not on the screen yet comes there with the next `pump`, after the others.
+    if s.unseen.contains(id) { return }
+    let _ = Xlib.map(s.display, window)
+    if !keyboard { return }
+    if !s.managed {
+        let _ = Xlib.focus(s.display, window, 2, 0)
+        return
+    }
+    x_message(s, s.root, window, s.atoms.active, [1, s.time, 0], 0x18_0000)
+}
+
+/// Sends a `ClientMessage` about `window`.
+priv fn x_message(s: XState, to: u64, window: u64, sort: u64, data: [u64; 3], mask: i64) needs { Xlib } {
+    let e = XEvent {}
+    e.words[0] = X_MESSAGE.to_u64()
+    e.words[4] = window
+    e.words[5] = sort
+    e.words[6] = 32
+    for i in 0..3u64 { e.words[7 + i] = data[i] }
+    let _ = Xlib.send(s.display, to, 0, mask, e.words)
+}
+
+priv fn x_set_cursor(mut s: XState, id: ichor.event.WindowId, cursor: ichor.event.Cursor) needs { Xlib } {
+    if s.windows[id.slot].cursor == cursor { return }
+    s.windows[id.slot].cursor = cursor
+    let shape = x_cursor(mut s, cursor)
+    let _ = Xlib.use_cursor(s.display, s.windows[id.slot].window, shape)
+}
+
+/// The cursor of the user's theme, or that of the server, which has fewer.
+priv fn x_cursor(mut s: XState, cursor: ichor.event.Cursor) -> u64 needs { Xlib } {
+    for c in s.cursors { if c.cursor == cursor { return c.shape } }
+    let d = s.display
+    let shape = if cursor is .Hidden {
+        let empty = Xlib.bitmap(d, s.root, [0], 1, 1)
+        let none: [u64; 2] = [0; 2]
+        let made = Xlib.pixmap_cursor(d, empty, empty, none, none, 0, 0)
+        let _ = Xlib.free_pixmap(d, empty)
+        made
+    } else {
+        let (name, font): (std.ffi.CStr, u32) = match cursor {
+            .Arrow | .Hidden => (c"left_ptr", 68)
+            .Hand => (c"pointer", 60)
+            .Text => (c"text", 152)
+            .Crosshair => (c"crosshair", 34)
+            .Grab => (c"grab", 58)
+            .Grabbing => (c"grabbing", 52)
+            .NotAllowed => (c"not-allowed", 24)
+            .ResizeX => (c"ew-resize", 108)
+            .ResizeY => (c"ns-resize", 116)
+            .ResizeDown => (c"nwse-resize", 14)
+            .ResizeUp => (c"nesw-resize", 12)
+        }
+        let themed = Xlib.themed_cursor(d, name)
+        if themed != 0 { themed } else { Xlib.font_cursor(d, font) }
+    }
+    s.cursors.push(XCursor { cursor, shape })
+    shape
+}
+
+priv fn x_find(s: XState, window: u64) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].window == window { return .Some(i) } }
+    .None
+}
+
+// The loop.
+
+/// Waits until the program has something to hear, and gives it all of that.
+priv fn x_pump(slot: u64, until: u64, on: (ichor.event.Event) -> ()) needs { Xlib, WakeSeen } {
+    let wake = WakeSeen.pipe()
+    let before = x_with(slot) { mut s =>
+        platform_check(!s.pumping)
+        s.pumping = true
+        s.delivered
+    }
+    loop {
+        x_with(slot) { mut s => x_take_all(mut s) }
+        while x_with(slot, { mut s => x_pop(mut s) }) is .Some(e) {
+            // Before the handler reads what another thread left for it: a later wake counts again.
+            if e is .App { what: .Wake, .. } { WakeSeen.seen() }
+            on(e)
+        }
+        if x_with(slot, { mut s => s.delivered != before }) { break }
+        if x_wait(slot, wake, until) { x_with(slot) { mut s => queue_push(mut s.queue, .App { at: x_now(), what: .Wake }) } }
+    }
+    x_with(slot) { mut s =>
+        s.pumping = false
+        // What the handler asked for goes to the server now, and not when the next event comes.
+        if s.display != 0 { let _ = Xlib.flush(s.display) }
+    }
+}
+
+/// Sleeps until the server, another thread or the time asks for something. Whether it was one of the last two, and
+/// for the time not that of a frame.
+priv fn x_wait(slot: u64, wake: i32, until: u64) -> bool needs { Xlib } {
+    let (socket, next): (i32, u64) = x_with(slot) { mut s =>
+        let next = until
+        for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].wants_frame && s.windows[i].visible { next = std.num.min(next, x_due(s, i)) } }
+        (if s.display == 0 { -1 } else { Xlib.socket(s.display) }, next)
+    }
+    let now = x_now()
+    // A day is as good as forever, because the loop comes back here.
+    let left = if next <= now { 0 } else { std.num.min(next - now, 86_400_000_000_000) }
+    let fds: [u64; 2] = [x_listen(socket), x_listen(wake)]
+    // Xlib may have read events already that nobody took.
+    let waits = x_with(slot, { mut s => s.display == 0 || Xlib.pending(s.display) == 0 })
+    if waits { let _ = Xlib.wait(mut fds, 2, [(left / 1_000_000_000).to_i64(), (left % 1_000_000_000).to_i64()], 0) }
+    if waits && (fds[1] >> 48) & 1 != 0 {
+        let count: u64 = 0
+        let _ = Xlib.read(wake, mut count, std.ffi.CSize.from_u64(8))
+        return true
+    }
+    until != NEVER && x_now() >= until
+}
+
+/// A `pollfd` that waits until `fd` can be read. A negative one never can.
+priv fn x_listen(fd: i32) -> u64 { if fd < 0 { 0xffff_ffff } else { fd.to_u64() | (1 << 32) } }
+
+/// The next event for the program. Those of a window that closed meanwhile are dropped.
+priv fn x_pop(mut s: XState) -> Option<ichor.event.Event> {
+    while queue_pop(mut s.queue) is .Some(e) {
+        if e is .Window { id, what, .. } {
+            if !slots_has(s.slots, id) { continue }
+            // This frame answers every request made before it, also one made since it was queued.
+            if what is .Frame(_) { s.windows[id.slot].wants_frame = false }
+        }
+        s.delivered += 1
+        return .Some(e)
+    }
+    .None
+}
+
+/// Shows new windows, takes in what the server sent, and queues the frames that are due.
+priv fn x_take_all(mut s: XState) needs { Xlib } {
+    if s.display == 0 { return }
+    for id in s.unseen { let _ = Xlib.map(s.display, s.windows[id.slot].window) }
+    s.unseen.clear()
+    while Xlib.pending(s.display) > 0 {
+        let e = XEvent {}
+        let _ = Xlib.next_event(s.display, mut e.words)
+        // The input method may keep a key for itself, and has messages of its own.
+        if Xlib.filters(e.words, 0) != 0 { continue }
+        x_take(mut s, e)
+    }
+    let now = x_now()
+    for i in 0..s.windows.len() {
+        if !s.slots.open[i] { continue }
+        let live = s.windows[i].resized || s.windows[i].exposed
+        if std.mem.replace(mut s.windows[i].resized, false) {
+            let (w, h): (u32, u32) = (s.windows[i].w, s.windows[i].h)
+            let m = ichor.event.Metrics { size: ichor.Size { w: w.to_f32() / s.scale, h: h.to_f32() / s.scale }, scale: s.scale }
+            s.windows[i].metrics = m
+            x_tell(mut s, i, .Resized(m))
+        }
+        if !s.windows[i].visible { continue }
+        s.windows[i].exposed = false
+        if !live && !(s.windows[i].wants_frame && x_due(s, i) <= now) { continue }
+        let target = std.num.max(now + s.period, s.windows[i].target)
+        s.windows[i].target = target
+        // A frame that comes a little late does not move those after it.
+        let due = x_due(s, i)
+        s.windows[i].last = if !live && now - due < s.period { due } else { now }
+        x_tell(mut s, i, .Frame(ichor.event.Frame { target, period: s.period, live }))
+    }
+}
+
+/// When the window may draw again: once per refresh.
+priv fn x_due(s: XState, i: u64) -> u64 { s.windows[i].last + s.period }
+
+priv fn x_id(s: XState, i: u64) -> ichor.event.WindowId { ichor.event.WindowId { slot: i.to_u32(), gen: s.slots.gens[i] } }
+
+priv fn x_tell(mut s: XState, i: u64, move what: ichor.event.WindowEvent) needs { Xlib } {
+    let id = x_id(s, i)
+    queue_push(mut s.queue, .Window { id, at: x_now(), what: move what })
+}
+
+/// Turns one event of the server into ours.
+priv fn x_take(mut s: XState, e: XEvent) needs { Xlib } {
+    let kind = e.kind()
+    if kind == X_LAYOUT {
+        let _ = Xlib.new_layout(e.words)
+        return
+    }
+    if kind == X_SELECTION_ASKED { return x_give_selection(s, e) }
+    if kind == X_SELECTION_LOST {
+        if e.word(40) == s.atoms.clipboard { s.copied = .None }
+        return
+    }
+    if kind == X_PROPERTY && e.window() == s.root {
+        if e.word(40) == s.atoms.resources { x_rescale(mut s) }
+        return
+    }
+    let .Some(i) = x_find(s, e.window()) else { return }
+    if kind == X_KEY_DOWN || kind == X_KEY_UP {
+        s.time = e.word(56)
+        x_key(mut s, i, e, kind == X_KEY_DOWN)
+    } else if kind == X_BUTTON_DOWN || kind == X_BUTTON_UP {
+        s.time = e.word(56)
+        x_button(mut s, i, e, kind == X_BUTTON_DOWN)
+    } else if kind == X_MOTION { x_move(mut s, i, e) }
+    else if kind == X_ENTER || kind == X_LEAVE { x_cross(mut s, i, e, kind == X_ENTER) }
+    else if kind == X_FOCUS_IN || kind == X_FOCUS_OUT { x_focus(mut s, i, e, kind == X_FOCUS_IN) }
+    else if kind == X_EXPOSE { s.windows[i].exposed = true }
+    else if kind == X_VISIBILITY {
+        s.windows[i].covered = e.half(40) == 2
+        x_see(mut s, i)
+    } else if kind == X_MAPPED {
+        s.windows[i].mapped = true
+        if !s.managed { let _ = Xlib.focus(s.display, e.window(), 2, 0) }
+        x_see(mut s, i)
+    } else if kind == X_UNMAPPED {
+        s.windows[i].mapped = false
+        x_see(mut s, i)
+    } else if kind == X_CONFIGURED {
+        let (w, h): (u32, u32) = (e.half(56), e.half(60))
+        if w == s.windows[i].w && h == s.windows[i].h { return }
+        s.windows[i].w = w
+        s.windows[i].h = h
+        s.windows[i].resized = true
+    } else if kind == X_PROPERTY && e.word(40) == s.atoms.state {
+        s.windows[i].hidden = false
+        if x_property(s, e.window(), s.atoms.state, false) is .Some((_, bytes)) {
+            for k in 0..bytes.len() / 8 {
+                let atom: u64 = 0
+                for b in 0..8u64 { atom |= bytes[k * 8 + b].to_u64() << (b * 8) }
+                if atom == s.atoms.hidden { s.windows[i].hidden = true }
+            }
+        }
+        x_see(mut s, i)
+    } else if kind == X_MESSAGE && e.word(40) == s.atoms.protocols {
+        if e.word(56) == s.atoms.close { x_tell(mut s, i, .CloseRequested) }
+        // The window manager asks whether the program still answers.
+        if e.word(56) == s.atoms.ping { x_message(s, s.root, s.root, s.atoms.protocols, [e.word(56), e.word(64), e.word(72)], 0x18_0000) }
+    }
+}
+
+/// Tells the program when the window appears or disappears.
+priv fn x_see(mut s: XState, i: u64) needs { Xlib } {
+    let w = s.windows[i]
+    let visible = w.mapped && !w.covered && !w.hidden
+    if visible == w.visible { return }
+    s.windows[i].visible = visible
+    if visible { s.windows[i].exposed = true } else { x_cancel(mut s, i) }
+    x_tell(mut s, i, .Visible(visible))
+}
+
+/// The user chose another scale. The windows keep their pixels, and what is in them changes its size.
+priv fn x_rescale(mut s: XState) needs { Xlib } {
+    let scale = x_scale(s)
+    if scale == s.scale { return }
+    s.scale = scale
+    for i in 0..s.windows.len() { s.windows[i].resized = true }
+}
+
+priv fn x_focus(mut s: XState, i: u64, e: XEvent, on: bool) needs { Xlib } {
+    // A menu of the window manager grabs the keyboard for a moment, and the pointer alone does not move it.
+    if e.half(40) == 1 || e.half(40) == 2 || e.half(44) >= 5 || s.windows[i].keyed == on { return }
+    s.windows[i].keyed = on
+    // The releases go to another window from here on.
+    s.held = [0; 4]
+    x_use_context(mut s, i)
+    if !on { x_cancel(mut s, i) }
+    x_tell(mut s, i, .Focused(on))
+}
+
+// The clipboard.
+
+priv fn x_copy(mut s: XState, text: str) needs { Xlib } {
+    if s.display == 0 { return }
+    s.copied = .Some(text.clone())
+    let _ = Xlib.own_selection(s.display, s.atoms.clipboard, s.helper, s.time)
+    let _ = Xlib.flush(s.display)
+}
+
+/// Gives another program what this one copied.
+priv fn x_give_selection(s: XState, e: XEvent) needs { Xlib } {
+    let (asks, target): (u64, u64) = (e.word(40), e.word(56))
+    let property = if e.word(64) == 0 { target } else { e.word(64) }
+    let a = s.atoms
+    let given = if !(e.word(48) == a.clipboard && s.copied is .Some(_)) { false } else if target == a.targets {
+        let kinds = [a.targets, a.utf8, a.plain_utf8, a.plain, a.text, X_STRING]
+        let _ = Xlib.set_words(s.display, asks, property, X_ATOM, 32, 0, kinds, 6)
+        true
+    } else if s.copied is .Some(text) && (target == a.utf8 || target == a.plain_utf8 || target == a.plain || target == a.text || target == X_STRING) && text.len() + 64 < Xlib.largest_request(s.display).to_u64() * 4 {
+        x_set_text(s, asks, property, if target == a.text { a.utf8 } else { target }, text)
+        true
+    } else { false }
+    let answer = XEvent {}
+    answer.words[0] = X_SELECTION_HERE.to_u64()
+    answer.words[4] = asks
+    answer.words[5] = e.word(48)
+    answer.words[6] = target
+    answer.words[7] = if given { property } else { 0 }
+    answer.words[8] = e.word(72)
+    let _ = Xlib.send(s.display, asks, 0, 0, answer.words)
+    let _ = Xlib.flush(s.display)
+}
+
+/// Asks the program that has the clipboard for its text. One that does not answer gets a second.
+priv fn x_paste(mut s: XState) -> Option<str> needs { Xlib } {
+    if s.display == 0 { return .None }
+    if s.copied is .Some(text) { return .Some(text.clone()) }
+    if Xlib.selection_owner(s.display, s.atoms.clipboard) == 0 { return .None }
+    // What an earlier question left.
+    let _ = Xlib.delete_property(s.display, s.helper, s.atoms.passing)
+    let _ = Xlib.ask_selection(s.display, s.atoms.clipboard, s.atoms.utf8, s.atoms.passing, s.helper, s.time)
+    let here = x_answer(s, X_SELECTION_HERE) ?? return .None
+    if here.word(56) == 0 { return .None }
+    let .Some((sort, bytes)) = x_property(s, s.helper, s.atoms.passing, true) else { return .None }
+    if sort != s.atoms.parts { return .Some(std.text.from_utf8_lossy(bytes)) }
+    // A long text comes in parts, each once the one before is gone, and an empty one is the end.
+    let all: Vec<u8> = []
+    loop {
+        let change = x_answer(s, X_PROPERTY) ?? return .None
+        if change.word(40) != s.atoms.passing || change.half(56) != 0 { continue }
+        let .Some((_, part)) = x_property(s, s.helper, s.atoms.passing, true) else { continue }
+        if part.is_empty() { return .Some(std.text.from_utf8_lossy(all)) }
+        all.push_bytes(part)
+    }
+}
+
+/// Waits for an event of the helper.
+priv fn x_answer(s: XState, kind: u32) -> Option<XEvent> needs { Xlib } {
+    let end = x_now() + 1_000_000_000
+    loop {
+        let e = XEvent {}
+        if Xlib.next_of_kind(s.display, s.helper, kind.to_i32(), mut e.words) != 0 { return .Some(e) }
+        if x_now() >= end { return .None }
+        let fds: [u64; 1] = [x_listen(Xlib.socket(s.display))]
+        let _ = Xlib.wait(mut fds, 1, [0, 20_000_000], 0)
+    }
+}

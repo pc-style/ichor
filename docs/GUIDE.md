@@ -10,7 +10,8 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 
 Ichor is an early version, so check this list first.
 
-- Windows open only on a Mac with Apple silicon. On Linux you can write an app and run its tests, but not build a program that opens a window.
+- Windows open on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1. Desktops with Wayland show them through XWayland. Nothing opens on Microsoft Windows.
+- On Linux these do nothing yet: dialogs for files answer as if the user had cancelled, files cannot be dropped on a window, no menu bar shows, screen readers hear nothing, and an app does not learn whether the desktop is dark. An input method, as for Japanese, shows unfinished text in a window of its own, a trackpad scrolls in steps like a wheel, and there is no command that packs an app. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
@@ -25,7 +26,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://github.com/pc-style/ichor.git ichor
@@ -45,7 +46,7 @@ The finished app of this guide comes with the submodule. Run these in the folder
 ```sh
 blood pkg fetch
 blood test lab/guide          # its tests
-blood run guide.books.main    # opens it, on a Mac
+blood run guide.books.main    # opens it
 ```
 
 ## 1. Open a window
@@ -64,7 +65,7 @@ impl ichor.View for Books {
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
     let setup = ichor.app.Setup { fonts: [ichor.app.FontFile { data: std.sys.Fs.read("pkg/text/fonts/Inter-Regular.ttf")? }] }
     let options = ichor.platform.WindowOptions { title: "Books", size: ichor.Size { w: 420.0, h: 360.0 } }
-    provide { ichor.desktop.Mac } {
+    provide { ichor.desktop.Native } {
         let _ = ichor.desktop.run(options, Books {}, move setup)?
     }
 }
@@ -72,7 +73,7 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, ichor.platform.Refus
 
 `Books` is the **state** of the app, which is still empty. Its `view` says what the window shows, and gets the interface, `ui`.
 
-`main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Mac }` lets the program call macOS. Only `main` can do that.
+`main` reads a font and opens the window. The path of the font starts at the folder you run the program in. In your app, change it to `ichor/pkg/text/fonts/Inter-Regular.ttf`, and `blood run guide.window.main` in the root of your repository opens the window. `run` returns when the user closes the window, and gives back the state as they left it. `provide { ichor.desktop.Native }` lets the program call macOS, or X11 and Vulkan on Linux. Only `main` can do that.
 
 For a title that follows the state, such as the name of the open file, the view calls `ui.window_title(me.file)`. It counts instead of the `title` in the options for as long as every run of the view calls it. A test reads it with `s.see(.Window, "notes.txt")`.
 
@@ -798,7 +799,7 @@ fn find_author(job: WhoWrote, stop: std.tasks.CancelSource) -> str needs { std.t
 
 A worker can use files with `std.sys.Fs` and start programs with `std.sys.Process`. It cannot read environment variables, because Blood does not share `std.sys.Env` between threads. Read what you need in `main`, such as the home folder, and pass it along in the job.
 
-`main` provides `std.tasks.PoolTasks` next to `ichor.desktop.Mac`. It starts two workers around the window, and calls `run_jobs` in place of `run`:
+`main` provides `std.tasks.PoolTasks` next to `ichor.desktop.Native`. It starts two workers around the window, and calls `run_jobs` in place of `run`:
 
 ```blood lab/guide/books.blood
 let _ = ichor.work.staff<WhoWrote, str, Books>({ orders, done =>
@@ -973,7 +974,7 @@ assert s.closed() && s.state().app.saved == "Milk"
 
 ## 14. Fill the menu bar and ask for a file
 
-The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it on a Mac. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar and without dialogs. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
 ```blood lab/guide_files/main.blood
 @derive(Copy, ichor.Action)
@@ -1572,7 +1573,7 @@ It also answers jobs late, or with an error. You can add rules of your own for w
 
 ## 19. Ask the window why it looks as it does
 
-The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, point at something and click:
+The inspector shows what is behind anything in the running window. Press Cmd-Alt-I, or Ctrl-Shift-I on Linux, point at something and click:
 
 ![The books beside the inspector, which shows the title that was clicked](../lab/guide/inspect.png)
 
@@ -1590,18 +1591,18 @@ From top to bottom, the sheet shows:
 
 ```blood lab/guide/books.blood
 pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
-    provide { std.tasks.PoolTasks, ichor.desktop.Mac } { start()? }
+    provide { std.tasks.PoolTasks, ichor.desktop.Native } { start()? }
 }
 
 /// Opens the window. `lab.guide_inspect` calls it too.
-pub fn start() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ichor.desktop.Mac } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
+pub fn start() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, ichor.desktop.Native } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
 ```
 
-The other `main` provides `ichor.inspect.Mac`, and that is the only difference:
+The other `main` provides `ichor.inspect.Native`, and that is the only difference:
 
 ```blood lab/guide_inspect/main.blood
 pub fn main() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ichor.platform.Refused, ichor.text.FontError } {
-    provide { std.tasks.PoolTasks, ichor.inspect.Mac } { guide.books.start()? }
+    provide { std.tasks.PoolTasks, ichor.inspect.Native } { guide.books.start()? }
 }
 ```
 
