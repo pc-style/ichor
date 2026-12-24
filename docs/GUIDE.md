@@ -19,7 +19,7 @@ Ichor is an early version, so check this list first.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
-- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says.
+- macOS warns everybody who downloads your app, unless you sign it with a certificate from Apple. Ichor has a command for that, but nobody has tried it with a real certificate, as [section 20](#sign-it-for-other-peoples-macs) says.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried full screen, several displays or 120 Hz.
@@ -1551,7 +1551,41 @@ macOS notices a new app when it first shows up in Finder. While you work on it, 
 2. Open System Settings, then Privacy & Security, and press Open Anyway next to the name of the app.
 3. Press Open Anyway again, and enter the password of an administrator.
 
-The message goes away only if you sign the app with a certificate of the Apple Developer Program, which costs money, and send it to Apple to be checked. `ichor.bundle.main` does neither. The app that you built yourself opens on your Mac without any of this.
+The app that you built yourself opens on your Mac without any of this.
+
+### Sign it for other people's Macs
+
+**Nobody has tried this with a real certificate yet.** Below is what we know and what we don't.
+
+macOS leaves the message out if you signed the app and Apple checked it. For that you need a membership in the Apple Developer Program, which costs money, and two things in your keychain:
+
+1. A "Developer ID Application" certificate. Xcode makes one in its settings, under your account.
+2. A profile for `notarytool`, which keeps your Apple account under a name that you choose. `xcrun notarytool store-credentials` asks for what it needs.
+
+Then name the profile when you make the app:
+
+```sh
+blood run ichor.bundle.main -- lab/guide --notarize my-profile
+```
+
+The command signs the app, sends it to Apple, waits for the answer and puts it into the app. If a step fails, it says which one, and the `Books.app` from before stays. If you have several certificates, add `--certificate` and the SHA-1 of one, which `security find-identity -v -p codesigning` shows. The command prints neither your profile nor your certificate, and nothing that a tool says which was told one of them.
+
+These steps contact Apple. Without `--notarize`, none of them runs:
+
+| Step | What Apple gets |
+|---|---|
+| `codesign --timestamp` | A hash of the signature. Apple sends back the time |
+| `notarytool submit` | The whole app in a zip, and the account of your profile |
+| `notarytool log`, only if Apple refuses the app | The number of the upload, and the account |
+| `stapler staple` | A hash of the app. Apple sends back its answer about it |
+
+The command also lists your certificates with `security find-identity -v`, which leaves out those that are not valid. We do not know whether macOS asks Apple for that.
+
+Pack the finished app for a download with `ditto -c -k --keepParent Books.app Books.zip`.
+
+Our tests replace Apple's tools. They show the order of the steps and what happens when one fails. On a Mac we signed the app of this guide without a certificate, but with the hardened runtime that Apple asks for. It opened, drew and took text, also Japanese, and needed no entitlement.
+
+**Only a real certificate can show the rest:** that Apple accepts the app, that `notarytool` answers in the form that the command reads, that `stapler` finds the answer, and that a downloaded copy then opens with a double click. The command cannot give an app entitlements, which one that uses the camera or the microphone needs.
 
 ## Mistakes that the compiler does not catch
 
