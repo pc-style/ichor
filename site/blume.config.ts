@@ -30,6 +30,7 @@ export default defineConfig({
   footer: {
     copyright: "MIT License",
     links: [
+      { label: "For agents", href: "/developers" },
       { label: "About", href: "/about" },
       { label: "Contact", href: "/contact" },
       { label: "Privacy", href: "/privacy" },
