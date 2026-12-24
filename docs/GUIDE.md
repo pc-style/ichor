@@ -1089,10 +1089,19 @@ fn Tab.end_save(mut t: Tab, mut asks: ichor.work.Asks<Job>, move done: Result<(u
 
 ### Notice what other programs write
 
-A `git checkout` or a formatter can change a file while it is open in your app. [`outside.blood`](../lab/studio/outside.blood) has everything that `lab/studio` does about that. A worker looks at the open files every second. Each answer asks for the next look, so this needs no clock:
+A `git checkout` or a formatter can change a file while it is open in your app. [`outside.blood`](../lab/studio/outside.blood) has everything that `lab/studio` does about that. A worker looks at the open files when the window gets the keyboard, and then every second for as long as it has it:
+
+```blood lab/studio/view.blood
+ui.on_active() { active =>
+    me.awake = active
+    me.watch(0)
+}?
+```
+
+Each answer asks for the next look, so this needs no clock:
 
 ```blood lab/studio/outside.blood
-if !files.is_empty() { me.watching.ask(mut me.asks, .Check(files), after: after) }
+if me.awake && !files.is_empty() { me.watching.ask(mut me.asks, .Check(files), after: after) }
 ```
 
 ```blood lab/studio/studio.blood
@@ -1112,7 +1121,7 @@ What follows depends on the tab:
 - With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
 - When the file is gone, the text stays and counts as unsaved. The same goes for a file that is suddenly empty, because `make > log` empties it long before it writes anything.
 
-In a test, `s.wait(1_000)` lets the pause pass, and `s.finish` answers the look.
+In a test, `s.wait(1_000)` lets the pause pass, `s.finish` answers the look, and `s.leave()` and `s.come_back()` take the keyboard away and give it back.
 
 ### Find things by name
 
