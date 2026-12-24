@@ -6,7 +6,7 @@ This records what is decided, what is a hypothesis, and what is open.
 
 - Blood 0.0.21 is the only supported compiler.
 - One workspace with small packages. `ichor.core` holds geometry and identity and depends on nothing.
-- Every subsystem runs headless on Linux. Metal is one backend behind the scene format, checked against a CPU reference renderer.
+- Every subsystem runs headless on Linux. Metal and Vulkan are backends behind the scene format, checked against a CPU reference renderer. Vulkan has a package of its own, because a program that names it does not link on a machine without the library, and tests must.
 - `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).
 - `ichor.event` holds everything a platform can tell a program, as plain data that input, testing and replay share. `ichor.platform` is the service that delivers it. The program owns the loop and calls `Platform.pump` with a handler.
 - Windows and their surfaces are `linear`, so a program that forgets to close one does not compile. The renderer gets the native layer from `Surface.native`.

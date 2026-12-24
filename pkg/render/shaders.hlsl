@@ -31,7 +31,14 @@ static const uint LINEAR = 0;
 static const uint OKLAB = 1;
 static const uint SOLID = 0;
 
-[[vk::binding(0)]] cbuffer PassBuffer : register(b0) {
+// The compiler for Direct3D does not know these attributes.
+#ifdef VULKAN
+#define VK(x) [[vk::x]]
+[[vk::push_constant]] cbuffer PassBuffer {
+#else
+#define VK(x)
+cbuffer PassBuffer : register(b0) {
+#endif
     // Where the target lies in the window, and its size, in pixels.
     float2 pass_at;
     float2 pass_size;
@@ -41,20 +48,21 @@ static const uint SOLID = 0;
     // Where the picture of a group lies in the window.
     float2 pass_origin;
 };
-[[vk::binding(1)]] StructuredBuffer<Slot> slots : register(t0);
-[[vk::binding(2)]] StructuredBuffer<ScopeRow> scopes : register(t1);
-[[vk::binding(3)]] StructuredBuffer<Clip> clips : register(t2);
-[[vk::binding(4)]] StructuredBuffer<Gradient> gradients : register(t3);
-[[vk::binding(5)]] StructuredBuffer<MixedStop> stops : register(t4);
-[[vk::binding(6)]] StructuredBuffer<Shadow> shadows : register(t5);
-[[vk::binding(7)]] StructuredBuffer<Quad> quads : register(t6);
-[[vk::binding(8)]] StructuredBuffer<Image> images : register(t7);
-[[vk::binding(9)]] StructuredBuffer<Glyph> glyphs : register(t8);
-[[vk::binding(10)]] StructuredBuffer<Outline> outlines : register(t9);
-[[vk::binding(11)]] StructuredBuffer<Patch> patches : register(t10);
+VK(binding(0)) StructuredBuffer<Slot> slots : register(t0);
+VK(binding(1)) StructuredBuffer<ScopeRow> scopes : register(t1);
+VK(binding(2)) StructuredBuffer<Clip> clips : register(t2);
+VK(binding(3)) StructuredBuffer<Gradient> gradients : register(t3);
+VK(binding(4)) StructuredBuffer<MixedStop> stops : register(t4);
+VK(binding(5)) StructuredBuffer<Shadow> shadows : register(t5);
+VK(binding(6)) StructuredBuffer<Quad> quads : register(t6);
+VK(binding(7)) StructuredBuffer<Image> images : register(t7);
+VK(binding(8)) StructuredBuffer<Glyph> glyphs : register(t8);
+VK(binding(9)) StructuredBuffer<Outline> outlines : register(t9);
+VK(binding(10)) StructuredBuffer<Patch> patches : register(t10);
 // Four bytes of coverage in each, the first one lowest.
-[[vk::binding(12)]] StructuredBuffer<uint> coverage : register(t11);
-[[vk::binding(13)]] Texture2D<float4> page : register(t12);
+VK(binding(11)) StructuredBuffer<uint> coverage : register(t11);
+// In a set of its own, because it changes between the draws of a pass.
+VK(binding(0, 1)) Texture2D<float4> page : register(t12);
 
 float2 halves(uint n) { return float2(n & 0xffff, n >> 16); }
 

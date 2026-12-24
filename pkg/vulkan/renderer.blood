@@ -1,0 +1,762 @@
+/// The Vulkan renderer, for Linux. It draws what `ichor.render.CpuRenderer` draws, from the same scene and draw list.
+namespace ichor.vulkan
+
+/// Why Vulkan refused.
+@derive(Eq, Show)
+pub struct VulkanError { pub reason: str }
+
+/// Frames the CPU may prepare while the GPU still draws earlier ones. Each has its own set of buffers.
+priv const FRAMES: u64 = 3
+
+// The bindings of set 0 in `pkg/render/shaders.hlsl`, one per array of the scene. Each frame has a buffer for each, and one more
+// for texels on their way into textures.
+priv const VK_SLOTS: u64 = 0
+priv const VK_SCOPES: u64 = 1
+priv const VK_CLIPS: u64 = 2
+priv const VK_GRADIENTS: u64 = 3
+priv const VK_STOPS: u64 = 4
+priv const VK_SHADOWS: u64 = 5
+priv const VK_QUADS: u64 = 6
+priv const VK_IMAGES: u64 = 7
+priv const VK_GLYPHS: u64 = 8
+priv const VK_OUTLINES: u64 = 9
+priv const VK_PATCHES: u64 = 10
+priv const VK_COVERAGE: u64 = 11
+priv const VK_BINDINGS: u64 = 12
+priv const VK_TEXELS: u64 = 12
+priv const VK_ARRAYS: u64 = 13
+
+// Vulkan's own numbers.
+priv const VK_1_1: u32 = (1 << 22) | (1 << 12)
+priv const VK_TIMEOUT: i32 = 2
+priv const VK_CPU: u32 = 4
+priv const VK_GRAPHICS: u32 = 1
+priv const VK_FORMAT_R8: u32 = 9
+priv const VK_FORMAT_RGBA8: u32 = 37
+priv const VK_FORMAT_BGRA8: u32 = 44
+priv const VK_COPY_FROM: u32 = 1
+priv const VK_COPY_TO: u32 = 2
+priv const VK_SAMPLED: u32 = 4
+priv const VK_DRAWN_TO: u32 = 16
+priv const VK_STORAGE: u32 = 32
+priv const VK_LAYOUT_COLOR: u32 = 2
+priv const VK_LAYOUT_READ: u32 = 5
+priv const VK_LAYOUT_COPY_FROM: u32 = 6
+priv const VK_LAYOUT_COPY_TO: u32 = 7
+priv const VK_AT_START: u32 = 1
+priv const VK_AT_FRAGMENTS: u32 = 0x80
+priv const VK_AT_COLORS: u32 = 0x400
+priv const VK_AT_COPIES: u32 = 0x1000
+priv const VK_AT_HOST: u32 = 0x4000
+priv const VK_SHADER_READS: u32 = 0x20
+priv const VK_COLOR_READS: u32 = 0x80
+priv const VK_COLOR_WRITES: u32 = 0x100
+priv const VK_COPY_READS: u32 = 0x800
+priv const VK_COPY_WRITES: u32 = 0x1000
+priv const VK_HOST_READS: u32 = 0x2000
+priv const VK_ON_GPU: u32 = 1
+/// Memory that the CPU sees, without having to flush it.
+priv const VK_SHARED: u32 = 2 | 4
+priv const VK_CACHED: u32 = 8
+priv const VK_SAMPLED_IMAGE: u32 = 2
+priv const VK_STORAGE_BUFFER: u32 = 7
+priv const VK_VERTEX: u32 = 1
+priv const VK_FRAGMENT: u32 = 16
+priv const VK_BOTH: u32 = 17
+priv const VK_OUTSIDE: u32 = 0xffff_ffff
+/// Triangles that share a side with the one before.
+priv const VK_STRIP: u32 = 4
+/// Nanoseconds after which a frame that is not finished counts as one that never will be.
+priv const VK_PATIENCE: u64 = 1_000_000_000
+
+/// `PassBuffer` in the shaders.
+@repr(C) @derive(Copy)
+priv struct DrawInfo { x: f32, y: f32, w: f32, h: f32, scale: f32, first: u32 = 0, origin_x: f32 = 0.0, origin_y: f32 = 0.0 }
+
+@derive(Copy)
+priv struct VulkanBuffer { buffer: u64 = 0, memory: u64 = 0, at: u64 = 0, size: u64 = 0 }
+
+/// A texture with what it takes to read it, and for one that is drawn into also to do that.
+@derive(Copy)
+priv struct VulkanTexture { image: u64 = 0, memory: u64 = 0, view: u64 = 0, pool: u64 = 0, set: u64 = 0, framebuffer: u64 = 0, w: u32 = 0, h: u32 = 0 }
+
+/// A frame that was given to the GPU, or the next one that will be.
+priv struct VulkanFlight {
+    commands: u64
+    fence: u64
+    /// The arrays of the scene.
+    set: u64
+    busy: bool = false
+    /// What this frame replaced. Frames before it may still read it, so it goes when this one is done.
+    old: Vec<VulkanTexture> = []
+}
+
+/// What a texture id named before a change.
+@derive(Copy)
+priv struct VulkanBefore { id: ichor.scene.TextureId, texture: Option<VulkanTexture> }
+
+/// The pipelines, one for each kind of batch.
+@derive(Copy)
+priv struct VulkanPipes { plains: u64 = 0, shadows: u64 = 0, quads: u64 = 0, outlines: u64 = 0, images: u64 = 0, glyphs: u64 = 0, direct: u64 = 0, group: u64 = 0 }
+
+/// Memory for what the structs of a call point to.
+@derive(Copy)
+priv struct VulkanRoom { at: u64, used: u64 = 0 }
+priv const ROOM: u64 = 65536
+
+/// Owns every GPU object. Give it back with `release`.
+pub linear struct VulkanRenderer {
+    priv room: VulkanRoom
+    priv instance: u64
+    priv device: u64
+    priv queue: u64
+    priv family: u32
+    /// The flags of each type of memory.
+    priv memory_types: Vec<u32>
+    priv array_layout: u64
+    priv texture_layout: u64
+    priv layout: u64
+    /// Leaves a layer ready to be read by a shader.
+    priv layer_pass: u64
+    /// Leaves a picture ready to be copied.
+    priv picture_pass: u64
+    priv pipes: VulkanPipes
+    priv set_pool: u64
+    priv command_pool: u64
+    /// Frames given to the GPU so far. The next one uses set `frame % FRAMES` of the buffers.
+    priv frame: u64
+    priv flights: Vec<VulkanFlight>
+    /// `VK_ARRAYS` buffers for each of the `FRAMES` frames.
+    priv buffers: Vec<VulkanBuffer>
+    priv textures: Map<ichor.scene.TextureId, VulkanTexture>
+    /// How to take back the texture changes of the frame that is being recorded.
+    priv before: Vec<VulkanBefore>
+    /// By group id. They only grow, and are kept for the next frame.
+    priv layers: Vec<VulkanTexture>
+    /// The last frame was given up because the GPU did not answer in time.
+    priv late: bool
+}
+
+/// Finds a GPU and gets it ready to draw.
+pub fn VulkanRenderer.new() -> VulkanRenderer needs { VulkanCalls } fails { VulkanError } {
+    let r = VulkanRenderer {
+        room: VulkanRoom { at: VulkanCalls.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(ROOM)) }
+        instance: 0, device: 0, queue: 0, family: 0, memory_types: [], array_layout: 0, texture_layout: 0, layout: 0, layer_pass: 0, picture_pass: 0
+        pipes: VulkanPipes {}, set_pool: 0, command_pool: 0, frame: 0, flights: [], buffers: []
+        textures: Map.new<ichor.scene.TextureId, VulkanTexture>(), before: [], layers: [], late: false
+    }
+    let done = try r.set_up()
+    if move done is .Err(e) {
+        VulkanRenderer.release(move r)
+        fail e
+    }
+    r
+}
+
+/// Frees everything, once the GPU is done with it.
+pub fn VulkanRenderer.release(move r: VulkanRenderer) needs { VulkanCalls } {
+    if r.device != 0 {
+        let _ = VulkanCalls.wait_idle(r.device)
+        for f in r.flights {
+            for t in f.old { r.drop_texture(t) }
+            VulkanCalls.destroy_fence(r.device, f.fence, 0)
+        }
+        for b in r.buffers { r.drop_buffer(b) }
+        r.textures.for_each() { _, t => r.drop_texture(t) }
+        for t in r.layers { r.drop_texture(t) }
+        VulkanCalls.destroy_command_pool(r.device, r.command_pool, 0)
+        VulkanCalls.destroy_set_pool(r.device, r.set_pool, 0)
+        let p = r.pipes
+        for pipe in [p.plains, p.shadows, p.quads, p.outlines, p.images, p.glyphs, p.direct, p.group] { VulkanCalls.destroy_pipeline(r.device, pipe, 0) }
+        VulkanCalls.destroy_pass(r.device, r.picture_pass, 0)
+        VulkanCalls.destroy_pass(r.device, r.layer_pass, 0)
+        VulkanCalls.destroy_layout(r.device, r.layout, 0)
+        VulkanCalls.destroy_set_layout(r.device, r.texture_layout, 0)
+        VulkanCalls.destroy_set_layout(r.device, r.array_layout, 0)
+        VulkanCalls.destroy_device(r.device, 0)
+    }
+    if r.instance != 0 { VulkanCalls.destroy_instance(r.instance, 0) }
+    VulkanCalls.free(r.room.at)
+    let VulkanRenderer { .. } = move r
+}
+
+/// Fails unless `code` says that all went well.
+priv fn vulkan_done(code: i32, what: str) fails { VulkanError } {
+    if code == 0 { return }
+    let why = match code {
+        -1 | -2 => "out of memory"
+        -4 => "the GPU stopped working"
+        -9 => "no Vulkan driver"
+        _ => "error $code"
+    }
+    fail VulkanError { reason: "Vulkan could not $what: $why" }
+}
+
+/// Room for `bytes` bytes, and the number as C takes it.
+priv fn VulkanRoom.take(mut r: VulkanRoom, bytes: u64) -> (u64, std.ffi.CSize) requires bytes <= ROOM - r.used {
+    let at = r.at + r.used
+    r.used += (bytes + 15) / 16 * 16
+    (at, std.ffi.CSize.from_u64(bytes))
+}
+
+priv fn VulkanRoom.words(mut r: VulkanRoom, words: [u32]) -> u64 needs { VulkanCalls } {
+    let (at, n) = r.take(words.len() * 4)
+    VulkanCalls.put_words(at, words, n)
+    at
+}
+
+priv fn VulkanRoom.handles(mut r: VulkanRoom, handles: [u64]) -> u64 needs { VulkanCalls } {
+    let (at, n) = r.take(handles.len() * 8)
+    VulkanCalls.put_handles(at, handles, n)
+    at
+}
+
+/// A text as C has it.
+priv fn VulkanRoom.text(mut r: VulkanRoom, text: str) -> u64 needs { VulkanCalls } {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(text))
+    bytes.push(0)
+    let (at, n) = r.take(bytes.len())
+    VulkanCalls.put_bytes(at, bytes, n)
+    at
+}
+
+priv fn VulkanRenderer.set_up(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    if r.room.at == 0 { fail VulkanError { reason: "out of memory" } }
+    let (app, n) = r.room.take(std.mem.size_of<VulkanApp>())
+    VulkanCalls.put_app(app, VulkanApp { api: VK_1_1 }, n)
+    vulkan_done(VulkanCalls.create_instance(VulkanInstanceInfo { app }, 0, mut r.instance), "start")?
+    let gpu = r.pick()?
+    let known = VulkanMemories {}
+    VulkanCalls.memories(gpu, mut known)
+    for i in 0..known.count.to_u64() { r.memory_types.push(known.types[i * 2]) }
+    let (priority, one) = r.room.take(4)
+    VulkanCalls.put_floats(priority, [1.0], one)
+    let (queues, size) = r.room.take(std.mem.size_of<VulkanQueueInfo>())
+    VulkanCalls.put_queue(queues, VulkanQueueInfo { family: r.family, priorities: priority }, size)
+    vulkan_done(VulkanCalls.create_device(gpu, VulkanDeviceInfo { queues }, 0, mut r.device), "open the GPU")?
+    VulkanCalls.queue(r.device, r.family, 0, mut r.queue)
+    r.set_up_layouts()?
+    r.layer_pass = r.new_pass(VK_LAYOUT_READ)?
+    r.picture_pass = r.new_pass(VK_LAYOUT_COPY_FROM)?
+    r.set_up_pipes()?
+    r.set_up_frames()?
+}
+
+/// The first GPU that can draw, in the order of the driver, which puts the one with the display first. One that is only
+/// a program on the CPU comes last.
+priv fn VulkanRenderer.pick(mut r: VulkanRenderer) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    let gpus: [u64; 16] = [0; 16]
+    let count: u32 = 16
+    let code = VulkanCalls.devices(r.instance, mut count, mut gpus)
+    // 5 says that there are more.
+    if code != 5 { vulkan_done(code, "list the GPUs")? }
+    let found: u64 = 0
+    for i in 0..count.to_u64() {
+        let about = VulkanAbout {}
+        VulkanCalls.about(gpus[i], mut about)
+        if about.api < VK_1_1 || (found != 0 && about.sort == VK_CPU) { continue }
+        let families: [VulkanFamily; 16] = [VulkanFamily {}; 16]
+        let kinds: u32 = 16
+        VulkanCalls.families(gpus[i], mut kinds, mut families)
+        for f in 0..kinds {
+            if families[f.to_u64()].flags & VK_GRAPHICS == 0 { continue }
+            found = gpus[i]
+            r.family = f
+            break
+        }
+        if found == gpus[i] && about.sort != VK_CPU { break }
+    }
+    if found == 0 { fail VulkanError { reason: "this machine has no GPU with Vulkan 1.1" } }
+    found
+}
+
+priv fn VulkanRenderer.set_up_layouts(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    let arrays = [VulkanBinding { binding: i.to_u32(), sort: VK_STORAGE_BUFFER, stages: VK_BOTH } for i in 0..VK_BINDINGS]
+    r.array_layout = r.new_set_layout(arrays)?
+    r.texture_layout = r.new_set_layout([VulkanBinding { binding: 0, sort: VK_SAMPLED_IMAGE, stages: VK_FRAGMENT }])?
+    r.room.used = 0
+    let sets = r.room.handles([r.array_layout, r.texture_layout])
+    let (ranges, n) = r.room.take(std.mem.size_of<VulkanPushRange>())
+    VulkanCalls.put_push_range(ranges, VulkanPushRange { stages: VK_BOTH, size: std.mem.size_of<DrawInfo>().to_u32() }, n)
+    vulkan_done(VulkanCalls.create_layout(r.device, VulkanLayoutInfo { set_count: 2, sets, ranges }, 0, mut r.layout), "describe the pipelines")?
+}
+
+priv fn VulkanRenderer.new_set_layout(mut r: VulkanRenderer, bindings: [VulkanBinding]) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    r.room.used = 0
+    let (at, n) = r.room.take(bindings.len() * std.mem.size_of<VulkanBinding>())
+    VulkanCalls.put_bindings(at, bindings, n)
+    let out: u64 = 0
+    vulkan_done(VulkanCalls.create_set_layout(r.device, VulkanSetLayoutInfo { count: bindings.len().to_u32(), bindings: at }, 0, mut out), "describe the arrays")?
+    out
+}
+
+/// A pass that fills a picture with one color, draws on it, and leaves it in `last_layout`.
+priv fn VulkanRenderer.new_pass(mut r: VulkanRenderer, last_layout: u32) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    r.room.used = 0
+    let (attachments, n) = r.room.take(std.mem.size_of<VulkanAttachment>())
+    VulkanCalls.put_attachment(attachments, VulkanAttachment { format: VK_FORMAT_BGRA8, last_layout }, n)
+    let (colors, n) = r.room.take(std.mem.size_of<VulkanAttachmentRef>())
+    VulkanCalls.put_attachment_ref(colors, VulkanAttachmentRef { layout: VK_LAYOUT_COLOR }, n)
+    let (subpasses, n) = r.room.take(std.mem.size_of<VulkanSubpass>())
+    VulkanCalls.put_subpass(subpasses, VulkanSubpass { colors }, n)
+    // An earlier frame may still read the picture, and what follows reads what this pass draws.
+    let around = [
+        VulkanDependency { from: VK_OUTSIDE, to: 0, from_stages: VK_AT_FRAGMENTS | VK_AT_COLORS, to_stages: VK_AT_COLORS, from_access: VK_COLOR_WRITES, to_access: VK_COLOR_READS | VK_COLOR_WRITES }
+        VulkanDependency { from: 0, to: VK_OUTSIDE, from_stages: VK_AT_COLORS, to_stages: VK_AT_FRAGMENTS | VK_AT_COPIES, from_access: VK_COLOR_WRITES, to_access: VK_SHADER_READS | VK_COPY_READS }
+    ]
+    let (dependencies, n) = r.room.take(2 * std.mem.size_of<VulkanDependency>())
+    VulkanCalls.put_dependencies(dependencies, around, n)
+    let out: u64 = 0
+    vulkan_done(VulkanCalls.create_pass(r.device, VulkanPassInfo { attachments, subpasses, dependency_count: 2, dependencies }, 0, mut out), "describe a pass")?
+    out
+}
+
+priv fn VulkanRenderer.set_up_pipes(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    r.pipes.plains = r.new_pipe("plain_vertex", PLAIN_VERTEX, "plain_fragment", PLAIN_FRAGMENT, false)?
+    r.pipes.shadows = r.new_pipe("slot_vertex", SLOT_VERTEX, "shadow_fragment", SHADOW_FRAGMENT, true)?
+    r.pipes.quads = r.new_pipe("quad_vertex", QUAD_VERTEX, "quad_fragment", QUAD_FRAGMENT, true)?
+    r.pipes.outlines = r.new_pipe("slot_vertex", SLOT_VERTEX, "outline_fragment", OUTLINE_FRAGMENT, true)?
+    r.pipes.images = r.new_pipe("slot_vertex", SLOT_VERTEX, "image_fragment", IMAGE_FRAGMENT, true)?
+    r.pipes.glyphs = r.new_pipe("glyph_vertex", GLYPH_VERTEX, "glyph_fragment", GLYPH_FRAGMENT, true)?
+    r.pipes.direct = r.new_pipe("direct_vertex", DIRECT_VERTEX, "glyph_fragment", GLYPH_FRAGMENT, true)?
+    r.pipes.group = r.new_pipe("slot_vertex", SLOT_VERTEX, "group_fragment", GROUP_FRAGMENT, true)?
+}
+
+priv fn VulkanRenderer.new_module(mut r: VulkanRenderer, code: [u32]) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    r.room.used = 0
+    let at = r.room.words(code)
+    let out: u64 = 0
+    vulkan_done(VulkanCalls.create_module(r.device, VulkanModuleInfo { bytes: code.len() * 4, code: at }, 0, mut out), "load a shader")?
+    out
+}
+
+/// The pipeline that fills slots with what `fragment` returns, over what is there if it `blends` and instead of it
+/// otherwise.
+priv fn VulkanRenderer.new_pipe(mut r: VulkanRenderer, vertex: str, vertex_code: [u32], fragment: str, fragment_code: [u32], blends: bool) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    let device = r.device
+    let vertex_module = r.new_module(vertex_code)?
+    defer VulkanCalls.destroy_module(device, vertex_module, 0)
+    let fragment_module = r.new_module(fragment_code)?
+    defer VulkanCalls.destroy_module(device, fragment_module, 0)
+    r.room.used = 0
+    let both = [
+        VulkanStage { stage: VK_VERTEX, module: vertex_module, name: r.room.text(vertex) }
+        VulkanStage { stage: VK_FRAGMENT, module: fragment_module, name: r.room.text(fragment) }
+    ]
+    let (stages, n) = r.room.take(2 * std.mem.size_of<VulkanStage>())
+    VulkanCalls.put_stages(stages, both, n)
+    let (vertex_input, n) = r.room.take(std.mem.size_of<VulkanVertexInput>())
+    VulkanCalls.put_vertex_input(vertex_input, VulkanVertexInput {}, n)
+    let (assembly, n) = r.room.take(std.mem.size_of<VulkanAssembly>())
+    VulkanCalls.put_assembly(assembly, VulkanAssembly { shape: VK_STRIP }, n)
+    let (viewports, n) = r.room.take(std.mem.size_of<VulkanViewports>())
+    VulkanCalls.put_viewports(viewports, VulkanViewports {}, n)
+    let (raster, n) = r.room.take(std.mem.size_of<VulkanRaster>())
+    VulkanCalls.put_raster(raster, VulkanRaster {}, n)
+    let (samples, n) = r.room.take(std.mem.size_of<VulkanSamples>())
+    VulkanCalls.put_samples(samples, VulkanSamples {}, n)
+    // The ink is premultiplied, so it is added as it is.
+    let (attachments, n) = r.room.take(std.mem.size_of<VulkanBlend>())
+    VulkanCalls.put_blend(attachments, VulkanBlend { blends: if blends { 1 } else { 0 } }, n)
+    let (all_blends, n) = r.room.take(std.mem.size_of<VulkanBlends>())
+    VulkanCalls.put_blends(all_blends, VulkanBlends { attachments }, n)
+    // The viewport and the scissor.
+    let states = r.room.words([0, 1])
+    let (dynamic, n) = r.room.take(std.mem.size_of<VulkanDynamic>())
+    VulkanCalls.put_dynamic(dynamic, VulkanDynamic { count: 2, states }, n)
+    let out: u64 = 0
+    let info = VulkanPipelineInfo { stages, vertex_input, assembly, viewports, raster, samples, blends: all_blends, dynamic, layout: r.layout, pass: r.layer_pass }
+    vulkan_done(VulkanCalls.create_pipeline(r.device, 0, 1, info, 0, mut out), "make the pipeline of $fragment")?
+    out
+}
+
+priv fn VulkanRenderer.set_up_frames(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    vulkan_done(VulkanCalls.create_command_pool(r.device, VulkanCommandPoolInfo { family: r.family }, 0, mut r.command_pool), "make room for commands")?
+    r.set_pool = r.new_set_pool(VK_STORAGE_BUFFER, VK_BINDINGS * FRAMES, FRAMES)?
+    for _ in 0..FRAMES * VK_ARRAYS { r.buffers.push(VulkanBuffer {}) }
+    for _ in 0..FRAMES {
+        let commands: u64 = 0
+        vulkan_done(VulkanCalls.new_commands(r.device, VulkanCommandsInfo { pool: r.command_pool }, mut commands), "make room for commands")?
+        let set = r.new_set(r.set_pool, r.array_layout)?
+        let fence: u64 = 0
+        vulkan_done(VulkanCalls.create_fence(r.device, VulkanFenceInfo {}, 0, mut fence), "make a fence")?
+        r.flights.push(VulkanFlight { commands, fence, set })
+    }
+}
+
+priv fn VulkanRenderer.new_set_pool(mut r: VulkanRenderer, sort: u32, count: u64, sets: u64) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    r.room.used = 0
+    let (sizes, n) = r.room.take(std.mem.size_of<VulkanPoolSize>())
+    VulkanCalls.put_pool_size(sizes, VulkanPoolSize { sort, count: count.to_u32() }, n)
+    let out: u64 = 0
+    vulkan_done(VulkanCalls.create_set_pool(r.device, VulkanSetPoolInfo { sets: sets.to_u32(), sizes }, 0, mut out), "make room for bindings")?
+    out
+}
+
+priv fn VulkanRenderer.new_set(mut r: VulkanRenderer, pool: u64, layout: u64) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    r.room.used = 0
+    let layouts = r.room.handles([layout])
+    let out: u64 = 0
+    vulkan_done(VulkanCalls.new_set(r.device, VulkanSetInfo { pool, layouts }, mut out), "bind what the shaders read")?
+    out
+}
+
+/// Memory of one of the `types`, with the flags `best` if there is such, and with those of `least` otherwise.
+priv fn VulkanRenderer.memory(r: VulkanRenderer, needs_of: VulkanNeeds, best: u32, least: u32) -> u64 needs { VulkanCalls } fails { VulkanError } {
+    for flags in [best, least] {
+        for i in 0..r.memory_types.len() {
+            if (needs_of.types >> i.to_u32()) & 1 == 0 || r.memory_types[i] & flags != flags { continue }
+            let out: u64 = 0
+            // The best may be full while there is some left of the others.
+            if VulkanCalls.allocate(r.device, VulkanMemoryInfo { size: needs_of.size, memory_type: i.to_u32() }, 0, mut out) == 0 { return out }
+        }
+    }
+    fail VulkanError { reason: "Vulkan had no ${needs_of.size} bytes of memory" }
+}
+
+priv fn VulkanRenderer.new_buffer(r: VulkanRenderer, size: u64, usage: u32, best: u32) -> VulkanBuffer needs { VulkanCalls } fails { VulkanError } {
+    let b = VulkanBuffer { size }
+    vulkan_done(VulkanCalls.create_buffer(r.device, VulkanBufferInfo { size, usage }, 0, mut b.buffer), "make a buffer of $size bytes")?
+    errdefer r.drop_buffer(b)
+    let asks = VulkanNeeds {}
+    VulkanCalls.buffer_needs(r.device, b.buffer, mut asks)
+    b.memory = r.memory(asks, best, VK_SHARED)?
+    vulkan_done(VulkanCalls.bind_buffer(r.device, b.buffer, b.memory, 0), "use a buffer")?
+    vulkan_done(VulkanCalls.map(r.device, b.memory, 0, 0xffff_ffff_ffff_ffff, 0, mut b.at), "reach a buffer")?
+    b
+}
+
+/// Freeing the memory also ends its mapping.
+priv fn VulkanRenderer.drop_buffer(r: VulkanRenderer, b: VulkanBuffer) needs { VulkanCalls } {
+    VulkanCalls.destroy_buffer(r.device, b.buffer, 0)
+    VulkanCalls.free_memory(r.device, b.memory, 0)
+}
+
+/// A texture that shaders can read, and one to draw into when there is a `pass`.
+priv fn VulkanRenderer.new_texture(mut r: VulkanRenderer, format: u32, w: u32, h: u32, usage: u32, pass: u64) -> VulkanTexture needs { VulkanCalls } fails { VulkanError } {
+    let t = VulkanTexture { w, h }
+    errdefer r.drop_texture(t)
+    vulkan_done(VulkanCalls.create_image(r.device, VulkanImageInfo { format, w, h, usage: usage | VK_SAMPLED }, 0, mut t.image), "make a texture of $w by $h pixels")?
+    let asks = VulkanNeeds {}
+    VulkanCalls.image_needs(r.device, t.image, mut asks)
+    t.memory = r.memory(asks, VK_ON_GPU, 0)?
+    vulkan_done(VulkanCalls.bind_image(r.device, t.image, t.memory, 0), "use a texture")?
+    vulkan_done(VulkanCalls.create_view(r.device, VulkanViewInfo { image: t.image, format }, 0, mut t.view), "look at a texture")?
+    t.pool = r.new_set_pool(VK_SAMPLED_IMAGE, 1, 1)?
+    t.set = r.new_set(t.pool, r.texture_layout)?
+    r.room.used = 0
+    let (images, n) = r.room.take(std.mem.size_of<VulkanImagePart>())
+    VulkanCalls.put_image_part(images, VulkanImagePart { view: t.view, layout: VK_LAYOUT_READ }, n)
+    VulkanCalls.update_sets(r.device, 1, VulkanWrite { set: t.set, sort: VK_SAMPLED_IMAGE, images }, 0, 0)
+    if pass != 0 {
+        let views = r.room.handles([t.view])
+        vulkan_done(VulkanCalls.create_framebuffer(r.device, VulkanFramebufferInfo { pass, views, w, h }, 0, mut t.framebuffer), "draw into a texture")?
+    }
+    t
+}
+
+/// Its set goes with the pool.
+priv fn VulkanRenderer.drop_texture(r: VulkanRenderer, t: VulkanTexture) needs { VulkanCalls } {
+    VulkanCalls.destroy_framebuffer(r.device, t.framebuffer, 0)
+    VulkanCalls.destroy_set_pool(r.device, t.pool, 0)
+    VulkanCalls.destroy_view(r.device, t.view, 0)
+    VulkanCalls.destroy_image(r.device, t.image, 0)
+    VulkanCalls.free_memory(r.device, t.memory, 0)
+}
+
+/// What one offscreen picture cost, in nanoseconds.
+@derive(Copy)
+pub struct VulkanTiming {
+    /// The CPU's time to copy the scene and record the commands.
+    pub encode_ns: u64
+    /// From giving it to the GPU until the picture was there.
+    pub wait_ns: u64
+}
+
+/// Applies `u`, draws `d`, and waits for the pixels. For tests and screenshots. After a failure pass `u` again.
+pub fn VulkanRenderer.render(mut r: VulkanRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, mut out: ichor.render.Picture) -> VulkanTiming
+    needs { VulkanCalls } fails { VulkanError }
+{
+    out.reset(d.width.to_u32(), d.height.to_u32())
+    if out.pixels.len() == 0 { return VulkanTiming { encode_ns: 0, wait_ns: 0 } }
+    r.collect()?
+    let target = r.new_texture(VK_FORMAT_BGRA8, out.w, out.h, VK_DRAWN_TO | VK_COPY_FROM, r.picture_pass)?
+    let pixels = try r.new_buffer(out.pixels.len(), VK_COPY_TO, VK_SHARED | VK_CACHED)
+    let result: Result<VulkanTiming, VulkanError> = match pixels {
+        .Ok(b) => {
+            let t = try r.draw_into(s, d, u, target, b, mut out)
+            // If the GPU still works on it, it may not go yet.
+            if r.late { let _ = VulkanCalls.wait_idle(r.device) }
+            r.drop_buffer(b)
+            t
+        }
+        .Err(e) => .Err(e)
+    }
+    r.drop_texture(target)
+    match move result { .Ok(t) => t, .Err(e) => fail e }
+}
+
+priv fn VulkanRenderer.draw_into(mut r: VulkanRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, target: VulkanTexture, pixels: VulkanBuffer, mut out: ichor.render.Picture) -> VulkanTiming
+    needs { VulkanCalls } fails { VulkanError }
+{
+    let start = std.perf.now_ns()
+    let commands = r.record(s, d, u, r.picture_pass, target.framebuffer, out.w, out.h)?
+    VulkanCalls.copy_to_buffer(commands, target.image, VK_LAYOUT_COPY_FROM, pixels.buffer, 1, VulkanCopy { w: out.w, h: out.h })
+    VulkanCalls.memory_barrier(commands, VK_AT_COPIES, VK_AT_HOST, 0, 1, VulkanMemoryBarrier { from: VK_COPY_WRITES, to: VK_HOST_READS }, 0, 0, 0, 0)
+    let set = r.frame % FRAMES
+    r.submit(commands)?
+    let given = std.perf.now_ns()
+    // Ten times as long as for a window, because a picture may be much larger than one.
+    r.late = !r.finishes(set, 10 * VK_PATIENCE)?
+    if r.late { fail vulkan_no_answer() }
+    let end = std.perf.now_ns()
+    let bytes = std.ffi.CSize.from_u64(out.pixels.len())
+    VulkanCalls.take_bytes(mut out.pixels, pixels.at, bytes)
+    let i: u64 = 0
+    while i < out.pixels.len() {
+        let blue = out.pixels[i]
+        out.pixels[i] = out.pixels[i + 2]
+        out.pixels[i + 2] = blue
+        i += 4
+    }
+    VulkanTiming { encode_ns: given - start, wait_ns: end - given }
+}
+
+priv fn vulkan_no_answer() -> VulkanError { VulkanError { reason: "the GPU does not finish what it was given" } }
+
+/// Whether the GPU is done with the frame that used `set`, after waiting for at most `patience` nanoseconds.
+priv fn VulkanRenderer.finishes(mut r: VulkanRenderer, set: u64, patience: u64) -> bool needs { VulkanCalls } fails { VulkanError } {
+    if !r.flights[set].busy { return true }
+    let code = VulkanCalls.wait_for(r.device, 1, [r.flights[set].fence], 1, patience)
+    if code == VK_TIMEOUT { return false }
+    vulkan_done(code, "finish a frame")?
+    r.flights[set].busy = false
+    while r.flights[set].old.try_pop() is .Some(t) { r.drop_texture(t) }
+    true
+}
+
+/// Takes back every frame the GPU is done with, and waits for the one whose buffers come next.
+priv fn VulkanRenderer.collect(mut r: VulkanRenderer) needs { VulkanCalls } fails { VulkanError } {
+    // The full time only once, so that a window can try again and again without hanging too.
+    let patience = if r.late { 0 } else { VK_PATIENCE }
+    for i in 0..FRAMES {
+        // From the oldest to the newest, and the GPU ends them in that order.
+        let done = r.finishes((r.frame + i) % FRAMES, if i == 0 { patience } else { 0 })?
+        if i == 0 { r.late = !done }
+        if r.late { fail vulkan_no_answer() }
+        if !done { return }
+    }
+}
+
+/// Records one frame that ends in `framebuffer`, after `collect`. More can be added to what it returns, which `submit`
+/// then gives to the GPU. If it fails, the renderer is as it was, apart from larger buffers.
+priv fn VulkanRenderer.record(mut r: VulkanRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, pass: u64, framebuffer: u64, w: u32, h: u32) -> u64
+    needs { VulkanCalls } fails { VulkanError }
+{
+    r.upload(s, d, u)?
+    errdefer r.undo_textures()
+    let commands = r.flights[r.frame % FRAMES].commands
+    vulkan_done(VulkanCalls.reset(commands, 0), "start a frame")?
+    vulkan_done(VulkanCalls.begin(commands, VulkanBeginInfo {}), "start a frame")?
+    r.update(commands, u)?
+    while r.layers.len() < s.groups.len() { r.layers.push(VulkanTexture {}) }
+    for p in d.passes {
+        match p.target {
+            .Window => r.run(commands, d, p, pass, framebuffer, w, h)
+            .Group { id } => {
+                let layer = r.room_for(id, (p.pixels.x1 - p.pixels.x0).to_u32(), (p.pixels.y1 - p.pixels.y0).to_u32())?
+                r.run(commands, d, p, r.layer_pass, layer.framebuffer, layer.w, layer.h)
+            }
+        }
+    }
+    commands
+}
+
+/// Gives a recorded frame to the GPU. If it fails, the frame never was.
+priv fn VulkanRenderer.submit(mut r: VulkanRenderer, commands: u64) needs { VulkanCalls } fails { VulkanError } {
+    errdefer r.undo_textures()
+    let set = r.frame % FRAMES
+    vulkan_done(VulkanCalls.end(commands), "record a frame")?
+    vulkan_done(VulkanCalls.reset_fences(r.device, 1, [r.flights[set].fence]), "start a frame")?
+    r.room.used = 0
+    let list = r.room.handles([commands])
+    vulkan_done(VulkanCalls.submit(r.queue, 1, VulkanSubmit { commands: list }, r.flights[set].fence), "draw a frame")?
+    for b in r.before { if b.texture is .Some(old) { r.flights[set].old.push(old) } }
+    r.before.clear()
+    r.flights[set].busy = true
+    r.frame += 1
+}
+
+/// The memory of this frame's buffer for one array, with room for `bytes`, and that number as C takes it.
+priv fn VulkanRenderer.room_of(mut r: VulkanRenderer, which: u64, bytes: u64) -> (u64, std.ffi.CSize) needs { VulkanCalls } fails { VulkanError } {
+    let set = r.frame % FRAMES
+    let i = set * VK_ARRAYS + which
+    let old = r.buffers[i]
+    if old.size < bytes || old.size == 0 {
+        let size = std.num.max(bytes + bytes / 2, 4096)
+        let new = r.new_buffer(size, if which == VK_TEXELS { VK_COPY_FROM } else { VK_STORAGE }, if which == VK_TEXELS { VK_SHARED } else { VK_SHARED | VK_ON_GPU })?
+        r.buffers[i] = new
+        r.drop_buffer(old)
+        if which < VK_BINDINGS {
+            r.room.used = 0
+            let (buffers, n) = r.room.take(std.mem.size_of<VulkanBufferPart>())
+            VulkanCalls.put_buffer_part(buffers, VulkanBufferPart { buffer: new.buffer }, n)
+            VulkanCalls.update_sets(r.device, 1, VulkanWrite { set: r.flights[set].set, binding: which.to_u32(), sort: VK_STORAGE_BUFFER, buffers }, 0, 0)
+        }
+    }
+    (r.buffers[i].at, std.ffi.CSize.from_u64(bytes))
+}
+
+/// Lets go of the buffers that a large picture went through, once this frame needs only `bytes`. One that the GPU still
+/// reads waits for a later frame.
+priv fn VulkanRenderer.give_back(mut r: VulkanRenderer, bytes: u64) needs { VulkanCalls } {
+    for set in 0..FRAMES {
+        let i = set * VK_ARRAYS + VK_TEXELS
+        let old = r.buffers[i]
+        if old.size <= ichor.scene.LARGE_UPLOAD || old.size / 4 <= bytes || r.flights[set].busy { continue }
+        r.drop_buffer(old)
+        r.buffers[i] = VulkanBuffer {}
+    }
+}
+
+priv fn VulkanRenderer.upload(mut r: VulkanRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) needs { VulkanCalls } fails { VulkanError } {
+    let (at, n) = r.room_of(VK_SLOTS, d.slots.len() * std.mem.size_of<ichor.scene.Slot>())?
+    VulkanCalls.put_slots(at, d.slots, n)
+    let (at, n) = r.room_of(VK_SCOPES, d.scopes.len() * std.mem.size_of<ichor.scene.ScopeRow>())?
+    VulkanCalls.put_scopes(at, d.scopes, n)
+    let (at, n) = r.room_of(VK_CLIPS, s.clips.len() * std.mem.size_of<ichor.scene.Clip>())?
+    VulkanCalls.put_clips(at, s.clips, n)
+    let (at, n) = r.room_of(VK_GRADIENTS, s.gradients.len() * std.mem.size_of<ichor.scene.Gradient>())?
+    VulkanCalls.put_gradients(at, s.gradients, n)
+    let (at, n) = r.room_of(VK_STOPS, s.stops.len() * std.mem.size_of<ichor.scene.MixedStop>())?
+    VulkanCalls.put_stops(at, s.stops, n)
+    let (at, n) = r.room_of(VK_SHADOWS, s.shadows.len() * std.mem.size_of<ichor.scene.Shadow>())?
+    VulkanCalls.put_shadows(at, s.shadows, n)
+    let (at, n) = r.room_of(VK_QUADS, s.quads.len() * std.mem.size_of<ichor.scene.Quad>())?
+    VulkanCalls.put_quads(at, s.quads, n)
+    let (at, n) = r.room_of(VK_IMAGES, s.images.len() * std.mem.size_of<ichor.scene.Image>())?
+    VulkanCalls.put_images(at, s.images, n)
+    let (at, n) = r.room_of(VK_GLYPHS, s.glyphs.len() * std.mem.size_of<ichor.scene.Glyph>())?
+    VulkanCalls.put_glyphs(at, s.glyphs, n)
+    let (at, n) = r.room_of(VK_OUTLINES, s.outlines.len() * std.mem.size_of<ichor.scene.Outline>())?
+    VulkanCalls.put_outlines(at, s.outlines, n)
+    let (at, n) = r.room_of(VK_PATCHES, d.patches.len() * std.mem.size_of<ichor.scene.Patch>())?
+    VulkanCalls.put_patches(at, d.patches, n)
+    let (at, n) = r.room_of(VK_COVERAGE, d.coverage.len())?
+    VulkanCalls.put_bytes(at, d.coverage, n)
+    r.give_back(u.bytes.len())
+    let (at, n) = r.room_of(VK_TEXELS, u.bytes.len())?
+    VulkanCalls.put_bytes(at, u.bytes, n)
+}
+
+/// Records the texture changes, before anything is drawn.
+priv fn VulkanRenderer.update(mut r: VulkanRenderer, commands: u64, u: ichor.scene.TextureUpdates) needs { VulkanCalls } fails { VulkanError } {
+    let texels = r.buffers[(r.frame % FRAMES) * VK_ARRAYS + VK_TEXELS].buffer
+    // The image that is ready to be copied into, or none.
+    let open: u64 = 0
+    for change in u.changes {
+        match change {
+            .Create { id, width, height } => {
+                let t = r.new_texture(if id.kind() == .MaskPage { VK_FORMAT_R8 } else { VK_FORMAT_RGBA8 }, width, height, VK_COPY_TO, 0)?
+                r.change_texture(id, .Some(t))
+                close_image(commands, open)
+                open = t.image
+                VulkanCalls.image_barrier(commands, VK_AT_START, VK_AT_COPIES, 0, 0, 0, 0, 0, 1, VulkanImageBarrier { from: 0, to: VK_COPY_WRITES, old: 0, new: VK_LAYOUT_COPY_TO, image: open })
+                VulkanCalls.clear(commands, open, VK_LAYOUT_COPY_TO, VulkanColor {}, 1, VulkanRange {})
+            }
+            .Write { id, tile, first_byte } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                if open == t.image {
+                    // Copies may run in any order unless told otherwise, and one may go over another.
+                    VulkanCalls.image_barrier(commands, VK_AT_COPIES, VK_AT_COPIES, 0, 0, 0, 0, 0, 1, VulkanImageBarrier { from: VK_COPY_WRITES, to: VK_COPY_WRITES, old: VK_LAYOUT_COPY_TO, new: VK_LAYOUT_COPY_TO, image: open })
+                } else {
+                    close_image(commands, open)
+                    open = t.image
+                    VulkanCalls.image_barrier(commands, VK_AT_FRAGMENTS, VK_AT_COPIES, 0, 0, 0, 0, 0, 1, VulkanImageBarrier { from: VK_SHADER_READS, to: VK_COPY_WRITES, old: VK_LAYOUT_READ, new: VK_LAYOUT_COPY_TO, image: open })
+                }
+                VulkanCalls.copy_to_image(commands, texels, open, VK_LAYOUT_COPY_TO, 1, VulkanCopy { offset: first_byte, x: tile.u.to_i32(), y: tile.v.to_i32(), w: tile.w.to_u32(), h: tile.h.to_u32() })
+            }
+            .Remove { id } => r.change_texture(id, .None)
+        }
+    }
+    close_image(commands, open)
+}
+
+/// Lets shaders read an image that was copied into.
+priv fn close_image(commands: u64, image: u64) needs { VulkanCalls } {
+    if image == 0 { return }
+    VulkanCalls.image_barrier(commands, VK_AT_COPIES, VK_AT_FRAGMENTS, 0, 0, 0, 0, 0, 1, VulkanImageBarrier { from: VK_COPY_WRITES, to: VK_SHADER_READS, old: VK_LAYOUT_COPY_TO, new: VK_LAYOUT_READ, image })
+}
+
+/// Lets `id` name `texture`, and keeps what it named until the frame is given to the GPU.
+priv fn VulkanRenderer.change_texture(mut r: VulkanRenderer, id: ichor.scene.TextureId, texture: Option<VulkanTexture>) {
+    r.before.push(VulkanBefore { id, texture: r.textures.remove(id) })
+    if texture is .Some(t) { r.textures.insert(id, t) }
+}
+
+/// Lets every id name what it named before the frame that could not be drawn.
+priv fn VulkanRenderer.undo_textures(mut r: VulkanRenderer) needs { VulkanCalls } {
+    while r.before.try_pop() is .Some(b) {
+        if r.textures.remove(b.id) is .Some(new) { r.drop_texture(new) }
+        if b.texture is .Some(old) { r.textures.insert(b.id, old) }
+    }
+}
+
+/// The texture for group `id`, at least `w` by `h`.
+priv fn VulkanRenderer.room_for(mut r: VulkanRenderer, id: u32, w: u32, h: u32) -> VulkanTexture needs { VulkanCalls } fails { VulkanError } {
+    let old = r.layers[id]
+    if old.w >= w && old.h >= h { return old }
+    let layer = r.new_texture(VK_FORMAT_BGRA8, std.num.max(old.w, w), std.num.max(old.h, h), VK_DRAWN_TO, r.layer_pass)?
+    r.layers[id] = layer
+    if old.w > 0 { r.flights[r.frame % FRAMES].old.push(old) }
+    layer
+}
+
+/// Draws one pass into a picture of `w` by `h` pixels.
+priv fn VulkanRenderer.run(mut r: VulkanRenderer, commands: u64, d: ichor.scene.DrawList, pass: ichor.scene.Pass, vk_pass: u64, framebuffer: u64, w: u32, h: u32) needs { VulkanCalls } {
+    // With premultiplied alpha, like everything that is drawn over it.
+    let c = (if pass.target is .Window { d.background } else { ichor.Color {} }).channels()
+    r.room.used = 0
+    let (clears, n) = r.room.take(std.mem.size_of<VulkanColor>())
+    VulkanCalls.put_color(clears, VulkanColor { r: c[0] * c[3], g: c[1] * c[3], b: c[2] * c[3], a: c[3] }, n)
+    VulkanCalls.begin_pass(commands, VulkanPassStart { pass: vk_pass, framebuffer, w, h, clears }, 0)
+    // Upside down, because the shaders put y = 1 at the top as Metal and Direct3D do.
+    VulkanCalls.set_viewport(commands, 0, 1, VulkanViewport { y: h.to_f32(), w: w.to_f32(), h: -h.to_f32() })
+    VulkanCalls.set_scissor(commands, 0, 1, VulkanScissor { w, h })
+    VulkanCalls.use_sets(commands, 0, r.layout, 0, 1, [r.flights[r.frame % FRAMES].set], 0, 0)
+    let info = DrawInfo { x: pass.pixels.x0.to_f32(), y: pass.pixels.y0.to_f32(), w: w.to_f32(), h: h.to_f32(), scale: d.scale }
+    for i in pass.first_batch..pass.first_batch + pass.batch_count {
+        let batch = d.batches[i]
+        let texture: u64 = 0
+        let pipe = match batch.kind {
+            .Plain => r.pipes.plains
+            .Shadows => r.pipes.shadows
+            .Quads => r.pipes.quads
+            .Outlines => r.pipes.outlines
+            .Images { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                texture = t.set
+                r.pipes.images
+            }
+            .Glyphs { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                texture = t.set
+                if batch.direct { r.pipes.direct } else { r.pipes.glyphs }
+            }
+            .Group { id } => {
+                let place = d.slots[batch.first].pixels
+                info.origin_x = place.x0.to_f32()
+                info.origin_y = place.y0.to_f32()
+                texture = r.layers[id].set
+                r.pipes.group
+            }
+        }
+        VulkanCalls.use_pipeline(commands, 0, pipe)
+        if texture != 0 { VulkanCalls.use_sets(commands, 0, r.layout, 1, 1, [texture], 0, 0) }
+        info.first = batch.first
+        VulkanCalls.push(commands, r.layout, VK_BOTH, 0, std.mem.size_of<DrawInfo>().to_u32(), info)
+        VulkanCalls.draw(commands, 4, batch.count, 0, 0)
+    }
+    VulkanCalls.end_pass(commands)
+}
