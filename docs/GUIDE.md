@@ -1295,7 +1295,9 @@ The lines below that message name the view. Put the button next to the paragraph
 ui.selectable()
 ```
 
-A drag then selects across all texts, paragraphs and links in that container. Two quick clicks select a word, and three a whole text. Ctrl+C copies and Ctrl+A selects everything in the container, or Cmd+C and Cmd+A on a Mac. A link still takes a click, as long as the pointer moves by less than 4 points. Not selected are the names of buttons, and what is in fields, lists, tables and trees.
+A drag then selects across all texts, paragraphs and links in that container. Two quick clicks select a word, and three a whole text. Ctrl+C copies and Ctrl+A selects everything in the container, or Cmd+C and Cmd+A on a Mac. A link still takes a click, as long as the pointer moves by less than 4 points. Not selected are the names of buttons, and what is in fields, tables, trees and lists whose rows can be chosen.
+
+**A `ui.list` in the container joins in**, as for a chat or a log. The selection goes on over rows that are out of view, and Ctrl+C copies all of them. Your view runs a few more times for that, to read their texts. If you remove the row where the selection ends, it ends at the next row that is left. A list with `follow` stays where it is while the user holds the button down on its text.
 
 A menu can offer the same. `ui.action_entry` needs no handler, and so no `?`:
 

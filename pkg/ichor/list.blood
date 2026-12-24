@@ -67,8 +67,8 @@ priv const GUESS: f32 = 32.0
 priv const RUNS: u64 = 12
 /// How far from where it was to look for the held row or one next to it.
 priv const LOOK: u64 = 1024
-/// Rows that are drawn to connect the focused row with those in view.
-priv const BRIDGE: u64 = 256
+/// Rows that are drawn to connect the focused row with those in view, or at once to read their text.
+const BRIDGE: u64 = 256
 /// Pages without a control that Tab looks through.
 priv const PAGES: u64 = 32
 
@@ -226,10 +226,14 @@ struct List {
     focused: Option<Drawn> = .None
     target: Option<Drawn> = .None
     pressed: Option<Drawn> = .None
+    /// It follows, was at its end and stays where it is only because the button is down on its text.
+    waits: bool = false
     /// Rows to draw in this run besides those of the plan, from the first to before the second.
     aside: Option<(u64, u64)> = .None
-    /// Those with an open popover, and those that get the focus back when a layer closes.
+    /// Those with an open popover or an end of the selected text, and those that get the focus back when a layer closes.
     stay: Vec<Drawn> = []
+    /// Of these, the ones with the anchor and with the caret of the selected text.
+    ends: [Option<Drawn>; 2] = [.None, .None]
     focus_at: Option<u64> = .None
     press_at: Option<u64> = .None
     stay_at: Vec<u64> = []
@@ -259,7 +263,7 @@ struct List {
 ///
 /// `key` names a row, whatever its index. No two rows share one. What a row keeps in the interface goes
 /// when it is out of view, except for a row that has the focus or gets it back from a menu or a modal, is
-/// pressed, or has a popover or a modal open.
+/// pressed, or has a popover, a modal or an end of the selected text.
 @inline
 pub fn Ui.list<S>(mut ui: Ui, mut state: S, count: u64, key: (S, u64) -> u64, options: ListOptions = ListOptions {}, body: (mut Ui, mut S, u64) -> () fails E, @caller site: std.Site) fails E {
     let box = ui.open_list(site, count, options)
@@ -384,10 +388,50 @@ fn Ui.open_list(mut ui: Ui, site: std.Site, count: u64, options: ListOptions) ->
         if ui.drawn_around(k, ui.behind_trap(n)) is .Some(r) { ui.lists[k].stay.push(r) }
     }
     if ui.drawn_around(k, ui.files.open_node()) is .Some(r) { ui.lists[k].stay.push(r) }
+    if ui.reading.picked.is_some() || ui.reading.hold.is_some() { ui.keep_ends(k) } else { ui.lists[k].ends = [.None, .None] }
     ui.lists[k].repeats = ui.repeats
     if ui.repeats { ui.lists[k].past.all = false } else { ui.lists[k].note_past() }
-    ui.lists[k].begin(count, options, !input, focused, pressed, target, ui.size.h)
+    // Nobody can ask for the other rows of a list that is only there to be read.
+    let window = if ui.skims { ui.lists[k].stride * count.to_f32() } else { ui.size.h }
+    ui.lists[k].begin(count, options, !input, focused, pressed, target, window)
     box
+}
+
+/// Keeps the rows with the ends of the selected text drawn. A list that follows its end waits while the button is down on
+/// its text, or that would run away under the pointer.
+@inline(never)
+priv fn Ui.keep_ends(mut ui: Ui, k: u64) {
+    let ends = ui.text_ends()
+    for n in 0..3 {
+        let r = ui.drawn_around(k, ends[n])
+        if n < 2 { ui.lists[k].ends[n] = r }
+        if r is .Some(row) { ui.lists[k].stay.push(row) }
+    }
+    if ui.pass is .Build && ui.lists[k].plan.hold is .End && ui.holds_text(k) { ui.note_list(k) }
+}
+
+/// Whether the button is down on text in list `k`.
+priv fn Ui.holds_text(ui: Ui, k: u64) -> bool { ui.drawn_around(k, ui.text_ends()[2]).is_some() }
+
+/// Runs the view to read the labels of rows `from..to` of a list, without layout and without a picture. A run without
+/// them has to follow.
+fn Ui.skim<S: std.Storable>(mut ui: Ui, mut state: S, list: ichor.core.NodeId, from: u64, to: u64, view: fn(mut Ui, mut S) -> ()) {
+    let k = ui.list_at(list) ?? return
+    ui.lists[k].aside = .Some((from, to))
+    let was = ui.repeats
+    ui.repeats = true
+    ui.skims = true
+    ui.run_view(mut state, view)
+    ui.skims = false
+    ui.repeats = was
+    // The next run goes by where the rows were.
+    for l in mut ui.lists {
+        for j in 0..l.rows.len() {
+            let r = l.rows[j]
+            if r.apart { continue }
+            for was in l.next { if was.key == r.key { l.rows[j] = Drawn { y: was.y, h: was.h, ..r } } }
+        }
+    }
 }
 
 /// Says that this is a list, if it has a name. The part of a table or a tree that scrolls is no list of its own.
@@ -423,6 +467,13 @@ fn Ui.close_list(mut ui: Ui, move box: Open) {
         ui.lists[k].commit()
         ui.lists[k].run = ui.run
         for n in 0..ui.waiting.len() { if ui.waiting[n].list == .Some(ui.lists[k].id) { ui.waiting[n].follow(ui.lists[k]) } }
+        for n in 0..2u64 {
+            let .Some(r) = ui.lists[k].ends[n] else { continue }
+            if ui.lists[k].rows.any({ now => now.key == r.key }) { continue }
+            // The other end comes after this one.
+            let begins = (n == 0) != ui.reading.back
+            ui.reading.lost[n] = .Some(RowPlace { list: ui.lists[k].id, index: ui.lists[k].place_left(r, begins) })
+        }
     } else if ui.handled && !ui.declined && ui.lists[k].target is .Some(r) && ui.is_in_view(k, r) {
         ui.lists[k].clicked = .Some(r)
     }
@@ -570,10 +621,11 @@ fn Ui.keeps_left_row(ui: Ui) -> bool {
     false
 }
 
-/// Whether the row has the focus or gets it back, is pressed, or has a popover open.
+/// Whether the row has the focus or gets it back, is pressed, or has a popover open or an end of the selected text.
 priv fn Ui.stays_drawn(ui: Ui, row: ichor.core.NodeId) -> bool {
     if ui.input.focused() is .Some(id) && ui.holds(row.slot, id.slot) { return true }
     if ui.pressed_node() is .Some(id) && ui.tree.contains(id) && ui.holds(row.slot, id.slot) { return true }
+    for end in ui.text_ends() { if end is .Some(id) && ui.tree.contains(id) && ui.holds(row.slot, id.slot) { return true } }
     for layer in ui.above.layers { if !layer.leaving && ui.holds_row(layer.id) && ui.holds(row.slot, layer.id.slot) { return true } }
     for n in 0..ui.input.state.traps.len() { if ui.behind_trap(n) is .Some(id) && ui.tree.contains(id) && ui.holds(row.slot, id.slot) { return true } }
     false
@@ -999,6 +1051,17 @@ priv fn List.follow_gap(l: List, g: Gap, gone: bool) -> Gap {
     Gap { index, after: if known { 0 } else { g.after } }
 }
 
+/// Where the selection goes on after a run that left out row `r` with its first end, or with its last one unless
+/// `begins`. If none of the rows that were drawn is left, nobody knows how many are gone. What is selected then has fewer
+/// rows than it could, and none that the user did not select.
+priv fn List.place_left(l: List, r: Drawn, begins: bool) -> u64 {
+    if l.rows.any({ now => l.next.any({ was => was.key == now.key }) }) { return l.follow_gap(Gap { index: r.index }, true).index }
+    if !begins { return 0 }
+    let first = r.index
+    if !r.apart { for was in l.next { if !was.apart && was.index < first { first = was.index } } }
+    std.num.min(first, l.size)
+}
+
 priv fn has_row(rows: Vec<Drawn>, index: u64) -> bool {
     for r in rows { if r.index == index { return true } }
     false
@@ -1015,6 +1078,7 @@ fn List.kept(l: List, place: u32, scale: f32) -> KeptList {
         stride: l.stride.to_bits()
         part: (moved - std.f32.floor(moved)).to_bits()
         wide: if l.wide > 0.0 { .Some((l.wide.to_bits(), l.wide_at)) } else { .None }
+        waits: l.waits
     }
 }
 
@@ -1096,38 +1160,44 @@ fn whole_units(x: f32) -> f32 { std.f32.floor(x * 64.0 + 0.5) / 64.0 }
 
 /// Notes where the rows of each list are and which one to hold from here on.
 fn Ui.note_lists(mut ui: Ui) {
-    for k in 0..ui.lists.len() {
-        if ui.is_list_leaving(k) { continue }
-        let id = ui.lists[k].id
-        let view = ui.layout.rect(id).h
-        let scroll = ui.scrolls[id.slot.to_u64()].y
-        ui.lists[k].scroll = scroll
-        let l = ui.lists[k].plan
-        let held: Option<Drawn> = .None
-        let top: f32 = 0.0
-        let bottom: f32 = 0.0
-        for j in 0..ui.lists[k].rows.len() {
-            let r = ui.lists[k].rows[j]
-            let box = ui.layout.rect(r.id)
-            r.y = box.y - scroll
-            ui.lists[k].rows[j].y = r.y
-            ui.lists[k].rows[j].h = box.h
-            if r.apart { continue }
-            if r.index == l.first { top = r.y }
-            bottom = r.y + box.h
-            // The first row whose top is in view. Failing that, the last one that begins above.
-            let better = match held { .None => true, .Some(h) => h.y < 0.0 && r.y < view }
-            if better { held = .Some(r) }
-        }
-        let .Some(h) = held else { continue }
-        ui.lists[k].at_end = scroll >= whole_units(ui.list_ends(k).1)
-        ui.lists[k].plan.hold = if ui.lists[k].follow && ui.lists[k].at_end { .End }
-            else if l.first == 0 && scroll == 0.0 && !ui.lists[k].follow { .Start }
-            else { .Top { index: h.index, key: .Some(h.key), y: h.y } }
-        let gap = ui.nodes[id.slot.to_u64()].style.gap
-        let stride = (bottom - top + gap) / (l.last - l.first).to_f32()
-        ui.lists[k].stride = if stride > 1.0 { stride } else { 1.0 }
+    for k in 0..ui.lists.len() { if !ui.is_list_leaving(k) { ui.note_list(k) } }
+}
+
+priv fn Ui.note_list(mut ui: Ui, k: u64) {
+    let id = ui.lists[k].id
+    let view = ui.layout.rect(id).h
+    let scroll = ui.scrolls[id.slot.to_u64()].y
+    ui.lists[k].scroll = scroll
+    let l = ui.lists[k].plan
+    let held: Option<Drawn> = .None
+    let top: f32 = 0.0
+    let bottom: f32 = 0.0
+    for j in 0..ui.lists[k].rows.len() {
+        let r = ui.lists[k].rows[j]
+        let box = ui.layout.rect(r.id)
+        r.y = box.y - scroll
+        ui.lists[k].rows[j].y = r.y
+        ui.lists[k].rows[j].h = box.h
+        if r.apart { continue }
+        if r.index == l.first { top = r.y }
+        bottom = r.y + box.h
+        // The first row whose top is in view. Failing that, the last one that begins above.
+        let better = match held { .None => true, .Some(h) => h.y < 0.0 && r.y < view }
+        if better { held = .Some(r) }
     }
+    let .Some(h) = held else { return }
+    ui.lists[k].at_end = scroll >= whole_units(ui.list_ends(k).1)
+    let follows = ui.lists[k].follow && ui.lists[k].at_end
+    if follows && ui.holds_text(k) {
+        ui.lists[k].waits = true
+        follows = false
+    }
+    ui.lists[k].plan.hold = if follows { .End }
+        else if l.first == 0 && scroll == 0.0 && !ui.lists[k].follow { .Start }
+        else { .Top { index: h.index, key: .Some(h.key), y: h.y } }
+    let gap = ui.nodes[id.slot.to_u64()].style.gap
+    let stride = (bottom - top + gap) / (l.last - l.first).to_f32()
+    ui.lists[k].stride = if stride > 1.0 { stride } else { 1.0 }
 }
 
 /// Whether a list has to draw other rows than it did. Then its next run does.
@@ -1144,6 +1214,16 @@ priv fn Ui.fit_list(mut ui: Ui, k: u64, view: f32) -> bool {
     if ui.hidden_caret(k) is .Some(i) {
         ui.lists[k].plan = ui.lists[k].plan_beyond(i)
         return true
+    }
+    if ui.lists[k].waits && !ui.holds_text(k) {
+        ui.lists[k].waits = false
+        if ui.lists[k].follow { ui.lists[k].plan.hold = .End }
+        if ui.lists[k].follow && !ui.lists[k].at_end {
+            let n = std.num.min(ui.lists[k].plan.last - ui.lists[k].plan.first, ui.lists[k].count)
+            ui.lists[k].plan.first = ui.lists[k].count - n
+            ui.lists[k].plan.last = ui.lists[k].count
+            return true
+        }
     }
     let l = ui.lists[k].plan
     let count = ui.lists[k].count
