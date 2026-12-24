@@ -158,9 +158,19 @@ priv struct MacAccess {
     /// What `mac_access_tell` has yet to say: that boxes moved, and the words of alerts.
     arranged: bool = false
     says: Vec<str> = []
+    /// The element that lost the focus because its node went, until the focus moves again.
+    left: Option<Left> = .None
+    /// Until when `mac_access_tell` waits for a tool to look up the new focus, or 0.
+    follows: u64 = 0
     /// The dialog that opened last, and when to say what it asks.
     asks: Option<(ichor.core.NodeId, u64)> = .None
 }
+
+/// An element whose node is gone, and what it was. VoiceOver moves its cursor to the new focus only if the element that the
+/// cursor is on still says its role, its place and what it is in. Otherwise the cursor stays on nothing. When the layout
+/// changes next, however much later, VoiceOver goes to an element nearby and takes the focus there, so the user's next key
+/// ends up in the wrong place.
+priv struct Left { o: Obj, entry: ichor.access.Entry, parent: ichor.core.NodeId, box: ichor.Rect }
 
 priv fn access_with<R>(h: u64, f: (mut MacAccess) -> R from { f }) -> R { std.hot.with_box_mut<MacAccess, R>(h, f) }
 
@@ -188,6 +198,7 @@ priv fn mac_access_close(slot: u64, view: Obj) needs { Cocoa } {
     let a = std.hot.box_into_inner<MacAccess>(h)
     for o in a.objects { if o is .Some(o) { access_drop(slot, o) } }
     for (_, o) in a.stand_ins { access_drop(slot, o) }
+    if a.left is .Some(l) { access_drop(slot, l.o) }
 }
 
 /// Takes in what changed and tells the tools about it.
@@ -202,6 +213,7 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
         out
     }
     for id in closing { access_post(access_object(h, id), "AXMenuClosed") }
+    let left: Option<Left> = access_with(h) { mut a => access_leaves(a, changes) }
     let gone: Vec<Obj> = access_with(h) { mut a => access_take_gone(mut a, changes) }
     let notices: Vec<ichor.access.Notice> = access_with(h) { mut a =>
         a.mirror.apply(changes)
@@ -211,7 +223,19 @@ priv fn mac_access_publish(slot: u64, view: Obj, changes: ichor.access.Changes) 
         }
         a.mirror.notices.clone()
     }
+    if notices.any({ n => n is .Focused(_) }) {
+        let until = mac_now() + BEFORE_ARRANGED
+        let before: Option<Left> = access_with(h) { mut a =>
+            a.follows = until
+            // When what was around it is gone too, as with a dialog, VoiceOver finds the way by itself. An element that then
+            // still answers would lead it to the buttons of the window.
+            let stays = if left is .Some(l) { a.mirror.contains(l.parent) } else { false }
+            std.mem.replace(mut a.left, if stays { left.clone() } else { .None })
+        }
+        if before is .Some(l) { gone.push(l.o) }
+    }
     for o in gone {
+        if access_left(o).is_some() { continue }
         CocoaAccess.announce(o, SAY_GONE)
         access_drop(slot, o)
     }
@@ -263,13 +287,18 @@ priv fn access_post(o: Obj, what: str) needs { Cocoa, CocoaAccess } { CocoaAcces
 /// so the question comes this much later, in nanoseconds.
 priv const BEFORE_ASKING: u64 = 400_000_000
 
+/// After the focus moved, a tool has this long to look up the new one before it hears that the layout changed, in nanoseconds.
+/// VoiceOver does it within a few milliseconds. The limit is for tools that never do.
+priv const BEFORE_ARRANGED: u64 = 100_000_000
+
 /// Tells the tools which windows have another layout, once the program is done with what happened, and then what
 /// alerts say.
 ///
 /// When the layout changes, VoiceOver looks for the element under its cursor. If that is gone, it goes to one next to
 /// it and brings its window to the front. So when the user answers a question and the program then raises another
 /// window, VoiceOver has to hear of that window first, or it takes the user back. If the element is still there,
-/// VoiceOver may read it again, and that would cut off an alert that came before.
+/// VoiceOver may read it again, and that would cut off an alert that came before. After a move of the focus this waits until
+/// a tool has looked up the new one: before that, VoiceOver's cursor is still on the old element.
 priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
     let from = mac_with(slot) { mut s => s.tells }
     if from == NEVER || mac_now() < from { return }
@@ -280,6 +309,11 @@ priv fn mac_access_tell(slot: u64) needs { Cocoa, CocoaAccess } {
         let .Some((window, view)) = there else { continue }
         let h = access_handle(view)
         if h == 0 { continue }
+        let follows = access_with(h) { mut a => a.follows }
+        if mac_now() < follows {
+            mac_with(slot) { mut s => s.tells = std.num.min(s.tells, follows) }
+            continue
+        }
         let (arranged, says) = access_with(h) { mut a => (std.mem.replace(mut a.arranged, false), std.mem.take(mut a.says)) }
         // AppKit drops what is posted on a view that is no element itself.
         if arranged { CocoaAccess.announce(window, SAY_ARRANGED) }
@@ -305,6 +339,20 @@ priv fn access_is_open(h: u64, id: ichor.core.NodeId) -> bool { access_with(h) {
 /// Tells about a node only if it has an object. Without one, no tool ever heard what is different now.
 priv fn access_tell(h: u64, id: ichor.core.NodeId, what: u32) needs { CocoaAccess } {
     if access_known(h, id) is .Some(o) { CocoaAccess.announce(o, what) }
+}
+
+/// The element that has the focus, if `changes` takes its node away.
+priv fn access_leaves(a: MacAccess, changes: ichor.access.Changes) -> Option<Left> {
+    let id = a.mirror.focused()
+    if !changes.gone.any({ g => g == id }) { return .None }
+    if access_find(a, id) is .Some(o) { .Some(Left { o, entry: a.mirror.entry(id).to_owned(), parent: a.mirror.parent(id), box: a.mirror.frame(id) }) } else { .None }
+}
+
+/// What `o` was, if it is the element that lost the focus last.
+priv fn access_left(o: Obj) -> Option<Left> needs { Cocoa } {
+    let h = access_handle(o)
+    if h == 0 { return .None }
+    access_with(h) { mut a => if a.left is .Some(l) && l.o == o { .Some(l.clone()) } else { .None } }
 }
 
 priv fn access_take_gone(mut a: MacAccess, changes: ichor.access.Changes) -> Vec<Obj> {
@@ -363,8 +411,8 @@ priv fn access_node(o: Obj) -> Option<(u64, ichor.core.NodeId)> needs { Cocoa } 
 }
 
 priv fn access_entry(o: Obj) -> Option<ichor.access.Entry> needs { Cocoa } {
-    let .Some((h, id)) = access_node(o) else { return .None }
-    .Some(access_with(h) { mut a => a.mirror.entry(id).to_owned() })
+    if access_node(o) is .Some((h, id)) { return .Some(access_with(h) { mut a => a.mirror.entry(id).to_owned() }) }
+    if access_left(o) is .Some(l) { .Some(l.entry.clone()) } else { .None }
 }
 
 /// The objects in a node, as an autoreleased `NSArray`.
@@ -475,6 +523,14 @@ pub fn mac_access_view_children(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 pub fn mac_access_view_focused(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa } {
         let h = access_listen(this)
+        if h != 0 && access_with(h, { mut a => std.mem.replace(mut a.follows, 0) }) != 0 {
+            // `mac_access_tell` can go on.
+            let nudge: Option<(Obj, Obj)> = mac_with(mac_slot(this)) { mut s =>
+                s.tells = 0
+                mac_needs_nudge(mut s)
+            }
+            if nudge is .Some(n) { Cocoa.post_event(n.0, n.1, false) }
+        }
         .Some(if h == 0 { this } else { access_object(h, access_with(h) { mut a => a.mirror.focused() }) })
     }
 }
@@ -504,9 +560,11 @@ pub fn mac_access_role(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 }
 
 priv fn access_role(this: Obj) -> Option<Obj> needs { Cocoa, AccessNames, std.Unsafe } {
-    let (.Some((h, id)), .Some(e)) = (access_node(this), access_entry(this)) else { return .None }
-    if access_with(h, { mut a => a.mirror.is_menu(id) }) { return .Some(AccessNames.menu().read()) }
-    if access_with(h, { mut a => a.mirror.is_entry(id) }) { return .Some(AccessNames.menu_item().read()) }
+    let .Some(e) = access_entry(this) else { return .None }
+    if access_node(this) is .Some((h, id)) {
+        if access_with(h, { mut a => a.mirror.is_menu(id) }) { return .Some(AccessNames.menu().read()) }
+        if access_with(h, { mut a => a.mirror.is_entry(id) }) { return .Some(AccessNames.menu_item().read()) }
+    }
     let name = match e.role {
         .Window | .Group => if e.clips { AccessNames.scroll_area() } else { AccessNames.group() }
         // In an `AXList` VoiceOver keeps to the parts it found at first. When a row grew, it goes to nothing new or moved,
@@ -759,12 +817,16 @@ pub fn mac_access_set_focused(this: Obj, cmd: objc.ObjcSel, on: bool) {
 @c_fn("ichor_mac_access_parent")
 pub fn mac_access_parent(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
     provide { Cocoa, CocoaAccess } {
-        let .Some((h, id)) = access_node(this) else { return .None }
-        if access_lacks_cells(h, access_parent(h, id)) { return .Some(access_stand_in(h, access_parent(h, id))) }
-        let up = access_object(h, access_parent(h, id))
+        let h = access_handle(this)
+        if h == 0 { return .None }
+        let id: Option<ichor.core.NodeId> = if access_node(this) is .Some((_, id)) { .Some(access_parent(h, id)) } else if access_left(this) is .Some(l) { .Some(l.parent) } else { .None }
+        let .Some(id) = id else { return .None }
+        if !access_with(h, { mut a => a.mirror.contains(id) }) { return .None }
+        if access_lacks_cells(h, id) { return .Some(access_stand_in(h, id)) }
+        let up = access_object(h, id)
         // A tool finds the window around the view, and not the view. With the view as the parent, VoiceOver takes what
         // is in the window for the content of something that it cannot leave.
-        if access_parent(h, id) == access_with(h, { mut a => a.mirror.root() }) { CocoaAccess.found_around(up) } else { .Some(up) }
+        if id == access_with(h, { mut a => a.mirror.root() }) { CocoaAccess.found_around(up) } else { .Some(up) }
     }
 }
 
@@ -789,8 +851,10 @@ pub fn mac_access_window(this: Obj, cmd: objc.ObjcSel) -> Option<Obj> {
 @c_fn("ichor_mac_access_frame")
 pub fn mac_access_frame(this: Obj, cmd: objc.ObjcSel) -> objc.CgRect {
     provide { Cocoa, CocoaAccess } {
-        let .Some((h, id)) = access_node(this) else { return objc.CgRect.zero() }
-        let r = access_with(h) { mut a => a.mirror.frame(id) }
+        let h = access_handle(this)
+        if h == 0 { return objc.CgRect.zero() }
+        let r: Option<ichor.Rect> = if access_node(this) is .Some((_, id)) { .Some(access_with(h) { mut a => a.mirror.frame(id) }) } else if access_left(this) is .Some(l) { .Some(l.box) } else { .None }
+        let .Some(r) = r else { return objc.CgRect.zero() }
         let view = access_with(h) { mut a => a.view }
         let .Some(window) = Cocoa.window(view) else { return objc.CgRect.zero() }
         let rect = objc.CgRect.new(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
