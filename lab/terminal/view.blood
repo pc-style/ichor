@@ -1,0 +1,149 @@
+/// The picture of a terminal. A canvas has what is behind the letters, and each line is a paragraph in front of it.
+namespace lab.terminal
+
+/// What is behind selected letters.
+const SELECTED: ichor.Color = ichor.Color.hex(0x35507a)
+
+/// The terminal, as large as the room for it.
+pub fn terminal(mut ui: ichor.Ui, mut t: Term) fails { ichor.Done } {
+    ui.stack(width: .Fill(1.0), height: .Fill(1.0), pad: ichor.Edges.all(EDGE), fill: t.color(.Default, .Background), cursor: .Some(.Text), ring: ichor.Color {}) { ui =>
+        ui.role(.TextField, "Terminal")
+        ui.focus_on(t.focus)
+        let mac = ui.mac_keys
+        let cell = Cell.of(ui.cell_size(font: .Mono, text_size: 1.0).w, t.size)
+        ui.on_resize() { room => t.fit(room, cell) }?
+        ui.on_active() { active => t.come(active) }?
+        ui.on_wheel() { w => t.turn(w) }?
+        ui.on_key() { k => t.press(k, mac) }?
+        // Elsewhere Ctrl+C stops the program, also while text is selected.
+        if mac && t.selects() { ui.on_copy() { t.selected() }? }
+        ui.on_text(t.caret()) { what => t.hear(what) }?
+        ui.on_pointer() { p => t.point(p) }?
+        let lit = ui.has_focus(ui.here()) && t.active
+        ui.canvas(width: .Fill(1.0), height: .Fill(1.0)) { s => t.paint(mut s, lit) }
+        ui.column(font: .Mono, text_size: t.cell.text, line_height: t.cell.h / t.cell.text, grid: true) { ui =>
+            for row in 0..t.shown.rows.len() {
+                ui.keyed(row) { ui => ui.row(height: .Fixed(t.cell.h)) { ui => t.say_line(mut ui, row, lit) } }
+            }
+        }
+        if !t.composed.is_empty() {
+            let at = t.caret()
+            ui.column(pad: ichor.Edges { left: at.x - EDGE, top: at.y - EDGE }) { ui =>
+                ui.text(t.composed, font: .Mono, text_size: t.cell.text, line_height: t.cell.h / t.cell.text, grid: true, fill: SELECTED, color: t.color(.Default, .Foreground))
+            }
+        }
+    }
+}
+
+/// Where typed text goes, from the corner of the box.
+fn Term.caret(t: Term) -> ichor.Rect {
+    let (row, col) = if t.shown.cursor is .Visible { row, col, .. } { (row, col) } else { (0u64, 0u64) }
+    ichor.Rect { x: EDGE + col.to_f32() * t.cell.w, y: EDGE + row.to_f32() * t.cell.h, w: 1.0, h: t.cell.h }
+}
+
+priv fn Term.color(t: Term, c: vt.Color, plain: vt.ColorTarget) -> ichor.Color {
+    let own = match c { .Default => t.screen.palette_color(plain), .Indexed(i) => t.screen.palette_color(.Palette(i)), .Rgb { r, g, b } => vt.Rgb.new(r, g, b) }
+    ichor.Color.rgba8(own.r, own.g, own.b, 255)
+}
+
+/// The colors of letters and of what is behind them.
+priv fn Term.inks(t: Term, s: vt.Style) -> (ichor.Color, ichor.Color) {
+    let ink = t.color(s.fg(), .Foreground)
+    let back = t.color(s.bg(), .Background)
+    if s.has_attr(vt.ATTR_REVERSE) != t.screen.modes().reverse_video { std.mem.swap(mut ink, mut back) }
+    if s.has_attr(vt.ATTR_HIDDEN) { ink = back }
+    if s.has_attr(vt.ATTR_DIM) { ink = ink.with_alpha(0.6) }
+    (ink, back)
+}
+
+/// Paints what is behind the letters: colors, the selection, the cursor and lines under them.
+priv fn Term.paint(t: Term, mut s: ichor.scene.Scene, lit: bool) {
+    let (_, plain) = t.inks(vt.Style.default())
+    if t.screen.modes().reverse_video { s.box(ichor.Rect { w: s.size.w, h: s.size.h }, plain) }
+    let first = t.first_row()
+    for row in 0..t.shown.rows.len() {
+        for r in t.shown.rows[row].runs {
+            let (ink, back) = t.inks(r.style)
+            let box = t.cells(row, r.start_col, r.end_col)
+            if back != plain { s.box(box, back) }
+            if !(r.style.underline() is .None) { s.box(ichor.Rect { y: box.y + t.cell.under, h: t.cell.thick, ..box }, if r.style.underline_color() is .Default { ink } else { t.color(r.style.underline_color(), .Foreground) }) }
+            if r.style.has_attr(vt.ATTR_STRIKE) { s.box(ichor.Rect { y: box.y + (t.cell.h * 0.55).round(), h: t.cell.thick, ..box }, ink) }
+        }
+        if t.screen.selection() is .Some(sel) {
+            let (a, z) = sel.ordered()
+            let at = first + row
+            if at >= a.abs_row && at <= z.abs_row {
+                s.box(t.cells(row, if at == a.abs_row { a.col } else { 0 }, if at == z.abs_row { z.col + 1 } else { t.screen.cols() }), SELECTED)
+            }
+        }
+    }
+    if t.shown.cursor is .Visible { row, col, shape, .. } {
+        let box = t.cells(row, col, col + t.width_at(row, col))
+        let ink = t.color(.Default, .Cursor)
+        match shape {
+            .Bar => s.box(ichor.Rect { w: 2.0, ..box }, ink)
+            .Underline => s.box(ichor.Rect { y: box.y + box.h - 2.0, h: 2.0, ..box }, ink)
+            .Block => if !lit { s.quad(.window(), ichor.scene.Quad { border: ichor.scene.Edges.all(1.0), border_color: ink, ..ichor.scene.Quad.at(box) }) } else { s.box(box, ink) }
+        }
+    }
+}
+
+priv fn ichor.scene.Scene.box(mut s: ichor.scene.Scene, at: ichor.Rect, color: ichor.Color) {
+    s.quad(.window(), ichor.scene.Quad { fill: .Solid(color), ..ichor.scene.Quad.at(at) })
+}
+
+/// The box of the cells from one column to another.
+priv fn Term.cells(t: Term, row: u64, from: u64, to: u64) -> ichor.Rect {
+    ichor.Rect { x: from.to_f32() * t.cell.w, y: row.to_f32() * t.cell.h, w: (to - from).to_f32() * t.cell.w, h: t.cell.h }
+}
+
+priv fn Term.width_at(t: Term, row: u64, col: u64) -> u64 { if t.screen.cell(row, col).width() is .Wide { 2 } else { 1 } }
+
+/// Says the letters of one line. Plain ones go together. Others get a box as wide as the terminal thinks that they are, so
+/// that a letter which Ichor takes for wider moves nothing behind it.
+priv fn Term.say_line(t: Term, mut ui: ichor.Ui, row: u64, lit: bool) {
+    let n = t.shown.rows[row].runs.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        if !t.shown.rows[row].runs[i].pinned { while j < n && !t.shown.rows[row].runs[j].pinned { j += 1 } }
+        let from = t.shown.rows[row].runs[i].start_col
+        let to = t.shown.rows[row].runs[j - 1].end_col
+        ui.keyed(from) { ui =>
+            ui.paragraph(width: .Fixed((to - from).to_f32() * t.cell.w)) { ui => for k in i..j { t.say_run(mut ui, row, k, lit) } }
+        }
+        i = j
+    }
+}
+
+/// The letter in a filled cursor has the color of an empty screen, which stands out from the cursor whatever is behind the
+/// letter.
+priv fn Term.say_run(t: Term, mut ui: ichor.Ui, row: u64, k: u64, lit: bool) {
+    let r = t.shown.rows[row].runs[k]
+    let (ink, _) = t.inks(r.style)
+    let weight: u32 = if r.style.has_attr(vt.ATTR_BOLD) { 700 } else { 400 }
+    let at: Option<u64> = if lit && t.shown.cursor is .Visible { row: y, col, shape: .Block, .. } && y == row && col >= r.start_col && col < r.end_col { .Some(col - r.start_col) } else { .None }
+    let .Some(at) = at else { return ui.span(r.text, color: ink, weight: weight) }
+    // In a run of plain letters each is one byte. In another one all have the same width.
+    let (from, to) = if r.pinned { letter(r.text, at, (r.end_col - r.start_col)) } else { (at, at + 1) }
+    ui.span(r.text[..from], color: ink, weight: weight)
+    ui.span(r.text[from..to], color: t.inks(vt.Style.default()).1, weight: weight)
+    ui.span(r.text[to..], color: ink, weight: weight)
+}
+
+/// The bytes of the letter in cell `at` of a text that takes `cells`.
+priv fn letter(text: str, at: u64, cells: u64) -> (u64, u64) {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    // Letters that are put together from several characters stay together.
+    if n == 0 || cells % n != 0 { return (0, text.len()) }
+    let i: u64 = 0
+    let from: u64 = 0
+    for c in text.chars() {
+        let to = from + (if c < 0x80 { 1u64 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 })
+        if i == at / (cells / n) { return (from, to) }
+        from = to
+        i += 1
+    }
+    (0, text.len())
+}
