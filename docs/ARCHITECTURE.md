@@ -4,7 +4,7 @@ This records what is decided, what is a hypothesis, and what is open.
 
 ## Decided
 
-- Blood 0.0.19 is the only supported compiler.
+- Blood 0.0.21 is the only supported compiler.
 - One workspace with small packages. `ichor.core` holds geometry and identity and depends on nothing.
 - Every subsystem runs headless on Linux. Metal is one backend behind the scene format, checked against a CPU reference renderer.
 - `ichor.tree` matches each view run against the retained nodes by parent and key. An unchanged run costs about 8 to 15 ns per node (`lab/tree_cost`).

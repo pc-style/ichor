@@ -2,7 +2,7 @@
 
 A GPU-accelerated native UI framework for [Blood](https://github.com/anomalyco/blood), written in Blood. The docs are at **[ichor.pcstyle.dev](https://ichor.pcstyle.dev)**.
 
-It has text fields, a code editor, long lists, tables, trees, menus, dialogs and VoiceOver support. It is early: windows open only on a Mac with Apple silicon, Blood 0.0.19 is the only supported compiler, and an app takes in Ichor as a [Git submodule](docs/GUIDE.md#set-up). [What Ichor cannot do yet](docs/GUIDE.md#what-ichor-cannot-do-yet) has the whole list.
+It has text fields, a code editor, long lists, tables, trees, menus, dialogs and VoiceOver support. It is early: windows open only on a Mac with Apple silicon, Blood 0.0.21 is the only supported compiler, and an app takes in Ichor as a [Git submodule](docs/GUIDE.md#set-up). [What Ichor cannot do yet](docs/GUIDE.md#what-ichor-cannot-do-yet) has the whole list.
 
 ![A list of books with a text field and an open menu](lab/guide/books.png)
 
