@@ -13,7 +13,7 @@ const SOURCE = "https://github.com/pc-style/ichor";
 // The heading in the guide, the address of its page, and what search engines and agents read about it.
 const PAGES = [
   ["What Ichor cannot do yet", "limits", "What is missing in this early version of Ichor: platforms, picture formats, controls and checks on real hardware."],
-  ["Set up", "set-up", "Install Blood 0.0.19, add Ichor to your repository as a Git submodule, and run the first tests."],
+  ["Set up", "set-up", "Install Blood 0.0.21, add Ichor to your repository as a Git submodule, and run the first tests."],
   ["1. Open a window", "window", "The smallest Ichor app: a view, which is an ordinary function, and a main that opens it in a Mac window."],
   ["2. Change the state in a handler", "state", "Keep the app's data in one struct and change it in the block after a button. Ichor draws the result by itself."],
   ["3. Test it with clicks", "tests", "Test an Ichor app without a window, also on Linux, by naming controls the way a screen reader does."],
