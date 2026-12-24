@@ -12,9 +12,7 @@ pub enum Job {
     Read(str)
     /// What has become of the open files.
     Check(Vec<Known>)
-    /// `stamp` comes back with the answer. With `seen`, nothing is written if the file says something else by now, and
-    /// without `unlock` nothing is written into a file that the user may only read.
-    Write { path: str, text: str, stamp: u64, seen: Option<u64>, unlock: bool }
+    Write(ichor.file.Write)
 }
 
 pub enum Reply {
@@ -24,22 +22,10 @@ pub enum Reply {
     Followed(Vec<(u64, Folder)>)
     Read(Result<File, str>)
     Checked(Vec<News>)
-    /// The stamp of the text, and what `File.seen` is now.
-    Wrote(Result<(u64, u64), Trouble>)
+    Wrote(Result<ichor.file.Wrote, ichor.file.Problem>)
 }
 
-/// Why the text of a tab is not in its file.
-@derive(Eq, Hash)
-enum Trouble {
-    Locked
-    /// Somebody else has written into the file.
-    Changed
-    /// The file is gone, or there is no text in it any more.
-    Lost(str)
-    Failed(str)
-}
-
-/// A file as it was read. `seen` names what it said.
+/// A file as it was read. `seen` names what it said, as in `ichor.file.TextFile`.
 pub struct File { text: ichor.edit.Document, seen: u64 }
 
 /// What is in a folder, folders first.
@@ -59,7 +45,7 @@ fn work(move job: Job, stop: std.tasks.CancelSource) -> Reply needs { std.sys.Fs
         .Follow(folders) => .Followed(follow(folders, stop))
         .Read(path) => .Read(read(path))
         .Check(files) => .Checked(check(files, stop))
-        .Write { path, text, stamp, seen, unlock } => .Wrote(match write(path, text, seen, unlock) { .Ok(now) => .Ok((stamp, now)), .Err(why) => .Err(why) })
+        .Write(w) => .Wrote(w.run() catch { std.sys.IoError { .. } => .Err(.Failed("Could not save ${name_of(w.path)}.")) })
     }
 }
 
@@ -99,40 +85,9 @@ fn read(path: str) -> Result<File, str> needs { std.sys.Fs } {
     try {
         let text = std.sys.Fs.read_text(path)?
         if text.len() > LONGEST { return .Err("${name_of(path)} is too large.") }
-        .Ok(File { text: ichor.edit.Document.new(text, language: std.path.extension(path) ?? ""), seen: name_text(text) })
+        .Ok(File { text: ichor.edit.Document.new(text, language: std.path.extension(path) ?? ""), seen: ichor.file.name_text(text) })
     } catch {
         std.Malformed { .. } => .Err("${name_of(path)} is no text.")
         std.sys.IoError { kind, .. } => .Err(if kind is .NotFound { "${name_of(path)} was moved or deleted." } else { "Could not read ${name_of(path)}." })
     }
-}
-
-/// Never 0, which stands for a file that was not read yet.
-fn name_text(text: str) -> u64 { Hash.hash(text) | 1 }
-
-/// Whether the file is there and the user may not write into it. Then `replace` would still put another in its place.
-priv fn is_locked(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let file = std.sys.Fs.open(path, .WriteOnly)?
-        std.sys.Fs.close(move file)?
-        false
-    } catch { std.sys.IoError { kind, .. } => kind is .Denied }
-}
-
-/// Returns what `File.seen` is now. A file can be locked and changed. The lock comes first, because the user allows that
-/// once for the tab, and the other for one save.
-fn write(path: str, text: str, seen: Option<u64>, unlock: bool) -> Result<u64, Trouble> needs { std.sys.Fs } {
-    if !unlock && is_locked(path) { return .Err(.Locked) }
-    // A file that is gone, or that is no text any more, is another matter: what is there cannot be read again.
-    let now: Option<str> = try std.sys.Fs.read_text(path)
-    if seen is .Some(old) && now is .Some(there) && name_text(there) != old { return .Err(.Changed) }
-    replace(path, text) catch { std.sys.IoError { .. } => return .Err(.Failed("Could not save ${name_of(path)}.")) }
-    .Ok(name_text(text))
-}
-
-/// Puts a text into a file. Whatever goes wrong, the file has all of the old text or all of the new one. It keeps its
-/// mode, and behind a link it is the file that changes. A new file gets the usual mode, while `Fs.write` would make one
-/// that only its owner can read.
-fn replace(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let (file, bytes) = (std.sys.Fs.resolve(path)?, std.bytes.of_str(text))
-    if std.sys.Fs.exists(file)? { std.sys.Fs.write(file, bytes)? } else { std.sys.Fs.write_durable(file, bytes, .Stable)? }
 }
