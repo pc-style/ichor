@@ -51,6 +51,12 @@ test "a press with Option adds a caret, and another one there takes it away" {
     assert d.all() == [(6, 6), (8, 10)] && d.marked() == [(0.0, 30.0, 10.0)] && d.all_drawn() == [(10.0, 15.0)]
     d.alt_click(5.0, 3.0, 2)
     assert d.all() == [(6, 6), (8, 10), (0, 3)]
+    // Option need not stay down.
+    d.me.body.place(1)
+    for (kind, mods) in [(ichor.event.PointerKind.Down { button: .Left, clicks: 1 }, ALT), (.Move, ichor.event.Mods {}), (.Up { button: .Left }, ichor.event.Mods {})] {
+        d.send(.Pointer(ichor.event.Pointer { kind, at: ichor.Point { x: box.x + (if kind is .Move { 10.0 } else { 0.0 }), y: box.y + 33.0 }, mods }))
+    }
+    assert d.all().len() == 2 && d.all()[0] == (1, 1) && d.all()[1].0 == 8
     d.click(5.0, 3.0)
     assert d.all() == [(1, 1)]
 }
@@ -87,6 +93,15 @@ test "Escape closes the box of a note, then goes back to one caret, and only the
         assert d.ui.focused() == d.ui.find(.Button, "Done")
         d.click(0.0, 3.0)
     }
+    // The Escape that closes a box, with one caret too.
+    let was = d.me.body.read()
+    assert d.me.body.go_to_note()
+    d.ui.build(mut d.me, note)
+    assert d.ui.outline().contains("Here")
+    d.press(.Escape)
+    assert !d.ui.outline().contains("Here")
+    d.press(.Tab)
+    assert d.ui.focused() == .Some(d.editor()) && d.me.body.read() != was
 }
 
 test "unfinished text is at the newest caret, and the finished word goes in at all of them, to be undone at once" {
@@ -106,6 +121,128 @@ test "unfinished text is at the newest caret, and the finished word goes in at a
     assert d.me.body.read() == "a日b c日d日 ab"
     d.ask("z")
     assert d.me.body.read() == "ab cd ab" && d.all() == [(4, 4), (5, 5), (1, 1)]
+}
+
+test "Copy, Cut and Paste are for all carets, and a paste with a line for each goes to them in the order of the text" {
+    let d = on_linux("one two\none\nx")
+    d.click(0.0, 18.0)
+    d.ask("d")
+    d.ask("d")
+    d.alt_click(5.0, 33.0)
+    assert d.all() == [(8, 11), (0, 3), (13, 13)]
+    d.ask("c")
+    assert d.ui.copied == .Some("one\none")
+    d.ui.copied = .None
+    d.ask("x")
+    assert d.ui.copied == .Some("one\none") && d.me.body.read() == " two\n\nx"
+    // Nothing is selected now, so Copy is for whoever is around, as with one caret.
+    d.ui.copied = .None
+    d.ask("c")
+    assert d.ui.copied is .None
+    d.ask("v")
+    assert d.ui.wants_paste
+    d.send(.Paste("1\r\n2\r\n3"))
+    assert d.me.body.read() == "1 two\n2\nx3"
+    d.ask("z")
+    d.send(.Paste("1\n2"))
+    assert d.me.body.read() == "1\n2 two\n1\n2\nx1\n2"
+    d.ask("z")
+    d.ask("z")
+    assert d.me.body.read() == "one two\none\nx" && d.all() == [(8, 11), (0, 3), (13, 13)]
+}
+
+test "a tool hears of the newest selection, and one that it makes is the only one" {
+    let d = on_linux("one two\none")
+    d.click(0.0, 3.0)
+    d.ask("d")
+    d.ask("d")
+    let id = d.editor()
+    assert d.all().len() == 2 && d.ui.access(id.slot).selection == ichor.access.Selection { anchor: 8, caret: 11 }
+    d.send(.Access(.Act { node: id, action: .Caret(ichor.access.Selection { anchor: 4, caret: 7 }) }))
+    assert d.all() == [(4, 7)]
+}
+
+@derive(Copy, Hash, ichor.Action)
+priv enum Own { Copies }
+
+priv fn with_key(mut ui: ichor.Ui, mut me: Note) {
+    try {
+        ui.column() { ui =>
+            ui.on_action(Own.Copies) { me.sent += 1 }?
+            ui.editor("Note", mut me.body, focus: true, style: ichor.Style { height: .Fixed(60.0) })?
+        }
+    } catch { ichor.Done {} => {} }
+}
+
+test "an app that binds the key for the next place has it to itself" {
+    let (ui, me) = (ichor.Ui.new(WINDOW, 1.0, false), Note { body: ichor.edit.Document.new("one one") })
+    let k = ichor.event.Key { down: true, name: .Char, base: "d", mods: ichor.event.Mods { ctrl: true } }
+    ui.build(mut me, with_key)
+    ui.handle(mut me, 0, key(k), with_key)
+    assert me.body.selected() == (0, 3)
+    ui.bind([ichor.input.Stroke { key: .Char('d'), mods: k.mods }], Own.Copies)
+    ui.handle(mut me, 0, key(k), with_key)
+    assert me.sent == 1 && me.body.carets().len == 1
+}
+
+test "a caret that is not the newest shows where it is as soon as it moves" {
+    let d = on_linux("abc\ndef")
+    for at in [1u32, 2] {
+        d.ui.dirty = false
+        d.me.body.place(at)
+        d.me.body.place(5, add: true)
+        d.ui.build(mut d.me, note)
+        assert d.ui.dirty && d.all_drawn() == [(at.to_f32() * 5.0, 0.0), (5.0, 15.0)]
+    }
+}
+
+test "all carets blink together, also while the newest is out of sight" {
+    let d = on_linux(numbered(100))
+    d.me.body.place(0)
+    d.me.body.place(3, add: true)
+    d.me.body.place(d.me.body.text().line_start(80), add: true)
+    d.ui.build(mut d.me, note)
+    d.send(.Wheel(ichor.event.Wheel { at: ichor.Point { x: 10.0, y: 10.0 }, dx: 0.0, dy: 5000.0, unit: .Points, phase: .Notch }))
+    assert d.seen()[0] == (0.0, "0") && d.all_drawn() == [(0.0, 0.0), (5.0, 15.0)]
+    for shown in [0u64, 2, 0] {
+        d.now = d.ui.next_wake() ?? 0
+        d.ui.wake(mut d.me, d.now, note)
+        assert d.all_drawn().len() == shown
+    }
+}
+
+test "how far from the left the carets want to be is part of what is kept" {
+    let (moved, put) = (on_linux("abcdef\na\nb\nabcdef"), on_linux("abcdef\na\nb\nabcdef"))
+    moved.me.body.place(5)
+    moved.me.body.place(8, add: true)
+    moved.ui.build(mut moved.me, note)
+    moved.press(.Down)
+    put.me.body.place(8)
+    put.me.body.place(10, add: true)
+    put.ui.build(mut put.me, note)
+    // They look alike, and the next Down takes them to different places.
+    assert moved.all() == put.all() && moved.ui.kept() != put.ui.kept()
+    moved.press(.Left)
+    put.press(.Left)
+    assert moved.all() == put.all() && moved.ui.kept() == put.ui.kept()
+}
+
+test "all carets select up to the end of the text, and are one then" {
+    let d = on_linux("abc\ndef\nghi")
+    d.me.body.place(1)
+    d.me.body.place(5, add: true)
+    d.press(.End, ichor.event.Mods { ctrl: true, shift: true })
+    assert d.all() == [(1, 11)]
+}
+
+test "Escape goes back to the first caret also when that is out of sight" {
+    let d = on_linux(numbered(100))
+    d.click(3.0, 3.0)
+    d.me.body.place(d.me.body.text().line_start(80), add: true)
+    d.ui.build(mut d.me, note)
+    assert !d.seen().contains((0.0, "0"))
+    d.press(.Escape)
+    assert d.seen()[0] == (0.0, "0") && d.all().len() == 1 && d.all_drawn().len() == 1
 }
 
 /// The document of one caret, and the same with several, while keys move them.
