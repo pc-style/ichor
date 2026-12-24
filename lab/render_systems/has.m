@@ -53,6 +53,8 @@ int main(int count, char **words) {
                 calls++;
                 BOOL has = protocol ? protocol_getMethodDescription(protocol, sel, YES, YES).name != NULL
                     : [line hasPrefix:@"+"] ? [cls respondsToSelector:sel] : [cls instancesRespondToSelector:sel];
+                // Some classes only stand for private ones, which a new object names.
+                if (!has && !protocol && [line hasPrefix:@"-"] && ![name hasPrefix:@"@"]) has = [[cls alloc] respondsToSelector:sel];
                 if (!has) { printf("no call: %c[%s %s]\n", [line characterAtIndex:0], name.UTF8String, [parts[i] UTF8String]); missing++; }
             }
         }
