@@ -41,7 +41,7 @@ export default defineConfig({
     llmsTxt: {
       details: [
         "When to use Ichor: reach for it when someone writes a native Mac app in the language Blood and wants GPU rendering, long lists, a code editor, tables, trees, menus or VoiceOver without a WebView. Its tests also run on Linux.",
-        "When not to use it: for apps on Windows, for windows on Linux, for iOS or the web, or in any language other than Blood 0.0.19.",
+        "When not to use it: for apps on Windows, for windows on Linux, for iOS or the web, or in any language other than Blood 0.0.21.",
         `Install it as a Git submodule: \`git submodule add ${REPO}.git ichor\`. It cannot be a Git dependency, because Blood refuses \`std.Unsafe\` to fetched packages. The page Set up has every step, and What Ichor cannot do yet lists the limits to check first.`,
       ].join("\n\n"),
     },
@@ -49,7 +49,7 @@ export default defineConfig({
   },
   seo: {
     organization: { name: "Ichor", logo: "/icon.svg", sameAs: [REPO] },
-    software: { license: "MIT", operatingSystem: "macOS", softwareRequirements: "Blood 0.0.19, Apple silicon", downloadUrl: REPO, installUrl: "https://ichor.pcstyle.dev/guide/set-up", price: 0, sameAs: [REPO] },
+    software: { license: "MIT", operatingSystem: "macOS", softwareRequirements: "Blood 0.0.21, Apple silicon", downloadUrl: REPO, installUrl: "https://ichor.pcstyle.dev/guide/set-up", price: 0, sameAs: [REPO] },
   },
   deployment: cloudflare({ site: "https://ichor.pcstyle.dev" }),
 });

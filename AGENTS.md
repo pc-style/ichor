@@ -4,7 +4,7 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 
 ## Toolchain
 
-- Blood is pinned to `0.0.19`. `.agents/setup` installs it with Clang 19 and puts `blood` on `PATH`.
+- Blood is pinned to `0.0.21`. `.agents/setup` installs it with Clang 19 and puts `blood` on `PATH`.
 - Reference sources are in `~/ref/{blood,gpui,rune}` at pinned commits. Cite them as `gpui/crates/gpui/src/window.rs:120`.
 - Read `~/ref/blood/skills/blood/SKILL.md` before writing Blood, and `references/{language,errors,traps}.md` beside it when the compiler refuses something. `blood guide TOPIC` works offline.
 - Inner loop: `blood test pkg/NAME`. Before each push: `blood check && blood test`, which must both pass.
@@ -29,7 +29,8 @@ Ichor is a GPU-accelerated native UI framework written in Blood, an alternative 
 
 - In generic code, call a trait method by its trait: `Measure.width(m, ..)`, not `m.width(..)`. A dot call becomes ambiguous as soon as any trait in the workspace has a method of that name, also in a package you do not depend on.
 - `blood check` does not find everything that a build does. Run `blood test` too.
-- The user runs the tests on a Mac, where shortcuts use Cmd instead of Ctrl. A test that presses one says which: `Ui.new(size, 1.0, false)` for Ctrl, `true` for Cmd.
+- The user runs the tests on a Mac, where shortcuts use Cmd instead of Ctrl. A test that presses one says which: `Ui.new(size, 1.0, false)` for Ctrl, `true` for Cmd. Setting `mac_keys` later is not enough, because `Ui.new` binds Copy and Undo.
+- Two calls on one source line share a site on Linux and not on a Mac. A test that needs one site puts both into an `@inline` function with a `@caller` site.
 
 ## Hot loops
 
