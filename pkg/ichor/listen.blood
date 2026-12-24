@@ -1,5 +1,5 @@
-/// Handlers for keys, text, the pointer and the wheel. Each runs in the container that it is called in, and ends
-/// the pass like `on_click`.
+/// Handlers for keys, text, the pointer, the wheel and the size. Each runs in the container that it is called in, and
+/// ends the pass like `on_click`.
 ///
 /// ```text
 /// ui.row() { ui =>
@@ -7,6 +7,7 @@
 ///     ui.on_text(caret) { t => line.edit(t) }?
 ///     ui.on_pointer() { p => slider.set(p.at.x) }?
 ///     ui.on_wheel() { w => slider.turn(w) }?
+///     ui.on_resize() { size => slider.fit(size) }?
 /// }
 /// ```
 namespace ichor
@@ -166,6 +167,67 @@ fn Ui.turn_wheel<S: std.Storable>(mut ui: Ui, mut state: S, id: ichor.core.NodeI
     ui.deliver(mut state, id, .Wheel, view)
 }
 
+/// What a node with `on_resize` was told last, and `Ui.run` when it had the handler.
+@derive(Copy)
+struct Sized { node: ichor.core.NodeId, run: u32, told: ichor.Size }
+
+/// How often one container hears of its size in one event.
+priv const SIZE_RUNS: u32 = 4
+
+/// Runs `act` with the room inside the container around this call, and ends the pass. It runs once the room is known,
+/// and again whenever it has changed, before that is drawn. The room is the size without the padding.
+///
+/// This is for what layout cannot do for the view, such as telling a shell how many letters fit into a line. A
+/// container that has no room, or is in a popover or a tooltip that does not show, hears of it when that changes.
+///
+/// What `act` changes can give the container another size. Then `act` runs again, but at most 4 times in one event,
+/// so a view that never comes to rest is drawn as it is by then.
+@inline
+pub fn Ui.on_resize(mut ui: Ui, act: (ichor.Size) -> ()) fails { Done } {
+    let id = ui.tree.current()
+    if ui.pass is .Build { ui.note_sized(id) }
+    if ui.hears(id, .Resize) {
+        act(ui.room(id.slot.to_u64()))
+        ui.done()?
+    }
+}
+
+fn Ui.note_sized(mut ui: Ui, id: ichor.core.NodeId) {
+    for k in 0..ui.sized.len() {
+        if ui.sized[k].node == id {
+            ui.sized[k].run = ui.run
+            return
+        }
+    }
+    ui.sized.push(Sized { node: id, run: ui.run, told: ichor.Size {} })
+}
+
+/// Tells the containers with `on_resize` which room they have, if that is news to them. In each round every one of them
+/// has its turn, so one that never comes to rest does not keep the others from hearing of theirs.
+fn Ui.tell_sizes<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
+    for _ in 0..SIZE_RUNS {
+        let news = false
+        for k in 0..ui.sized.len() {
+            if !ui.has_new_size(k) { continue }
+            let id = ui.sized[k].node
+            ui.sized[k].told = ui.room(id.slot.to_u64())
+            news = true
+            let _ = ui.deliver(mut state, id, .Resize, view)
+            ui.settle_view(mut state, view)
+        }
+        if !news { break }
+    }
+    let run = ui.run
+    ui.sized.retain({ it => it.run == run })
+}
+
+priv fn Ui.has_new_size(ui: Ui, k: u64) -> bool {
+    let it = ui.sized[k]
+    if it.run != ui.run || !ui.tree.contains(it.node) { return false }
+    let room = ui.room(it.node.slot.to_u64())
+    room != it.told && room != ichor.Size {} && !ui.is_hidden(ui.layer_of(it.node.slot))
+}
+
 /// Whether the focus is on the node or inside it. The view runs again when the focus moves.
 pub fn Ui.has_focus(mut ui: Ui, id: ichor.core.NodeId) -> bool {
     if ui.pass is .Build { ui.follows_focus = true }
@@ -196,8 +258,8 @@ fn Ui.note_wants(mut ui: Ui, id: ichor.core.NodeId, bits: u16) {
     ui.wants[i].next |= bits
 }
 
-/// Clicks and actions have none, because `clicks` and `answers` hold them.
-fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256, .Wheel => 2048 } }
+/// Clicks, actions and sizes have none, because `clicks`, `answers` and `sized` hold them.
+fn bit_of(what: Delivery) -> u16 { match what { .Click | .Action => 0, .Caret => 1, .Drop => 2, .Key => 4, .Text => 8, .Pointer => 16, .Dismiss => 32, .Files => 64, .Pick => 128, .Read => 256, .Wheel => 2048, .Resize => 0 } }
 
 /// A container with a handler for one of these can have the focus: `on_text` and `on_pick`.
 const TAKES_FOCUS: u16 = 8 | 128
