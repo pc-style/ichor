@@ -74,7 +74,7 @@ priv enum Pass { Idle, Build, Input }
 
 /// What an input pass delivers to its target. No pass delivers `Read`, which only marks text that can be selected.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Drop, Read }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Drop, Read, Wheel, Resize }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -126,10 +126,11 @@ pub struct Ui {
     priv answers: Vec<Answer>
     /// The action that the pass delivers.
     priv action: Option<ActionCode>
-    /// The key, the text, the press or the selection that the pass delivers.
+    /// The key, the text, the press, the turn of the wheel or the selection that the pass delivers.
     key: ichor.event.Key
     typed: Typed
     press: Press
+    wheel: ichor.event.Wheel
     selects: ichor.access.Selection
     /// By slot: what the node has handlers for, besides clicks and actions. `listeners` are the nodes
     /// that have any in the build that is running, and `listened` those of the last one.
@@ -137,6 +138,8 @@ pub struct Ui {
     priv listeners: Vec<ichor.core.NodeId>
     priv listened: Vec<ichor.core.NodeId>
     priv carets: Vec<Caret>
+    /// The nodes with `on_resize` in the last build.
+    sized: Vec<Sized>
     priv grip: Option<Grip>
     /// The node with an unfinished composition, and its text.
     priv composing: Option<ichor.core.NodeId>
@@ -301,11 +304,13 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         key: ichor.event.Key { down: false, name: .Unknown }
         typed: .Insert("")
         press: Press { kind: .Cancel, button: .Left, at: ichor.Point {}, clicks: 0, mods: ichor.event.Mods {} }
+        wheel: ichor.event.Wheel { at: ichor.Point {}, dx: 0.0, dy: 0.0, unit: .Points, phase: .Notch }
         selects: ichor.access.Selection {}
         wants: [Wants {}]
         listeners: []
         listened: []
         carets: []
+        sized: []
         grip: .None
         composing: .None
         composed: ""
@@ -458,7 +463,8 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
         .Pointer(p) => .Pointer(p)
         .Wheel(w) => .Wheel(w)
         .Compose(c) => .Text(.Compose(c.clone()))
-        .Commit(t) | .Paste(t) => .Text(.Insert(t.clone()))
+        .Commit(t) => .Text(.Insert(t.clone()))
+        .Paste(t) => .Text(.Paste(t.clone()))
         _ => .Nothing
     }, had, view)
     if what is .Pointer(p) {
@@ -519,9 +525,10 @@ fn Ui.follow<S: std.Storable>(mut ui: Ui, mut state: S, news: News, had: Option<
                 .Wheel(w) => {
                     while ui.input.visit() is .Some(v) {
                         if v.phase is .Capture { continue }
-                        if ui.scroll_by(v.node, w) { ui.input.stop() }
+                        if ui.turn_wheel(mut state, v.node, w, view) || ui.scroll_by(v.node, w) { ui.input.stop() }
                         if ui.ends_pointer(v.node) { break }
                     }
+                    if ui.stale { ui.describe(mut state, view) }
                     ui.find_ends(mut state, view)
                 }
                 .Text(t) => ui.type_text(mut state, t, view)
@@ -706,6 +713,7 @@ fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> 
         ui.run_build(mut state, view)
         ui.settle_view(mut state, view)
     }
+    if !ui.sized.is_empty() { ui.tell_sizes(mut state, view) }
     if ui.has_misfit() {
         ui.run_build(mut state, view)
         ui.settle()
@@ -761,6 +769,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.follows_focus = false
     let themed = ui.looks.chosen.is_some()
     ui.looks.asked = false
+    ui.looks.titled = false
     ui.looks.chosen = .None
     ui.looks.lacks = .None
     ui.asking = ui.asking.again()

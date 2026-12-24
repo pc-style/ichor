@@ -1,0 +1,84 @@
+/// The state of a terminal on the main thread: its screen, and what is on its way to the shell.
+namespace lab.terminal
+
+pub struct Term {
+    pub screen: vt.Terminal
+    /// The part of `screen` that shows, as the view draws it.
+    pub shown: vt.Snapshot
+    pub title: str = ""
+    /// The shell is gone.
+    pub ended: bool = false
+    priv read: ichor.work.Fetch<bool> = .Idle
+    priv sent: ichor.work.Fetch<bool> = .Idle
+    /// What the shell has yet to hear. There is one `Send` at a time, or two workers could swap what the user typed.
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv size: Option<pty.WinSize> = .None
+    priv news: Vec<vt.Event> = []
+}
+
+pub fn Term.new(size: pty.WinSize) -> Term {
+    let t = Term { screen: vt.Terminal.new(size.rows.to_u64(), size.cols.to_u64()), shown: vt.Snapshot.empty() }
+    t.show()
+    t
+}
+
+/// Asks for what the terminal needs from the shell. Call it when the program hands out its jobs.
+pub fn Term.ask(mut t: Term, mut asks: ichor.work.Asks<Job>) {
+    if t.ended { return }
+    if !t.read.waiting() { t.read.ask(mut asks, .Read) }
+    if !t.sent.waiting() && (t.size.is_some() || !t.out.is_empty()) {
+        t.sent.ask(mut asks, .Send { size: std.mem.replace(mut t.size, .None), bytes: t.out.view_of().to_vec() })
+        t.out.clear()
+    }
+}
+
+/// Takes in an answer if it is for this terminal, and says whether it was.
+pub fn Term.land(mut t: Term, ticket: ichor.state.Ticket, move answer: Reply) -> bool {
+    match move answer {
+        .Output(bytes) => {
+            if !t.read.land(ticket, true) { return false }
+            t.take_in(bytes)
+            true
+        }
+        .Ended => {
+            if !t.read.land(ticket, true) { return false }
+            t.ended = true
+            true
+        }
+        .Sent => t.sent.land(ticket, true)
+    }
+}
+
+/// Shows what the shell wrote, and answers what it asked the terminal.
+pub fn Term.take_in(mut t: Term, bytes: [u8]) {
+    t.screen.feed(bytes)
+    t.screen.drain_events(mut t.news)
+    for n in move std.mem.replace(mut t.news, []) {
+        match move n {
+            .Reply(answer) => { t.send(answer.view_of()) }
+            .Title(title) => { t.title = move title }
+            _ => {}
+        }
+    }
+    t.show()
+}
+
+/// Types `bytes`.
+pub fn Term.send(mut t: Term, bytes: [u8]) { t.out.push_bytes(bytes) }
+
+/// What the shell has yet to hear.
+pub fn Term.unsent(t: Term) -> str { std.text.from_utf8_lossy(t.out.view_of()) }
+
+/// Gives the terminal another size, and tells the shell.
+pub fn Term.resize(mut t: Term, size: pty.WinSize) {
+    if t.screen.rows() == size.rows.to_u64() && t.screen.cols() == size.cols.to_u64() { return }
+    t.screen.resize(size.rows.to_u64(), size.cols.to_u64())
+    t.size = .Some(size)
+    t.show()
+}
+
+/// Brings `shown` up to date. The view does not do it, because a view only reads the state.
+priv fn Term.show(mut t: Term) {
+    t.screen.snapshot_into(mut t.shown)
+    t.screen.clear_dirty()
+}

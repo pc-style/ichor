@@ -1,0 +1,88 @@
+/// A shell on a pseudo-terminal, and the jobs that carry bytes between it and the screen.
+namespace lab.terminal
+
+/// What one job reads at most, 64 KiB. The next job starts once the main thread has taken that in, so a program that
+/// writes without end waits for the window, and never the window for it.
+const READS: u64 = 65_536
+/// How long a job waits for the shell before it looks whether anybody still wants the answer, 0.1 s.
+const PATIENCE: u64 = 100_000_000
+
+@derive(Eq, Hash)
+pub enum Job {
+    /// Waits until the shell writes.
+    Read
+    /// Tells the shell how large its window is, if that changed, and types `bytes`.
+    Send { size: Option<pty.WinSize>, bytes: Vec<u8> }
+}
+
+pub enum Reply {
+    Output(Vec<u8>)
+    /// The shell is gone, and everything that it wrote has come.
+    Ended
+    Sent
+}
+
+/// Starts `program` in a window of `size`. The workers share it, and a lock in a struct of ours could not cross threads.
+pub fn start(program: str, args: [str], size: pty.WinSize) -> std.sync.Mutex<pty.Pty> needs { pty.PtySys, std.os.Libc, std.sys.Env } fails { std.sys.IoError } {
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "ichor")]
+    // A program that is opened from Finder has none of these, and the shell would then take UTF-8 apart.
+    if std.sys.Env.var("LC_ALL").is_none() && std.sys.Env.var("LC_CTYPE").is_none() && std.sys.Env.var("LANG").is_none() {
+        env.push(("LC_CTYPE", if std.os.macos() { "UTF-8" } else { "C.UTF-8" }))
+    }
+    let p = pty.Pty.spawn(program, args, pty.SpawnOptions { env: .Overlay(move env), size })?
+    let fd = p.wait_handle().as_raw_fd() ?? -1
+    let refused = try { std.os.fcntl_nonblocking(fd, true)?; 0 } catch { std.os.Errno { code } => code }
+    if refused != 0 {
+        let _ = pty.Pty.kill_and_close(move p)
+        fail std.sys.io_of(refused, program)
+    }
+    std.sync.Mutex.new(move p)
+}
+
+/// Hangs up. A shell that does not leave is killed after two seconds, so do this once the window is closed.
+pub fn hang_up(move shell: std.sync.Mutex<pty.Pty>) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    pty.Pty.close(std.sync.Mutex.into_inner(move shell))
+}
+
+/// Carries out a job, on a worker. Only a new size holds the lock, or typing would wait for output.
+pub fn carry_out(shell: std.sync.Mutex<pty.Pty>, move job: Job, stop: std.tasks.CancelSource) -> Reply needs { pty.PtySys, std.os.Libc } {
+    let fd = shell.with({ mut p => p.wait_handle().as_raw_fd() ?? -1 })
+    match move job {
+        .Read => read(fd, stop)
+        .Send { size, bytes } => {
+            // It fails only once the shell has left, and then `Read` says so.
+            if size is .Some(s) { let _ = shell.with({ mut p => try { p.resize(s)?; true } catch { std.sys.IoError { .. } => false } }) }
+            write(fd, bytes, stop)
+            .Sent
+        }
+    }
+}
+
+/// Waits for the first bytes, and then takes what is there without waiting for more.
+priv fn read(fd: i32, stop: std.tasks.CancelSource) -> Reply needs { std.os.Libc } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < READS && !stop.is_cancelled() {
+        let more = try {
+            std.sys.read_fd_within(fd, "the shell", mut got, if got.is_empty() { PATIENCE } else { 0 }, true)? > 0
+        } catch { std.sys.IoError { kind, .. } => (kind is .TimedOut || kind is .WouldBlock) && got.is_empty() }
+        if !more { break }
+    }
+    if got.is_empty() { .Ended } else { .Output(got.view_of().to_vec()) }
+}
+
+/// A program that does not read makes this wait. Nothing is lost, and only typing waits with it.
+priv fn write(fd: i32, bytes: [u8], stop: std.tasks.CancelSource) needs { std.os.Libc } {
+    let done: u64 = 0
+    while done < bytes.len() && !stop.is_cancelled() {
+        let wrote = try { std.os.Libc.write(fd, bytes[done..bytes.len()])? } catch { std.os.Errno { code } => {
+            if code != std.os.EAGAIN && code != std.os.EINTR { return }
+            0
+        } }
+        if wrote > 0 {
+            done += wrote.to_u64()
+            continue
+        }
+        let room = std.os.poll_batch(fd, std.os.POLLOUT)
+        let _ = try { std.os.Libc.poll(mut room, std.ffi.CNfds.from_u64(1), (PATIENCE / 1_000_000).to_i32())? } catch { std.os.Errno { .. } => 0 }
+    }
+}
