@@ -4,7 +4,7 @@ This guide builds a small app from an empty window: a list of books, with a text
 
 ![The finished app: a field for a title, two books, and an open menu](../lab/guide/books.png)
 
-You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
+You should be able to read Blood. You do not need to know Ichor or any other user interface framework. All code here comes from programs in [`lab/guide`](../lab/guide), [`lab/guide_window`](../lab/guide_window), [`lab/guide_files`](../lab/guide_files), [`lab/guide_photo`](../lab/guide_photo) and [`lab/guide_inspect`](../lab/guide_inspect), and [a test keeps it that way](#how-this-page-stays-true).
 
 ## What Ichor cannot do yet
 
@@ -14,19 +14,19 @@ Ichor is an early version, so check this list first.
 - You need access to this repository. Its address asks you to sign in.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks.
-- `ui.editor` has one caret. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
+- `ui.editor` takes several carets, but no drag selects a column of text, and no key puts a caret into the line above or below. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
 - Pictures are PNG or JPEG. A photo straight from an iPhone is usually HEIC, and Ichor does not open it.
 - These controls are ready: text, paragraphs with links, pictures, buttons, checkboxes, switches, radio buttons, tabs, sliders, selects, progress bars, text fields, a text editor, lists, tables, trees, dividers between panes, menus, a palette that finds things by name, popovers, modals and tooltips. Others, such as a date picker, you build yourself.
 - The user can select text in fields, in editors and [where your app allows it](#16-write-text-with-links), but not across the rows of a list, a table or a tree. Outside of fields and editors that takes the pointer, because Shift with the arrow keys does nothing there. A screen reader reads that text, and does not say what is selected.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
-- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says. The app hears nothing of files that are opened with it or dropped on its icon.
+- The `.app` that Ichor makes is not signed with a certificate, so macOS warns everybody who downloads it, as [section 20](#20-build-it-for-others) says.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
 - The menu bar has no Help menu and no list of recent files, and a file dialog cannot be limited to some types of files.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried full screen, several displays or 120 Hz.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://ampcode.com/@pcstyle/ichor ichor
@@ -258,9 +258,13 @@ An editor that fills its window needs no outline to show that it has the focus. 
 
 **For code, set `indent` to what Tab writes**, such as `"    "` or `"\t"`. Tab then moves the selected lines in, Shift+Tab moves them out, and Enter begins the new line as far in as the one before. Without a selection, Tab writes spaces up to the next column. **To leave the editor with the keyboard, press Escape and then Tab** or Shift+Tab. Anything else that the user does there gives Tab back to the text. Nobody can guess that, so say it where your users look for help. `me.text.indent("    ")` does the same as Tab, for a menu.
 
+**The user can write in several places at once.** A click with Option, or Alt on Linux, adds a caret or takes away the one that is there. Cmd+D, or Ctrl+D on Linux, selects the word at the caret, and each further press adds the next place that reads exactly the same. What the user then types, deletes, indents or pastes happens at every caret, and one undo takes it back everywhere. A copy of several selections has a line for each, and a paste with as many lines as there are carets gives one to each. Escape goes back to the first caret before it goes outwards.
+
+For a menu, `me.text.select_next()` does what Cmd+D does. `me.text.place(byte, add: true)` adds a caret, `me.text.carets()` lists them all, and `me.text.selection()` is the newest. That is the one that the view follows and a screen reader hears. If your app binds Cmd+D to an action of its own, the editor does not get it.
+
 `is_saved` compares no text. `mark_saved` notes which text is in the file, by its stamp. After an undo back to that text, "Save" is disabled again. This `save` is done at once, but a real file is written by a job, as in section 11. Then keep the stamp when you ask for the job, and call `mark_saved` with it when the answer lands, because the user may have gone on writing. Section 13 shows how to ask before the window closes: there, `!me.text.is_saved()` says that something is not saved, and `me.text.stamp()` names what would be lost.
 
-To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
+To put the keyboard into the text from elsewhere, such as a list of files, keep an `ichor.FocusTarget` in the state, pass it as `target:`, and call its `focus()`. `ui.field` takes one too. A container with `ui.on_text` or with rows to choose takes it with `ui.focus_on(me.to_map)`. **With several documents in tabs, give each one its own target.** With one for all of them, every text that opens would answer the call that was for the one before.
 
 To change the text from the program, call `me.text.edit(..)`: what the user is reading stays in place, and they can undo it. An editor at the very beginning of its text stays there and shows what is added above.
 
@@ -643,6 +647,9 @@ A map, a chart or a terminal draws its own content, for example in a `ui.canvas`
 
 - `ui.on_wheel() { w => me.turn(w) }?` hears the wheel and the trackpad, and returns whether it used the event. The innermost box that uses it or can scroll goes first, and keeps the whole gesture. **A box that only scrolls needs `scroll_y: true` and no handler.** `w.unit` says whether `w.dy` is in lines or in points.
 - `ui.on_resize() { size => me.fit(size) }?` hears how much room there is inside the padding, before the first picture and again whenever that changes. Ordinary containers need no such call, because `.Fill`, `.Hug` and `.Fixed` follow the window by themselves.
+- `ui.on_active() { active => if active { me.look_again() } }?` hears whether the window has the keyboard: once when the container appears, and then whenever the user goes to another window or comes back. Use it to look at files again that another program may have changed.
+- `ui.cell_size(font: .Mono, text_size: 13.0)` is the room for one letter with `grid: true`. Divide what `on_resize` says by it to learn how many columns and lines fit.
+- `ui.focus_on(me.to_map)` gives this container the keyboard once for each `me.to_map.focus()`. To have it from the start, make that call where you make the state. A container that takes no keys is left alone.
 - `ui.on_text(caret) { t => .. }?` gets what the user types as `.Insert(text)` and what they paste as `.Paste(text)`. Most views treat both alike, with `match t { .Insert(text) | .Paste(text) => .., .Compose(_) => .. }`. **A handler that asks only `if t is .Insert(text)` loses what is pasted.** In a terminal the two differ, because a pasted line must not run as if the user had pressed Enter.
 - `grid: true` in a style, together with `font: .Mono`, puts each letter in a cell of the same width and a wide character in two, so that columns stay in line in any language.
 
@@ -788,16 +795,16 @@ test "the answer lands at the book that it was asked for" {
 
 ## 12. Show a photo
 
-`ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
+The photo in [`lab/guide_photo`](../lab/guide_photo) comes from a file that the user chooses. `blood run guide.photo.main` opens it on a Mac. `ui.image` shows a picture. A large photo can take more than a second to decode, so a worker reads the file, and the app has room for the photo before it arrives. The package `ichor.image` decodes PNG and JPEG. Add `Dep { name: "ichor.image" }` to your `package.blood`.
 
 The answer of the job is a picture, or a text that says why there is none:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 @derive(Eq, Hash)
 enum Loaded { Photo(ichor.Picture), Nothing(str) }
 ```
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 /// Runs on a worker. The window is 800 points wide, which is 1,600 pixels on a Retina display.
 fn load(job: Load) -> Loaded needs { std.sys.Fs } {
     try { .Photo(ichor.image.decode(std.sys.Fs.read(job.path)?, longest: 1600)?) } catch {
@@ -812,16 +819,17 @@ fn load(job: Load) -> Loaded needs { std.sys.Fs } {
 
 The view draws a frame of a fixed size, and in it a text or the photo. So nothing around the photo moves when it arrives:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 const FRAME: ichor.Style = ichor.Style { width: .Fill(1.0), height: .Fixed(240.0), align_x: .Center, align_y: .Center }
 ```
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 ui.column(FRAME) { ui =>
     match me.photo {
         .Ready(.Photo(p)) => ui.image(p, "Holiday photo", width: .Fill(1.0), height: .Fill(1.0))
         .Ready(.Nothing(why)) => ui.text(why)
-        .Idle | .Waiting(_) => ui.text("Loading")
+        .Waiting(_) => ui.text("Loading")
+        .Idle => ui.text("Drop a photo here")
     }
 }
 ```
@@ -838,7 +846,7 @@ Know three things about photos:
 
 `ui.on_drop` takes files that the user drags from Finder and drops on the container around the call. Here that is the whole window, and `open` asks for the photo as before:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 ui.on_drop() { d => me.open(d.paths[0]) }?
 ```
 
@@ -848,12 +856,34 @@ While the user holds files over the container, it has an outline in the `ring` c
 
 A test drops on whatever lies in the container, and fails if nothing there takes files:
 
-```blood lab/guide/photo.blood
+```blood lab/guide_photo/main.blood
 s.drop_files(.Text, "On the beach", ["/photos"])
 s.finish("load /photos", .Failed("This file cannot be read."))
 ```
 
 `prove` and `explore` drop what you pass in `files` on every such place.
+
+### Open a photo from Finder
+
+A double click in Finder, "Open With", a drop on the icon of the app and `open -a Photo beach.jpg` all come to `ui.on_open_files`, whether the app is running or starts because of it:
+
+```blood lab/guide_photo/main.blood
+ui.on_open_files() { paths => me.open(paths[0]) }?
+```
+
+**No file is lost.** The files wait while the view has no such call, for example before the user has signed in, and while a modal or a file dialog is open. So the block never runs in the middle of "Save changes?". When several files came meanwhile, they arrive together.
+
+This app shows one photo, so it takes the first path. An app with tabs opens each one, and goes to the tab that is there if the file is open already.
+
+**In an app with several windows, the one that the user used last gets the files**, among those that can take them now. It comes to the front. If your block opens a new window for the files, that one is in front instead.
+
+A test opens files the same way, and `prove` and `explore` open what you pass in `files`:
+
+```blood lab/guide_photo/main.blood
+s.open_files(["beach.jpg"])
+```
+
+macOS offers the app only for files that its `bundle.json` names, as in [section 20](#say-which-files-the-app-opens). The user can still open any file or folder with it, so expect some that the app cannot read.
 
 ### Photos in a list
 
@@ -938,7 +968,7 @@ ui.on_action(Act.SaveAs) { me.naming = true }?
 
 `bar.edit()` adds the usual Edit menu, which works in every text field. An app without `ui.menu_bar` has that menu anyway. macOS puts a menu with the name of the app in front, with "Hide" and "Quit".
 
-**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing.
+**The last menu is Window, and every app has it.** Cmd-W closes the window as its close button does, so `ui.before_close` asks there too. Cmd-M puts the window in the Dock. While a modal is open, Cmd-W does nothing. Ctrl-Cmd-F and Globe-F switch full screen. macOS takes these two before `ui.on_key` hears them, unless an entry of your own menus shows the key.
 
 An app that needs one of these keys binds it, for example Cmd-W to close a tab. The key is then the app's, also while there is no tab to close, and the user closes the window by its button or from the Window menu. Give the action an entry in the menu bar as well. Otherwise "Close" still shows Cmd-W next to it.
 
@@ -1495,7 +1525,23 @@ If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a
 
 If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
 
-The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it only on macOS 27.
+The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
+
+### Say which files the app opens
+
+The [photo of section 12](#open-a-photo-from-finder) opens files from Finder. Its `bundle.json` says which ones:
+
+```json lab/guide_photo/bundle.json
+"opens": { "files": ["png", "jpg", "jpeg"] }
+```
+
+| Field | What it names | What macOS does |
+|---|---|---|
+| `files` | Endings of files that other apps open too | Offers the app under "Open With", and lets files of these types be dropped on its icon. A double click still opens the app that it opened before |
+| `own` | Endings of files that only your app makes | Opens them with your app on a double click, and calls them "Photo Document" |
+| `folders` | `true` if the app opens folders | Offers the app for folders |
+
+macOS notices a new app when it first shows up in Finder. While you work on it, open a file with `open -a ./Photo.app beach.jpg`.
 
 ### What people see who download it
 

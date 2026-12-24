@@ -156,6 +156,23 @@ Dragged from Finder with the real pointer (verified, `lab/platform_drop`):
 
 The outline costs one more instruction for each node, 0.05% of all instructions in our benchmark (verified, `ichor.bench`).
 
+## Files opened from outside come before the first picture
+
+`application:openURLs:` on our delegate gets every way to open a file, and AppKit answers the Apple event. The program hears `AppEvent.OpenFiles`, which belongs to no window, because files can start a program before it has one.
+
+**AppKit delivers the event that started the program only when it is first asked for an event.** We asked for the first time after the window had shown, and 9 of 10 openings showed one picture without the files. Now `mac_start` asks once before any window exists, and none of 10 did (verified, `lab/platform_open`, recorded with `screencapture -v`). Starting without a file takes as long as before: medians of 123 and 126 ms, against 123 ms.
+
+`ichor.app` keeps the files until a view can take them: it calls `ui.on_open_files`, and no modal or file dialog is in front. Of several windows, the one used last gets them. Tried with the real Finder and Dock (verified, macOS 27.3.1, `lab/platform_open` and `lab/guide_photo` as `.app`):
+
+- A double click, "Open With", a drop on the icon in the Dock and `open -a`, with the app closed and running. Three files with a folder came as one event, and three `open` commands at once started one app, which got all three files.
+- Files that came under a modal, under a file dialog and before the view had a call arrived afterwards.
+- The window that got the files came out of the Dock and in front of the other one. When the program opened a new window for them, the old one stayed in the Dock.
+- The last used window had a question open, so the other window got the files. With a question in both, they went to the one that the user answered first.
+
+`opens` in `bundle.json` becomes `CFBundleDocumentTypes`. File endings are enough, without declaring types of our own. With the rank `Alternate`, TextEdit, Xcode and Preview stayed the default for `txt`, `md` and `png`. With `Owner`, a double click on a new ending opened our app.
+
+`Platform.show` brings a window forward without activating the program. AppKit activates it by itself for opened files.
+
 ## A window can choose its look
 
 macOS draws a white title bar in light mode, also above a dark window. `WindowOptions.appearance` chooses one, and `.None` follows the system (verified, `lab/platform_windows` and `lab.window_files`). `ui.theme` changes it while the window is open, together with the colors, and an open file dialog follows its window (verified, `lab/platform_look`).
@@ -187,6 +204,25 @@ The times run from the start of the process until the window is in the window se
 During a live resize each frame has `live: true` and is presented with `presentsWithTransaction`, so the picture and the window's edge change together. `pkg/ui` does the same (read, `shell_mac.m:12`), and GPUI does it for the frames AppKit asks for (read, `window.rs:3865`).
 
 Before every live frame went through the transaction, 2 of 268 recorded frames were wrong: one with a white gap, one with content wider than the window. In the app afterwards, the content reached the right edge within 2 points in all 199 recorded frames, at 117 widths (verified, `lab/window`). That script did not check the bottom edge.
+
+## Full screen and a second display need the picture in the same step
+
+AppKit resizes the view twice in one transaction when a window goes to or from full screen: once without its title bar, once to its new size. We presented a picture for each, and the first could stay for the whole animation, about 24 frames. Now nothing is drawn from `windowWillEnterFullScreen:` or `windowWillExitFullScreen:` until `windowDidEndLiveResize:`, which comes before the animation starts. If AppKit gives up, `windowDidFailToEnterFullScreen:` ends the wait. It passes the window itself and not a notice.
+
+When a window jumps to a display with another scale, `viewDidChangeBackingProperties` draws at once too. Before, the old picture showed at half or twice its size for about one refresh.
+
+| Verified with recordings of `lab.render_waits`, macOS 27.3 | Before | Now |
+|---|---|---|
+| Full screen changes with the old picture | 9 of 28 (thread 05), 4 of 4 entering in a second run | 0 of 20 (thread 05), 0 of 12 |
+| Jumps to a display with another scale with the old picture | 6 of 12 | 0 of 12 (thread 05) |
+
+In 2 of those 12 changes a single frame at the start had a gap of 7 points at the right edge. We have not looked for its cause.
+
+The second display was a virtual one of scale 1 beside the built-in one of scale 2. Dragged slowly over the border and back, a window changed its scale once each way, and every recorded picture had the size of its display. A still window that lay at the border drew nothing. Dragging an edge kept its pace, 215 to 221 frames for 4 seconds of dragging, against 218 to 241 before, and the first picture still comes with the window.
+
+Thread 05 saw the same on macOS 15.8.5 and 26.7.4: all 16 full screen changes were right on each. We have not seen AppKit fail to enter full screen. A test library called the delegate as AppKit would, and the picture came at once.
+
+**Control-Command-F** is in our Window menu. AppKit adds "Enter Full Screen" by itself, but then only Globe-F works. Unlike Command-W and Command-M, this key goes to the menu before the program hears it, unless a menu of the program shows it.
 
 ## Frames and idle time
 
@@ -245,6 +281,7 @@ Verified on macOS 27.3 with `blood run ichor.bundle.main -- lab/guide`, which to
 - Opened from Finder, a program runs in the folder `/`, so no path of the repository works. `ichor.app.resource` starts at `std.sys.Process.self_path()` instead, which also names the `.app` of a program that is started by hand.
 - Name and icon come up in Finder, in the Dock and in the menu ("Quit Books"), also with `&` and `'` in the name.
 - Blood builds for macOS 15.0 or newer unless `MACOSX_DEPLOYMENT_TARGET` says otherwise, so `Info.plist` asks for 15.0.
+- Packing needs Xcode 16.3 or newer. With 15.4 to 16.2, `--lto full` fails (verified by thread 05, `research/05-rendering.md`).
 - `exchange` swaps the new app for the old one in one step on APFS. A wrong entry or a broken icon leaves the old one whole and signed.
 - A zip with the mark of a download passes the mark on to the app. A double click then shows "Apple could not verify", with Move to Trash and Done. System Settings offers Open Anyway, asks once more, and then wants the password of an administrator. The satellite has no password we know, so we have not seen the app open after that.
 
@@ -269,6 +306,7 @@ All of this section is unverified.
 | `NativeSurface` | Display and surface pointers for Vulkan | `HWND` |
 | Dropped files | `wl_data_device`, answered with `wl_data_offer.accept` | `IDropTarget`, which wants its answer at once, as AppKit does |
 | `raise` | `xdg-activation-v1`, which the desktop may ignore | `SetForegroundWindow`, which often only flashes the taskbar |
+| `OpenFiles` | A new process with the paths as arguments, or `org.freedesktop.Application` on D-Bus | A new process with the paths as arguments, so the program has to pass them to the one that runs |
 | `refuse_quit` | No protocol. The session manager of the desktop asks over D-Bus | `WM_QUERYENDSESSION` wants its answer at once, so refuse with a reason and ask the user after that |
 
 Two things do not fit the interface yet, both on Wayland:
@@ -282,6 +320,8 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 - The menu bar has no Help menu, no recent files and no Services. A menu that a program calls Help comes before Window, and in AppKit apps it comes after. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
-- A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out. Files dropped on the icon in the Dock do not arrive.
+- A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out.
+- `open -g` should leave a program in the background. One with a single window stays there. With several windows, AppKit's own handler activates it before we hear of the files, which a plain AppKit app did not show, and we have not found out why. A program that `open -g` starts always comes to the front, because we activate it at the start.
+- Files of an `own` type have a blank page as their icon in Finder.
 - macOS asks before a program reads the Desktop. On the satellite it did not ask, even for a file that nobody had dropped, so we have not seen that a drop alone gives a `.app` the right to read.
-- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, several displays, moving between scales, full screen, and a person at the keyboard and trackpad.
+- Not tried on a Mac: dictation (the satellite has no microphone), text replacements and inline predictions (none appeared, also not in `NSTextView`), 120 Hz, a real second display, and a person at the keyboard and trackpad.

@@ -74,7 +74,7 @@ priv enum Pass { Idle, Build, Input }
 
 /// What an input pass delivers to its target. No pass delivers `Read`, which only marks text that can be selected.
 @derive(Copy, Eq)
-enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Drop, Read, Wheel, Resize }
+enum Delivery { Click, Action, Key, Text, Pointer, Dismiss, Files, Pick, Caret, Drop, Opened, Read, Wheel, Resize, Active }
 
 pub struct Ui {
     pub tree: ichor.tree.Tree
@@ -138,8 +138,8 @@ pub struct Ui {
     priv listeners: Vec<ichor.core.NodeId>
     priv listened: Vec<ichor.core.NodeId>
     priv carets: Vec<Caret>
-    /// The nodes with `on_resize` in the last build.
-    sized: Vec<Sized>
+    /// The nodes with `on_resize` or `on_active` in the last build.
+    heard: Vec<Heard>
     priv grip: Option<Grip>
     /// The node with an unfinished composition, and its text.
     priv composing: Option<ichor.core.NodeId>
@@ -157,6 +157,8 @@ pub struct Ui {
     menus: MenuBar
     files: FileCalls
     drops: Drops
+    /// The files from outside that the pass delivers.
+    priv opened: Vec<str>
     looks: Looks
     /// What the roles are in this window. See `Ui.color`.
     priv colors: ichor.Colors
@@ -196,6 +198,9 @@ pub struct Ui {
     /// What is selected in the rows of the editor that has the focus, and what was in the build before.
     priv spans: Vec<Span>
     priv old_spans: Vec<Span>
+    /// The carets of an editor besides its newest, which `marks` has, and those of the build before.
+    more: Vec<OneMore>
+    old_more: Vec<OneMore>
     /// The lines under notes in the rows of all editors, and those of the build before.
     unders: Vec<Span>
     priv old_unders: Vec<Span>
@@ -209,7 +214,7 @@ pub struct Ui {
     /// The colors of a line, while they are put together.
     tones: Vec<Tone>
     priv pull: Option<Pull>
-    /// What fields with a `FocusTarget` have answered.
+    /// What fields and other containers with a `FocusTarget` have answered.
     answered: Vec<Answered>
     /// The field that answered in this event, or the chosen entry of a select that opened. It comes into view if
     /// it has the focus at the end.
@@ -310,7 +315,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         listeners: []
         listened: []
         carets: []
-        sized: []
+        heard: []
         grip: .None
         composing: .None
         composed: ""
@@ -322,6 +327,7 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         menus: MenuBar {}
         files: FileCalls {}
         drops: Drops {}
+        opened: []
         looks: Looks {}
         colors: LIGHT
         leave: .None
@@ -343,6 +349,8 @@ pub fn Ui.new(size: ichor.Size, scale: f32 = 1.0, mac_keys: bool = std.os.macos(
         marks: .None
         spans: []
         old_spans: []
+        more: []
+        old_more: []
         unders: []
         old_unders: []
         tip: .None
@@ -411,7 +419,7 @@ pub fn Ui.handle<S: std.Storable>(mut ui: Ui, mut state: S, at: u64, what: ichor
     }
     ui.age_bars()
     // The caret goes with the keyboard, and nothing else may have to be drawn for that.
-    if what is .Focused(_) && (ui.marks is .Some(_) || !ui.reading.spans.is_empty()) { ui.dirty = true }
+    if what is .Focused(_) && (ui.marks is .Some(_) || !ui.more.is_empty() || !ui.reading.spans.is_empty()) { ui.dirty = true }
     if what is .Resized(m) {
         ui.size = m.size
         ui.letters.scale = m.scale
@@ -695,8 +703,9 @@ fn Ui.describe<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
 /// view runs once more. That happens here and nowhere else, so a view whose canvas never settles cannot loop: the
 /// canvas shows what it painted, cut off at its box, until the next event.
 ///
-/// These runs add to `changed` what the build before them left there. The lists of `ui.tree` hold one run
-/// each, but the canvas is then always in `changed`, so looking at both never misses that something
+/// These runs add to `changed` what the build before them left there, except that a handler of `on_resize` or
+/// `on_active` starts it anew. `dirty` and `watch` keep what they were told before that. The lists of `ui.tree` hold
+/// one run each, but the canvas is then always in `changed`, so looking at both never misses that something
 /// changed.
 fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> ()) {
     ui.close_hidden(mut state, view)
@@ -713,7 +722,7 @@ fn Ui.fit<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S) -> 
         ui.run_build(mut state, view)
         ui.settle_view(mut state, view)
     }
-    if !ui.sized.is_empty() { ui.tell_sizes(mut state, view) }
+    if !ui.heard.is_empty() { ui.tell_facts(mut state, view) }
     if ui.has_misfit() {
         ui.run_build(mut state, view)
         ui.settle()
@@ -782,6 +791,8 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.marks = .None
     std.mem.swap(mut ui.spans, mut ui.old_spans)
     ui.spans.clear()
+    std.mem.swap(mut ui.more, mut ui.old_more)
+    ui.more.clear()
     std.mem.swap(mut ui.unders, mut ui.old_unders)
     ui.unders.clear()
     ui.reading.readers.clear()
@@ -804,7 +815,7 @@ fn Ui.run_view<S: std.Storable>(mut ui: Ui, mut state: S, view: fn(mut Ui, mut S
     ui.leave_phase(was)
     ui.arrange()
     // Only a caret that moved, so that the user can scroll it out of sight.
-    if ui.marks != marks {
+    if ui.marks != marks || ui.more != ui.old_more {
         ui.dirty = true
         ui.light_caret()
         ui.follow_caret(marks)

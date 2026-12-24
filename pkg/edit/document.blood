@@ -11,11 +11,14 @@ namespace ichor.edit
 /// two for one that differ only there.
 pub struct Document {
     priv buffer: ichor.buffer.Buffer
-    /// The buffer takes any number of them. So far there is always one.
+    /// In the order in which they were added, and never none. No two overlap. `carets.blood` has what is done with
+    /// several.
     priv carets: Vec<ichor.buffer.Selection>
-    /// The caret belongs to the text before it. This matters where a long line goes on below, and where the
+    /// The newest caret belongs to the text before it. This matters where a long line goes on below, and where the
     /// writing direction changes: one place in the text is then two places on the screen.
     priv before: bool
+    /// The same for each of the other carets.
+    priv older: Vec<bool>
     /// How often the caret was put somewhere. An editor then shows it, but not when it only moved along with its text.
     priv went: u64
     /// Names the text that was saved last.
@@ -50,22 +53,24 @@ pub struct CaretOptions {
     pub before: bool = false
     /// The other end of the selection stays where it is.
     pub extend: bool = false
+    /// The other carets stay. Without `extend` this is one more, and with it the newest one goes there.
+    pub add: bool = false
 }
 
 /// A document with the caret at its start. `text` may have any line breaks, and keeps them.
 pub fn Document.new(text: str, options: DocumentOptions = DocumentOptions {}) -> Document requires text.len() <= std.u32.MAX.to_u64() {
     let buffer = ichor.buffer.Buffer.new(text)
     let saved = buffer.stamp()
-    Document { buffer, carets: [at_place(0)], before: false, went: 0, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
+    Document { buffer, carets: [at_place(0)], before: false, older: [], went: 0, saved, scratch: "", colors: new_colors(options.language), notes: [], noted: 0, longest: 0, shown: .None }
 }
 
 pub impl std.Eq for Document {
-    fn eq(a: Document, b: Document) -> bool { a.before == b.before && a.is_saved() == b.is_saved() && a.colors.first == b.colors.first && a.carets == b.carets && a.notes == b.notes && a.shown == b.shown && a.buffer.text() == b.buffer.text() }
+    fn eq(a: Document, b: Document) -> bool { a.before == b.before && a.older == b.older && a.is_saved() == b.is_saved() && a.colors.first == b.colors.first && a.carets == b.carets && a.notes == b.notes && a.shown == b.shown && a.buffer.text() == b.buffer.text() }
 }
 
 pub impl std.Hash for Document {
     fn hash(d: Document) -> u64 {
-        let s = d.carets[0]
+        let s = d.selection()
         std.hash.wymix(Hash.hash(d.buffer.text()) ^ d.is_saved().hash() ^ 0x9E37_79B9_7F4A_7C15, (s.anchor.to_u64() << 32 | s.caret.to_u64()) ^ 0xD6E8_FEB8_6659_FD93)
     }
 }
@@ -104,23 +109,27 @@ pub fn Document.take_colors(mut d: Document) -> Colors {
 
 pub fn Document.keep_colors(mut d: Document, move colors: Colors) { d.colors = move colors }
 
-pub fn Document.selection(d: Document) -> ichor.buffer.Selection { d.carets[0] }
+/// The caret, or the newest of several.
+pub fn Document.selection(d: Document) -> ichor.buffer.Selection { d.carets[d.carets.len() - 1] }
 
-/// The selected bytes, from the first to the one after the last.
+/// The bytes that `selection` takes in, from the first to the one after the last.
 pub fn Document.selected(d: Document) -> (u32, u32) {
-    let s = d.carets[0]
+    let s = d.selection()
     if s.anchor < s.caret { (s.anchor, s.caret) } else { (s.caret, s.anchor) }
 }
 
-pub fn Document.has_selection(d: Document) -> bool { d.carets[0].anchor != d.carets[0].caret }
+/// Whether something is selected, by any caret.
+pub fn Document.has_selection(d: Document) -> bool {
+    for s in d.carets { if s.anchor != s.caret { return true } }
+    false
+}
 
-/// A copy of the selected text, with its line breaks.
+/// A copy of the selected text, with its line breaks. What several carets have selected is in the order of the text, with
+/// a line break between two of them.
 pub fn Document.selected_text(d: Document) -> str {
+    if d.carets.len() > 1 { return d.all_selected_text() }
     let (from, to) = d.selected()
-    let out = ""
-    out.reserve((to - from).to_u64())
-    d.buffer.text().read(from, to, mut out)
-    out
+    d.part_text(from, to)
 }
 
 /// Makes changes that do not come from the user's keys, such as those of a formatter. The user can undo
@@ -129,35 +138,81 @@ pub fn Document.edit(mut d: Document, edits: [ichor.buffer.Edit]) {
     d.buffer.apply(edits, .Other, mut d.carets)
     d.shown = .None
     d.move_notes()
+    if d.carets.len() > 1 { return d.carry_all(d.spots()) }
     let s = d.carets[0]
     d.carry(s.anchor, s.caret)
 }
 
-/// Says where the selection is after a change that the user did not make.
+/// Says where the only selection is after a change that the user did not make.
 fn Document.carry(mut d: Document, anchor: u32, caret: u32) {
-    d.carets[0] = ichor.buffer.Selection { anchor: d.settle(anchor), caret: d.settle(caret) }
+    d.carets[0] = ichor.buffer.Selection { anchor: d.settled(anchor), caret: d.settled(caret) }
     d.buffer.put_carets(d.carets)
 }
 
 /// Puts the caret at a place in the text.
 pub fn Document.place(mut d: Document, at: u32, options: CaretOptions = CaretOptions {}) {
-    let to = d.settle(at)
-    d.put(to, options.before, options.extend)
+    let to = d.settled(at)
+    let s = Spot { anchor: if options.extend { d.selection().anchor } else { to }, caret: to, before: options.before }
+    d.put_newest(s, options)
 }
 
-/// Moves the caret, across line breaks too. `Start` and `End` are those of the line. Without `extend`, a
+/// Moves the newest caret, or adds one.
+priv fn Document.put_newest(mut d: Document, s: Spot, options: CaretOptions) {
+    d.went += 1
+    d.shown = .None
+    if options.add && (!options.extend || d.carets.len() > 1) {
+        let spots = d.spots()
+        if options.extend { spots.truncate(spots.len() - 1) }
+        spots.push(s)
+        return d.put_spots(spots)
+    }
+    d.put_only(s)
+}
+
+/// Puts one caret in place of all that there are.
+fn Document.put_only(mut d: Document, s: Spot) {
+    d.carets.truncate(1)
+    d.older.clear()
+    d.carets[0] = ichor.buffer.Selection { anchor: s.anchor, caret: s.caret }
+    d.before = s.before
+}
+
+/// Moves each caret, across line breaks too. `Start` and `End` are those of the line. Without `extend`, a
 /// selection collapses to the end that the movement points at.
 pub fn Document.go(mut d: Document, by: Step, extend: bool = false) {
-    let (from, to) = d.selected()
-    let start = if extend { d.carets[0].caret } else if goes_back(by) { from } else { to }
+    d.went += 1
+    d.shown = .None
+    if d.carets.len() == 1 {
+        let s = d.stepped(d.spot(0), by, extend)
+        return d.put_only(s)
+    }
+    let spots = d.spots()
+    for s in mut spots { s = d.stepped(s, by, extend) }
+    d.put_spots(spots)
+}
+
+priv fn Document.stepped(mut d: Document, s: Spot, by: Step, extend: bool) -> Spot {
+    let (from, to) = s.ends()
+    let start = if extend { s.caret } else if goes_back(by) { from } else { to }
     let at = if !extend && from != to && by is .Back | .Forward { start } else { d.reach(start, by) }
-    d.put(at, !goes_back(by), extend)
+    Spot { anchor: if extend { s.anchor } else { at }, caret: at, before: !goes_back(by) }
+}
+
+/// Puts each caret somewhere, in the order of `carets`, for an editor that knows where its lines are on the screen.
+fn Document.go_each(mut d: Document, to: Vec<(u32, bool)>, extend: bool) {
+    let spots = d.spots()
+    for k in 0..spots.len() {
+        let at = d.settled(to[k].0)
+        spots[k] = Spot { anchor: if extend { spots[k].anchor } else { at }, caret: at, before: to[k].1 }
+    }
+    d.went += 1
+    d.shown = .None
+    d.put_spots(spots)
 }
 
 pub fn Document.select_all(mut d: Document) {
     d.shown = .None
-    d.carets[0] = ichor.buffer.Selection { anchor: 0, caret: d.buffer.text().len() }
-    d.before = true
+    d.put_only(Spot { anchor: 0, caret: d.buffer.text().len(), before: true })
 }
 
 /// Whether there is text and all of it is selected.
@@ -168,43 +223,53 @@ pub fn Document.selects_all(d: Document) -> bool { d.has_selection() && d.select
 pub fn Document.press(mut d: Document, at: u32, unit: Unit, options: CaretOptions = CaretOptions {}) {
     if unit is .Place { return d.place(at, options) }
     let (from, to) = d.around(at, options.before, unit)
-    let s = d.carets[0]
+    let s = d.selection()
     if !options.extend { s = ichor.buffer.Selection { anchor: from, caret: to } } else {
         // The anchor is the start of the first one, or its end while the selection goes backward.
         let (first, last) = d.around(s.anchor, s.caret < s.anchor, unit)
         s = if from < first { ichor.buffer.Selection { anchor: last, caret: from } } else { ichor.buffer.Selection { anchor: first, caret: to } }
     }
-    d.carets[0] = s
-    d.went += 1
-    d.shown = .None
-    d.before = s.caret > s.anchor
+    d.put_newest(Spot { anchor: s.anchor, caret: s.caret, before: s.caret > s.anchor }, options)
 }
 
-/// Puts `new` in place of the selection, or at the caret. Its line breaks become those of the text, and
-/// control characters other than tabs go. What was `written`, by key or with an input method, is undone
-/// together with the word around it, and anything else on its own.
+/// Puts `new` in place of the selection, or at the caret, and with several carets at each. Its line breaks become those
+/// of the text, and control characters other than tabs go. What was `written`, by key or with an input method, is undone
+/// together with the word around it, and anything else on its own. For text from the clipboard there is `paste`.
 pub fn Document.insert(mut d: Document, new: str, written: bool = false) {
     let (from, to) = d.selected()
     let how: ichor.buffer.Kind = if written || is_cluster(new) { .Typing } else { .Other }
+    if d.carets.len() > 1 { return d.insert_all(new, how, false) }
     if is_plain(new) { d.change(from, to, new, how) } else {
         let kept = with_breaks(new, d.buffer.text().line_break())
         d.change(from, to, kept, how)
     }
 }
 
+/// `insert` for text from the clipboard. If it has exactly as many lines as there are carets, each gets one of them, in
+/// the order of the text. That puts back what was copied from several selections.
+pub fn Document.paste(mut d: Document, new: str, written: bool = false) {
+    if d.carets.len() == 1 || is_cluster(new) { return d.insert(new, written) }
+    d.insert_all(new, if written { .Typing } else { .Other }, true)
+}
+
 /// Starts a new line at the caret. With `indented` it begins with the spaces and tabs that the line has before the caret
 /// and before its text. If nothing else is before the caret, they move there, so that no line is left with spaces only.
 pub fn Document.insert_break(mut d: Document, indented: bool = false) {
+    if d.carets.len() > 1 { return d.break_all(indented) }
     let (from, to) = d.selected()
+    let (at, new) = d.line_break_at(from, indented)
+    d.change(at, to, new, .Typing)
+}
+
+/// The line break that `insert_break` writes at a place, and from where on it takes the place of what is there.
+fn Document.line_break_at(mut d: Document, from: u32, indented: bool) -> (u32, str) {
     let new = d.buffer.text().line_break()
-    if indented {
-        let p = d.buffer.text().place(from)
-        let start = d.look_at(p.line)
-        let n = std.num.min(blank(d.scratch), p.column.to_u64())
-        new.push(d.scratch[0..n])
-        if n == p.column.to_u64() { from = start }
-    }
-    d.change(from, to, new, .Typing)
+    if !indented { return (from, move new) }
+    let p = d.buffer.text().place(from)
+    let start = d.look_at(p.line)
+    let n = std.num.min(blank(d.scratch), p.column.to_u64())
+    new.push(d.scratch[0..n])
+    (if n == p.column.to_u64() { start } else { from }, move new)
 }
 
 /// Moves the selected lines in by `step`, which is a tab or some spaces, or out with `back`. What is selected stays so,
@@ -213,32 +278,55 @@ pub fn Document.insert_break(mut d: Document, indented: bool = false) {
 ///
 /// `ui.editor` does this for Tab and Shift+Tab when it has an `indent`.
 pub fn Document.indent(mut d: Document, step: str, back: bool = false) requires !step.is_empty() {
-    let (from, to) = d.selected()
-    let (first, last) = (d.buffer.text().place(from).line, d.buffer.text().place(to).line)
-    let start = d.look_at(first)
-    if !back && first == last && (from == to || from > start || to < d.buffer.text().line_end(last)) {
-        let over = if step == "\t" { 0 } else { columns(d.scratch[0..(from - start).to_u64()], step.len()) % step.len() }
-        let new = step[over..].clone()
-        return d.change(from, to, new, .Other)
+    if d.carets.len() > 1 { return d.indent_all(step, back) }
+    let one = d.spot(0)
+    let (from, to) = one.ends()
+    if !back && d.is_within_line(one) {
+        let p = d.buffer.text().place(from)
+        let _ = d.look_at(p.line)
+        return d.change(from, to, to_next_column(d.scratch[0..p.column.to_u64()], step), .Other)
     }
-    // One that ends where a line begins takes nothing of that line in.
-    if last > first && to == d.buffer.text().line_start(last) { last -= 1 }
+    let (first, last) = d.lines_of_spot(one)
     let edits: Vec<ichor.buffer.Edit> = []
-    for line in first..=last {
-        let at = d.look_at(line)
-        if !back { if !d.scratch.is_empty() { edits.push(ichor.buffer.Edit { at, add: step.clone() }) } } else {
-            let cut = out_by(d.scratch, step)
-            if cut > 0 { edits.push(ichor.buffer.Edit { at, cut }) }
-        }
-    }
+    for line in first..=last { if d.edit_of_line(line, step, back) is .Some(e) { edits.push(move e) } }
     if edits.is_empty() { return }
-    let s = d.carets[0]
+    let start = d.buffer.text().line_start(first)
     d.edit(edits)
     // From the start of a line on it still takes in the whole line.
     if from < to && from == start {
         let now = d.carets[0]
-        if s.anchor < s.caret { d.carry(start, now.caret) } else { d.carry(now.anchor, start) }
+        if one.anchor < one.caret { d.carry(start, now.caret) } else { d.carry(now.anchor, start) }
     }
+}
+
+/// Whether nothing is selected, or only a part of one line.
+fn Document.is_within_line(d: Document, s: Spot) -> bool {
+    let (from, to) = s.ends()
+    if from == to { return true }
+    let line = d.buffer.text().place(from).line
+    let (start, end) = d.buffer.text().span(line)
+    d.buffer.text().place(to).line == line && (from > start || to < end)
+}
+
+/// The first and the last line that a selection takes in. One that ends where a line begins takes nothing of that in.
+fn Document.lines_of_spot(d: Document, s: Spot) -> (u32, u32) {
+    let (from, to) = s.ends()
+    let (first, last) = (d.buffer.text().place(from).line, d.buffer.text().place(to).line)
+    (first, if last > first && to == d.buffer.text().line_start(last) { last - 1 } else { last })
+}
+
+/// What moves a line in or out, if anything does.
+fn Document.edit_of_line(mut d: Document, line: u32, step: str, back: bool) -> Option<ichor.buffer.Edit> {
+    let at = d.look_at(line)
+    if !back { return if d.scratch.is_empty() { .None } else { .Some(ichor.buffer.Edit { at, add: step.clone() }) } }
+    let cut = out_by(d.scratch, step)
+    if cut > 0 { .Some(ichor.buffer.Edit { at, cut }) } else { .None }
+}
+
+/// As much of `step` as goes in behind `line`: a tab, or spaces up to the next column that is a multiple of them.
+fn to_next_column(line: str, step: str) -> str {
+    let over = if step == "\t" { 0 } else { columns(line, step.len()) % step.len() }
+    step[over..].clone()
 }
 
 /// How many spaces and tabs a line begins with.
@@ -270,27 +358,39 @@ priv fn out_by(line: str, step: str) -> u32 {
 /// Deletes the selection, or else everything up to where the step leads. Where that is nothing, as at the
 /// end of a line for `End`, one cluster goes. Returns whether there was anything to delete.
 pub fn Document.delete(mut d: Document, by: Step) -> bool {
+    if d.carets.len() > 1 {
+        let to: Vec<u32> = []
+        for s in d.spots() { to.push(d.reach(s.caret, by)) }
+        return d.delete_all(to, goes_back(by))
+    }
     let to = d.reach(d.carets[0].caret, by)
     d.delete_to(to, goes_back(by))
 }
 
-/// `delete` for a step that leads to `at`, for an editor that knows where its lines end on the screen.
+/// `delete` for a step that leads to `at`, for an editor that knows where its lines end on the screen. Only the newest
+/// caret stays.
 pub fn Document.delete_to(mut d: Document, at: u32, back: bool) -> bool {
-    let (from, to) = d.selected()
-    if from == to {
-        let end = d.settle(at)
-        if end == from { end = d.reach(from, if back { .Back } else { .Forward }) }
-        from = std.num.min(from, end)
-        to = std.num.max(to, end)
-    }
+    let one = d.spot(d.carets.len() - 1)
+    if d.carets.len() > 1 { d.put_only(one) }
+    let (from, to) = d.part_to_delete(one, at, back)
     if from == to { return false }
     d.change(from, to, "", if back { .DeleteBack } else { .DeleteForward })
     true
 }
 
+/// What goes for a caret: its selection, or what is between it and `at`, or else one cluster.
+fn Document.part_to_delete(mut d: Document, s: Spot, at: u32, back: bool) -> (u32, u32) {
+    let (from, to) = s.ends()
+    if from < to { return (from, to) }
+    let end = d.settled(at)
+    if end == from { end = d.reach(from, if back { .Back } else { .Forward }) }
+    (std.num.min(from, end), std.num.max(to, end))
+}
+
 /// Takes the selection away for the input method's unfinished text. What is `written` next is undone
 /// together with it.
 pub fn Document.drop_selection(mut d: Document) {
+    if d.carets.len() > 1 { return d.insert_all("", .Typing, false) }
     let (from, to) = d.selected()
     d.change(from, to, "", .Typing)
 }
@@ -312,6 +412,8 @@ priv fn Document.take_carets(mut d: Document, move found: Option<Vec<ichor.buffe
     d.shown = .None
     d.move_notes()
     d.carets = move carets
+    d.older.clear()
+    for _ in 1..d.carets.len() { d.older.push(true) }
     d.went += 1
     d.before = true
     true
@@ -323,15 +425,8 @@ priv fn goes_back(by: Step) -> bool { by is .Back | .WordBack | .Start }
 
 priv fn is_cluster(text: str) -> bool { !text.is_empty() && text.next_grapheme(0) == text.len() }
 
-priv fn Document.put(mut d: Document, at: u32, before: bool, extend: bool) {
-    d.carets[0] = ichor.buffer.Selection { anchor: if extend { d.carets[0].anchor } else { at }, caret: at }
-    d.went += 1
-    d.shown = .None
-    d.before = before
-}
-
 /// Reads line number `line` into `scratch` and returns where it begins.
-priv fn Document.look_at(mut d: Document, line: u32) -> u32 {
+fn Document.look_at(mut d: Document, line: u32) -> u32 {
     let t = d.buffer.text()
     let (start, end) = t.span(line)
     d.scratch.clear()
@@ -340,7 +435,7 @@ priv fn Document.look_at(mut d: Document, line: u32) -> u32 {
 }
 
 /// The nearest place at or after `at` where a caret can be, or the end of the text.
-priv fn Document.settle(mut d: Document, at: u32) -> u32 {
+fn Document.settled(mut d: Document, at: u32) -> u32 {
     if at >= d.buffer.text().len() { return d.buffer.text().len() }
     let p = d.buffer.text().place(at)
     d.look_at(p.line) + settle(d.scratch, p.column)
@@ -392,7 +487,7 @@ priv fn Document.change(mut d: Document, from: u32, to: u32, new: str, how: icho
     d.move_notes()
     d.before = true
     // The new text can join what follows it into one cluster, such as a letter before an accent.
-    let at = d.settle(d.carets[0].caret)
+    let at = d.settled(d.carets[0].caret)
     if at == d.carets[0].caret { return }
     d.carets[0] = at_place(at)
     d.buffer.put_carets(d.carets)
@@ -419,6 +514,8 @@ pub enum TextKey {
     /// To the next line on the screen, or the one before.
     GoLine { down: bool, extend: bool }
     GoPage { down: bool, extend: bool }
+    /// Select the word, or one more place that reads like what is selected.
+    Next
     /// To the end of the whole text, or to its start.
     GoFar { end: bool, extend: bool }
     Delete(Step)
@@ -440,6 +537,7 @@ pub fn text_key_of(k: ichor.event.Key, keys: Keys = Keys {}) -> Option<TextKey> 
         .Up | .Down => if main && keys.mac { .Some(.GoFar { end: k.name is .Down, extend }) } else { .None }
         .PageUp | .PageDown => if bare { .Some(.GoPage { down: k.name is .PageDown, extend }) } else { .None }
         .Home | .End if main => .Some(.GoFar { end: k.name is .End, extend })
+        .Char if main && !m.shift && k.base == "d" => .Some(.Next)
         .Char if keys.mac && m.ctrl && !m.alt && !m.meta && (k.base == "p" || k.base == "n") => .Some(.GoLine { down: k.base == "n", extend })
         _ => match edit_of(k, keys) {
             .Some(.Go { by, extend }) => .Some(.Go { by, extend })
