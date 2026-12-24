@@ -88,6 +88,8 @@ struct Editor {
     goals: Vec<(u32, f32)> = []
     /// How far the text was scrolled sideways when the last press or drag found its place in it.
     found_at: f32 = 0.0
+    /// The caret is where a drag took it since the last build, and this is the side of the text that the pointer is beyond.
+    dragged: Option<f32> = .None
     wraps: bool = true
     /// The nodes with the text of `lines`, if they do not wrap, and how it looks.
     texts: Vec<ichor.core.NodeId> = []
@@ -420,6 +422,7 @@ fn Ui.show_caret(mut ui: Ui, id: ichor.core.NodeId) {
 /// Scrolls just far enough to show each caret that has to come into view and whose line is drawn.
 fn Ui.chase_carets(mut ui: Ui) {
     for e in 0..ui.editors.len() {
+        let dragged = std.mem.replace(mut ui.editors[e].dragged, .None)
         if !ui.editors[e].chase { continue }
         let .Some((node, at)) = ui.editors[e].caret else { continue }
         let list = ui.tree.first_child(ui.editors[e].id.slot)
@@ -428,8 +431,12 @@ fn Ui.chase_carets(mut ui: Ui) {
         let pad = ui.nodes[list.to_u64()].style.pad
         let caret = ui.caret_box(node, at)
         let part = ichor.Rect { y: caret.y - pad.top, h: caret.h + pad.top + pad.bottom, ..caret }
-        if !ui.editors[e].wraps { ui.chase_sideways(e, node, caret, list) }
-        part.x = ui.caret_box(node, at).x
+        part.x = if ui.editors[e].wraps { caret.x } else {
+            ui.chase_sideways(e, node, caret, list, dragged)
+            // After a drag over a line that ends out of view it is still out of view, and stays so.
+            let pane = ui.pane_of(list, ui.boxes[list.to_u64()])
+            std.f32.max(std.f32.min(ui.caret_box(node, at).x, pane.x + pane.w - caret.w), pane.x)
+        }
         ui.reveal_part(node, part, if ui.editors[e].chase_far { ichor.tree.NONE } else { list })
         ui.editors[e].chase = false
         ui.editors[e].chase_far = false
@@ -496,7 +503,7 @@ fn Ui.pane_of(ui: Ui, slot: u32, box: ichor.Rect) -> ichor.Rect { inside(box, ic
 
 /// Scrolls a list sideways so that it shows the caret with some of the text beside it, and the other end of the
 /// selection if there is room for both.
-priv fn Ui.chase_sideways(mut ui: Ui, e: u64, node: ichor.core.NodeId, caret: ichor.Rect, list: u32) {
+priv fn Ui.chase_sideways(mut ui: Ui, e: u64, node: ichor.core.NodeId, caret: ichor.Rect, list: u32, dragged: Option<f32>) {
     let id = ui.tree.id_at(list)
     let pad = ui.nodes[list.to_u64()].style.pad
     let frame = inside(ui.pane_of(list, ui.boxes[list.to_u64()]), ichor.Edges { left: if ui.gutter_of(id) > 0.0 { ui.letters.digits.cell } else { pad.left }, right: pad.right })
@@ -514,6 +521,8 @@ priv fn Ui.chase_sideways(mut ui: Ui, e: u64, node: ichor.core.NodeId, caret: ic
         }
     }
     let by = distance_into(from - ahead, to - from + ahead * 2.0, frame.x, frame.w)
+    // The pointer has hold of the text then, and only takes it to a side that it is beyond.
+    if dragged is .Some(side) && by * side <= 0.0 { return }
     if by != 0.0 { ui.put_scroll(id, ui.drawn_on(id, ichor.Point { x: by })) }
 }
 
@@ -588,6 +597,10 @@ priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinis
             ui.go_down(mut doc, mut kept, down, extend, true)
             return true
         }
+        .AddLine { down } => {
+            ui.add_lines(mut doc, mut kept, down)
+            return true
+        }
         _ => ui.forget_goals(mut kept)
     }
     match what {
@@ -626,7 +639,7 @@ priv fn Ui.press_key(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinis
         }
         .Delete(by) => return doc.delete(by)
         .Break => doc.insert_break(!indent.is_empty())
-        .GoLine { .. } | .GoPage { .. } => {}
+        .GoLine { .. } | .GoPage { .. } | .AddLine { .. } => {}
     }
     true
 }
@@ -675,9 +688,9 @@ priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinishe
         let s = doc.spot(0)
         let (from, end) = s.ends()
         let at = if extend { s.caret } else if down { end } else { from }
-        let (put, before, x) = ui.below(doc, look, at, s.before, if kept.left_at == at { kept.goal } else { .None }, down, page, mut far)
-        doc.place(put, before: before, extend: extend)
-        kept.goal = .Some(x)
+        let go = ui.below(doc, look, at, s.before, if kept.left_at == at { kept.goal } else { .None }, down, page, mut far)
+        doc.place(go.at, before: go.before, extend: extend)
+        kept.goal = .Some(go.x)
         kept.left_at = doc.selection().caret
         return
     }
@@ -691,18 +704,54 @@ priv fn Ui.go_down(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinishe
         // Not one at the same place, which can be the caret of a selection that touches this one.
         let k = to.len()
         let goal: Option<f32> = if k < old.len() && old[k].0 == at { .Some(old[k].1) } else { .None }
-        let (put, before, x) = ui.below(doc, look, at, s.before, goal, down, page, mut far)
-        to.push((put, before))
-        goals.push((put, x))
+        let go = ui.below(doc, look, at, s.before, goal, down, page, mut far)
+        to.push((go.at, go.before))
+        goals.push((go.at, go.x))
     }
     doc.go_each(to, extend)
+    ui.keep_goals(e, doc, mut kept, goals)
+}
+
+/// Adds a caret one line on the screen below or above each, as far from the left, where there is such a line and no
+/// caret is there yet. The new ones are the newest, so the view follows them, and Escape still goes back to the first.
+priv fn Ui.add_lines(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfinished, down: bool) {
+    let look = ui.look_of_lines() ?? return
+    let e = ui.editor_at(ui.here()) ?? return
+    let far: Option<f32> = .None
+    let spots = doc.spots()
+    let old = std.mem.take(mut ui.editors[e].goals)
+    // Those of several can be from before the application put one caret in their place.
+    if spots.len() == 1 { old = [if kept.goal is .Some(x) { (kept.left_at, x) } else { NOWHERE }] }
+    let goals: Vec<(u32, f32)> = []
+    let to: Vec<(u32, bool)> = []
+    let wide: Vec<f32> = []
+    for k in 0..spots.len() {
+        let s = spots[k]
+        let at = if down { s.ends().1 } else { s.ends().0 }
+        let own = if k < old.len() { old[k] } else { NOWHERE }
+        let go = ui.below(doc, look, at, s.before, if own.0 == at { .Some(own.1) } else { .None }, down, false, mut far)
+        goals.push(if at == s.caret { (at, go.x) } else { own })
+        if go.past { continue }
+        to.push((go.at, go.before))
+        wide.push(go.x)
+    }
+    for k in doc.add_each(to) { goals.push((to[k].0, wide[k])) }
+    ui.keep_goals(e, doc, mut kept, goals)
+}
+
+/// A place that no caret can be at.
+priv const NOWHERE: (u32, f32) = (std.u32.MAX, 0.0)
+
+/// Remembers how far from the left each caret wants to be. `goals` has them in the order of the carets, from before
+/// some met.
+priv fn Ui.keep_goals(mut ui: Ui, e: u64, doc: ichor.edit.Document, mut kept: Unfinished, move goals: Vec<(u32, f32)>) {
     if doc.carets().len < goals.len() {
-        // Some met, and what is left goes on from where one of them is.
+        // What is left goes on from where one of them is.
         let left: Vec<(u32, f32)> = []
         for s in doc.carets() {
-            let x: Option<f32> = .None
-            for g in goals { if g.0 == s.caret { x = .Some(g.1) } }
-            left.push((s.caret, x ?? 0.0))
+            let own = NOWHERE
+            for g in goals { if g.0 == s.caret { own = g } }
+            left.push(own)
         }
         goals = move left
     }
@@ -721,9 +770,13 @@ priv fn Ui.forget_goals(mut ui: Ui, mut kept: Unfinished) {
     if ui.editor_at(ui.here()) is .Some(e) { ui.editors[e].goals.clear() }
 }
 
-/// Where Up or Down takes a caret from `at`, whether it belongs to the text before that, and how far from the left it
-/// wants to be. `far` is how far a page goes, once that is known.
-priv fn Ui.below(mut ui: Ui, doc: ichor.edit.Document, any: Look, at: u32, before: bool, goal: Option<f32>, down: bool, page: bool, mut far: Option<f32>) -> (u32, bool, f32) {
+/// Where Up or Down takes a caret, whether it belongs to the text before that, and how far from the left it wants to be.
+/// `past` says that there is no line that way, so that it goes to the end or the start of the text.
+@derive(Copy)
+priv struct Landing { at: u32, before: bool, x: f32, past: bool }
+
+/// Where Up or Down takes a caret from `at`. `far` is how far a page goes, once that is known.
+priv fn Ui.below(mut ui: Ui, doc: ichor.edit.Document, any: Look, at: u32, before: bool, goal: Option<f32>, down: bool, page: bool, mut far: Option<f32>) -> Landing {
     let text = doc.text()
     let line = std.mem.take(mut ui.scratch)
     let p = text.place(at)
@@ -737,17 +790,17 @@ priv fn Ui.below(mut ui: Ui, doc: ichor.edit.Document, any: Look, at: u32, befor
     let y = c.top + c.height * 0.5 + (if down { step } else { 0.0 - step })
     let now = p.line
     let height = ui.letters.height(line, look)
-    let goes: Option<(u32, bool)> = .None
+    let goes: Option<Landing> = .None
     while goes is .None {
         if y < 0.0 {
-            if now == 0 { goes = .Some((0, false)); break }
+            if now == 0 { goes = .Some(Landing { at: 0, before: false, x, past: true }); break }
             now -= 1
             text.line(now, mut line)
             look = ui.letters.hug(line, any)
             height = ui.letters.height(line, look)
             y += height
         } else if y >= height {
-            if now + 1 == text.lines() { goes = .Some((text.len(), true)); break }
+            if now + 1 == text.lines() { goes = .Some(Landing { at: text.len(), before: true, x, past: true }); break }
             y -= height
             now += 1
             text.line(now, mut line)
@@ -755,12 +808,11 @@ priv fn Ui.below(mut ui: Ui, doc: ichor.edit.Document, any: Look, at: u32, befor
             height = ui.letters.height(line, look)
         } else {
             let to = ui.letters.hit(line, look, ichor.Point { x, y })
-            goes = .Some((text.line_start(now) + to.byte, to.side is .Before))
+            goes = .Some(Landing { at: text.line_start(now) + to.byte, before: to.side is .Before, x, past: false })
         }
     }
     ui.scratch = move line
-    let (put, side) = goes ?? (at, before)
-    (put, side, x)
+    goes ?? Landing { at, before, x, past: true }
 }
 
 /// How far a page goes: one line less than the viewport shows. If the caret is in view, it will be at the
@@ -796,6 +848,7 @@ priv fn Ui.press_text(mut ui: Ui, mut doc: ichor.edit.Document, mut kept: Unfini
     let unit: ichor.edit.Unit = if p.clicks < 2 { .Place } else if p.clicks == 2 { .Word } else { .Line }
     let drags = p.kind is .Drag
     if drags && kept.took { return true }
+    if drags && ui.editor_at(ui.here()) is .Some(e) { ui.editors[e].dragged = .Some(ui.side_beyond(ui.here(), box.x + p.at.x)) }
     // With Alt, or Option, a press adds a caret or takes away the one that is there.
     kept.took = !drags && p.mods.alt && !p.mods.shift && unit is .Place && doc.drop_caret(at)
     if !kept.took { doc.press(at, unit, before: before, extend: drags || (unit is .Place && p.mods.shift), add: drags || p.mods.alt) }
@@ -843,12 +896,18 @@ fn Ui.note_pull(mut ui: Ui, id: ichor.core.NodeId, p: ichor.event.Pointer) {
     let list = ui.lists[k].id
     // From the padding on, because there may be nothing beyond the editor that the pointer can reach.
     let view = ui.text_view(k)
-    let left = std.f32.max(view.x, ui.boxes[list.slot.to_u64()].x + ui.lists[k].gutter)
-    let by = ichor.Point { x: way_to(p.at.x, left, view.x + view.w), y: way_to(p.at.y, view.y, view.y + view.h) }
+    let by = ichor.Point { x: ui.side_beyond(id, p.at.x), y: way_to(p.at.y, view.y, view.y + view.h) }
     let at = ui.scrolls[list.slot.to_u64()]
     // Once more at the end of the way, where something else is under the pointer now.
     let moved = by.x != 0.0 && ui.drawn_scrolls[list.slot.to_u64()].x != ui.editors[e].found_at
     if moved || ui.within_ends(list, ichor.Point { x: at.x + by.x, y: at.y + by.y }) != at { ui.pull = .Some(Pull { pointer: p, at: ui.now + PULL }) }
+}
+
+/// Which side of the text of an editor is passed at `x`: -1 for the left, 1 for the right, or 0.
+priv fn Ui.side_beyond(ui: Ui, id: ichor.core.NodeId, x: f32) -> f32 {
+    let k = ui.lines_list(id) ?? return 0.0
+    let view = ui.text_view(k)
+    way_to(x, std.f32.max(view.x, ui.boxes[ui.lists[k].id.slot.to_u64()].x + ui.lists[k].gutter), view.x + view.w)
 }
 
 /// When to go on with a drag whose pointer is now at `p`. A hand that is not quite still does not put it off.
