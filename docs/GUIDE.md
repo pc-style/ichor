@@ -1152,7 +1152,7 @@ An `ichor.file.TextFile` is a document together with its file. It does what ever
 
 - It has only one save on its way. A text that the user saves meanwhile goes after that, so an older text never ends up over a newer one.
 - It overwrites nothing that another program wrote, unless the user says so.
-- The file keeps its mode, and a link stays a link.
+- The file keeps its mode, and a link stays a link. On a Mac it also keeps its Finder tags and other attributes, but not an access control list. A read-only file that the user saves anyway loses its tags.
 - It knows what `ui.before_close` has to hear.
 
 Add `Dep { name: "ichor.file" }` to your `package.blood`. [`lab/studio`](../lab/studio) is an editor with tabs, and each tab has one of these. A worker writes the file, and the app only says what to tell the user when the disk refuses:
@@ -1191,7 +1191,9 @@ ui.keyed(me.tabs[i].id) { ui => ui.before_close(mut me.tabs[i].leaving, unsaved,
 | `.Changed`: the file says something else than when it was last read or written | "Save Anyway", and to read it again |
 | `.Failed(why)`: the disk refused | To save again |
 
-For "Save Anyway", call `save` with `anyway: true`. It goes over the problem that the user has read, and over no other.
+For "Save Anyway", call `save` with `anyway: true`. It goes over the problem that the user has read, and over no other. A file that is read-only and has changed asks about each of them once.
+
+**Keep "Save Anyway" where it is when the notice changes.** A look at the disk can find a change while the user moves to the button. In the studio "Read Again" comes in to the left of it, because in the same place that click would replace the text.
 
 **A tab can close while its save is on its way, but its `TextFile` has to stay.** The studio moves such a tab into a second `Vec`, `closed`, and calls `ui.before_close` for it with `.Running`. So the window waits, and when the save fails, the tab comes back with its text.
 
@@ -1233,7 +1235,7 @@ What follows depends on the tab:
 
 - Without unsaved work it takes the new text over with `Document.replace`. The caret and the lines on the screen stay where they are, and one undo brings the old text back.
 - With unsaved work nothing in it changes. The app says that the file has changed, and offers "Save Anyway" and "Read Again".
-- When the file is gone, the text stays and counts as unsaved. It also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
+- When the file is gone or no text any more, the text stays and counts as unsaved. For a file that is no text, "Save Anyway" goes over what is there, so note `.Changed` as the `problem` before `save`. After a file is gone, do not: another one in its place is news to the user. The text also stays when the file is suddenly empty, because `make > log` empties it long before it writes anything. Once there is text in it, the tab takes that over.
 
 **The tree looks only when the window gets the keyboard.** `me.files.follow` has a worker read the folders that are open, and a closed one is read when it opens. This is one job for all of them, so a file that the user opens meanwhile does not wait behind a hundred others. A row keeps its key as long as its file is there, so what is open, chosen and in view stays. A folder that could not be read is left out of the answer and keeps its rows. When nothing has changed, nothing is drawn.
 

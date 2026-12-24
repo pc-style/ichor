@@ -26,18 +26,54 @@ pub fn Write.done(w: Write) -> Wrote { Wrote { stamp: w.stamp, seen: name_text(w
 /// Puts the text into the file, or says why the user has to be asked first. Whatever goes wrong, the file has all of the
 /// old text or all of the new one.
 ///
-/// The file keeps its mode, and behind a link it is the file that changes. A new file gets the usual mode. Between the
-/// look at the file and the write passes a moment, and what another program writes in there is lost.
+/// The file keeps its mode, and behind a link it is the file that changes. A new file gets the usual mode. On a Mac it
+/// keeps its Finder tags, its other attributes and the date when it was made, but not an access control list, and a
+/// read-only file loses them. Between the look at the file and the write passes a moment, and what another program writes
+/// in there is lost.
 pub fn Write.run(w: Write) -> Result<Wrote, Problem> needs { std.sys.Fs } fails { std.sys.IoError } {
     let (file, bytes) = (std.sys.Fs.resolve(w.path)?, std.bytes.of_str(w.text))
     // It can be locked and changed. The lock comes first, because the user allows that once for the file, and the other for
-    // one save.
-    if !w.unlocked && is_locked(file) { return .Err(.Locked) }
+    // one text.
+    let locked = is_locked(file)
+    if locked && !w.unlocked { return .Err(.Locked) }
     let there = says(file)
     if !w.over && !(there is .None) && there != .Some(w.seen) { return .Err(.Changed) }
     // `write` makes a new file that only its owner can read.
-    if there is .None { std.sys.Fs.write_durable(file, bytes, .Stable)? } else { std.sys.Fs.write(file, bytes)? }
+    if there is .None { std.sys.Fs.write_durable(file, bytes, .Stable)? } else if locked || !refill(file, bytes) { std.sys.Fs.write(file, bytes)? }
     .Ok(w.done())
+}
+
+/// Puts a copy of the file in its place that has the text. `Fs.write` makes a bare new file, and on a Mac a copy also has
+/// what macOS keeps beside the text. Returns whether that worked. If not, the file is as before.
+///
+/// Not for a file that is locked in the Finder: nobody could remove its copy.
+priv fn refill(file: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return false }
+    let (pid, nonce) = std.sys.Fs.temp_seed(file)
+    let name = std.path.file_name_view(file) ?? return false
+    let folder = file[..file.len() - name.len()].clone()
+    let copy = "$folder.save-$pid-$nonce"
+    try {
+        std.sys.Fs.copy_file_with(file, copy, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    } catch { _ => return false }
+    try {
+        {
+            let fd = std.sys.Fs.open(copy, .WriteOnlyNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 0)?
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.rename(copy, file)?
+        // Like `Fs.write`: a save that is done outlives a power cut.
+        try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
+        true
+    } catch {
+        _ => {
+            try std.sys.Fs.remove(copy)
+            false
+        }
+    }
 }
 
 /// Names what a file says. None if there is no file, and 1 if it is no text or cannot be read.
