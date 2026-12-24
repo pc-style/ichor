@@ -61,6 +61,8 @@ pub struct Live<S> {
     away: bool = false
     /// Files that the user opened with the app, until the view takes them.
     opened: Vec<str> = []
+    /// What the system has in "Open Recent", if the menu bar has that. Every test starts with an empty one.
+    recent: Vec<str> = []
     closed: bool = false
     /// What `Ui.forget_undo` has learned about the text fields. It says nothing about the screen.
     fields: Vec<u64> = []
@@ -74,11 +76,11 @@ pub struct Live<S> {
 }
 
 impl<S: Eq> Eq for Live<S> {
-    fn eq(a: Self, b: Self) -> bool { a.app == b.app && a.clipboard == b.clipboard && a.held == b.held && a.composing == b.composing && a.away == b.away && a.opened == b.opened && a.closed == b.closed && a.ui.kept(a.base) == b.ui.kept(b.base) }
+    fn eq(a: Self, b: Self) -> bool { a.app == b.app && a.clipboard == b.clipboard && a.held == b.held && a.composing == b.composing && a.away == b.away && a.opened == b.opened && a.recent == b.recent && a.closed == b.closed && a.ui.kept(a.base) == b.ui.kept(b.base) }
 }
 
 impl<S: Hash> Hash for Live<S> {
-    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(a.ui.kept(a.base).hash() ^ a.clipboard.hash() ^ std.rand.splitmix_mix(a.held.hash() ^ a.composing.hash() ^ a.away.hash() ^ a.opened.hash() ^ a.closed.hash()))) }
+    fn hash(a: Self) -> u64 { std.rand.splitmix_mix(a.app.hash() ^ std.rand.splitmix_mix(a.ui.kept(a.base).hash() ^ a.clipboard.hash() ^ std.rand.splitmix_mix(a.held.hash() ^ a.composing.hash() ^ a.away.hash() ^ a.opened.hash() ^ std.rand.splitmix_mix(a.recent.hash() ^ a.closed.hash())))) }
 }
 
 /// Copies and pastes what handlers asked for, as `ichor.app` does after each event.
@@ -98,6 +100,44 @@ fn Live.read_colors<S: Storable>(mut s: Live<S>, view: fn(mut ichor.Ui, mut S) -
 fn Live.note_window<S>(mut s: Live<S>) {
     if s.ui.take_leave() is .Agreed { s.closed = true }
     let _ = s.ui.take_menu_bar()
+    let listed = s.ui.menu_parts().any({ p => p is .Recent { .. } })
+    for path in s.ui.take_recent() {
+        if !listed { continue }
+        s.recent.retain { it => it != path }
+        s.recent.insert(0, path.clone()) catch { std.NotFound {} => {} }
+        s.recent.truncate(RECENT)
+    }
+}
+
+/// How many files macOS keeps.
+priv const RECENT: u64 = 10
+
+/// A choice in "Open Recent". The app never sees it.
+@derive(ichor.Action)
+priv enum Again { File(str), Clear }
+
+/// Does what the system does for a choice in "Open Recent". Returns whether `action` is one.
+priv fn Live.choose_recent<S>(mut s: Live<S>, action: u64) -> bool {
+    if action == ichor.Action.code(Again.Clear) {
+        s.recent.clear()
+        return true
+    }
+    for path in s.recent {
+        if action != ichor.Action.code(Again.File(path.clone())) { continue }
+        s.opened.push(path.clone())
+        return true
+    }
+    false
+}
+
+/// The menu "Open Recent" as the system shows it.
+priv fn push_recent(mut out: Vec<ichor.input.MenuPart>, paths: Vec<str>, enabled: bool) {
+    out.push(.Open("Open Recent"))
+    let titles = ichor.input.recent_titles(paths)
+    for i in 0..paths.len() { out.push(.Entry(ichor.input.MenuEntry { title: titles[i].clone(), action: ichor.Action.code(Again.File(paths[i].clone())), enabled })) }
+    if !paths.is_empty() { out.push(.Line) }
+    out.push(.Entry(ichor.input.MenuEntry { title: "Clear Menu", action: ichor.Action.code(Again.Clear), enabled: !paths.is_empty() }))
+    out.push(.Close)
 }
 
 /// Notes what the platform hears about.
@@ -177,7 +217,7 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
         if input is .Event(e) {
             s.at = s.base + e.at()
             match e {
-                .Window { what, .. } => s.ui.handle(mut s.app, s.at, what, p.view)
+                .Window { what, .. } => if !(what is .Action(a) && s.choose_recent(a)) { s.ui.handle(mut s.app, s.at, what, p.view) }
                 .App { what, .. } => {
                     if what is .Wake { s.ui.wake(mut s.app, s.at, p.view) }
                     if what is .Appearance(look) { s.ui.system_look(mut s.app, look, p.view) }
@@ -237,7 +277,7 @@ impl<S: Storable> Stage<Live<S>> for App<S> {
         }
     }
     fn closed(_p: Self, s: Live<S>) -> bool { s.closed }
-    fn menus(_p: Self, s: Live<S>, mut out: Vec<ichor.input.MenuPart>) { for p in s.ui.menu_parts()[0..] { out.push(p.clone()) } }
+    fn menus(_p: Self, s: Live<S>, mut out: Vec<ichor.input.MenuPart>) { for p in s.ui.menu_parts()[0..] { if p is .Recent { enabled } { push_recent(mut out, s.recent, enabled) } else { out.push(p.clone()) } } }
     fn dialog(_p: Self, s: Live<S>) -> Option<ichor.event.FileDialog> { if s.ui.file_dialog() is .Some((_, d)) { .Some(d.to_owned()) } else { .None } }
     fn look(_p: Self, s: Live<S>) -> Option<ichor.event.Appearance> { s.ui.asked_look() }
     fn asks_again(_p: Self, s: Live<S>) -> bool { s.ui.asks_again() }

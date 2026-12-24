@@ -80,9 +80,17 @@ Work that arrives late is not lost either (verified with `lab/platform_leave`, f
 
 - To open, it is too loose: with txt it also takes md, py, log and csv, which macOS counts as plain text (Swift). So a delegate, `IchorChooser`, answers `panel:shouldEnableURL:` by the ending. It looks behind links and Finder aliases first, and the program gets the path of the real file. Folders stay open to the user, and packages such as an app are gray.
 - "Go to Folder" gets past the gray. `panel:validateURL:error:` stops that, and the dialog says "“b.md” is not a .png, .jpg or .jpeg file." and stays.
-- To save, `allowedContentTypes` adds the ending of the suggested name before AppKit asks about replacing a file. Without one in the suggestion, AppKit takes its own favorite, such as jpeg for jpg (Swift), so Ichor completes the suggestion first.
+- To save, `allowedContentTypes` adds the ending of the suggested name before AppKit asks about replacing a file. Without one in the suggestion, AppKit takes its own favorite, such as jpeg for jpg (Swift), so Ichor completes the suggestion first. The name field showed "Plan Two" for the suggested "Plan Two.txt", and the path had the ending.
 - AppKit also accepts another ending of the same type, such as foo.jpeg for jpg (Swift). A test does not: there it becomes foo.jpeg.jpg.
 - When the user chooses a file, a link to it and an alias of it together, the program gets the same path three times.
+
+**"Open Recent" shows the list that AppKit keeps for each program**, through `NSDocumentController` and without any `NSDocument` (`pkg/platform/mac_recent.blood`). The view names the files that it has open, and the program tells the platform of each new one. Seen with `lab/guide_photo` and `lab/platform_open` as `.app` (verified, macOS 27.3.1):
+
+- The submenu is filled each time it opens. A renamed file then had its new name, a deleted one was missing, and one that came back was there again. An assistive tool that reads the submenu while it is closed can get the old entries.
+- A choice arrives as `AppEvent.OpenFiles`, and went to the window in front. The files were gray in a window that opens none, under a modal and under a dialog.
+- The list was there after a restart and after building the same program again. "Clear Menu" emptied it, also for the next start. The menu in the Dock had the same files.
+- **Signed ad hoc, version 1.1 started with an empty list.** With a certificate that we had made ourselves, a Swift program kept its list. The likely reason is that an ad hoc signature names one exact build, which we have not proven.
+- `menuHasKeyEquivalent:forEvent:target:action:` answers no. AppKit's documentation says that it fills a menu with a delegate for every key otherwise. We did not measure that.
 
 **Command-W and Command-M are in a Window menu of ours**, the last one in every bar. "Close" is there and not under File, because only the program knows which of its menus that is. System Settings and Calculator have it there too, TextEdit under File (verified, macOS 27.3). AppKit adds the list of windows, "Close All" and the entries for tiling by itself.
 
@@ -340,7 +348,7 @@ Wayland also leaves repeating a held key to the program, which `pump` can do wit
 
 ## Open
 
-- The menu bar has no Help menu, no recent files and no Services. A menu that a program calls Help comes before Window, and in AppKit apps it comes after. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
+- The menu bar has no Help menu and no Services. "Open Recent" shows no icons next to the files, and nobody tried it with a file on a network drive that is away. A menu that a program calls Help comes before Window, and in AppKit apps it comes after. Wayland and Win32 have no menu bar of the system, so Ichor would have to draw it there. A key that the user changed in System Settings for an entry is not looked up.
 - VoiceOver was tried with small programs only, and its cursor was moved by script commands and not by its keys. In `lab/platform_bar` it said "Once, dimmed, button" when that button became disabled under its cursor, so no notice is missing for that.
 - A window takes files and nothing else: no text or pictures from a browser, and no promised files, as Photos and Mail give them. Nothing can be dragged out.
 - `open -g` should leave a program in the background. One with a single window stays there. With several windows, AppKit's own handler activates it before we hear of the files, which a plain AppKit app did not show, and we have not found out why. A program that `open -g` starts always comes to the front, because we activate it at the start.

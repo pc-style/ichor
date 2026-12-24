@@ -21,7 +21,7 @@ Ichor is an early version, so check this list first.
 - In a table or a tree the user cannot move or hide a column, choose rows by dragging over them, or drag rows to another place.
 - macOS warns everybody who downloads your app, unless you sign it with a certificate from Apple. Ichor has a command for that, but nobody has tried it with a real certificate, as [section 20](#sign-it-for-other-peoples-macs) says.
 - A window takes files from Finder, but no pictures or text from a browser or from Photos. Nothing can be dragged out of it.
-- The menu bar has no Help menu and no list of recent files.
+- The menu bar has no Help menu. "Open Recent" is empty after each new version of an app that has no certificate, as [section 14](#list-the-files-that-were-open-last) says.
 - VoiceOver has been through the books, the panes, the note and the tree of files of this guide with the keyboard alone, and through no larger app. It has also read a menu with a submenu, a select and a menu of the right mouse button. Nobody has tried a second display that is real, or 120 Hz.
 
 ## Set up
@@ -996,7 +996,7 @@ if me.naming {
 
 The path is `.None` when the user cancels. **Set `me.naming = false` in both cases**, or the dialog opens again at once. A test tells you when you forget it.
 
-**With `types`, a name without one of these endings gets one**, and only then does macOS ask whether to replace a file. "shopping" becomes "shopping.txt", and "shopping.md" stays. The ending of the name that you suggest goes first, and otherwise the first of the list. On a Mac the user can also type an ending that means the same type, such as "jpeg" for "jpg", and keeps it.
+**With `types`, a name without one of these endings gets one**, and only then does macOS ask whether to replace a file. "shopping" becomes "shopping.txt", and "shopping.md" stays. The dialog can show the name without its ending, but the path always has one. The ending of the name that you suggest goes first, and otherwise the first of the list. On a Mac the user can also type an ending that means the same type, such as "jpeg" for "jpg", and keeps it.
 
 `ui.open_files` is the dialog for opening, and gives a list of paths, which is empty when the user cancels. The photo of section 12 uses it:
 
@@ -1082,6 +1082,36 @@ s.see(.Text, "The disk is full.")
 ```
 
 `s.pick` fails for a file that the dialog shows in gray, and adds the ending to a name to save, as macOS does. `s.cancel_dialog()` cancels it, and `s.entry("Save").enabled` says whether an entry can be chosen. `prove` and `explore` use the menu bar too when you pass `menus: true`.
+
+### List the files that were open last
+
+`bar.recent_files()` is the submenu "Open Recent", and `ui.recent_file` puts a file into it. The photo of section 12 has both:
+
+```blood lab/guide_photo/main.blood
+ui.menu_bar() { bar =>
+    bar.menu("File") { bar =>
+        bar.entry("Open…", Act.Open)
+        bar.recent_files()
+    }
+}
+if me.photo is .Ready(.Photo(_)) { ui.recent_file(me.path) }
+```
+
+**Call `ui.recent_file` for as long as the file is open.** The build that names it for the first time puts it in front. Here that waits until the worker has decoded the photo, so a file that is no photo never gets into the list. An app with tabs calls it for each of them.
+
+**The file that the user chooses comes to `ui.on_open_files`**, like one from Finder, so the app needs nothing else for it. While the view has no such call, or a modal or a dialog is in front, the files are gray.
+
+macOS keeps the list, up to ten files, also while the app is not running. It follows a file that was renamed and leaves out one that is gone. "Clear Menu" empties it, and files that are still open stay out until they are opened again. The menu of the app in the Dock shows the same files.
+
+**An app without a certificate starts with an empty list after each new version.** Building the same version again keeps it. In a small test program, a certificate kept the list across versions, also one that we had made ourselves. So sign the app as in [section 20](#sign-it-for-other-peoples-macs) if its users should keep theirs.
+
+In a test the list starts empty and has the files that the app named:
+
+```blood lab/guide_photo/main.blood
+s.choose("beach.jpg", within: "Open Recent")
+```
+
+`prove` and `explore` choose from it too when you pass `menus: true`.
 
 ### Save several files
 
