@@ -1,0 +1,205 @@
+namespace studio
+
+/// `show` with the folder `lib` open, which has `inside`. The keyboard is in the tree.
+fn show_lib(inside: str) -> ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>> needs { std.test.Asserts } {
+    let s = show()
+    s.click(.Row, "lib")
+    s.press("Right")
+    s.finish("look /app/lib", .Done(inside.clone()))
+    s
+}
+
+fn away_and_back(mut s: ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>>) needs { std.test.Asserts } {
+    s.leave()
+    s.come_back()
+}
+
+fn is_chosen(s: ichor.testing.Screen<ichor.testing.JobApp<Studio, Job, Reply>, ichor.testing.Busy<Studio, Job>>, name: str) -> bool needs { std.test.Asserts } { s.find(.Row, name).selected == .Some(true) }
+
+test "the open folders follow the disk when the user comes back, and what is open and chosen stays" {
+    let s = show_lib("map.blood\nset.blood")
+    s.click(.Row, "map.blood")
+    s.finish("read /app/lib/map.blood", .Done("one"))
+    away_and_back(mut s)
+    // `main.blood` has another name now, `disk.blood` is gone, and there are new ones before and in `lib`.
+    s.finish("follow /app /app/lib", .Done("deep/\nlib/\nfirst.blood\nreadme.md\n\nand.blood\nmap.blood\nset.blood"))
+    for name in ["deep", "first.blood", "readme.md", "and.blood", "set.blood"] { s.see(.Row, name) }
+    for name in ["main.blood", "disk.blood"] { s.gone(.Row, name) }
+    assert is_chosen(s, "map.blood") && s.find(.Row, "lib").expanded == .Some(true) && s.find(.Tree, "Files").focused
+    s.press("Down")
+    assert is_chosen(s, "set.blood")
+}
+
+test "nothing is chosen when the chosen file is gone" {
+    // It was deleted or has another name, or the folder around it is gone, or there is a folder with its name now.
+    for now in ["lib/\nmain.blood\n\nset.blood", "main.blood\n\n?", "lib/\nmain.blood\n\nmap.blood/\nset.blood"] {
+        let s = show_lib("map.blood\nset.blood")
+        s.click(.Row, "map.blood")
+        s.finish("read /app/lib/map.blood", .Done("one"))
+        away_and_back(mut s)
+        s.finish("follow /app /app/lib", .Done(now.clone()))
+        assert !s.now().nodes.any({ n => n.role is .Row && n.selected == .Some(true) })
+        // Its text is still here, and the keyboard still in the tree.
+        assert s.find(.TextField, "map.blood").value == "one" && s.find(.Tree, "Files").focused
+        s.press("Enter")
+        assert s.state().live.app.tabs.len() == 1
+        s.press("Down")
+        assert s.now().nodes.any({ n => n.role is .Row && n.selected == .Some(true) })
+    }
+}
+
+test "nothing is drawn while the studio looks at the folders, or after that if they are as before or cannot be read" {
+    for inside in ["map.blood", ""] {
+        for now in ["lib/\ndisk.blood\nmain.blood\nreadme.md\n\n$inside", "?\n\n?", "lib/\ndisk.blood\nmain.blood\nreadme.md\n\n?"] {
+            let s = show_lib(inside)
+            let before = s.scene()
+            away_and_back(mut s)
+            assert s.scene() == before
+            s.finish("follow /app /app/lib", .Done(now.clone()))
+            assert s.scene() == before
+        }
+    }
+}
+
+test "the rows on the screen stay where they are when files come and go above them" {
+    let s = show()
+    let names = "f100.blood"
+    for i in 101..200 { names.push("\nf$i.blood") }
+    s.press("Main+r")
+    s.finish("look /app", .Done(names.clone()))
+    s.wheel(.Tree, "Files", -1_000)
+    let at = s.find(.Row, "f150.blood").rect.y
+    assert at > 0.0 && at < SIZE.h
+    away_and_back(mut s)
+    s.finish("follow /app", .Done("a.blood\nb.blood\nc.blood\n$names"))
+    assert s.find(.Row, "f150.blood").rect.y == at
+    away_and_back(mut s)
+    s.finish("follow /app", .Done(names.clone()))
+    assert s.find(.Row, "f150.blood").rect.y == at
+}
+
+test "a closed folder is read when it opens, and shows what it had until then" {
+    let s = show_lib("map.blood")
+    s.press("Left")
+    away_and_back(mut s)
+    s.finish("follow /app", .Done("?"))
+    s.press("Right")
+    s.see(.Row, "map.blood")
+    s.gone(.Text, "Reading")
+    s.finish("look /app/lib", .Done("set.blood"))
+    s.gone(.Row, "map.blood")
+    s.see(.Row, "set.blood")
+}
+
+test "a folder that could not be read shows its files as soon as it can be" {
+    let s = show()
+    s.click(.Row, "lib")
+    s.press("Right")
+    s.finish("look /app/lib", .Failed("Could not open lib."))
+    away_and_back(mut s)
+    s.finish("follow /app /app/lib", .Done("?\n\n?"))
+    s.see(.Text, "Could not open lib.")
+    away_and_back(mut s)
+    s.finish("follow /app /app/lib", .Done("?\n\nmap.blood"))
+    s.gone(.Text, "Could not open lib.")
+    s.see(.Row, "map.blood")
+}
+
+test "an older answer does not take the place of a newer one" {
+    let s = show_lib("map.blood")
+    away_and_back(mut s)
+    // The worker has looked at `lib`, and is still at another folder. So another one has to look again.
+    let first = s.now().pending[0].id
+    s.press("Left")
+    s.press("Right")
+    s.finish("look /app/lib", .Done("set.blood"))
+    assert s.now().pending.len() == 1 && s.now().pending[0].id != first
+    s.finish("follow /app /app/lib", .Done("?\n\nset.blood"))
+    // Or the other one is not here yet.
+    away_and_back(mut s)
+    s.press("Left")
+    s.press("Right")
+    s.finish("follow /app /app/lib", .Done("?\n\nold.blood"))
+    s.gone(.Row, "old.blood")
+    s.finish("look /app/lib", .Done("new.blood"))
+    s.see(.Row, "new.blood")
+    // The command reads all of them.
+    away_and_back(mut s)
+    s.press("Main+r")
+    assert !waits(s, "follow /app /app/lib")
+}
+
+test "the studio looks only at folders that it knows, and forgets them when the user opens another one" {
+    let s = ichor.testing.show_jobs(studio, Studio.new(), job_name, answer, SIZE, keys)
+    away_and_back(mut s)
+    assert s.now().pending.is_empty()
+    let s = show()
+    s.click(.Row, "lib")
+    s.press("Right")
+    away_and_back(mut s)
+    // `lib` is still being read.
+    s.finish("follow /app", .Done("?"))
+    s.finish("look /app/lib", .Done("map.blood"))
+    away_and_back(mut s)
+    s.press("Main+o")
+    s.pick(["/other"])
+    s.finish("look /other", .Done("a.md"))
+    s.finish("follow /app /app/lib", .Done("main.blood\n\nmap.blood"))
+    s.see(.Row, "a.md")
+    s.gone(.Row, "main.blood")
+}
+
+test "the palette finds new files after the window was away, and reads the folder only then" {
+    let s = show()
+    s.press("Main+p")
+    assert !waits(s, "list /app")
+    s.press("Escape")
+    away_and_back(mut s)
+    s.finish("follow /app", .Done("?"))
+    s.press("Main+Shift+p")
+    s.press("Escape")
+    assert s.now().pending.is_empty()
+    s.press("Main+p")
+    s.type_text("new")
+    s.see(.Text, "Reading the folder")
+    s.finish("list /app", .Done("main.blood\nlib/new.blood"))
+    s.press("Enter")
+    s.see(.Tab, "new.blood")
+    s.finish("look /app/lib", .Done("new.blood"))
+    s.press("Main+p")
+    assert !waits(s, "list /app")
+    // It is open when the user goes and comes back. They keep the file that they went to.
+    s.press("Down")
+    away_and_back(mut s)
+    s.finish("list /app", .Done("a.blood\nmain.blood\nlib/new.blood"))
+    s.see(.Item, "a.blood")
+    assert s.find(.Item, "lib/new.blood").selected == .Some(true)
+}
+
+test "the tree goes to a new file that the palette knows first" {
+    let s = show()
+    away_and_back(mut s)
+    s.press("Main+p")
+    s.type_text("new")
+    s.finish("list /app", .Done("main.blood\nnew.blood"))
+    s.press("Enter")
+    s.finish("follow /app", .Done("main.blood\nnew.blood"))
+    assert is_chosen(s, "new.blood")
+}
+
+test "a worker finds what is in the folders, and leaves out one that is not there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("studio") { dir =>
+            std.sys.Fs.make_dir_all("$dir/lib/deep")?
+            put("$dir/lib/map.blood", 0o644)?
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let folders: Vec<(u64, str)> = [(0, dir.clone()), (7, "$dir/gone"), (3, "$dir/lib")]
+            let all = follow(folders, stop)
+            assert all.len() == 2 && all[0].0 == 0 && all[1].0 == 3
+            assert all[0].1.inside == found("lib/") && all[1].1.inside == found("deep/\nmap.blood")
+            stop.cancel()
+            assert follow(folders, stop).is_empty()
+        }?
+    }
+}
