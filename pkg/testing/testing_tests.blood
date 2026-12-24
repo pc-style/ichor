@@ -20,12 +20,14 @@ test "a printed step has what needs no label first, as a call must" {
 }
 
 priv fn queue(mut ui: ichor.Ui, mut left: u64) {
-    if left > 0 { ui.window_title("$left left") }
+    if left > 0 { ui.window_title(if left == 3 { "" } else { "$left left" }) }
     try { ui.button("Next") { left -= 1 }? } catch { ichor.Done {} => {} }
 }
 
 test "a test sees the title of the window, which is the one that the app opened it with while the view gives none" {
-    let s = show(queue, 2u64)
+    let s = show(queue, 3u64)
+    s.see(.Window, "App")
+    s.click(.Button, "Next")
     s.see(.Window, "2 left")
     s.click(.Button, "Next")
     s.see(.Window, "1 left")
@@ -176,6 +178,48 @@ test "exploring drops files on every place that takes them, also around another 
     prove(app, app.start(Album {}), basics(), files: ["/a", "/b"])
     let .Broken(b) = try_explore(app, app.start(Album {}), [Rule { name: "not full", check: is_not_full }]) else { return assert false }
     assert b.steps.len() == 2 && b.steps.all({ step => step is .DropFiles { .. } }) && b.steps[0] != b.steps[1]
+}
+
+/// Loads the files that the user opens. A tour can be in front, and ends when its job does.
+@derive(Eq, Hash)
+struct Library { tour: ichor.work.Fetch<str> = .Idle, page: ichor.work.Fetch<str> = .Idle, asks: ichor.work.Asks<str> }
+
+impl ichor.work.Program<str, str> for Library {
+    fn take_asks(mut me: Library) -> ichor.work.Asks<str> { me.asks.take() }
+    fn land(mut me: Library, mut _kept: ichor.state.Locals, ticket: ichor.state.Ticket, move answer: str) { if !me.tour.land(ticket, answer.clone()) { let _ = me.page.land(ticket, answer) } }
+}
+
+fn library(mut ui: ichor.Ui, mut me: Library) {
+    try {
+        ui.on_open_files() { paths => me.page.ask(mut me.asks, std.text.join(paths.to_vec(), "+")) }?
+        ui.button("Tour") { me.tour.ask(mut me.asks, "tour") }?
+        if me.page is .Ready(text) { ui.text("Page: $text") }
+        if me.tour.waiting() { ui.modal("Tour") { ui => ui.on_dismiss() { me.tour.cancel(mut me.asks) }? } }
+    } catch { ichor.Done {} => {} }
+}
+
+fn library_app() -> JobApp<Library, str, str> { job_app(library, { job => job.clone() }, { move job, move reply => match move reply { .Done(_) => job, .Failed(why) => why } }) }
+
+test "a test opens files from outside, and they wait while something is in front" {
+    let app = library_app()
+    let live = app.start(Library { asks: ichor.work.Asks.new() })
+    let s = open(move app, move live)
+    assert Step.OpenFiles(["/a", "/b"]).code() == "s.open_files([\"/a\", \"/b\"])"
+    s.click(.Button, "Tour")
+    s.open_files(["/a", "/b"])
+    s.open_files(["/c"])
+    // The answer takes the tour away, and the files ask for a job of their own at once.
+    s.finish("tour", .Done(""))
+    s.finish("/a+/b+/c", .Done(""))
+    s.see(.Text, "Page: /a+/b+/c")
+}
+
+test "exploring opens files from outside if the view has a call for that" {
+    let app = library_app()
+    prove(app, app.start(Library { asks: ichor.work.Asks.new() }), basics(), files: ["/a", "/b"])
+    let whole = Rule { name: "whole", check: { _, _, now => if now.find(Target { role: .Text, name: "Page: /a+/b" }) is .Some(_) { .Some("it broke") } else { .None } } }
+    let .Broken(b) = try_explore(app, app.start(Library { asks: ichor.work.Asks.new() }), [whole], Explore { files: ["/a", "/b"] }) else { return assert false }
+    assert b.steps == [Step.OpenFiles(["/a", "/b"]), Step.Finish { what: "/a+/b", nth: 0, reply: .Done("/a+/b") }]
 }
 
 /// Breaks a rule only in the dark, and only after a click.
