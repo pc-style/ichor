@@ -346,6 +346,14 @@ So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). 
 
 **Files dropped on a window** come over XDND (`x11_drop.blood`), tried with `lab/platform_drop` and the file manager PCManFM 1.4.0. The boxes show their outlines, and several files with a folder arrive together, with accents, spaces and `#` in their names. 8 of 8 drops arrived when the button was let go 30 ms after the last move. Escape, leaving the window, a modal and an open file dialog all keep the files away. When the file manager is killed while it drags, the outline goes. Text and links from Chrome are refused. If a box begins to take files while they already rest on it, they have to move once more, because the other program asks only then.
 
+**Precise scrolling** comes over XInput 2 (`x11_scroll.blood`). A device counts how far it scrolled, and says how much of that is one notch, which moves the content by 3 lines as before. Tried on Xorg 21.1.16 with its `inputtest` driver, which a script moves like a trackpad and a mouse. No real trackpad has been tried.
+
+- 200 steps of 1/40 notch end on the same picture as 5 notches of a wheel, in a list of 200,000 rows, and a single step of 1/24 notch already moves it.
+- The counts go on while the pointer is over other windows, so they are asked for whenever it enters. After 10 notches elsewhere, the next small step moves by that step only. Each device has counts of its own, so changing from the trackpad to the mouse loses nothing.
+- The server also sends a button for each full notch. Those carry a mark and are dropped. The wheel of `xdotool`, which has only buttons, still works.
+- X11 does not say when the fingers leave the trackpad. So there is no momentum, and a gesture that reaches the end of an inner list goes on in the one around it, which it does not on macOS.
+- The first step of a device that is plugged in while the pointer rests in the window is lost by design. That was not tried.
+
 ## What Wayland and Win32 would need
 
 All of this section is unverified.
