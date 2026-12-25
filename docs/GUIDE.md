@@ -10,8 +10,9 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 
 Ichor is an early version, so check this list first.
 
-- Windows open on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1. Desktops with Wayland show them through XWayland. Nothing opens on Microsoft Windows.
+- Apps run on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1 and on Windows 11 with Direct3D 11. Desktops with Wayland show them through XWayland.
 - On Linux these do nothing yet: dialogs for files answer as if the user had cancelled, files cannot be dropped on a window, no menu bar shows, screen readers hear nothing, and an app does not learn whether the desktop is dark. An input method, as for Japanese, shows unfinished text in a window of its own, a trackpad scrolls in steps like a wheel, and there is no command that packs an app. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
+- On Microsoft Windows no menu bar shows, screen readers hear nothing, a trackpad scrolls in lines, and there is no command that packs an app: you pass on the `.exe` with its fonts beside it. A console may flash when an app starts. After the graphics driver restarts, an app keeps its last picture until the user opens it again. Ichor has only run on Windows Server 2025, which has the desktop of Windows 11, without a graphics card. Nobody has tried an input method there, a display with another scale than 100%, or Windows 10. Blood calls its own support for Windows experimental.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
@@ -26,7 +27,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. On Windows it needs LLVM and the Visual Studio Build Tools with the C++ workload. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://github.com/pc-style/ichor.git ichor
@@ -974,7 +975,7 @@ assert s.closed() && s.state().app.saved == "Milk"
 
 ## 14. Fill the menu bar and ask for a file
 
-The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar and without dialogs. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar and without dialogs, and on Windows without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
 ```blood lab/guide_files/main.blood
 @derive(Copy, ichor.Action)
