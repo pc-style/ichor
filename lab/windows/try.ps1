@@ -65,3 +65,16 @@ $copied = Get-Clipboard
 "copied: $copied"
 if ($copied -ne "Lem") { throw "the clipboard has '$copied'" }
 Close-App $p "guide.books"
+
+$p = Start-App "lab.window_login.main"
+Type "ada@example.org{TAB}secret"
+Shot "login"
+Close-App $p "lab.window_login"
+
+$p = Start-App "studio.main"
+Shot "studio"
+Close-App $p "studio"
+
+$p = Start-App "jot.main"
+Shot "jot"
+Close-App $p "jot"
