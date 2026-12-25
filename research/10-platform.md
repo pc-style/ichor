@@ -332,6 +332,18 @@ So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). 
 - `Xft.dpi` sets the scale, also while a program runs. Without a window manager the window takes the keyboard itself.
 - `xdotool type` loses letters that the layout lacks, because it changes the layout for each. `xdotool getwindowgeometry` is wrong by the title bar under openbox, so aim with `mousemove --window`.
 
+## The Linux desktop over D-Bus
+
+`pkg/dbus` has the messages of D-Bus in Blood, and `x11_bus.blood` the socket, which `x_wait` listens to beside the X server. A program asks the portal, `xdg-desktop-portal`, and so works with any desktop that has one. Tried with `dbus-daemon` 1.16, the portal 1.20.3 and its GTK dialogs 1.15.3 under openbox. The dialogs of GNOME and KDE were not tried.
+
+- **Every type survives the way through the daemon.** `busctl` sent `lab/platform_bus` one value of each and got the same back, also a text of 100 kB. A type with a letter of two bytes, which another program can send, used to stop ours; random damage in a test found that.
+- **The first picture has the right look.** The answer of the portal was there before the program asked in 20 of 20 starts. The wait ends after 100 ms, also with a bus that never answers. When no program had used the portal yet, it took longer to start than that, and the program opened light and turned dark. Changes of light, contrast and animations arrive once each.
+- **A bus that is missing, ends or sends nonsense** leaves a program that runs, looks light, and uses no measurable CPU time.
+- **Saving never replaces a file unasked.** The portal asks that only for the name that was typed. "one" becomes `one.txt` here, so if that exists, the dialog opens again with the full name, and then asks. It also opens again when the user types the path of a file that does not fit.
+- When the portal is killed under an open dialog, the program hears that the user cancelled, and the next dialog starts the portal again. When the window closes, its dialog goes.
+- Until the answer, the window behind takes no keys or clicks, as on macOS. It can be closed.
+- Portals before 2025 do not know `reduced-motion`. GNOME's switch for animations, `enable-animations`, is read as well. KDE's own setting is not.
+
 ## What Wayland and Win32 would need
 
 All of this section is unverified.

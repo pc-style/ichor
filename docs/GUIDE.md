@@ -11,7 +11,7 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 Ichor is an early version, so check this list first.
 
 - Windows open on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1. Desktops with Wayland show them through XWayland. Nothing opens on Microsoft Windows.
-- On Linux these do nothing yet: dialogs for files answer as if the user had cancelled, files cannot be dropped on a window, no menu bar shows, screen readers hear nothing, and an app does not learn whether the desktop is dark. An input method, as for Japanese, shows unfinished text in a window of its own, a trackpad scrolls in steps like a wheel, and there is no command that packs an app. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
+- On Linux these do nothing yet: files cannot be dropped on a window, no menu bar shows, and screen readers hear nothing. The dialogs for files and the choice of light or dark come from the portal of the desktop, `xdg-desktop-portal`, which GNOME, KDE and most others bring along. Without one, a dialog answers as if the user had cancelled, and the app looks light. An input method, as for Japanese, shows unfinished text in a window of its own, a trackpad scrolls in steps like a wheel, and there is no command that packs an app. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
@@ -974,7 +974,7 @@ assert s.closed() && s.state().app.saved == "Milk"
 
 ## 14. Fill the menu bar and ask for a file
 
-The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar and without dialogs. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
 ```blood lab/guide_files/main.blood
 @derive(Copy, ichor.Action)
@@ -1043,7 +1043,7 @@ if me.choosing {
 }
 ```
 
-**Here `types` makes all other files gray**, in capitals or not, and a link counts as the file that it leads to. Name the same endings as in [`bundle.json`](#say-which-files-the-app-opens), without a dot. An ending says nothing about what is in the file, so `load` still has to answer for a damaged one.
+**Here `types` makes all other files gray**, in capitals or not, and a link counts as the file that it leads to. On Linux the dialog leaves them out, goes by the name of the link, and opens again when the user types the path of one. Name the same endings as in [`bundle.json`](#say-which-files-the-app-opens), without a dot. An ending says nothing about what is in the file, so `load` still has to answer for a damaged one.
 
 The dialog only chooses. A job writes the file, as in section 11, and answers with what it wrote:
 
@@ -1103,7 +1103,7 @@ s.click(.Button, "Save", within: "Save changes?")
 
 While the window waits, nothing tells the user why it is still there. So show a word such as "Saving" while `me.saving.waiting()`. The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
 
-On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
+On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written. On Linux the dialog is a window of its own, that of the desktop, and the window behind it takes no clicks or keys either.
 
 A test chooses entries and answers the dialog:
 
