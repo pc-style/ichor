@@ -40,8 +40,8 @@ export default defineConfig({
   agents: {
     llmsTxt: {
       details: [
-        "When to use Ichor: reach for it when someone writes a native Mac or Linux app in the language Blood and wants GPU rendering, long lists, a code editor, tables, trees, menus or VoiceOver without a WebView. Linux support is new: X11 and Vulkan, without file dialogs, dropped files or screen readers.",
-        "When not to use it: for apps on Windows, for iOS or the web, or in any language other than Blood 0.0.21.",
+        "When to use Ichor: reach for it when someone writes a native Mac, Linux or Windows app in the language Blood and wants GPU rendering, long lists, a code editor, tables, trees, menus or VoiceOver without a WebView. Linux support is new: X11 and Vulkan, without dropped files or screen readers. Windows support is new too: Direct3D 11, without screen readers.",
+        "When not to use it: for iOS or the web, or in any language other than Blood 0.0.21.",
         `Install it as a Git submodule: \`git submodule add ${REPO}.git ichor\`. It cannot be a Git dependency, because Blood refuses \`std.Unsafe\` to fetched packages. The page Set up has every step, and What Ichor cannot do yet lists the limits to check first.`,
       ].join("\n\n"),
     },
@@ -49,7 +49,7 @@ export default defineConfig({
   },
   seo: {
     organization: { name: "Ichor", logo: "/icon.svg", sameAs: [REPO] },
-    software: { license: "MIT", operatingSystem: "macOS, Linux", softwareRequirements: "Blood 0.0.21. macOS: Apple silicon. Linux: X11 and Vulkan 1.1", downloadUrl: REPO, installUrl: "https://ichor.pcstyle.dev/guide/set-up", price: 0, sameAs: [REPO] },
+    software: { license: "MIT", operatingSystem: "macOS, Linux, Windows", softwareRequirements: "Blood 0.0.21. macOS: Apple silicon. Linux: X11 and Vulkan 1.1. Windows: Direct3D 11", downloadUrl: REPO, installUrl: "https://ichor.pcstyle.dev/guide/set-up", price: 0, sameAs: [REPO] },
   },
   deployment: cloudflare({ site: "https://ichor.pcstyle.dev" }),
 });

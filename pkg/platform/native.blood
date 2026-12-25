@@ -1,12 +1,12 @@
-/// The platform of the system that the program runs on: `mac.blood` or `x11.blood`.
+/// The platform of the system that the program runs on: `mac.blood`, `win.blood` or `x11.blood`.
 ///
-/// One layer serves both, because a program names it in the only place that may provide native code, its `main`, and
-/// that should read the same everywhere. Blood leaves the code of the other system out only behind
+/// One layer serves them all, because a program names it in the only place that may provide native code, its `main`, and
+/// that should read the same everywhere. Blood leaves the code of another system out only behind
 /// `std.os.target()`, so each operation asks.
 namespace ichor.platform
 
 /// Everything a program needs to open windows: `provide { ichor.platform.Native } { .. }`.
-pub bundle Native = { Cocoa, CocoaAccess, MainQueue, Xlib, WakePipe, Waker.Native, Platform.System }
+pub bundle Native = { Cocoa, CocoaAccess, MainQueue, Xlib, WinApi, WakePipe, Waker.Native, Platform.System }
 
 /// How the platform hears from its waker.
 pub shareable service WakeSeen {
@@ -14,6 +14,8 @@ pub shareable service WakeSeen {
     priv fn seen()
     /// What a waiting `pump` on Linux listens to.
     priv fn pipe() -> i32
+    /// The window that hears of wakes on Windows, which `pump` knows.
+    priv fn listen(window: i32)
 }
 
 /// On macOS it wakes AppKit through the main dispatch queue, which also runs inside AppKit's own loops.
@@ -24,7 +26,11 @@ pub layer Waker.Native: Waker, WakeSeen needs { MainQueue, WakePipe } {
 
     fn wake() {
         if Shared.with(sent, { a => a.swap(true, .SeqCst) }) { return }
-        if std.os.target() is .MacOs { MainQueue.async(MainQueue.main_queue(), 0, MainQueue.on_wake()) } else {
+        if std.os.target() is .MacOs { MainQueue.async(MainQueue.main_queue(), 0, MainQueue.on_wake()) }
+        else if std.os.target() is .Windows {
+            let window = Shared.with(file, { a => a.load(.SeqCst) })
+            if window != -1 { let _ = WakePipe.post(window.to_i64(), WM_WAKE, 0, 0) }
+        } else {
             // Before the first `pump` there is none, and that one looks at `sent`.
             let fd = Shared.with(file, { a => a.load(.SeqCst) })
             if fd >= 0 { let _ = WakePipe.write(fd, 1, std.ffi.CSize.from_u64(8)) }
@@ -32,7 +38,7 @@ pub layer Waker.Native: Waker, WakeSeen needs { MainQueue, WakePipe } {
     }
     fn seen() { Shared.with(sent, { a => a.store(false, .SeqCst) }) }
     fn pipe() -> i32 {
-        if std.os.target() is .MacOs { return -1 }
+        if !(std.os.target() is .Linux) { return -1 }
         let fd = Shared.with(file, { a => a.load(.SeqCst) })
         if fd < 0 {
             // Closed when a new program takes the place of this one, and reads do not wait.
@@ -42,46 +48,51 @@ pub layer Waker.Native: Waker, WakeSeen needs { MainQueue, WakePipe } {
         }
         fd
     }
+    fn listen(window: i32) {
+        if !(std.os.target() is .Windows) { return }
+        let before = Shared.with(file, { a => a.swap(window, .SeqCst) })
+        if before != window && Shared.with(sent, { a => a.load(.SeqCst) }) { let _ = WakePipe.post(window.to_i64(), WM_WAKE, 0, 0) }
+    }
 }
 
-priv fn native_start() -> u64 needs { Cocoa, Xlib } { if std.os.target() is .MacOs { mac_start() } else { x_start() } }
-priv fn native_stop(slot: u64) needs { Cocoa, Xlib } { if std.os.target() is .MacOs { mac_stop(slot) } else { x_stop(slot) } }
+priv fn native_start() -> u64 needs { Cocoa, Xlib, WinApi } { if std.os.target() is .MacOs { mac_start() } else if std.os.target() is .Windows { win_start() } else { x_start() } }
+priv fn native_stop(slot: u64) needs { Cocoa, Xlib, WinApi } { if std.os.target() is .MacOs { mac_stop(slot) } else if std.os.target() is .Windows { win_stop(slot) } else { x_stop(slot) } }
 
 /// Keep the name. Blood 0.0.21 sorts what a bundle holds by a hash of the names, and lets `native_start` have only the
 /// services that come before the layer. With `Platform.Native` and some others it refuses every program.
-pub layer Platform.System: Platform needs { Cocoa, CocoaAccess, Xlib, WakeSeen } {
+pub layer Platform.System: Platform needs { Cocoa, CocoaAccess, Xlib, WinApi, WakeSeen } {
     let slot: u64 = native_start()
     defer native_stop(slot)
 
-    fn open(options: WindowOptions) -> (Window, Surface) fails { Refused } { if std.os.target() is .MacOs { mac_open_window(slot, options)? } else { x_open_window(slot, options)? } }
+    fn open(options: WindowOptions) -> (Window, Surface) fails { Refused } { if std.os.target() is .MacOs { mac_open_window(slot, options)? } else if std.os.target() is .Windows { win_open(slot, options)? } else { x_open_window(slot, options)? } }
     fn close(move window: Window, move surface: Surface) {
         let Window { id } = window
         let Surface { id: same, .. } = surface
         platform_check(id == same)
-        if std.os.target() is .MacOs { mac_close(slot, id) } else { x_with(slot) { mut s => x_close(mut s, id) } }
+        if std.os.target() is .MacOs { mac_close(slot, id) } else if std.os.target() is .Windows { win_close(slot, id) } else { x_with(slot) { mut s => x_close(mut s, id) } }
     }
-    fn metrics(window: Window) -> ichor.event.Metrics { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.windows[window.id.slot].metrics } } else { x_with(slot) { mut s => s.windows[window.id.slot].metrics } } }
-    fn set_title(window: Window, title: str) { if std.os.target() is .MacOs { mac_name(slot, window.id, title) } else { x_with(slot) { mut s => x_set_title(s, s.windows[window.id.slot].window, title) } } }
-    fn set_title_bar(window: Window, look: Option<ichor.event.Appearance>) { if std.os.target() is .MacOs { mac_set_title_bar(mac_get(slot, window.id).window, look) } else { x_with(slot) { mut s => x_set_look(s, s.windows[window.id.slot].window, look) } } }
-    fn set_cursor(window: Window, cursor: ichor.event.Cursor) { if std.os.target() is .MacOs { mac_set_cursor(slot, window.id, cursor) } else { x_with(slot) { mut s => x_set_cursor(mut s, window.id, cursor) } } }
-    fn set_text_input(window: Window, input: Option<TextInput>) { if std.os.target() is .MacOs { mac_set_text_input(slot, window.id, input) } else { x_with(slot) { mut s => x_set_typing(mut s, window.id, input is .Some(_)) } } }
-    fn set_secret_input(window: Window, on: bool) { if std.os.target() is .MacOs { mac_set_secret(slot, window.id, on) } else { x_with(slot) { mut s => x_set_secret(mut s, window.id, on) } } }
+    fn metrics(window: Window) -> ichor.event.Metrics { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.windows[window.id.slot].metrics } } else if std.os.target() is .Windows { win_with(slot) { mut s => s.windows[window.id.slot].metrics } } else { x_with(slot) { mut s => s.windows[window.id.slot].metrics } } }
+    fn set_title(window: Window, title: str) { if std.os.target() is .MacOs { mac_name(slot, window.id, title) } else if std.os.target() is .Windows { let _ = WinApi.set_title(win_handle(slot, window.id), win_text(title)) } else { x_with(slot) { mut s => x_set_title(s, s.windows[window.id.slot].window, title) } } }
+    fn set_title_bar(window: Window, look: Option<ichor.event.Appearance>) { if std.os.target() is .MacOs { mac_set_title_bar(mac_get(slot, window.id).window, look) } else if std.os.target() is .Windows { win_set_look(slot, window.id, look) } else { x_with(slot) { mut s => x_set_look(s, s.windows[window.id.slot].window, look) } } }
+    fn set_cursor(window: Window, cursor: ichor.event.Cursor) { if std.os.target() is .MacOs { mac_set_cursor(slot, window.id, cursor) } else if std.os.target() is .Windows { win_set_cursor(slot, window.id, cursor) } else { x_with(slot) { mut s => x_set_cursor(mut s, window.id, cursor) } } }
+    fn set_text_input(window: Window, input: Option<TextInput>) { if std.os.target() is .MacOs { mac_set_text_input(slot, window.id, input) } else if std.os.target() is .Windows { win_set_typing(slot, window.id, input) } else { x_with(slot) { mut s => x_set_typing(mut s, window.id, input is .Some(_)) } } }
+    fn set_secret_input(window: Window, on: bool) { if std.os.target() is .MacOs { mac_set_secret(slot, window.id, on) } else if std.os.target() is .Windows { win_set_secret(slot, window.id, on) } else { x_with(slot) { mut s => x_set_secret(mut s, window.id, on) } } }
     fn set_menu_bar(window: Window, parts: Vec<ichor.input.MenuPart>) { if std.os.target() is .MacOs { mac_set_menu_bar(slot, window.id, parts) } }
     fn add_recent(path: str) { if std.os.target() is .MacOs { mac_add_recent(path) } }
     fn leave_key(window: Window, modal: bool) { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.windows[window.id.slot].left_key = .Some(modal) } } }
-    fn set_file_dialog(window: Window, dialog: Option<ichor.event.FileDialog>) { if std.os.target() is .MacOs { mac_set_file_dialog(slot, window.id, dialog) } else { if dialog is .Some(_) { x_with(slot) { mut s => x_tell(mut s, window.id.slot.to_u64(), .Files([])) } } } }
-    fn set_takes_files(window: Window, on: bool) { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.windows[window.id.slot].takes_files = on } } }
-    fn request_frame(window: Window) { if std.os.target() is .MacOs { mac_request_frame(slot, window.id) } else { x_with(slot) { mut s => s.windows[window.id.slot].wants_frame = true } } }
-    fn publish(window: Window, changes: ichor.access.Changes) { if std.os.target() is .MacOs { mac_access_publish(slot, mac_get(slot, window.id).view, changes) } else { x_with(slot) { mut s => x_publish(mut s, window.id, changes) } } }
-    fn raise(window: Window) { if std.os.target() is .MacOs { mac_raise(slot, window.id) } else { x_with(slot) { mut s => x_raise(mut s, window.id, true) } } }
-    fn show(window: Window) { if std.os.target() is .MacOs { mac_show(slot, window.id) } else { x_with(slot) { mut s => x_raise(mut s, window.id, false) } } }
-    fn refuse_quit() { if std.os.target() is .MacOs { mac_quit_refuse(mac_with(slot) { mut s => std.mem.take(mut s.quits) }) } }
-    fn clipboard() -> Option<str> { if std.os.target() is .MacOs { mac_clipboard(slot) } else { x_with(slot) { mut s => x_paste(mut s) } } }
-    fn set_clipboard(text: str) { if std.os.target() is .MacOs { mac_set_clipboard(slot, text) } else { x_with(slot) { mut s => x_copy(mut s, text) } } }
-    fn appearance() -> ichor.event.Appearance { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.appearance } } else { x_with(slot) { mut s => x_look(mut s).appearance() } } }
-    fn reduce_motion() -> bool { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.reduce_motion } } else { x_with(slot) { mut s => x_look(mut s).reduces_motion() } } }
-    fn increase_contrast() -> bool { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.increase_contrast } } else { x_with(slot) { mut s => x_look(mut s).strong } } }
+    fn set_file_dialog(window: Window, dialog: Option<ichor.event.FileDialog>) { if std.os.target() is .MacOs { mac_set_file_dialog(slot, window.id, dialog) } else if std.os.target() is .Windows { win_set_file_dialog(slot, window.id, dialog) } else { x_with(slot) { mut s => x_set_file_dialog(mut s, window.id, dialog) } } }
+    fn set_takes_files(window: Window, on: bool) { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.windows[window.id.slot].takes_files = on } } else if std.os.target() is .Windows { win_with(slot) { mut s => s.windows[window.id.slot].takes_files = on } } }
+    fn request_frame(window: Window) { if std.os.target() is .MacOs { mac_request_frame(slot, window.id) } else if std.os.target() is .Windows { win_with(slot) { mut s => s.windows[window.id.slot].wants_frame = true } } else { x_with(slot) { mut s => s.windows[window.id.slot].wants_frame = true } } }
+    fn publish(window: Window, changes: ichor.access.Changes) { if std.os.target() is .MacOs { mac_access_publish(slot, mac_get(slot, window.id).view, changes) } else if std.os.target() is .Linux { x_with(slot) { mut s => x_publish(mut s, window.id, changes) } } }
+    fn raise(window: Window) { if std.os.target() is .MacOs { mac_raise(slot, window.id) } else if std.os.target() is .Windows { win_raise(slot, window.id, true) } else { x_with(slot) { mut s => x_raise(mut s, window.id, true) } } }
+    fn show(window: Window) { if std.os.target() is .MacOs { mac_show(slot, window.id) } else if std.os.target() is .Windows { win_raise(slot, window.id, false) } else { x_with(slot) { mut s => x_raise(mut s, window.id, false) } } }
+    fn refuse_quit() { if std.os.target() is .MacOs { mac_quit_refuse(mac_with(slot) { mut s => std.mem.take(mut s.quits) }) } else if std.os.target() is .Windows { win_refuse_quit(slot) } }
+    fn clipboard() -> Option<str> { if std.os.target() is .MacOs { mac_clipboard(slot) } else if std.os.target() is .Windows { win_paste(slot) } else { x_with(slot) { mut s => x_paste(mut s) } } }
+    fn set_clipboard(text: str) { if std.os.target() is .MacOs { mac_set_clipboard(slot, text) } else if std.os.target() is .Windows { win_copy(slot, text) } else { x_with(slot) { mut s => x_copy(mut s, text) } } }
+    fn appearance() -> ichor.event.Appearance { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.appearance } } else if std.os.target() is .Windows { win_with(slot) { mut s => s.appearance } } else { x_with(slot) { mut s => x_look(mut s).appearance() } } }
+    fn reduce_motion() -> bool { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.reduce_motion } } else if std.os.target() is .Windows { win_with(slot) { mut s => s.reduce_motion } } else { x_with(slot) { mut s => x_look(mut s).reduces_motion() } } }
+    fn increase_contrast() -> bool { if std.os.target() is .MacOs { mac_with(slot) { mut s => s.increase_contrast } } else if std.os.target() is .Windows { win_with(slot) { mut s => s.increase_contrast } } else { x_with(slot) { mut s => x_look(mut s).strong } } }
     fn mac_keys() -> bool { if std.os.target() is .MacOs { true } else { false } }
-    fn now() -> u64 { if std.os.target() is .MacOs { mac_now() } else { x_now() } }
-    fn pump(until: u64, on: (ichor.event.Event) -> ()) { if std.os.target() is .MacOs { mac_run(slot, until, on) } else { x_pump(slot, until, on) } }
+    fn now() -> u64 { if std.os.target() is .MacOs { mac_now() } else if std.os.target() is .Windows { win_now(slot) } else { x_now() } }
+    fn pump(until: u64, on: (ichor.event.Event) -> ()) { if std.os.target() is .MacOs { mac_run(slot, until, on) } else if std.os.target() is .Windows { win_run(slot, until, on) } else { x_pump(slot, until, on) } }
 }
