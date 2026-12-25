@@ -1,0 +1,300 @@
+/// The pointer, the keyboard and input methods on Windows.
+namespace ichor.platform
+
+priv const VK_SHIFT: i32 = 0x10
+priv const VK_CONTROL: i32 = 0x11
+priv const VK_MENU: i32 = 0x12
+priv const VK_LWIN: i32 = 0x5B
+priv const VK_RWIN: i32 = 0x5C
+priv const VK_RMENU: i32 = 0xA5
+/// An input method took the key.
+priv const VK_PROCESSKEY: u64 = 0xE5
+/// Not a key, but text that a program or the emoji panel types.
+priv const VK_PACKET: u64 = 0xE7
+
+priv fn win_down(key: i32) -> bool needs { WinApi } { WinApi.key_state(key) & 0x8000 != 0 }
+
+priv fn win_mods() -> ichor.event.Mods needs { WinApi } {
+    ichor.event.Mods { shift: win_down(VK_SHIFT), ctrl: win_down(VK_CONTROL), alt: win_down(VK_MENU), meta: win_down(VK_LWIN) || win_down(VK_RWIN) }
+}
+
+// The pointer.
+
+priv fn win_tell_pointer(slot: u64, i: u64, kind: ichor.event.PointerKind) needs { WinApi } {
+    let at = win_with(slot) { mut s => s.windows[i].pointer }
+    win_tell(slot, i, .Pointer(ichor.event.Pointer { kind, at, mods: win_mods() }))
+}
+
+/// Forgets the buttons that are held.
+priv fn win_cancel(slot: u64, i: u64) needs { WinApi } {
+    if win_with(slot, { mut s => std.mem.replace(mut s.windows[i].pressed, 0) == 0 }) { return }
+    let _ = WinApi.release_capture()
+    win_tell_pointer(slot, i, .Cancel)
+}
+
+priv fn win_mouse(slot: u64, i: u64, window: u64, message: u32, w: u64, l: u64) -> Option<u64> needs { WinApi } {
+    let place: [i32; 2] = [win_short(l, 0), win_short(l, 16)]
+    if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
+        // Only these two say where the pointer is on the screen.
+        let _ = WinApi.to_inner(window, mut place)
+        win_wheel(slot, i, place, win_short(w, 16).to_f32() / 120.0, message == WM_MOUSEHWHEEL)
+        return .Some(0)
+    }
+    let enters = win_with(slot) { mut s =>
+        let scale = s.windows[i].metrics.scale
+        s.windows[i].pointer = ichor.Point { x: place[0].to_f32() / scale, y: place[1].to_f32() / scale }
+        !std.mem.replace(mut s.windows[i].inside, true)
+    }
+    if enters {
+        // TRACKMOUSEEVENT: one `WM_MOUSELEAVE`, please.
+        let ask: [u32; 6] = [24, 2, (window & 0xffff_ffff).to_u32(), (window >> 32).to_u32(), 0, 0]
+        let _ = WinApi.track(mut ask)
+    }
+    if message == WM_MOUSEMOVE {
+        win_tell_pointer(slot, i, .Move)
+        return .Some(0)
+    }
+    // Three messages for each button: down, up, and down for the second time in a row, which never comes, because our
+    // class does not ask for it.
+    let (n, button): (u32, ichor.event.Button) = if message >= WM_XBUTTONDOWN {
+        let extra = ((w >> 16) & 3).to_u32()
+        (2 + extra, .Other((2 + extra).to_u8()))
+    } else if message <= 0x203 { (0, .Left) } else if message <= 0x206 { (1, .Right) } else { (2, .Middle) }
+    let down = message == WM_XBUTTONDOWN || (message < WM_MOUSEWHEEL && (message - 0x201) % 3 == 0)
+    win_button(slot, i, window, n, button, down)
+    // These two want another answer than the others.
+    .Some(if message >= WM_XBUTTONDOWN { 1 } else { 0 })
+}
+
+priv fn win_button(slot: u64, i: u64, window: u64, n: u32, button: ichor.event.Button, down: bool) needs { WinApi } {
+    let bit: u32 = 1 << n
+    if down {
+        let (time, quick): (u32, u32) = (WinApi.message_time(), WinApi.double_click())
+        let (near_x, near_y): (i32, i32) = (WinApi.metric(36), WinApi.metric(37))
+        let (clicks, first): (u8, bool) = win_with(slot) { mut s =>
+            let w = s.windows[i].clone()
+            let near = (w.pointer.x - w.clicked_at.x).abs() * w.metrics.scale * 2.0 <= near_x.to_f32() && (w.pointer.y - w.clicked_at.y).abs() * w.metrics.scale * 2.0 <= near_y.to_f32()
+            let again = w.clicks > 0 && w.button == n && near && time >= w.clicked && time - w.clicked <= quick && w.clicks < 255
+            let clicks: u8 = if again { w.clicks + 1 } else { 1 }
+            s.windows[i].button = n
+            s.windows[i].clicks = clicks
+            s.windows[i].clicked = time
+            s.windows[i].clicked_at = w.pointer
+            s.windows[i].pressed |= bit
+            (clicks, w.pressed == 0)
+        }
+        // Moves and the release come here from now on, also from outside the window.
+        if first { let _ = WinApi.capture(window) }
+        return win_tell_pointer(slot, i, .Down { button, clicks })
+    }
+    // The release of a press that was cancelled is not sent.
+    let (held, last): (bool, bool) = win_with(slot) { mut s =>
+        let held = s.windows[i].pressed & bit != 0
+        s.windows[i].pressed &= ~bit
+        (held, s.windows[i].pressed == 0)
+    }
+    if !held { return }
+    win_tell_pointer(slot, i, .Up { button })
+    if !last { return }
+    let _ = WinApi.release_capture()
+    // Windows says nothing of a pointer that left while a button was held.
+    let left = win_with(slot) { mut s =>
+        let (p, size): (ichor.Point, ichor.Size) = (s.windows[i].pointer, s.windows[i].metrics.size)
+        let left = p.x < 0.0 || p.y < 0.0 || p.x >= size.w || p.y >= size.h
+        if left { s.windows[i].inside = false }
+        left
+    }
+    if left { win_tell_pointer(slot, i, .Leave) }
+}
+
+/// `turns` counts notches, and a trackpad sends parts of one.
+priv fn win_wheel(slot: u64, i: u64, place: [i32; 2], turns: f32, sideways: bool) needs { WinApi } {
+    let mods = win_mods()
+    let lines: [u32; 1] = [3]
+    let _ = WinApi.setting(if sideways { 0x6C } else { 0x68 }, 0, mut lines, 0)
+    // The largest number stands for a page.
+    let by = turns * std.num.min(lines[0], 20).to_f32()
+    let at = win_with(slot) { mut s =>
+        let scale = s.windows[i].metrics.scale
+        ichor.Point { x: place[0].to_f32() / scale, y: place[1].to_f32() / scale }
+    }
+    // Shift turns a wheel sideways, which macOS does by itself.
+    let (dx, dy): (f32, f32) = if sideways { (-by, 0.0) } else if mods.shift { (by, 0.0) } else { (0.0, by) }
+    win_tell(slot, i, .Wheel(ichor.event.Wheel { at, dx, dy, unit: .Lines, phase: .Notch, mods }))
+}
+
+// The keyboard.
+
+priv fn win_key(slot: u64, i: u64, window: u64, message: u32, w: u64, l: u64) -> Option<u64> needs { WinApi } {
+    if message == WM_DEADCHAR || w == VK_PROCESSKEY { return .Some(0) }
+    if message == WM_CHAR {
+        win_stray_char(slot, i, w)
+        return .Some(0)
+    }
+    // The character follows as `WM_CHAR`.
+    if w == VK_PACKET { return .Some(0) }
+    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN
+    let mods = win_mods()
+    // Alt with F4 closes the window, and Alt with the space bar opens its menu.
+    if mods.alt && !mods.ctrl && (w == 0x73 || w == 0x20) { return .None }
+
+    // `TranslateMessage` has put what the key types right behind it.
+    let units: Vec<u16> = []
+    if down {
+        let next: [u64; 6] = [0; 6]
+        let (first, last): (u32, u32) = if message == WM_KEYDOWN { (WM_CHAR, WM_DEADCHAR) } else { (0x106, 0x107) }
+        while WinApi.peek(mut next, window, first, last, 1) != 0 {
+            if next[1] & 0xffff_ffff == first.to_u64() { units.push((next[2] & 0xffff).to_u16()) }
+        }
+    }
+    let code = ((l >> 16) & 0xff).to_u32()
+    let usage = win_usage(code, l & 0x100_0000 != 0)
+    let (place, bit): (u64, u64) = ((w >> 6) & 3, 1 << (w & 63))
+    let held = win_with(slot) { mut s =>
+        let held = s.held[place] & bit != 0
+        if down { s.held[place] |= bit } else { s.held[place] &= ~bit }
+        held
+    }
+    // The program gets no release for a press that it did not see.
+    if !down && !held { return .Some(0) }
+
+    let text = typed_text(std.utf16.utf16_to_utf8_lossy(units))
+    // AltGr arrives as Ctrl with Alt. When it types something, it is neither.
+    if mods.ctrl && mods.alt && !text.is_empty() && win_down(VK_RMENU) {
+        mods.ctrl = false
+        mods.alt = false
+    }
+    let key = ichor.event.Key { down, repeat: down && held, name: .Char, code: usage, mods }
+    if win_key_name(w) is .Some(name) { key.name = name } else {
+        key.base = win_types(w, code, false)
+        key.shifted = win_types(w, code, true)
+        if key.base.is_empty() { key.name = .Unknown }
+        if (mods.ctrl || mods.alt || mods.meta) && !key.base.is_empty() && key.base.byte(0) >= 0x80 {
+            // Shortcuts are written with Latin letters. The number of a key is that of its letter on a layout with others.
+            let latin = if w >= 0x30 && w <= 0x5A { std.text.from_scalar(w.to_u32()).lower() } else { latin_key(usage) }
+            if !latin.is_empty() {
+                key.shifted = latin.upper()
+                key.base = latin
+            }
+        }
+    }
+    if !key.mods.ctrl && !key.mods.alt && !key.mods.meta { key.text = text }
+    win_tell(slot, i, .Key(move key))
+    .Some(0)
+}
+
+/// Text without a key: from another program, or the emoji panel.
+priv fn win_stray_char(slot: u64, i: u64, w: u64) needs { WinApi } {
+    let unit = (w & 0xffff).to_u16()
+    if std.utf16.is_high_surrogate(unit) { return win_with(slot) { mut s => s.half = unit } }
+    let first = win_with(slot) { mut s => std.mem.replace(mut s.half, 0) }
+    let units: Vec<u16> = []
+    if std.utf16.is_low_surrogate(unit) { units.push(first) }
+    units.push(unit)
+    let text = typed_text(std.utf16.utf16_to_utf8_lossy(units))
+    if text.is_empty() { return }
+    if win_with(slot, { mut s => s.windows[i].input is .Some(_) }) { return win_tell(slot, i, .Commit(text)) }
+    win_tell(slot, i, .Key(ichor.event.Key { down: true, name: .Char, text }))
+    win_tell(slot, i, .Key(ichor.event.Key { down: false, name: .Char }))
+}
+
+/// What a key types on the current layout, alone or with Shift.
+priv fn win_types(key: u64, code: u32, shift: bool) -> str needs { WinApi } {
+    let state: [u8; 256] = [0; 256]
+    if shift { state[0x10] = 0x80 }
+    let out: [u16; 8] = [0; 8]
+    // 4: an accent that waits for its letter goes on waiting. A negative number says that this key is an accent.
+    let n = WinApi.key_text(key.to_u32(), code, state, mut out, 8, 4)
+    let count: u64 = if n < 0 { 1 } else { std.num.min(n.to_u64(), 8) }
+    typed_text(std.utf16.utf16_to_utf8_lossy(out[0..count]))
+}
+
+// Input methods.
+
+priv fn win_set_typing(slot: u64, id: ichor.event.WindowId, input: Option<TextInput>) needs { WinApi } {
+    let (window, before, secret): (u64, bool, bool) = win_with(slot) { mut s =>
+        let before = s.windows[id.slot].input is .Some(_)
+        s.windows[id.slot].input = input
+        (s.windows[id.slot].window, before, s.windows[id.slot].secret)
+    }
+    if before != (input is .Some(_)) { win_use_method(slot, id, window, input is .Some(_) && !secret) }
+    if input is .Some(i) { win_place_method(slot, id, window, i.caret) }
+}
+
+priv fn win_set_secret(slot: u64, id: ichor.event.WindowId, on: bool) needs { WinApi } {
+    let (window, typing, before): (u64, bool, bool) = win_with(slot) { mut s => (s.windows[id.slot].window, s.windows[id.slot].input is .Some(_), std.mem.replace(mut s.windows[id.slot].secret, on)) }
+    if before != on { win_use_method(slot, id, window, typing && !on) }
+}
+
+/// Turns the input method of the user on or off for the window. What it had not finished is dropped.
+priv fn win_use_method(slot: u64, id: ichor.event.WindowId, window: u64, on: bool) needs { WinApi } {
+    if win_with(slot, { mut s => std.mem.replace(mut s.windows[id.slot].composing, false) }) {
+        let method = WinApi.method(window)
+        if method != 0 {
+            let _ = WinApi.tell_method(method, 0x15, 4, 0)
+            let _ = WinApi.release_method(window, method)
+        }
+    }
+    let _ = WinApi.use_method(window, 0, if on { 0x10 } else { 0 })
+}
+
+/// Puts the list of candidates beside the caret.
+priv fn win_place_method(slot: u64, id: ichor.event.WindowId, window: u64, caret: ichor.Rect) needs { WinApi } {
+    let method = WinApi.method(window)
+    if method == 0 { return }
+    let scale = win_with(slot) { mut s => s.windows[id.slot].metrics.scale }
+    let (x, y): (i32, i32) = ((caret.x * scale).to_i32(), (caret.y * scale).to_i32())
+    let (right, bottom): (i32, i32) = (((caret.x + caret.w) * scale).to_i32() + 1, ((caret.y + caret.h) * scale).to_i32())
+    // Below this point, and not over the rectangle after it.
+    let _ = WinApi.place_candidates(method, [0, 0x80, x, y, x, y, right, bottom])
+    let _ = WinApi.place_composition(method, [2, x, y, 0, 0, 0, 0])
+    let _ = WinApi.release_method(window, method)
+}
+
+priv fn win_compose(slot: u64, i: u64, window: u64, message: u32, w: u64, l: u64) -> Option<u64> needs { WinApi } {
+    // The program draws unfinished text itself, so Windows shows only the candidates.
+    if message == WM_IME_SETCONTEXT { return .Some(WinApi.default(window, message, w, l & 0xffff_ffff_7fff_ffff)) }
+    if message == WM_IME_STARTCOMPOSITION { return .Some(0) }
+    if message == WM_IME_ENDCOMPOSITION {
+        if win_with(slot, { mut s => std.mem.replace(mut s.windows[i].composing, false) }) { win_tell(slot, i, .Compose(ichor.event.Composition { text: "" })) }
+        return .Some(0)
+    }
+    let method = WinApi.method(window)
+    if method == 0 { return .Some(0) }
+    if l & 0x800 != 0 {
+        let text = std.utf16.utf16_to_utf8_lossy(win_composed(method, 0x800))
+        win_with(slot) { mut s => s.windows[i].composing = false }
+        if !text.is_empty() { win_tell(slot, i, .Commit(text)) }
+    }
+    if l & 0x8 != 0 {
+        let text = std.utf16.utf16_to_utf8_lossy(win_composed(method, 0x8))
+        let room = text.len() + 1
+        let marks: Vec<u8> = [0u8 for _ in 0..room]
+        let count = WinApi.composed_marks(method, 0x10, mut marks, room.to_u32())
+        // The part that the user converts now has mark 1 or 3. Without one, the caret counts.
+        let from: u64 = 0
+        let n: u64 = if count < 0 { 0 } else { std.num.min(count.to_u64(), marks.len()) }
+        while from < n && marks[from] != 1 && marks[from] != 3 { from += 1 }
+        let to = from
+        while to < n && (marks[to] == 1 || marks[to] == 3) { to += 1 }
+        if from == to {
+            let none: [u16; 1] = [0]
+            from = std.num.max(WinApi.composed(method, 0x80, mut none, 0) & 0xffff, 0).to_u64()
+            to = from
+        }
+        let composing = !text.is_empty()
+        let before = win_with(slot) { mut s => std.mem.replace(mut s.windows[i].composing, composing) }
+        if composing || before { win_tell(slot, i, .Compose(ichor.event.Composition { from: utf16_to_byte(text, from), to: utf16_to_byte(text, to), text })) }
+    }
+    let _ = WinApi.release_method(window, method)
+    .Some(0)
+}
+
+priv fn win_composed(method: u64, which: u32) -> Vec<u16> needs { WinApi } {
+    let none: [u16; 1] = [0]
+    let bytes = WinApi.composed(method, which, mut none, 0)
+    if bytes <= 0 { return [] }
+    let out: Vec<u16> = [0u16 for _ in 0..bytes.to_u64() / 2]
+    let _ = WinApi.composed(method, which, mut out, bytes.to_u32())
+    out
+}
