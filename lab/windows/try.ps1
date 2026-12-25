@@ -87,7 +87,7 @@ Start-Sleep 4
 Shot "drag-ready"
 [void][Win]::SetCursorPos(820, 220); Start-Sleep -Milliseconds 200
 [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
-for ($x = 810; $x -ge 300; $x -= 30) { [void][Win]::SetCursorPos($x, 300); [Win]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40 }
+for ($x = 810; $x -ge 300; $x -= 30) { [void][Win]::SetCursorPos($x, 235); [Win]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40 }
 Shot "drag-over"
 [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
 Shot "dropped"
