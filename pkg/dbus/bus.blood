@@ -1,0 +1,213 @@
+/// Messages, and one connection to a bus.
+namespace ichor.dbus
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Answer, Error, Signal }
+
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind
+    pub serial: u32 = 0
+    /// For an answer or an error, the serial of the call that it is for.
+    pub answers: u32 = 0
+    pub path: str = ""
+    pub interface: str = ""
+    /// The name of the method or of the signal.
+    pub member: str = ""
+    /// The name of an error, such as "org.freedesktop.DBus.Error.UnknownMethod".
+    pub error: str = ""
+    /// Whom it is for, and who sent it. The bus writes the second.
+    pub to: str = ""
+    pub from: str = ""
+    /// The caller waits for no answer.
+    pub quiet: bool = false
+    pub body: Vec<Value> = []
+}
+
+/// The kinds by their numbers.
+priv const KINDS: [Kind; 4] = [.Call, .Answer, .Error, .Signal]
+/// What a message may be long. D-Bus says 128 MB.
+priv const LONGEST: u64 = 0x800_0000
+
+/// Its bytes.
+pub fn Message.encode(m: Message) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for v in m.body { put_value(mut body, v) }
+    let kind: u8 = 1
+    while KINDS[kind - 1] != m.kind { kind += 1 }
+    let out: Vec<u8> = ['l', kind, if m.quiet { 1 } else { 0 }, 1]
+    put(mut out, body.len(), 4)
+    put(mut out, m.serial.to_u64(), 4)
+    let fields: Vec<Value> = []
+    for (code, v) in [
+        (1u8, Value.Path(m.path.clone())), (2, .Str(m.interface.clone())), (3, .Str(m.member.clone())), (4, .Str(m.error.clone()))
+        (5, .U32(m.answers)), (6, .Str(m.to.clone())), (7, .Str(m.from.clone())), (8, .Types(types_of(m.body)))
+    ] {
+        let empty = match v { .Path(t) | .Str(t) | .Types(t) => t.is_empty(), .U32(n) => n == 0, _ => false }
+        if !empty { fields.push(.Struct([.Byte(code), variant(v.clone())])) }
+    }
+    put_value(mut out, .List { of: "(yv)", items: fields })
+    pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}
+
+/// The first message in these bytes and how long it is, or nothing while a part of it is missing.
+pub fn Message.decode(bytes: [u8]) -> Option<(Message, u64)> fails { Malformed } {
+    if bytes.len() < 16 { return .None }
+    let big = bytes[0] == 'B'
+    if !big && bytes[0] != 'l' || bytes[3] != 1 { fail Malformed {} }
+    let at: u64 = 4
+    let size = get(bytes, mut at, 4, big)?
+    let m = Message { kind: .Signal, serial: get(bytes, mut at, 4, big)?.to_u32(), quiet: bytes[2] & 1 != 0 }
+    let start = (16 + get(bytes, mut at, 4, big)? + 7) / 8 * 8
+    if start + size > LONGEST { fail Malformed {} }
+    if start + size > bytes.len() { return .None }
+    // A kind that nobody knows yet is passed over, as D-Bus asks. It looks like a signal without a name.
+    if bytes[1] >= 1 && bytes[1] <= 4 { m.kind = KINDS[bytes[1] - 1] }
+    at = 12
+    let types = ""
+    for v in get_values(bytes[0..start], mut at, "a(yv)", big)? {
+        let .List { items, .. } = v else { continue }
+        for i in items {
+            let .Struct(pair) = i else { continue }
+            let .Byte(code) = pair[0] else { continue }
+            match (code, pair[1].inner()) {
+                (1, .Path(t)) => { m.path = t.clone() }
+                (2, .Str(t)) => { m.interface = t.clone() }
+                (3, .Str(t)) => { m.member = t.clone() }
+                (4, .Str(t)) => { m.error = t.clone() }
+                (5, .U32(n)) => { m.answers = n }
+                (6, .Str(t)) => { m.to = t.clone() }
+                (7, .Str(t)) => { m.from = t.clone() }
+                (8, .Types(t)) => { types = t.clone() }
+                _ => {}
+            }
+        }
+    }
+    // It starts at a multiple of 8, so its values lie as in the whole message.
+    at = 0
+    m.body = get_values(bytes[start..start + size], mut at, types, big)?
+    .Some((move m, start + size))
+}
+
+/// A connection. Write what `output` has to the socket, tell `sent` how much of it went, and give `feed` what comes.
+pub struct Bus {
+    priv out: Vec<u8>
+    priv input: Vec<u8> = []
+    priv serial: u32 = 0
+    /// The bus has let us in.
+    priv open: bool = false
+    /// Our name on the bus, such as ":1.42", once it has said so. It says so before anything else.
+    pub name: str = ""
+    /// Something is wrong, and nothing more will come.
+    pub over: bool = false
+}
+
+/// It asks the bus to let us in, and calls may follow at once.
+pub fn Bus.new() -> Bus {
+    // The socket tells the bus which user we are. Our name for that is empty, which holds in a container too.
+    let b = Bus { out: [] }
+    b.out.push_bytes(std.bytes.of_str("\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n"))
+    let _ = b.call(BUS, "/org/freedesktop/DBus", BUS, "Hello", [])
+    b
+}
+
+priv const BUS: str = "org.freedesktop.DBus"
+
+pub fn Bus.output(b: Bus) -> view Vec<u8> { b.out }
+pub fn Bus.sent(mut b: Bus, bytes: u64) { b.out = b.out[bytes..].to_vec() }
+pub fn Bus.feed(mut b: Bus, bytes: [u8]) { b.input.push_bytes(bytes) }
+
+/// Sends a message and returns its serial.
+pub fn Bus.send(mut b: Bus, move m: Message) -> u32 {
+    b.serial += 1
+    m.serial = b.serial
+    b.out.push_bytes(m.encode())
+    b.serial
+}
+
+/// Calls a method of the object at `path` in the program `to`. Its answer or its error has the serial in `answers`.
+pub fn Bus.call(mut b: Bus, to: str, path: str, interface: str, member: str, move body: Vec<Value>) -> u32 {
+    b.send(Message { kind: .Call, to: to.clone(), path: path.clone(), interface: interface.clone(), member: member.clone(), body })
+}
+
+/// Tells everybody who listens that something happened to the object at `path`.
+pub fn Bus.emit(mut b: Bus, path: str, interface: str, member: str, move body: Vec<Value>) {
+    let _ = b.send(Message { kind: .Signal, quiet: true, path: path.clone(), interface: interface.clone(), member: member.clone(), body })
+}
+
+/// Answers a call.
+pub fn Bus.answer(mut b: Bus, call: Message, move body: Vec<Value>) {
+    if !call.quiet { let _ = b.send(Message { kind: .Answer, quiet: true, answers: call.serial, to: call.from.clone(), body }) }
+}
+
+/// Says no to a call. Whoever hears nothing waits for 25 seconds, so refuse what you do not know: the usual `error` for
+/// that is "org.freedesktop.DBus.Error.UnknownMethod".
+pub fn Bus.refuse(mut b: Bus, call: Message, error: str, why: str) {
+    if !call.quiet { let _ = b.send(Message { kind: .Error, quiet: true, answers: call.serial, to: call.from.clone(), error: error.clone(), body: [.Str(why.clone())] }) }
+}
+
+/// Asks for the signals that a rule describes, such as "type='signal',interface='org.freedesktop.portal.Settings'".
+pub fn Bus.listen(mut b: Bus, rule: str) {
+    let _ = b.send(Message { kind: .Call, quiet: true, to: BUS.clone(), path: "/org/freedesktop/DBus", interface: BUS.clone(), member: "AddMatch", body: [.Str(rule.clone())] })
+}
+
+/// The next message, or nothing until more bytes come.
+pub fn Bus.next(mut b: Bus) -> Option<Message> {
+    while !b.over {
+        if !b.open {
+            // Lines come first: a question for our name, and then OK.
+            let end = std.slice.find_index(b.input, { c => c == '\n' }) ?? return .None
+            let line = std.text.from_utf8_lossy(b.input[0..end])
+            b.input = b.input[end + 1..].to_vec()
+            b.open = line.starts_with("OK ")
+            b.over = !b.open && !line.starts_with("DATA")
+            continue
+        }
+        let next = Message.decode(b.input) catch { Malformed {} => { b.over = true; return .None } }
+        let .Some((m, size)) = move next else { return .None }
+        b.input = b.input[size..].to_vec()
+        if m.answers != 1 { return .Some(move m) }
+        // The answer to Hello.
+        b.over = m.kind is .Error
+        if m.body.len() > 0 && m.body[0] is .Str(name) { b.name = name.clone() }
+    }
+    .None
+}
+
+/// The socket that an address of D-Bus names, such as "unix:path=/run/user/1000/bus". One that is no file but an
+/// abstract name begins with a zero.
+pub fn socket_of(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let rest = one[5..].clone()
+        for part in rest.split(",") {
+            if part.starts_with("path=") { return unescaped(part[5..]) }
+            if part.starts_with("abstract=") { return .Some("\0${unescaped(part[9..]) ?? continue}") }
+        }
+    }
+    .None
+}
+
+/// Puts the characters back that are written as %20.
+priv fn unescaped(text: str) -> Option<str> {
+    let from = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < from.len() {
+        if from[i] != '%' {
+            out.push(from[i])
+            i += 1
+            continue
+        }
+        if i + 2 >= from.len() { return .None }
+        out.push((digit(from[i + 1])? << 4) | digit(from[i + 2])?)
+        i += 3
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}

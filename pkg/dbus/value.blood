@@ -1,0 +1,218 @@
+/// The values that a message carries, and their bytes.
+namespace ichor.dbus
+
+/// One value. D-Bus calls these types, in this order, y b n q i u x t d s o g h, a, ( ), { } and v.
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8), Bool(bool), I16(i16), U16(u16), I32(i32), U32(u32), I64(i64), U64(u64), F64(f64)
+    Str(str)
+    /// The path of an object, such as "/org/freedesktop/DBus". It has to be a valid one, or the bus hangs up.
+    Path(str)
+    /// The types of some values, such as "a{sv}".
+    Types(str)
+    /// The place of a file among those that came with the message. We take none.
+    File(u32)
+    /// `of` is the type of each item, because an empty list has one too.
+    List { of: str, items: Vec<Value> }
+    Struct(Vec<Value>)
+    /// A key and its value, in a list that is a dictionary.
+    Entry(Vec<Value>)
+    Variant(Box<Value>)
+}
+
+/// The bytes are no message of D-Bus.
+pub struct Malformed {}
+
+pub fn variant(move v: Value) -> Value { .Variant(Box.new(move v)) }
+
+/// A dictionary from texts to variants, as many calls take one for their options.
+pub fn options(move all: Vec<(str, Value)>) -> Value {
+    let items: Vec<Value> = []
+    for (name, v) in all { items.push(.Entry([.Str(name.clone()), variant(v.clone())])) }
+    .List { of: "{sv}", items }
+}
+
+/// The value inside, if this is a variant. Some programs put one into another.
+pub fn Value.inner(v: Value) -> Value { if v is .Variant(b) { b.view().inner() } else { v.clone() } }
+
+/// What a dictionary has under this name.
+pub fn Value.at(v: Value, name: str) -> Option<Value> {
+    let .List { items, .. } = v else { return .None }
+    for i in items { if i is .Entry(e) && e.len() == 2 && e[0] is .Str(k) && k == name { return .Some(e[1].inner()) } }
+    .None
+}
+
+pub fn Value.text(v: Value) -> Option<str> { match v { .Str(t) | .Path(t) => .Some(t.clone()), _ => .None } }
+
+/// The types of all of them, one after the other.
+pub fn types_of(all: Vec<Value>) -> str {
+    let out = ""
+    for v in all { push_type(mut out, v) }
+    out
+}
+
+priv fn push_type(mut out: str, v: Value) {
+    match v {
+        .Byte(_) => out.push("y"), .Bool(_) => out.push("b"), .I16(_) => out.push("n"), .U16(_) => out.push("q"), .I32(_) => out.push("i")
+        .U32(_) => out.push("u"), .I64(_) => out.push("x"), .U64(_) => out.push("t"), .F64(_) => out.push("d"), .Str(_) => out.push("s")
+        .Path(_) => out.push("o"), .Types(_) => out.push("g"), .File(_) => out.push("h"), .Variant(_) => out.push("v")
+        .List { of, .. } => { out.push("a"); out.push(of) }
+        .Struct(all) => { out.push("("); out.push(types_of(all)); out.push(")") }
+        .Entry(all) => { out.push("{"); out.push(types_of(all)); out.push("}") }
+    }
+}
+
+// Writing. Every value begins at a multiple of its size, counted from the start of the message.
+
+fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0) } }
+
+fn put(mut out: Vec<u8>, n: u64, size: u64) {
+    pad(mut out, size)
+    for i in 0..size { out.push(((n >> (i * 8)) & 0xff).to_u8()) }
+}
+
+/// A text ends with a zero, so it cannot have one inside.
+priv fn put_text(mut out: Vec<u8>, text: str, size: u64) {
+    let clean = if text.contains("\0") { text.replace("\0", "") } else { text.clone() }
+    put(mut out, clean.len(), size)
+    out.push_bytes(std.bytes.of_str(clean))
+    out.push(0)
+}
+
+fn put_value(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Byte(n) => out.push(n)
+        .Bool(on) => put(mut out, if on { 1 } else { 0 }, 4)
+        .I16(n) => put(mut out, n.to_u64(), 2)
+        .U16(n) => put(mut out, n.to_u64(), 2)
+        .I32(n) => put(mut out, n.to_u64(), 4)
+        .U32(n) | .File(n) => put(mut out, n.to_u64(), 4)
+        .I64(n) => put(mut out, n.to_u64(), 8)
+        .U64(n) => put(mut out, n, 8)
+        .F64(x) => put(mut out, x.to_bits(), 8)
+        .Str(t) | .Path(t) => put_text(mut out, t, 4)
+        .Types(t) => put_text(mut out, t, 1)
+        .List { of, items } => {
+            put(mut out, 0, 4)
+            let length = out.len() - 4
+            // The space before the first item does not count, and is there without one too.
+            pad(mut out, align_of(of, 0))
+            let start = out.len()
+            for i in items { put_value(mut out, i) }
+            let size = out.len() - start
+            for k in 0..4u64 { out[length + k] = ((size >> (k * 8)) & 0xff).to_u8() }
+        }
+        .Struct(all) | .Entry(all) => {
+            pad(mut out, 8)
+            for one in all { put_value(mut out, one) }
+        }
+        .Variant(b) => {
+            put_text(mut out, types_of([b.get()]), 1)
+            put_value(mut out, b.view())
+        }
+    }
+}
+
+/// What the place of a value of the type at `at` is a multiple of.
+priv fn align_of(types: str, at: u64) -> u64 {
+    match if at < types.len() { types.byte(at) } else { 0 } {
+        'n' | 'q' => 2
+        'b' | 'i' | 'u' | 'h' | 's' | 'o' | 'a' => 4
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 1
+    }
+}
+
+// Reading. Nothing here trusts the bytes.
+
+/// Values inside each other. D-Bus allows as many.
+priv const DEEPEST: u32 = 64
+
+fn get(bytes: [u8], mut at: u64, size: u64, big: bool) -> u64 fails { Malformed } {
+    at = (at + size - 1) / size * size
+    if at + size > bytes.len() { fail Malformed {} }
+    let n: u64 = 0
+    for i in 0..size { n |= bytes[at + i].to_u64() << ((if big { size - 1 - i } else { i }) * 8) }
+    at += size
+    n
+}
+
+priv fn get_text(bytes: [u8], mut at: u64, size: u64, big: bool) -> str fails { Malformed } {
+    let n = get(bytes, mut at, size, big)?
+    if n >= bytes.len() || at + n >= bytes.len() || bytes[at + n] != 0 { fail Malformed {} }
+    let text = std.text.from_utf8_lossy(bytes[at..at + n])
+    at += n + 1
+    text
+}
+
+/// Where the type that begins at `at` ends.
+priv fn type_end(types: str, at: u64, depth: u32) -> u64 fails { Malformed } {
+    if at >= types.len() || depth > DEEPEST { fail Malformed {} }
+    let c = types.byte(at)
+    if c == 'a' { return type_end(types, at + 1, depth + 1)? }
+    if c != '(' && c != '{' {
+        // By bytes, because another program may send a type with a character of several bytes.
+        if !(c is 'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' | 'v') { fail Malformed {} }
+        return at + 1
+    }
+    let close: u8 = if c == '(' { ')' } else { '}' }
+    let next = type_end(types, at + 1, depth + 1)?
+    while next < types.len() && types.byte(next) != close { next = type_end(types, next, depth + 1)? }
+    if next >= types.len() { fail Malformed {} }
+    next + 1
+}
+
+/// The values of `types`, one after the other.
+fn get_values(bytes: [u8], mut at: u64, types: str, big: bool, depth: u32 = 0) -> Vec<Value> fails { Malformed } {
+    let out: Vec<Value> = []
+    let t: u64 = 0
+    while t < types.len() {
+        let end = type_end(types, t, depth)?
+        out.push(get_value(bytes, mut at, types[t..end], big, depth)?)
+        t = end
+    }
+    out
+}
+
+/// One value, whose type is all of `types`.
+priv fn get_value(bytes: [u8], mut at: u64, types: str, big: bool, depth: u32) -> Value fails { Malformed } {
+    if depth > DEEPEST { fail Malformed {} }
+    match types.byte(0) {
+        'y' => .Byte(get(bytes, mut at, 1, big)?.to_u8())
+        'b' => .Bool(get(bytes, mut at, 4, big)? != 0)
+        'n' => .I16(get(bytes, mut at, 2, big)?.to_i16())
+        'q' => .U16(get(bytes, mut at, 2, big)?.to_u16())
+        'i' => .I32(get(bytes, mut at, 4, big)?.to_i32())
+        'u' => .U32(get(bytes, mut at, 4, big)?.to_u32())
+        'h' => .File(get(bytes, mut at, 4, big)?.to_u32())
+        'x' => .I64(get(bytes, mut at, 8, big)?.to_i64())
+        't' => .U64(get(bytes, mut at, 8, big)?)
+        'd' => .F64(std.f64.from_bits(get(bytes, mut at, 8, big)?))
+        's' => .Str(get_text(bytes, mut at, 4, big)?)
+        'o' => .Path(get_text(bytes, mut at, 4, big)?)
+        'g' => .Types(get_text(bytes, mut at, 1, big)?)
+        'a' => {
+            let of = types[1..].clone()
+            let size = get(bytes, mut at, 4, big)?
+            let to = align_of(of, 0)
+            at = (at + to - 1) / to * to
+            if size > bytes.len() || at + size > bytes.len() { fail Malformed {} }
+            let end = at + size
+            let items: Vec<Value> = []
+            // Every value has at least one byte, so this ends.
+            while at < end { items.push(get_value(bytes[0..end], mut at, of, big, depth + 1)?) }
+            .List { of, items }
+        }
+        '(' | '{' => {
+            at = (at + 7) / 8 * 8
+            let all = get_values(bytes, mut at, types[1..types.len() - 1], big, depth + 1)?
+            if types.byte(0) == '(' { .Struct(all) } else { .Entry(all) }
+        }
+        'v' => {
+            let inside = get_text(bytes, mut at, 1, big)?
+            if type_end(inside, 0, depth)? != inside.len() { fail Malformed {} }
+            variant(get_value(bytes, mut at, inside, big, depth + 1)?)
+        }
+        _ => fail Malformed {}
+    }
+}
