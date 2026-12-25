@@ -155,6 +155,8 @@ fn spi_attributes(m: ichor.access.Mirror, id: ichor.core.NodeId) -> Vec<(str, st
         out.push(("posinset", "${b.at + 1}"))
         out.push(("setsize", "${b.of}"))
     }
+    // Without this Orca takes the name of a select for what is chosen.
+    if e.role is .Select && !e.text.is_empty() { out.push(("valuetext", e.text.clone())) }
     // Said for every header: a tool that hears of a change without a value forgets the rest of these too.
     if e.role is .ColumnHeader { out.push(("sort", match e.sorted { .Some(.Ascending) => "ascending", .Some(.Descending) => "descending", .None => "none" })) }
     out
@@ -290,10 +292,13 @@ priv fn spi_program(mut a: Spi, me: str, m: ichor.dbus.Message) -> Option<Vec<ic
 
 /// Answers a question about a node. What the program has to do for it goes into `asks`.
 priv fn spi_node(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, me: str, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    if m.interface == SPI_PROPERTIES && m.member == "Set" { return spi_set_value(w, mut asks, id, m) }
     if m.interface == SPI_PROPERTIES { return .Some([ichor.dbus.variant(spi_property(w, me, id, spi_wanted(m)?)?)]) }
     match m.interface {
         "org.a11y.atspi.Accessible" => spi_accessible(w, me, id, m)
         "org.a11y.atspi.Component" => spi_component(w, mut asks, me, id, m)
+        "org.a11y.atspi.Text" => spi_text(w, mut asks, id, m)
+        "org.a11y.atspi.EditableText" => spi_edit(w, mut asks, id, m)
         "org.a11y.atspi.Action" => {
             let all = spi_actions(w.mirror, id)
             if m.member == "GetActions" { return .Some([.List { of: "(sss)", items: [.Struct([.Str(one.0.clone()), .Str(""), .Str("")]) for one in all] }]) }
@@ -325,6 +330,155 @@ priv fn spi_property(w: SpiWindow, me: str, id: ichor.core.NodeId, name: str) ->
         "Parent" => .Some(if id == w.mirror.root() { spi_ref(me, SPI_ROOT) } else { spi_ref(me, spi_path(w.id, w.mirror.parent(id))) })
         "ChildCount" => .Some(.I32(spi_inside(w, id).len().to_i32()))
         "NActions" => .Some(.I32(spi_actions(w.mirror, id).len().to_i32()))
+        "CurrentValue" | "MinimumValue" | "MaximumValue" | "MinimumIncrement" => {
+            let .Number { at, from, to } = w.mirror.entry(id).state.value else { return .None }
+            // 0 says that we do not know the step.
+            .Some(.F64(match name { "CurrentValue" => at, "MinimumValue" => from, "MaximumValue" => to, _ => 0.0 }.to_f64()))
+        }
+        // Words for the value, where the number does not do.
+        "Text" => .Some(.Str(""))
+        "CharacterCount" | "CaretOffset" => {
+            let e = w.mirror.entry(id)
+            if !spi_has_text(e) { return .None }
+            .Some(.I32(spi_chars(e.text, if name == "CaretOffset" { e.selection.caret } else { e.text.len().to_u32() })))
+        }
+        _ => .None
+    }
+}
+
+/// A divider goes to the value, and a slider one step towards it, because the program decides how far that is.
+priv fn spi_set_value(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    if m.body.len() != 3 || m.body[1].text() != .Some("CurrentValue") { return .None }
+    let to = m.body[2].inner()
+    let .F64(want) = to else { return .None }
+    let .Number { at, .. } = w.mirror.entry(id).state.value else { return .None }
+    if want != at.to_f64() {
+        let _ = spi_act(w, mut asks, id, if w.mirror.entry(id).role is .Splitter { .Size(want.to_f32()) } else { .Step { up: want > at.to_f64() } })
+    }
+    .Some([])
+}
+
+// The text of a field, and of what a select has chosen. AT-SPI counts in characters, and we in bytes.
+
+priv fn spi_has_text(e: ichor.access.Entry) -> bool { e.role is .TextField | .Select }
+
+/// How many characters the first `bytes` of a text are.
+fn spi_chars(text: str, bytes: u32) -> i32 {
+    let out: i32 = 0
+    for i in 0..std.num.min(bytes.to_u64(), text.len()) { if text.byte(i) & 0xC0 != 0x80 { out += 1 } }
+    out
+}
+
+/// Where a character begins. Beyond the end, and for -1, that is the end.
+fn spi_byte(text: str, at: i32) -> u32 {
+    if at < 0 { return text.len().to_u32() }
+    let left = at
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if left == 0 { return i.to_u32() }
+        left -= 1
+    }
+    text.len().to_u32()
+}
+
+priv fn spi_part(text: str, s: ichor.access.Span) -> str { text[s.from.to_u64()..s.to.to_u64()].clone() }
+
+/// The part of a text that `at` is in: a character for 0, a word with the space after it for 1, a line as the user sees it for 2
+/// and 3, and a line up to its break for 4.
+fn spi_span(e: ichor.access.Entry, at: u32, kind: u32) -> ichor.access.Span {
+    let end = e.text.len()
+    let from = at.to_u64()
+    let to = from
+    if kind == 0 { return ichor.access.Span { from: at, to: spi_after(e.text, from).to_u32() } }
+    if kind == 1 {
+        while from > 0 && !(spi_in_word(e.text, from) && !spi_in_word(e.text, from - 1)) { from -= 1 }
+        while to < end && spi_in_word(e.text, to) { to += 1 }
+        while to < end && !spi_in_word(e.text, to) { to += 1 }
+        return ichor.access.Span { from: from.to_u32(), to: to.to_u32() }
+    }
+    // The end of a line that goes on below is the start of the next one too. The caret says which it is.
+    if kind != 4 && e.caret_line is .Some(l) && (at == e.selection.caret || at >= l.from && at < l.to) {
+        return ichor.access.Span { from: l.from, to: if l.to.to_u64() < end && e.text.byte(l.to.to_u64()) == '\n' { l.to + 1 } else { l.to } }
+    }
+    while from > 0 && e.text.byte(from - 1) != '\n' { from -= 1 }
+    while to < end && e.text.byte(to) != '\n' { to += 1 }
+    ichor.access.Span { from: from.to_u32(), to: std.num.min(to + 1, end).to_u32() }
+}
+
+/// Where the character that begins at `at` ends.
+priv fn spi_after(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let to = at + 1
+    while to < text.len() && text.byte(to) & 0xC0 == 0x80 { to += 1 }
+    to
+}
+
+/// Letters, digits and everything beyond ASCII.
+priv fn spi_in_word(text: str, at: u64) -> bool {
+    let c = text.byte(at)
+    c >= 0x80 || c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+priv fn spi_span_said(e: ichor.access.Entry, s: ichor.access.Span) -> Vec<ichor.dbus.Value> { [.Str(spi_part(e.text, s)), .I32(spi_chars(e.text, s.from)), .I32(spi_chars(e.text, s.to))] }
+
+priv fn spi_text(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    let e = w.mirror.entry(id)
+    if !spi_has_text(e) { return .None }
+    let kind: u32 = if m.body.len() == 2 && m.body[1] is .U32(k) { k } else { 0 }
+    let (from, to) = (std.num.min(e.selection.anchor, e.selection.caret), std.num.max(e.selection.anchor, e.selection.caret))
+    match m.member {
+        "GetText" => {
+            let (a, b) = (spi_byte(e.text, spi_number(m, 0)?), spi_byte(e.text, spi_number(m, 1)?))
+            .Some([.Str(if a < b { spi_part(e.text, ichor.access.Span { from: a, to: b }) } else { "" })])
+        }
+        "GetCharacterAtOffset" => {
+            let at = spi_byte(e.text, spi_number(m, 0)?)
+            for c in e.text[at.to_u64()..].chars() { return .Some([.I32(c.to_i32())]) }
+            .Some([.I32(0)])
+        }
+        "GetStringAtOffset" => .Some(spi_span_said(e, spi_span(e, spi_byte(e.text, spi_number(m, 0)?), kind)))
+        // An older way to ask, which counts the starts and the ends of words, sentences and lines apart.
+        "GetTextAtOffset" => .Some(spi_span_said(e, spi_span(e, spi_byte(e.text, spi_number(m, 0)?), (std.num.min(kind, 6) + 1) / 2)))
+        "GetNSelections" => .Some([.I32(if from < to { 1 } else { 0 })])
+        "GetSelection" => .Some([.I32(spi_chars(e.text, from)), .I32(spi_chars(e.text, to))])
+        "SetCaretOffset" => {
+            let at = spi_byte(e.text, spi_number(m, 0)?)
+            .Some([.Bool(spi_act(w, mut asks, id, .Caret(ichor.access.Selection { anchor: at, caret: at })))])
+        }
+        "AddSelection" | "SetSelection" => {
+            let k: u64 = if m.member == "AddSelection" { 0 } else { 1 }
+            let picked = ichor.access.Selection { anchor: spi_byte(e.text, spi_number(m, k)?), caret: spi_byte(e.text, spi_number(m, k + 1)?) }
+            .Some([.Bool(spi_act(w, mut asks, id, .Caret(picked)))])
+        }
+        "RemoveSelection" => .Some([.Bool(from < to && spi_act(w, mut asks, id, .Caret(ichor.access.Selection { anchor: e.selection.caret, caret: e.selection.caret })))])
+        // We tell nothing about fonts and colors, so all of it looks the same.
+        "GetAttributes" | "GetAttributeRun" => .Some([spi_pairs([]), .I32(0), .I32(spi_chars(e.text, e.text.len().to_u32()))])
+        "GetDefaultAttributes" | "GetDefaultAttributeSet" => .Some([spi_pairs([])])
+        "GetAttributeValue" => .Some([.Str("")])
+        "ScrollSubstringTo" => .Some([.Bool(spi_act(w, mut asks, id, .Reveal))])
+        // Where a letter is on the screen, we do not know.
+        _ => .None
+    }
+}
+
+priv fn spi_edit(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    let e = w.mirror.entry(id)
+    if m.member == "SetTextContents" && m.body.len() == 1 && m.body[0] is .Str(all) { return .Some([.Bool(spi_act(w, mut asks, id, .Write(all.clone())))]) }
+    // The rest changes a part of the text. Of a password we have only dots, and they would become the password.
+    if e.secret { return if m.member == "InsertText" || m.member == "DeleteText" { .Some([.Bool(false)]) } else { .None } }
+    let from = spi_byte(e.text, spi_number(m, 0)?)
+    let head = e.text[0..from.to_u64()].clone()
+    match m.member {
+        "InsertText" => {
+            if m.body.len() != 3 { return .None }
+            let .Str(more) = m.body[1] else { return .None }
+            let much = spi_byte(more, spi_number(m, 2)?).to_u64()
+            .Some([.Bool(spi_act(w, mut asks, id, .Write("$head${more[0..much]}${e.text[from.to_u64()..]}")))])
+        }
+        "DeleteText" => {
+            let to = std.num.max(from, spi_byte(e.text, spi_number(m, 1)?))
+            .Some([.Bool(spi_act(w, mut asks, id, .Write("$head${e.text[to.to_u64()..]}")))])
+        }
         _ => .None
     }
 }
@@ -340,6 +494,9 @@ fn spi_interfaces(m: ichor.access.Mirror, id: ichor.core.NodeId) -> Vec<str> {
     let can = m.entry(id).can
     let out: Vec<str> = ["org.a11y.atspi.Accessible", "org.a11y.atspi.Component"]
     if can.press || can.expand || can.dismiss { out.push("org.a11y.atspi.Action") }
+    if m.entry(id).state.value is .Number { .. } { out.push("org.a11y.atspi.Value") }
+    if spi_has_text(m.entry(id)) { out.push("org.a11y.atspi.Text") }
+    if can.edit { out.push("org.a11y.atspi.EditableText") }
     out
 }
 
@@ -451,8 +608,8 @@ fn spi_hear(mut a: Spi, mut bus: ichor.dbus.Bus, m: ichor.dbus.Message) {
 fn spi_give_up(mut a: Spi, mut bus: ichor.dbus.Bus) { for m in std.mem.take(mut a.waiting) { spi_call(mut a, mut bus, m, true) } }
 
 /// Says that something happened to the object at `path`. `kind` is `Object` or `Window`.
-priv fn spi_tell(mut bus: ichor.dbus.Bus, path: str, kind: str, what: str, detail: str, n: i32, move value: ichor.dbus.Value) {
-    bus.emit(path, "org.a11y.atspi.Event.$kind", what, [.Str(detail.clone()), .I32(n), .I32(0), ichor.dbus.variant(move value), .List { of: "{sv}", items: [] }])
+priv fn spi_tell(mut bus: ichor.dbus.Bus, path: str, kind: str, what: str, detail: str, n: i32, move value: ichor.dbus.Value, more: i32 = 0) {
+    bus.emit(path, "org.a11y.atspi.Event.$kind", what, [.Str(detail.clone()), .I32(n), .I32(more), ichor.dbus.variant(move value), .List { of: "{sv}", items: [] }])
 }
 
 /// Takes in how a window is now, which may be a new one.
@@ -530,6 +687,8 @@ priv fn spi_apply(mut w: SpiWindow, mut bus: ichor.dbus.Bus, c: ichor.access.Cha
     for d in c.entries {
         if !w.mirror.contains(d.id) { fresh.push(d.id) } else if d.id != left { was.push((d.id, spi_states(w, d.id), spi_attributes(w.mirror, d.id))) }
     }
+    let texts: Vec<(ichor.core.NodeId, str, ichor.access.Selection)> = []
+    for d in c.entries { if w.mirror.contains(d.id) && spi_has_text(w.mirror.entry(d.id)) { texts.push((d.id, w.mirror.entry(d.id).text.clone(), w.mirror.entry(d.id).selection)) } }
     // What may have another name because of what is in it.
     let around = spi_tell_children(w, mut bus, c.gone, "remove")
     w.mirror.apply(c)
@@ -548,6 +707,15 @@ priv fn spi_apply(mut w: SpiWindow, mut bus: ichor.dbus.Bus, c: ichor.access.Cha
             _ => {}
         }
     }
+    for (id, text, old) in texts { if w.mirror.contains(id) {
+        spi_tell_text(w, mut bus, id, text)
+        // Not `Notice.Caret`, because the same byte can be another character in the new text.
+        let e = w.mirror.entry(id)
+        let now = e.selection
+        let caret = spi_chars(e.text, now.caret)
+        if caret != spi_chars(text, old.caret) { spi_tell(mut bus, spi_path(w.id, id), "Object", "TextCaretMoved", "", caret, .I32(0)) }
+        if now != old && (now.anchor != now.caret || old.anchor != old.caret) { spi_tell(mut bus, spi_path(w.id, id), "Object", "TextSelectionChanged", "", 0, .Str("")) }
+    } }
     for id in around { if w.mirror.contains(id) && w.mirror.entry(id).role is .Row | .Alert { spi_tell_name(w, mut bus, id) } }
     for (id, states, attributes) in was {
         if !w.mirror.contains(id) { continue }
@@ -564,6 +732,33 @@ priv fn spi_apply(mut w: SpiWindow, mut bus: ichor.dbus.Bus, c: ichor.access.Cha
             .Said(id) => spi_tell(mut bus, spi_path(w.id, id), "Object", "Announcement", "", 2, .Str(w.mirror.message(id)))
             _ => {}
         }
+    }
+}
+
+/// Says what is no longer in a text, and what is new in it: all between the first and the last letter that differ.
+priv fn spi_tell_text(w: SpiWindow, mut bus: ichor.dbus.Bus, id: ichor.core.NodeId, was: str) {
+    let e = w.mirror.entry(id)
+    if e.text == was { return }
+    let (old, new) = (was.len(), e.text.len())
+    let same: u64 = 0
+    while same < old && same < new && was.byte(same) == e.text.byte(same) { same += 1 }
+    // Back to the start of a character.
+    while same > 0 && (same < old && was.byte(same) & 0xC0 == 0x80 || same < new && e.text.byte(same) & 0xC0 == 0x80) { same -= 1 }
+    let tail: u64 = 0
+    while tail < old - same && tail < new - same && was.byte(old - tail - 1) == e.text.byte(new - tail - 1) { tail += 1 }
+    while tail > 0 && was.byte(old - tail) & 0xC0 == 0x80 { tail -= 1 }
+    let at = spi_chars(was, same.to_u32())
+    let path = spi_path(w.id, id)
+    for (how, part) in [("delete", was[same..old - tail].clone()), ("insert", e.text[same..new - tail].clone())] {
+        if part.is_empty() { continue }
+        let much = spi_chars(part, part.len().to_u32())
+        let said = part.clone()
+        // It showed until now, and is a password from now on.
+        if e.secret {
+            said.clear()
+            for _ in 0..much { said.push("\u{2022}") }
+        }
+        spi_tell(mut bus, path, "Object", "TextChanged", how, at, .Str(said), much)
     }
 }
 

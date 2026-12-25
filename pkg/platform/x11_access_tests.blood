@@ -174,19 +174,34 @@ test "a tool presses, focuses and finds by place" {
 
 /// What a tool keeps of a node.
 @derive(Eq)
-struct Kept { path: str, name: str, states: u64, attributes: Vec<(str, str)>, inside: Vec<str> }
+struct Kept { path: str, name: str, states: u64, attributes: Vec<(str, str)>, inside: Vec<str>, text: str, caret: i32 }
 
 /// Asks for a node and for all that is in it.
 priv fn keep(mut a: ichor.platform.Spi, mut bus: ichor.dbus.Bus, at: str, mut out: Vec<Kept>) {
-    let k = Kept { path: at.clone(), name: "", states: 0, attributes: [], inside: paths(ask(mut a, mut bus, at, OBJECT, "GetChildren", [])) }
+    let k = Kept { path: at.clone(), name: "", states: 0, attributes: [], text: "", caret: -1, inside: paths(ask(mut a, mut bus, at, OBJECT, "GetChildren", [])) }
     if property(mut a, mut bus, at, OBJECT, "Name") is .Some(.Str(t)) { k.name = t.clone() }
     let states = ask(mut a, mut bus, at, OBJECT, "GetState", [])
     if states[0] is .List { items, .. } && items[0] is .U32(low) && items[1] is .U32(high) { k.states = low.to_u64() | (high.to_u64() << 32) }
     let attributes = ask(mut a, mut bus, at, OBJECT, "GetAttributes", [])
     if attributes[0] is .List { items, .. } { for i in items { if i is .Entry(e) { k.attributes.push((e[0].text() ?? "", e[1].text() ?? "")) } } }
+    let text = ask(mut a, mut bus, at, "org.a11y.atspi.Text", "GetText", [.I32(0), .I32(-1)])
+    if !text.is_empty() { k.text = text[0].text() ?? "" }
+    if property(mut a, mut bus, at, "org.a11y.atspi.Text", "CaretOffset") is .Some(.I32(n)) { k.caret = n }
     let inside = k.inside.clone()
     out.push(move k)
     for c in inside { keep(mut a, mut bus, c, mut out) }
+}
+
+priv fn letters(text: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in text.chars() { out.push(c) }
+    out
+}
+
+priv fn word(all: [std.text.Char]) -> str {
+    let out = ""
+    for c in all { out.push(std.text.from_scalar(c)) }
+    out
 }
 
 /// Changes what a tool kept as libatspi does when it hears a signal.
@@ -209,6 +224,19 @@ priv fn hear(mut all: Vec<Kept>, m: ichor.dbus.Message) {
                 let who = child[1].text() ?? ""
                 if detail == "add" { all[i].inside.insert(n.to_u64(), who) catch { std.NotFound { .. } => {} } } else { all[i].inside.retain({ p => p != who }) }
             }
+            "TextCaretMoved" => { all[i].caret = n }
+            "TextChanged" => {
+                let part = value.text() ?? ""
+                let .I32(long) = m.body[2] else { continue }
+                assert long.to_u64() == letters(part).len()
+                let before = letters(all[i].text)
+                let from = n.to_u64()
+                let to = if detail == "delete" { from + long.to_u64() } else { from }
+                let (head, tail) = (word(before[0..from]), word(before[to..]))
+                // What goes has to be what was there.
+                if detail == "delete" { assert word(before[from..to]) == part }
+                all[i].text = if detail == "insert" { "$head$part$tail" } else { "$head$tail" }
+            }
             _ => {}
         }
     }
@@ -225,7 +253,7 @@ test "a tool that keeps what it heard knows what one that asks again gets" (seed
             keep(mut a, mut bus, path(node(0)), mut kept)
             let gone: Vec<ichor.core.NodeId> = []
             for _ in 0..1 + tape.pick(4) {
-                match tape.pick(10) {
+                match tape.pick(12) {
                     0 => { r.entries[8].state.value = [ichor.access.Value.Checked(false), .Checked(true), .Mixed][tape.pick(3)] }
                     1 => { r.entries[8].disabled = tape.pick(2) == 0 }
                     2 => { r.entries[3 + 2 * tape.pick(2)].state.selected = .Some(tape.pick(2) == 0) }
@@ -234,6 +262,11 @@ test "a tool that keeps what it heard knows what one that asks again gets" (seed
                     5 => { r.entries[2].sorted = [Option<ichor.access.Order>.None, .Some(.Ascending), .Some(.Descending)][tape.pick(3)] }
                     6 => { r.entries[10].name = ["Saved", "Lost"][tape.pick(2)].clone() }
                     7 => { r.entries[7].name = ["Search", "Find"][tape.pick(2)].clone() }
+                    9 | 10 => {
+                        let text = ["", "aż", "żaż", "ab ab", "ba€", "b€€", "łż"][tape.pick(7)]
+                        r.entries[7].text = text.clone()
+                        r.entries[7].selection = ichor.access.Selection { anchor: 0, caret: ichor.platform.spi_byte(text, tape.pick(3).to_i32()) }
+                    }
                     8 => { r.focus = [0u32, 1, 7, 8][tape.pick(4)] }
                     _ => {
                         let k = tape.pick(2)
@@ -253,5 +286,87 @@ test "a tool that keeps what it heard knows what one that asks again gets" (seed
             for k in kept { for n in now { if n.path == k.path && n != k { ok = false } } }
         }
         ok
+    }
+}
+
+priv fn part(e: ichor.access.Entry, at: i32, kind: u32) -> str {
+    let s = ichor.platform.spi_span(e, ichor.platform.spi_byte(e.text, at), kind)
+    e.text[s.from.to_u64()..s.to.to_u64()].clone()
+}
+
+test "a text is counted in characters, and read by letters, words and lines" {
+    let text = "zażółć gęślą\njaźń 5_a, ok"
+    let e = ichor.access.Entry { role: .TextField, text: text.clone() }
+    assert [part(e, 2, 0), part(e, 12, 0), part(e, 99, 0)] == ["ż", "\n", ""]
+    // A word has the space and the marks after it, wherever in it the question is.
+    assert [part(e, 0, 1), part(e, 6, 1), part(e, 8, 1), part(e, 19, 1), part(e, 21, 1)] == ["zażółć ", "zażółć ", "gęślą\n", "5_a, ", "5_a, "]
+    assert [part(e, 0, 3), part(e, 12, 3), part(e, 13, 3), part(e, 99, 3)] == ["zażółć gęślą\n", "zażółć gęślą\n", "jaźń 5_a, ok", "jaźń 5_a, ok"]
+    // A long line shows as two. The caret is at the end of the first one, where the second one starts.
+    let cut = ichor.platform.spi_byte(text, 7)
+    e.selection = ichor.access.Selection { anchor: cut, caret: cut }
+    e.caret_line = .Some(ichor.access.Span { from: 0, to: cut })
+    assert ichor.platform.spi_span(e, cut, 3) == ichor.access.Span { from: 0, to: cut }
+    assert ichor.platform.spi_span(e, cut, 4) == ichor.platform.spi_span(ichor.access.Entry { text: text.clone() }, cut, 3)
+    for n in 0..letters(text).len().to_i32() { assert ichor.platform.spi_chars(text, ichor.platform.spi_byte(text, n)) == n }
+}
+
+test "a tool changes a text, and never writes the dots of a password" {
+    let bus = joined()
+    let r = room()
+    r.entries[7].text = "zaż"
+    let field = path(node(7))
+    let edit = "org.a11y.atspi.EditableText"
+    let a = program(mut bus, r)
+    assert ask(mut a, mut bus, field, edit, "InsertText", [.I32(2), .Str("ółty"), .I32(2)]) == [.Bool(true)]
+    assert ask(mut a, mut bus, field, edit, "DeleteText", [.I32(1), .I32(-1)]) == [.Bool(true)]
+    assert ask(mut a, mut bus, field, "org.a11y.atspi.Text", "SetSelection", [.I32(0), .I32(3), .I32(1)]) == [.Bool(true)]
+    let want: Vec<ichor.access.Action> = [.Write("zaółż"), .Write("z"), .Caret(ichor.access.Selection { anchor: 4, caret: 1 })]
+    assert a.asks == [(WINDOW, ichor.access.Ask.Act { node: node(7), action: w.clone() }) for w in want]
+    a.asks.clear()
+    r.entries[7].secret = true
+    r.entries[7].text = "•••"
+    ichor.platform.spi_publish(mut a, mut bus, WINDOW, r.tell())
+    let _ = sent(mut bus)
+    assert ask(mut a, mut bus, field, edit, "InsertText", [.I32(0), .Str("a"), .I32(1)]) == [.Bool(false)]
+    assert ask(mut a, mut bus, field, edit, "SetTextContents", [.Str("new")]) == [.Bool(true)]
+    assert a.asks == [(WINDOW, ichor.access.Ask.Act { node: node(7), action: .Write("new") })]
+}
+
+test "what a password was before it was hidden is in no message, and neither is what is typed next" {
+    let bus = joined()
+    let r = room()
+    r.entries[7].text = "zq"
+    let a = program(mut bus, r)
+    let field = path(node(7))
+    r.entries[7].secret = true
+    let kinds = ""
+    for dots in ["\u{2022}\u{2022}", "\u{2022}\u{2022}\u{2022}", "\u{2022}", ""] {
+        r.entries[7].text = dots.clone()
+        r.entries[7].selection = ichor.access.Selection { anchor: 0, caret: dots.len().to_u32() }
+        ichor.platform.spi_publish(mut a, mut bus, WINDOW, r.tell())
+        let asked: Vec<(str, str, Vec<ichor.dbus.Value>)> = [
+            ("org.a11y.atspi.Text", "GetText", [.I32(0), .I32(-1)]), ("org.a11y.atspi.Text", "GetStringAtOffset", [.I32(0), .U32(3)]), ("org.a11y.atspi.Text", "GetTextAtOffset", [.I32(0), .U32(5)])
+            (OBJECT, "GetAttributes", []), ("org.freedesktop.DBus.Properties", "Get", [.Str(OBJECT), .Str("Name")]), ("org.freedesktop.DBus.Properties", "Get", [.Str(OBJECT), .Str("Description")])
+        ]
+        for (interface, member, body) in asked { ichor.platform.spi_call(mut a, mut bus, question(field, interface, member, body.clone()), false) }
+        for m in sent(mut bus) {
+            assert m.kind is .Signal | .Answer
+            if m.member == "TextChanged" && m.body[0] is .Str(how) { kinds.push("$how ") }
+            for v in m.body { assert !holds(v, "z") && !holds(v, "q") }
+        }
+        assert ask(mut a, mut bus, field, "org.a11y.atspi.Text", "GetText", [.I32(0), .I32(-1)]) == [.Str(dots.clone())]
+    }
+    // Every change was told all the same.
+    assert kinds == "delete insert insert delete delete "
+}
+
+/// Whether some text in `v` has `part` in it.
+priv fn holds(v: ichor.dbus.Value, part: str) -> bool {
+    match v {
+        .Str(t) => t.contains(part)
+        .Struct(all) | .Entry(all) => all.any({ one => holds(one, part) })
+        .List { items, .. } => items.any({ one => holds(one, part) })
+        .Variant(_) => holds(v.inner(), part)
+        _ => false
     }
 }
