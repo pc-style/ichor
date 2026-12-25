@@ -10,8 +10,9 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 
 Ichor is an early version, so check this list first.
 
-- Windows open on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1. Desktops with Wayland show them through XWayland. Nothing opens on Microsoft Windows.
-- On Linux no menu bar shows yet, and screen readers hear nothing. The dialogs for files and the choice of light or dark come from the portal of the desktop, `xdg-desktop-portal`, which GNOME, KDE and most others bring along. Without one, a dialog answers as if the user had cancelled, and the app looks light. An input method, as for Japanese, shows unfinished text in a window of its own, a trackpad scrolls in steps like a wheel, and there is no command that packs an app. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
+- Apps run on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1 and on Windows 11 with Direct3D 11. Desktops with Wayland show them through XWayland. On a screen with scale 2, text is sharp there only if the desktop lets X11 programs draw all pixels themselves. GNOME 48 does so with the setting `xwayland-native-scaling`, which is off by default. Sway cannot, and enlarges the picture.
+- On Linux no menu bar shows yet, and screen readers hear nothing. The dialogs for files and the choice of light or dark come from the portal of the desktop, `xdg-desktop-portal`, which GNOME, KDE and most others bring along. Without one, a dialog answers as if the user had cancelled, and the app looks light. An input method, as for Japanese, shows unfinished text in a window of its own, and a trackpad scrolls in steps like a wheel. An app that is opened with a file, as from "Open With", does not hear of it. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
+- On Microsoft Windows no menu bar shows, screen readers hear nothing, a trackpad scrolls in lines, and there is no command that packs an app: you pass on the `.exe` with its fonts beside it. A console may flash when an app starts. Ichor has only run on Windows Server 2025, which has the desktop of Windows 11, without a graphics card. Nobody has tried an input method there, a display with another scale than 100%, a graphics driver that restarts, or Windows 10. Blood calls its own support for Windows experimental.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
 - `ui.editor` takes several carets, but no drag selects a column of text. It colors code in common languages, such as Rust, Python and C, but has no bold or italic text. It draws a line under each error that your app tells it about, and shows what is wrong there.
@@ -26,7 +27,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. On Windows it needs LLVM and the Visual Studio Build Tools with the C++ workload. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://github.com/pc-style/ichor.git ichor
@@ -974,7 +975,7 @@ assert s.closed() && s.state().app.saved == "Milk"
 
 ## 14. Fill the menu bar and ask for a file
 
-The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux and Windows without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
 ```blood lab/guide_files/main.blood
 @derive(Copy, ichor.Action)
@@ -1645,7 +1646,7 @@ A `.app` opens with a double click and has a name and an icon in the Dock. Descr
 }
 ```
 
-`id` tells macOS which app this is, so keep it the same in later versions. `icon` is a square PNG, best with 1024 pixels on each side. All paths start at the root of your repository. Then name the folder with the `bundle.json`, on a Mac:
+`id` tells the system which app this is, so keep it the same in later versions. `icon` is a square PNG, best with 1024 pixels on each side. All paths start at the root of your repository. Then name the folder with the `bundle.json`, on a Mac:
 
 ```sh
 blood run ichor.bundle.main -- lab/guide    # makes Books.app in this folder
@@ -1665,6 +1666,33 @@ If the app closes as soon as it opens, run `Books.app/Contents/MacOS/Books` in a
 If you ship Inter or JetBrains Mono, list their license files too. Both licenses ask that they come along with the font.
 
 The app is for Macs with Apple silicon and macOS 15 or newer. We have tried it on macOS 15.8, 26.7 and 27.3.
+
+### Pack it for Linux
+
+The same command on Linux makes an archive from the same `bundle.json`:
+
+```sh
+blood run ichor.bundle.main -- lab/guide    # makes books-1.0-linux-x86_64.tar.gz in this folder
+```
+
+The last word of `id` names the folder in it and the program, here `books`. Whoever gets the archive unpacks it where the app should stay, and starts it or puts it into the menu of the desktop:
+
+```sh
+tar xf books-1.0-linux-x86_64.tar.gz
+books/books
+books/install.sh             # books/install.sh --remove takes it out of the menu again
+```
+
+`install.sh` needs no administrator. It writes one file, `~/.local/share/applications/com.example.books.desktop`, which names the app where it lies, so run it again after you move the folder. A new version goes over the old folder and keeps its place in the menu. `ichor.app.resource` finds the files of the app in `resources` beside the program.
+
+**The archive does not hold the system's own libraries.** The app needs glibc 2.34 or newer, `libX11`, `libXcursor`, `libXrandr`, `libxkbcommon`, the Vulkan loader `libvulkan`, and a Vulkan driver, for which most systems have Mesa. A new desktop of Ubuntu, Debian or Fedora comes with all of them. `install.sh` says which libraries are missing. On a small system, install them yourself:
+
+| System | Command |
+|---|---|
+| Debian, Ubuntu | `sudo apt install libx11-6 libxcursor1 libxrandr2 libxkbcommon0 libvulkan1 mesa-vulkan-drivers` |
+| Fedora | `sudo dnf install libX11 libXcursor libXrandr libxkbcommon vulkan-loader mesa-vulkan-drivers` |
+
+We built the app of this guide on Debian 13 and started it from its menu entry on Ubuntu 22.04, Debian 12 and Fedora 45, in containers that share an X server and draw without a graphics card. It runs on the kind of processor that you build on. Systems with another C library, such as Alpine, cannot start it. The menu does not offer the app for files yet, so `opens` below is for macOS only.
 
 ### Say which files the app opens
 

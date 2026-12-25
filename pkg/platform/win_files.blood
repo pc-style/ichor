@@ -1,0 +1,305 @@
+/// Dialogs about files, and files that the user drags over a window, on Windows. Both are objects of COM: an object starts
+/// with the address of a table of functions, and each function has a number in it, as `shobjidl.h` and `oleidl.h` list them.
+///
+/// Paths reach the program with `/` between their parts, as on the other systems. Windows takes them back that way.
+namespace ichor.platform
+
+priv extern service WinTable { @indirect fn call(code: u64, object: u64, a: u64, b: u64, c: u64, d: u64) -> u64; }
+
+/// Calls function `index` of `object`. Only a C function may take `std.Unsafe`, which a call by address needs.
+@target(os: "windows")
+@c_fn("ichor_win_com")
+pub fn win_com(object: u64, index: u32, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    provide { WinApi } {
+        let word = std.ffi.CSize.from_u64(8)
+        let (table, code): (u64, u64) = (0, 0)
+        WinApi.take_word(mut table, object, word)
+        WinApi.take_word(mut code, table + index.to_u64() * 8, word)
+        provide { std.Unsafe } { provide { WinTable } { WinTable.call(code, object, a, b, c, d) } }
+    }
+}
+
+priv fn win_drop_object(object: u64) needs { WinApi } { if object != 0 { let _ = WinApi.com(object, 2, 0, 0, 0, 0) } }
+
+priv fn win_failed(code: u64) -> bool { code & 0x8000_0000 != 0 }
+
+/// Some memory with a text for Windows in it. `WinApi.free` takes it back.
+priv fn win_keep_text(text: str) -> u64 needs { WinApi } {
+    let units = win_text(text)
+    let bytes = std.ffi.CSize.from_u64(units.len() * 2)
+    let at = WinApi.allocate(0, bytes)
+    WinApi.put_units(at, units, bytes)
+    at
+}
+
+/// The path that `count` units of Windows spell.
+priv fn win_path(units: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(units).replace("\\", "/") }
+
+// The dialogs.
+
+priv const OPEN_DIALOG: [u32; 4] = [0xdc1c5a9c, 0x4ddee88a, 0xf860a1a5, 0xf7ae202a]
+priv const AS_OPEN_DIALOG: [u32; 4] = [0xd57c7288, 0x4768d4ad, 0x969d02be, 0x60d93295]
+priv const SAVE_DIALOG: [u32; 4] = [0xc0b4e2f3, 0x4773ba21, 0x5e33ba8d, 0x8beb46c9]
+priv const AS_SAVE_DIALOG: [u32; 4] = [0x84bccd23, 0x4cdb5fde, 0x64afa4ae, 0xab783db8]
+priv const AS_ITEM: [u32; 4] = [0x43826d1e, 0x42eee718, 0xe2a155bc, 0xfe7bc361]
+
+/// The next `pump` opens it.
+priv fn win_set_file_dialog(slot: u64, id: ichor.event.WindowId, dialog: Option<ichor.event.FileDialog>) needs { WinApi } {
+    let open = win_with(slot) { mut s =>
+        s.windows[id.slot].asks = dialog.clone()
+        // Nobody waits for the answer of the one that is open.
+        std.mem.replace(mut s.windows[id.slot].panel, 0)
+    }
+    if open != 0 { let _ = WinApi.com(open, 23, 0x8000_4004, 0, 0, 0) }
+}
+
+priv fn win_open_dialogs(slot: u64) needs { WinApi } {
+    let i: u64 = 0
+    while i < win_with(slot, { mut s => s.windows.len() }) {
+        let ask: Option<ichor.event.FileDialog> = win_with(slot) { mut s => if s.slots.open[i] { std.mem.take(mut s.windows[i].asks) } else { .None } }
+        if ask is .Some(dialog) { win_ask(slot, i, dialog) }
+        i += 1
+    }
+}
+
+/// Shows a dialog until the user answers it. Windows runs a loop of its own meanwhile, and a timer brings the frames.
+priv fn win_ask(slot: u64, i: u64, dialog: ichor.event.FileDialog) needs { WinApi } {
+    let (window, id): (u64, ichor.event.WindowId) = win_with(slot) { mut s => (s.windows[i].window, win_id(s, i)) }
+    let saves = dialog is .Save { .. }
+    let panel: u64 = 0
+    let code = WinApi.create_object(if saves { SAVE_DIALOG } else { OPEN_DIALOG }, 0, 1, if saves { AS_SAVE_DIALOG } else { AS_OPEN_DIALOG }, mut panel)
+    if code < 0 || panel == 0 { return win_tell(slot, i, .Files([])) }
+    let texts = win_describe(panel, dialog)
+    win_with(slot) { mut s => s.windows[i].panel = panel }
+    let _ = WinApi.tick(window, WIN_TICK, 8, 0)
+    let answered = !win_failed(WinApi.com(panel, 3, window, 0, 0, 0))
+    let _ = WinApi.stop_ticks(window, WIN_TICK)
+    let waits = win_with(slot) { mut s => slots_has(s.slots, id) && s.windows[i].panel == panel }
+    if waits {
+        win_with(slot) { mut s => s.windows[i].panel = 0 }
+        win_tell(slot, i, .Files(if answered { win_answer(panel, dialog) } else { [] }))
+    }
+    win_drop_object(panel)
+    for t in texts { let _ = WinApi.free(t) }
+}
+
+/// Tells the dialog what it is for. What it returns has to live as long as the dialog.
+priv fn win_describe(panel: u64, dialog: ichor.event.FileDialog) -> Vec<u64> needs { WinApi } {
+    let texts: Vec<u64> = []
+    // Real files only, and the folder of the program stays what it is.
+    let options: u64 = 0x40 | 0x8 | 0x800
+    let types: Vec<str> = []
+    match dialog {
+        .Open { many, folders, types: t } => {
+            options |= 0x1000
+            if many { options |= 0x200 }
+            if folders { options |= 0x20 } else { types = t.clone() }
+        }
+        .Save { suggest, types: t } => {
+            options |= 0x2
+            types = t.clone()
+            let (folder, name) = ichor.event.split_path(suggest.replace("\\", "/"))
+            texts.push(win_keep_text(name))
+            let _ = WinApi.com(panel, 15, texts[0], 0, 0, 0)
+            if !folder.is_empty() {
+                let item: u64 = 0
+                if WinApi.item_at(win_text(folder.replace("/", "\\")), 0, AS_ITEM, mut item) >= 0 && item != 0 {
+                    let _ = WinApi.com(panel, 12, item, 0, 0, 0)
+                    win_drop_object(item)
+                }
+            }
+        }
+    }
+    let _ = WinApi.com(panel, 9, options, 0, 0, 0)
+    if types.is_empty() { return texts }
+    // COMDLG_FILTERSPEC: a name and the patterns, which Windows shows behind it.
+    let patterns = ""
+    for t in types { patterns.push(if patterns.is_empty() { "*.$t" } else { ";*.$t" }) }
+    let (name, all) = (win_keep_text("Files"), win_keep_text(patterns))
+    let filter = WinApi.allocate(0, std.ffi.CSize.from_u64(16))
+    WinApi.put_words(filter, [name, all], std.ffi.CSize.from_u64(16))
+    let _ = WinApi.com(panel, 4, 1, filter, 0, 0)
+    // The ending of a name without one, so that Windows asks about the right file before it is replaced.
+    let ending = win_keep_text(ichor.event.split_path(dialog.completed("name")).1[5..].clone())
+    if dialog is .Save { .. } { let _ = WinApi.com(panel, 22, ending, 0, 0, 0) }
+    for t in [name, all, filter, ending] { texts.push(t) }
+    texts
+}
+
+/// The paths that the user chose.
+priv fn win_answer(panel: u64, dialog: ichor.event.FileDialog) -> Vec<str> needs { WinApi } {
+    let out: Vec<str> = []
+    let room = WinApi.allocate(0, std.ffi.CSize.from_u64(8))
+    if dialog is .Save { .. } {
+        if !win_failed(WinApi.com(panel, 20, room, 0, 0, 0)) { win_take_item(win_word_at(room), room, mut out) }
+    } else if !win_failed(WinApi.com(panel, 27, room, 0, 0, 0)) {
+        let list = win_word_at(room)
+        let count: u64 = if win_failed(WinApi.com(list, 7, room, 0, 0, 0)) { 0 } else { win_word_at(room) & 0xffff_ffff }
+        for i in 0..count { if !win_failed(WinApi.com(list, 8, i, room, 0, 0)) { win_take_item(win_word_at(room), room, mut out) } }
+        win_drop_object(list)
+    }
+    let _ = WinApi.free(room)
+    out.map({ p => dialog.completed(p) })
+}
+
+priv fn win_word_at(at: u64) -> u64 needs { WinApi } {
+    let out: u64 = 0
+    WinApi.take_word(mut out, at, std.ffi.CSize.from_u64(8))
+    out
+}
+
+/// Adds the path of a file that the shell names, and lets go of that.
+priv fn win_take_item(item: u64, room: u64, mut out: Vec<str>) needs { WinApi } {
+    if !win_failed(WinApi.com(item, 5, 0x8005_8000, room, 0, 0)) {
+        let text = win_word_at(room)
+        let n = WinApi.length(text).to_u64()
+        let units: Vec<u16> = [0u16 for _ in 0..n]
+        WinApi.take_units(mut units, text, std.ffi.CSize.from_u64(n * 2))
+        WinApi.free_text(text)
+        out.push(win_path(units))
+    }
+    win_drop_object(item)
+}
+
+// Files that the user drags over a window.
+
+/// `S_OK`, and the answer to a question for something that an object is not.
+priv const E_NOINTERFACE: u32 = 0x8000_4002
+
+/// The table of the functions below, which every window shares.
+priv fn win_drop_table() -> u64 needs { WinApi } {
+    let table = WinApi.allocate(0, std.ffi.CSize.from_u64(56))
+    let all = [WinApi.drag_as().raw(), WinApi.drag_hold().raw(), WinApi.drag_hold().raw(), WinApi.drag_enter().raw(), WinApi.drag_over().raw(), WinApi.drag_leave().raw(), WinApi.drag_done().raw()]
+    WinApi.put_words(table, all, std.ffi.CSize.from_u64(56))
+    table
+}
+
+/// Asks for drags over the window. Its object is the table and the window, and lives until the platform stops.
+priv fn win_drop_open(slot: u64, window: u64) needs { WinApi } {
+    let table = win_with(slot) { mut s => s.drops }
+    let object = WinApi.allocate(0, std.ffi.CSize.from_u64(16))
+    WinApi.put_words(object, [table, window], std.ffi.CSize.from_u64(16))
+    let _ = WinApi.hear_drags(window, object)
+    win_with(slot) { mut s => s.targets.push(object) }
+}
+
+@target(os: "windows")
+@c_fn("ichor_win_drag_as")
+pub fn win_drag_as(this: u64, kind: u64, out: u64) -> u32 {
+    provide { WinApi } {
+        let known: [i32; 4] = [0; 4]
+        WinApi.take_ints(mut known, kind, std.ffi.CSize.from_u64(16))
+        // `IUnknown` and `IDropTarget`.
+        let ours = (known[0] == 0 || known[0] == 0x122) && known[1] == 0 && known[2] == 0xC0 && known[3] == 0x4600_0000
+        WinApi.put_words(out, [if ours { this } else { 0 }], std.ffi.CSize.from_u64(8))
+        if ours { 0 } else { E_NOINTERFACE }
+    }
+}
+
+/// We keep the object ourselves, so nobody has to count.
+@target(os: "windows")
+@c_fn("ichor_win_drag_hold")
+pub fn win_drag_hold(this: u64) -> u32 { 1 }
+
+@target(os: "windows")
+@c_fn("ichor_win_drag_enter")
+pub fn win_drag_enter(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> u32 {
+    provide { WinApi } {
+        let window = win_word_at(this + 8)
+        let slot = WinApi.word(window, WIN_SLOT)
+        if slot != 0 {
+            let files = !win_dragged(data).is_empty()
+            win_with(slot) { mut s => if win_find(s, window) is .Some(i) { s.windows[i].files_over = files } }
+        }
+        win_drag_to(window, .Some(at), effect)
+        0
+    }
+}
+
+/// Windows calls it also while the pointer rests.
+@target(os: "windows")
+@c_fn("ichor_win_drag_over")
+pub fn win_drag_over(this: u64, keys: u32, at: u64, effect: u64) -> u32 {
+    provide { WinApi } { win_drag_to(win_word_at(this + 8), .Some(at), effect) }
+    0
+}
+
+@target(os: "windows")
+@c_fn("ichor_win_drag_leave")
+pub fn win_drag_leave(this: u64) -> u32 {
+    provide { WinApi } { win_drag_to(win_word_at(this + 8), .None, 0) }
+    0
+}
+
+/// The user let go where the program takes files. Whoever dragged them waits for this to return, so the program hears of
+/// them only afterwards.
+@target(os: "windows")
+@c_fn("ichor_win_drag_done")
+pub fn win_drag_done(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> u32 {
+    provide { WinApi } {
+        let window = win_word_at(this + 8)
+        WinApi.put_ints(effect, [0], std.ffi.CSize.from_u64(4))
+        let slot = WinApi.word(window, WIN_SLOT)
+        if slot == 0 { return 0 }
+        let .Some(i) = win_with(slot, { mut s => win_find(s, window) }) else { return 0 }
+        let paths = win_dragged(data)
+        let place = win_drag_point(slot, i, window, at)
+        let takes = win_with(slot) { mut s =>
+            s.windows[i].files_at = .None
+            s.windows[i].takes_files
+        }
+        if paths.is_empty() || !takes { win_tell(slot, i, .Drop(.Leave)) } else {
+            WinApi.put_ints(effect, [1], std.ffi.CSize.from_u64(4))
+            win_tell(slot, i, .Drop(.Files { at: place, paths }))
+        }
+        0
+    }
+}
+
+priv fn win_drag_point(slot: u64, i: u64, window: u64, at: u64) -> ichor.Point needs { WinApi } {
+    let place: [i32; 2] = [win_int(at), win_int(at >> 32)]
+    let _ = WinApi.to_inner(window, mut place)
+    let scale = win_with(slot) { mut s => s.windows[i].metrics.scale }
+    ichor.Point { x: place[0].to_f32() / scale, y: place[1].to_f32() / scale }
+}
+
+/// Tells the program where the files are now, or that they are gone, if it does not know. Windows wants the answer at
+/// once, so the program hears of it before this returns.
+priv fn win_drag_to(window: u64, at: Option<u64>, effect: u64) needs { WinApi } {
+    let slot = WinApi.word(window, WIN_SLOT)
+    let found: Option<u64> = if slot == 0 { .None } else { win_with(slot) { mut s => win_find(s, window) } }
+    let takes = false
+    if found is .Some(i) {
+        let files = win_with(slot) { mut s => s.windows[i].files_over }
+        let place: Option<ichor.Point> = if files && at is .Some(p) { .Some(win_drag_point(slot, i, window, p)) } else { .None }
+        let news = win_with(slot) { mut s => std.mem.replace(mut s.windows[i].files_at, place) != place }
+        if news {
+            win_tell(slot, i, .Drop(if place is .Some(p) { .Over(p) } else { .Leave }))
+            WinApi.deliver(slot)
+        }
+        takes = place is .Some(_) && win_with(slot, { mut s => s.windows[i].takes_files })
+    }
+    // A plus at the pointer, or the sign that says no.
+    if effect != 0 { WinApi.put_ints(effect, [if takes { 1 } else { 0 }], std.ffi.CSize.from_u64(4)) }
+}
+
+/// The paths of the files that a drag holds.
+priv fn win_dragged(data: u64) -> Vec<str> needs { WinApi } {
+    let out: Vec<str> = []
+    // FORMATETC, which asks for a list of files in memory, and STGMEDIUM, the answer.
+    let room = WinApi.allocate(0x40, std.ffi.CSize.from_u64(56))
+    WinApi.put_ints(room, [15, 0, 0, 0, 1, -1, 1, 0], std.ffi.CSize.from_u64(32))
+    if !win_failed(WinApi.com(data, 3, room, room + 32, 0, 0)) {
+        let list = win_word_at(room + 40)
+        let none: [u16; 1] = [0]
+        for i in 0..WinApi.dragged(list, 0xffff_ffff, mut none, 0) {
+            let n = WinApi.dragged(list, i, mut none, 0)
+            let units: Vec<u16> = [0u16 for _ in 0..n.to_u64() + 1]
+            let _ = WinApi.dragged(list, i, mut units, n + 1)
+            out.push(win_path(units[0..n.to_u64()]))
+        }
+        WinApi.release_medium(room + 32)
+    }
+    let _ = WinApi.free(room)
+    out
+}

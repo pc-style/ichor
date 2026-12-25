@@ -17,14 +17,15 @@ Every file that is not Blood, and why it has to exist. Nothing in `lab/` is part
 | `lab/render_waits/probe.m`, `run.sh` | Objective-C, Shell | Loaded into a Blood program on a Mac to time its waits for a drawable, without a hook in the renderer. Evidence for `research/05-rendering.md`. |
 | `lab/render_systems/has.m`, `run.sh`, `apps.sh`, `find.js` | Objective-C, Shell, JavaScript | Look up every macOS call and symbol that we use, and drive our programs with real input, on the macOS that runs them. In Blood the first would need the bindings that it is there to check. Evidence for `research/05-rendering.md`. |
 | `pkg/render/shader.blood`, the `FUNCTIONS` string | Metal Shading Language | The GPU runs nothing else. Blood's `shader` package cannot express textures or arrays of structs. The structs in it are generated from Blood declarations, so their layouts cannot drift. |
-| `pkg/render/shaders.hlsl` | HLSL | The same for Vulkan and Direct3D 11, which run nothing else. Nothing uses it yet. |
-| `pkg/render/shaders.hlsl` | HLSL | The same shaders for Vulkan, and later Direct3D 11. The compiler for Vulkan makes `pkg/vulkan/spirv.blood` from it. Its structs are written by hand, and a test compares the length of each with Blood's. |
+| `pkg/render/shaders.hlsl` | HLSL | The same shaders for Vulkan and Direct3D 11, which run nothing else. Their compilers make `pkg/vulkan/spirv.blood` and `pkg/direct3d/dxbc.blood` from it. Its structs are written by hand, and a test compares the length of each with Blood's. |
 | `pkg/vulkan/spirv.sh` | Shell | Runs that compiler, which has only a command line. Nobody needs it to build an app. |
+| `pkg/direct3d/dxbc.ps1` | PowerShell | Runs the compiler for Direct3D, which exists only on Windows. Nobody needs it to build an app. |
+| `lab/windows/try.ps1`, `drag.ps1` | PowerShell | Use apps on Windows with real mouse and keyboard input from outside, and take pictures of the screen. |
 | `lab/render_failures/gpu.blood`, the `KERNELS` string | Metal Shading Language | Two small kernels, to see what Metal reports about work that fails. Evidence for `research/05-rendering.md`. |
 | `pty.c` of Blood's package `pty`, fetched and not copied | C | Starts the shell of `lab/terminal` on a pseudo-terminal: between `fork` and `exec` only a few C calls are safe, and Blood code is not among them. Only `lab/terminal` depends on it, so no app built with Ichor contains it. |
 | `site/pages.mjs`, `blume.config.ts`, `pages/index.astro`, `theme.css` | JavaScript, TypeScript, Astro, CSS | The website. Blume, which builds it, runs on Node. No app contains any of it. |
 
-These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`, those for Vulkan in `pkg/vulkan`, and those for X11 in `pkg/platform/x11_sys.blood`, which also names libxkbcommon for the character of a key and the calls of libc for the socket of D-Bus. The messages of D-Bus are written in Blood, in `pkg/dbus`, without libdbus.
+These Blood files call C functions that come with the system. Files that belong to AppKit and Metal are in `pkg/objc`, `pkg/platform` and `pkg/render`, those for Vulkan in `pkg/vulkan`, those for Direct3D in `pkg/direct3d`, those for Win32 in `pkg/platform/win_sys.blood`, and those for X11 in `pkg/platform/x11_sys.blood`, which also names libxkbcommon for the character of a key and the calls of libc for the socket of D-Bus. The messages of D-Bus are written in Blood, in `pkg/dbus`, without libdbus.
 
 | File | Functions | Reason |
 |---|---|---|
