@@ -1,0 +1,655 @@
+/// The Windows platform, on WinApi. Blood owns the loop: `win_pump` takes the messages of the thread one at a time.
+///
+/// Windows calls `win_message` for each of them, sometimes from a loop of its own that runs until the user lets go of a
+/// window edge. As on macOS, that function only writes to `WinState` and queues events. The queue reaches the program
+/// from `win_deliver`, which `win_message` also calls when it cannot wait for `win_pump`: for a resize step, for a wake,
+/// and at each tick of a timer while a loop of the system runs.
+///
+/// Left out so far: dialogs about files, which answer as if the user had cancelled, files dropped on a window, and
+/// assistive tools.
+namespace ichor.platform
+
+priv struct WinWindow {
+    window: u64
+    style: u32
+    /// The least size of the content, in points.
+    least: ichor.Size
+    metrics: ichor.event.Metrics
+    cursor: ichor.event.Cursor = .Arrow
+    pointer: ichor.Point = ichor.Point {}
+    /// The buttons the program thinks are held, by number, and whether the pointer is over the window.
+    pressed: u32 = 0
+    inside: bool = false
+    /// The last press: its button, how many came quickly in one place, and when and where the last one was.
+    button: u32 = 0
+    clicks: u8 = 0
+    clicked: u32 = 0
+    clicked_at: ichor.Point = ichor.Point {}
+    visible: bool = false
+    /// It lost its picture.
+    exposed: bool = false
+    wants_frame: bool = false
+    /// When the last frame went to the program, and what it was meant for.
+    last: u64 = 0
+    target: u64 = 0
+    period: u64 = 16_666_667
+    keyed: bool = false
+    /// Where the title bar takes its look from when it is not the system.
+    look: Option<ichor.event.Appearance> = .None
+    /// A field takes the typed text, and it is a secret one.
+    input: Option<TextInput> = .None
+    secret: bool = false
+    /// The input method has unfinished text.
+    composing: bool = false
+}
+
+priv struct WinState {
+    program: u64
+    class: u64
+    /// A window that never shows. It hears of wakes and of changed settings, and owns the clipboard.
+    helper: u64 = 0
+    /// Ends the wait for the next frame.
+    timer: u64 = 0
+    /// Ticks of the clock in a second.
+    rate: u64
+    slots: Slots
+    windows: Vec<WinWindow> = []
+    /// Those that are open and not on the screen yet, oldest first.
+    unseen: Vec<ichor.event.WindowId> = []
+    /// Closed ones. A renderer may still hold on to them, so they go with the platform.
+    dead: Vec<u64> = []
+    queue: Queue
+    appearance: ichor.event.Appearance = .Light
+    reduce_motion: bool = false
+    increase_contrast: bool = false
+    /// Keys whose press the program saw, by their number in Windows.
+    held: [u64; 4] = [0; 4]
+    /// The first half of a character that came as two messages.
+    half: u16 = 0
+    /// The handler given to `pump`: a code pointer, 0 when `pump` is not running, and its context.
+    on: u64 = 0
+    ctx: u64 = 0
+    /// The handler runs now.
+    inside: bool = false
+    delivered: u64 = 0
+}
+
+/// A window whose edges the user can move, and one with a fixed size.
+priv const WIN_RESIZABLE: u32 = 0x00CF_0000
+priv const WIN_FIXED: u32 = 0x00CA_0000
+/// `GWLP_USERDATA`, where each window has the handle of the state.
+priv const WIN_SLOT: i32 = -21
+/// The timer that runs during a loop of the system.
+priv const WIN_TICK: u64 = 1
+
+/// Uses the state. `f` must not call anything in WinApi that sends a message.
+priv fn win_with<R>(slot: u64, f: (mut WinState) -> R from { f }) -> R { std.hot.with_box_mut<WinState, R>(slot, f) }
+
+priv fn win_time(rate: u64) -> u64 needs { WinApi } {
+    let t: u64 = 0
+    let _ = WinApi.counter(mut t)
+    t / rate * 1_000_000_000 + t % rate * 1_000_000_000 / rate
+}
+
+priv fn win_now(slot: u64) -> u64 needs { WinApi } { win_time(win_with(slot) { mut s => s.rate }) }
+
+priv fn win_start() -> u64 needs { WinApi } {
+    // Reading these addresses is also what makes the linker keep the functions.
+    platform_check(!WinApi.pump_addr().is_null() && !WinApi.deliver_addr().is_null())
+    // The manifest of the program says so too, unless somebody wrote another one.
+    let _ = WinApi.know_pixels(-4)
+    let program = WinApi.program(0)
+    let name = win_text("IchorWindow")
+    let kept = WinApi.allocate(0, std.ffi.CSize.from_u64(name.len() * 2))
+    WinApi.put_units(kept, name, std.ffi.CSize.from_u64(name.len() * 2))
+    // WNDCLASSEXW, without a cursor and without a color, because the program draws all of the window.
+    let class: [u64; 10] = [0; 10]
+    class[0] = 80
+    class[1] = WinApi.message_addr().raw()
+    class[3] = program
+    class[8] = kept
+    let atom = WinApi.register(class).to_u64()
+    let _ = WinApi.free(kept)
+    let rate: u64 = 1
+    let _ = WinApi.counter_rate(mut rate)
+    let s = WinState { program, class: atom, rate, slots: slots_new(), queue: queue_new() }
+    s.helper = WinApi.create(0, atom, [0], 0x8000_0000, 0, 0, 0, 0, 0, 0, program, 0)
+    // Exact to less than a millisecond, which Windows before version 1803 cannot do.
+    s.timer = WinApi.timer(0, 0, 2, 0x1F_0003)
+    if s.timer == 0 { s.timer = WinApi.timer(0, 0, 0, 0x1F_0003) }
+    let (appearance, still, contrast) = win_settings()
+    s.appearance = appearance
+    s.reduce_motion = still
+    s.increase_contrast = contrast
+    let helper = s.helper
+    let slot = std.hot.box_new<WinState>(move s)
+    if helper != 0 { let _ = WinApi.set_word(helper, WIN_SLOT, slot) }
+    slot
+}
+
+priv fn win_stop(slot: u64) needs { WinApi } {
+    let (helper, dead): (u64, Vec<u64>) = win_with(slot) { mut s => (s.helper, std.mem.take(mut s.dead)) }
+    if helper != 0 { let _ = WinApi.set_word(helper, WIN_SLOT, 0) }
+    for w in dead { let _ = WinApi.destroy(w) }
+    if helper != 0 { let _ = WinApi.destroy(helper) }
+    let s = std.hot.box_into_inner<WinState>(slot)
+    let _ = WinApi.unregister(s.class, s.program)
+    if s.timer != 0 { let _ = WinApi.close_handle(s.timer) }
+}
+
+// What the user chose for the whole system.
+
+/// Light or dark, whether the user wants less motion, and whether more contrast.
+priv fn win_settings() -> (ichor.event.Appearance, bool, bool) needs { WinApi } {
+    let light: u32 = 1
+    let bytes: u32 = 4
+    // HKEY_CURRENT_USER, and only a number of 32 bits.
+    if WinApi.registry(0xffff_ffff_8000_0001, win_text("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), win_text("AppsUseLightTheme"), 0x10, 0, mut light, mut bytes) != 0 { light = 1 }
+    let moves: [u32; 1] = [1]
+    let _ = WinApi.setting(0x1042, 0, mut moves, 0)
+    // HIGHCONTRASTW: its size and its flags, of which the first is whether it is on.
+    let contrast: [u32; 4] = [16, 0, 0, 0]
+    let _ = WinApi.setting(0x42, 16, mut contrast, 0)
+    (if light == 0 { .Dark } else { .Light }, moves[0] == 0, contrast[1] & 1 != 0)
+}
+
+priv fn win_read_settings(slot: u64) needs { WinApi } {
+    let (appearance, still, contrast) = win_settings()
+    let at = win_now(slot)
+    let bars: Vec<(u64, Option<ichor.event.Appearance>)> = win_with(slot) { mut s =>
+        if s.appearance != appearance { queue_push(mut s.queue, .App { at, what: .Appearance(appearance) }) }
+        if s.reduce_motion != still { queue_push(mut s.queue, .App { at, what: .ReduceMotion(still) }) }
+        if s.increase_contrast != contrast { queue_push(mut s.queue, .App { at, what: .IncreaseContrast(contrast) }) }
+        let changed = s.appearance != appearance
+        s.appearance = appearance
+        s.reduce_motion = still
+        s.increase_contrast = contrast
+        let bars: Vec<(u64, Option<ichor.event.Appearance>)> = []
+        for i in 0..s.windows.len() { if changed && s.slots.open[i] { bars.push((s.windows[i].window, s.windows[i].look)) } }
+        bars
+    }
+    for (window, look) in bars { win_paint_bar(window, look ?? appearance) }
+}
+
+priv fn win_paint_bar(window: u64, look: ichor.event.Appearance) needs { WinApi } {
+    let _ = WinApi.title_bar(window, 20, if look is .Dark { 1 } else { 0 }, 4)
+}
+
+// Windows.
+
+priv fn win_open(slot: u64, options: WindowOptions) -> (Window, Surface) needs { WinApi } fails { Refused } {
+    let (class, program, appearance): (u64, u64, ichor.event.Appearance) = win_with(slot) { mut s => (s.class, s.program, s.appearance) }
+    let style = if options.resizable { WIN_RESIZABLE } else { WIN_FIXED }
+    // The system chooses where, and only then says which scale that display has.
+    let window = WinApi.create(0, class, win_text(options.title), style, win_int(0x8000_0000), 0, 100, 100, 0, 0, program, 0)
+    if window == 0 { fail Refused { reason: "Windows would not open a window" } }
+    let scale = win_scale(window)
+    let (w, h) = ichor.event.Metrics { size: options.size, scale }.pixels()
+    let (outer_w, outer_h) = win_outer(window, style, w, h)
+    // Its place, its order and the keyboard stay.
+    let _ = WinApi.place(window, 0, 0, 0, outer_w, outer_h, 0x2 | 0x4 | 0x10)
+    win_paint_bar(window, options.appearance ?? appearance)
+    let kept = WinWindow { window, style, least: options.min_size, metrics: win_measure(window), look: options.appearance, period: win_period(window) }
+    let at = win_now(slot)
+    let id = win_with(slot) { mut s =>
+        let id = slots_take(mut s.slots)
+        if id.slot < s.windows.len() { s.windows[id.slot] = kept.clone() } else { s.windows.push(kept.clone()) }
+        s.unseen.push(id)
+        // It has no keyboard before it shows.
+        queue_push(mut s.queue, .Window { id, at, what: .Focused(false) })
+        id
+    }
+    // From here on its messages reach us.
+    let _ = WinApi.set_word(window, WIN_SLOT, slot)
+    let _ = WinApi.use_method(window, 0, 0)
+    (Window { id }, Surface { id, native: .Windows { window } })
+}
+
+priv fn win_scale(window: u64) -> f32 needs { WinApi } {
+    let dpi = WinApi.dpi(window)
+    if dpi == 0 { 1.0 } else { dpi.to_f32() / 96.0 }
+}
+
+priv fn win_measure(window: u64) -> ichor.event.Metrics needs { WinApi } {
+    let rect: [i32; 4] = [0; 4]
+    let _ = WinApi.inner(window, mut rect)
+    let scale = win_scale(window)
+    ichor.event.Metrics { size: ichor.Size { w: rect[2].to_f32() / scale, h: rect[3].to_f32() / scale }, scale }
+}
+
+/// How large a window is around content of this size, in pixels.
+priv fn win_outer(window: u64, style: u32, w: u32, h: u32) -> (i32, i32) needs { WinApi } {
+    let rect: [i32; 4] = [0, 0, std.num.max(w, 1).to_i32(), std.num.max(h, 1).to_i32()]
+    let _ = WinApi.outer(mut rect, style, 0, 0, WinApi.dpi(window))
+    (rect[2] - rect[0], rect[3] - rect[1])
+}
+
+/// The time between two refreshes of the window's display.
+priv fn win_period(window: u64) -> u64 needs { WinApi } {
+    let screen = WinApi.screen(window)
+    let rate = WinApi.screen_fact(screen, 116)
+    let _ = WinApi.release_screen(window, screen)
+    // 0 and 1 stand for a rate that nobody knows.
+    if rate > 1 { 1_000_000_000 / rate.to_u64() } else { 16_666_667 }
+}
+
+priv fn win_handle(slot: u64, id: ichor.event.WindowId) -> u64 { win_with(slot) { mut s => s.windows[id.slot].window } }
+
+priv fn win_close(slot: u64, id: ichor.event.WindowId) needs { WinApi } {
+    let window = win_handle(slot, id)
+    let _ = WinApi.set_word(window, WIN_SLOT, 0)
+    win_with(slot) { mut s =>
+        slots_free(mut s.slots, id)
+        let _ = win_take_unseen(mut s, id)
+        s.dead.push(window)
+    }
+    let _ = WinApi.show(window, 0)
+}
+
+/// Whether the window had yet to show. From now on it counts as shown.
+priv fn win_take_unseen(mut s: WinState, id: ichor.event.WindowId) -> bool {
+    for i in 0..s.unseen.len() { if s.unseen[i] == id { return s.unseen.try_remove(i).is_some() } }
+    false
+}
+
+priv fn win_set_look(slot: u64, id: ichor.event.WindowId, look: Option<ichor.event.Appearance>) needs { WinApi } {
+    let (window, system): (u64, ichor.event.Appearance) = win_with(slot) { mut s =>
+        s.windows[id.slot].look = look
+        (s.windows[id.slot].window, s.appearance)
+    }
+    win_paint_bar(window, look ?? system)
+}
+
+/// Brings the window to the front, and with `keyboard` also takes the keyboard from other programs.
+priv fn win_raise(slot: u64, id: ichor.event.WindowId, keyboard: bool) needs { WinApi } {
+    // One that is not on the screen yet comes there with the next `pump`, after the others.
+    if win_with(slot, { mut s => s.unseen.contains(id) }) { return }
+    let window = win_handle(slot, id)
+    if WinApi.is_minimized(window) != 0 { let _ = WinApi.show(window, 9) }
+    if keyboard { let _ = WinApi.to_front(window) } else { let _ = WinApi.place(window, 0, 0, 0, 0, 0, 0x1 | 0x2) }
+}
+
+priv fn win_set_cursor(slot: u64, id: ichor.event.WindowId, cursor: ichor.event.Cursor) needs { WinApi } {
+    let over = win_with(slot) { mut s =>
+        let changed = s.windows[id.slot].cursor != cursor
+        s.windows[id.slot].cursor = cursor
+        changed && s.windows[id.slot].inside
+    }
+    if over { win_show_cursor(cursor) }
+}
+
+priv fn win_show_cursor(cursor: ichor.event.Cursor) needs { WinApi } {
+    let id: u64 = match cursor {
+        .Arrow => 32512
+        .Hidden => 0
+        .Hand | .Grab => 32649
+        .Text => 32513
+        .Crosshair => 32515
+        .Grabbing => 32646
+        .NotAllowed => 32648
+        .ResizeX => 32644
+        .ResizeY => 32645
+        .ResizeDown => 32642
+        .ResizeUp => 32643
+    }
+    let _ = WinApi.use_cursor(if id == 0 { 0 } else { WinApi.system_cursor(0, id) })
+}
+
+// The loop.
+
+priv fn win_run(slot: u64, until: u64, on: (ichor.event.Event) -> ()) needs { WinApi, WakeSeen } {
+    WakeSeen.listen(win_int(win_with(slot) { mut s => s.helper }))
+    WinApi.pump(slot, until, { _ctx =>
+        while win_with(slot, { mut s => win_pop(mut s) }) is .Some(e) {
+            // Before the handler reads what another thread left for it: a later wake counts again.
+            if e is .App { what: .Wake, .. } { WakeSeen.seen() }
+            on(e)
+        }
+    }, std.ffi.Ctx.null())
+}
+
+/// The next event for the program. Those of a window that closed meanwhile are dropped.
+priv fn win_pop(mut s: WinState) -> Option<ichor.event.Event> {
+    while queue_pop(mut s.queue) is .Some(e) {
+        if e is .Window { id, what, .. } {
+            if !slots_has(s.slots, id) { continue }
+            // This frame answers every request made before it, also one made since it was queued.
+            if what is .Frame(_) { s.windows[id.slot].wants_frame = false }
+        }
+        s.delivered += 1
+        return .Some(e)
+    }
+    .None
+}
+
+/// Gives every queued event to the program, unless its handler is running already: that one empties the queue itself.
+///
+/// Called as `WinApi.deliver`: only a C function may take `std.Unsafe`, which calling the handler by its address needs.
+@target(os: "windows")
+@c_fn("ichor_win_deliver")
+pub fn win_deliver(slot: u64) {
+    let (on, ctx): (u64, u64) = win_with(slot) { mut s =>
+        if s.on == 0 || s.inside { (0, 0) } else {
+            s.inside = true
+            (s.on, s.ctx)
+        }
+    }
+    if on == 0 { return }
+    provide { std.Unsafe } { provide { Handler } { Handler.call(on, ctx) } }
+    win_with(slot) { mut s => s.inside = false }
+}
+
+/// Takes messages until the program has seen at least one event and none waits.
+@target(os: "windows")
+@c_fn("ichor_win_pump")
+pub fn win_pump(slot: u64, until: u64, on: std.ffi.CFn<fn(u64) -> ()>, ctx: u64) {
+    provide { WinApi } {
+        let before = win_with(slot) { mut s =>
+            platform_check(s.on == 0)
+            s.on = on.raw()
+            s.ctx = ctx
+            s.delivered
+        }
+        loop {
+            win_show_new(slot)
+            let message: [u64; 6] = [0; 6]
+            while WinApi.peek(mut message, 0, 0, 0, 1) != 0 {
+                let _ = WinApi.translate(message)
+                let _ = WinApi.dispatch(message)
+            }
+            win_queue_frames(slot)
+            WinApi.deliver(slot)
+            if win_with(slot, { mut s => s.delivered != before }) { break }
+            win_wait(slot, until)
+            if until != NEVER && win_now(slot) >= until {
+                let at = win_now(slot)
+                win_with(slot) { mut s => queue_push(mut s.queue, .App { at, what: .Wake }) }
+            }
+        }
+        win_with(slot) { mut s => s.on = 0 }
+    }
+}
+
+/// Sleeps until a message comes, a frame is due or the time is over.
+priv fn win_wait(slot: u64, until: u64) needs { WinApi } {
+    let now = win_now(slot)
+    let (next, timer): (u64, u64) = win_with(slot) { mut s =>
+        let next = until
+        for i in 0..s.windows.len() {
+            let w = s.windows[i]
+            if s.slots.open[i] && w.visible && w.exposed { next = now }
+            if s.slots.open[i] && w.visible && w.wants_frame { next = std.num.min(next, w.last + w.period) }
+        }
+        (next, s.timer)
+    }
+    if next <= now { return }
+    // A day is as good as forever, because the loop comes back here.
+    let left = std.num.min(next - now, 86_400_000_000_000)
+    let _ = WinApi.set_timer(timer, -((left + 99) / 100).to_i64(), 0, 0, 0, 0)
+    // Any message counts, also one that came before.
+    let _ = WinApi.wait(1, [timer], 0xffff_ffff, 0x4FF, 4)
+}
+
+/// Shows the windows that opened since the last `pump`. If the program waits for a frame it gets one first, so that
+/// nobody sees the window empty.
+priv fn win_show_new(slot: u64) needs { WinApi } {
+    loop {
+        let next: Option<ichor.event.WindowId> = win_with(slot) { mut s => if s.unseen.is_empty() { .None } else { .Some(s.unseen[0]) } }
+        let .Some(id) = next else { return }
+        let now = win_now(slot)
+        win_with(slot) { mut s => if s.windows[id.slot].wants_frame { win_queue_live(mut s, id.slot.to_u64(), now) } }
+        WinApi.deliver(slot)
+        // The program may have closed it meanwhile.
+        if win_with(slot, { mut s => win_take_unseen(mut s, id) }) {
+            let window = win_handle(slot, id)
+            let _ = WinApi.show(window, 5)
+            win_see(slot, id.slot.to_u64(), true)
+        }
+    }
+}
+
+/// Queues the frames that are due.
+priv fn win_queue_frames(slot: u64) needs { WinApi } {
+    let now = win_now(slot)
+    win_with(slot) { mut s =>
+        for i in 0..s.windows.len() {
+            if !s.slots.open[i] || !s.windows[i].visible { continue }
+            if std.mem.replace(mut s.windows[i].exposed, false) {
+                win_queue_live(mut s, i, now)
+                continue
+            }
+            let due = s.windows[i].last + s.windows[i].period
+            if !s.windows[i].wants_frame || due > now { continue }
+            let period = s.windows[i].period
+            let target = std.num.max(now + period, s.windows[i].target)
+            s.windows[i].target = target
+            // A frame that comes a little late does not move those after it.
+            s.windows[i].last = if now - due < period { due } else { now }
+            s.windows[i].wants_frame = false
+            queue_push(mut s.queue, .Window { id: win_id(s, i), at: now, what: .Frame(ichor.event.Frame { target, period }) })
+        }
+    }
+}
+
+/// Queues a frame that does not wait for the display.
+priv fn win_queue_live(mut s: WinState, i: u64, now: u64) {
+    let period = s.windows[i].period
+    let target = std.num.max(now + period, s.windows[i].target)
+    s.windows[i].target = target
+    s.windows[i].last = now
+    s.windows[i].exposed = false
+    queue_push(mut s.queue, .Window { id: win_id(s, i), at: now, what: .Frame(ichor.event.Frame { target, period, live: true }) })
+}
+
+priv fn win_id(s: WinState, i: u64) -> ichor.event.WindowId { ichor.event.WindowId { slot: i.to_u32(), gen: s.slots.gens[i] } }
+
+priv fn win_find(s: WinState, window: u64) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].window == window { return .Some(i) } }
+    .None
+}
+
+priv fn win_tell(slot: u64, i: u64, move what: ichor.event.WindowEvent) needs { WinApi } {
+    let at = win_now(slot)
+    let s = std.hot.box_take<WinState>(slot)
+    let id = win_id(s, i)
+    queue_push(mut s.queue, .Window { id, at, what: move what })
+    std.hot.box_put<WinState>(slot, move s)
+}
+
+/// Every message of our windows. What it returns depends on the message, and 0 mostly says that we took it.
+@target(os: "windows")
+@c_fn("ichor_win_message")
+pub fn win_message(window: u64, message: u32, w: u64, l: u64) -> u64 {
+    provide { WinApi } {
+        let slot = WinApi.word(window, WIN_SLOT)
+        if slot == 0 { return WinApi.default(window, message, w, l) }
+        if win_with(slot, { mut s => s.helper == window }) { return win_hear(slot, window, message, w, l) }
+        let .Some(i) = win_with(slot, { mut s => win_find(s, window) }) else { return WinApi.default(window, message, w, l) }
+        win_take(slot, i, window, message, w, l) ?? WinApi.default(window, message, w, l)
+    }
+}
+
+/// The messages of the window that never shows.
+priv fn win_hear(slot: u64, window: u64, message: u32, w: u64, l: u64) -> u64 needs { WinApi } {
+    if message == WM_WAKE {
+        let at = win_now(slot)
+        win_with(slot) { mut s => queue_push(mut s.queue, .App { at, what: .Wake }) }
+        WinApi.deliver(slot)
+        return 0
+    }
+    // A window of the program answers this one.
+    if message == WM_QUERYENDSESSION { return 1 }
+    if message == WM_SETTINGCHANGE { win_read_settings(slot) }
+    WinApi.default(window, message, w, l)
+}
+
+/// Turns one message into our events. `.None` leaves it to Windows.
+priv fn win_take(slot: u64, i: u64, window: u64, message: u32, w: u64, l: u64) -> Option<u64> needs { WinApi } {
+    if message >= WM_KEYDOWN && message <= WM_SYSKEYUP { return win_key(slot, i, window, message, w, l) }
+    if message >= WM_MOUSEMOVE && message <= WM_MOUSEHWHEEL { return win_mouse(slot, i, window, message, w, l) }
+    match message {
+        WM_SIZE => {
+            // 1 says that it was minimized.
+            if w == 1 {
+                win_see(slot, i, false)
+                return .Some(0)
+            }
+            win_resize(slot, i, window)
+            if win_with(slot, { mut s => !s.unseen.contains(win_id(s, i)) }) { win_see(slot, i, true) }
+            WinApi.deliver(slot)
+        }
+        WM_DPICHANGED => {
+            // The place and size that Windows proposes for the new scale. `WM_SIZE` follows.
+            let r: [i32; 4] = [0; 4]
+            WinApi.take_ints(mut r, l, std.ffi.CSize.from_u64(16))
+            let _ = WinApi.place(window, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], 0x4 | 0x10)
+            win_resize(slot, i, window)
+            WinApi.deliver(slot)
+        }
+        WM_DISPLAYCHANGE => {
+            let period = win_period(window)
+            win_with(slot) { mut s => s.windows[i].period = period }
+            return .None
+        }
+        WM_GETMINMAXINFO => {
+            let (style, least): (u32, ichor.Size) = win_with(slot) { mut s => (s.windows[i].style, s.windows[i].least) }
+            let (least_w, least_h) = ichor.event.Metrics { size: least, scale: win_scale(window) }.pixels()
+            let (outer_w, outer_h) = win_outer(window, style, least_w, least_h)
+            WinApi.put_ints(l + 24, [outer_w, outer_h], std.ffi.CSize.from_u64(8))
+        }
+        WM_PAINT => {
+            let _ = WinApi.validate(window, 0)
+            win_with(slot) { mut s => s.windows[i].exposed = true }
+        }
+        // Nothing to erase: the next picture covers everything.
+        WM_ERASEBKGND => { return .Some(1) }
+        WM_CLOSE => {
+            win_tell(slot, i, .CloseRequested)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => { win_focus(slot, i, message == WM_SETFOCUS) }
+        WM_SETCURSOR => {
+            // Over an edge or the title bar, Windows chooses.
+            if l & 0xffff != 1 { return .None }
+            win_show_cursor(win_with(slot) { mut s => s.windows[i].cursor })
+            return .Some(1)
+        }
+        WM_MOUSELEAVE => {
+            win_with(slot) { mut s => s.windows[i].inside = false }
+            // A held button keeps the pointer, and its release tells of the leave.
+            if win_with(slot, { mut s => s.windows[i].pressed == 0 }) { win_tell_pointer(slot, i, .Leave) }
+        }
+        WM_CAPTURECHANGED => { win_cancel(slot, i) }
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            // As often as Windows can.
+            let _ = WinApi.tick(window, WIN_TICK, 8, 0)
+            return .None
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            let _ = WinApi.stop_ticks(window, WIN_TICK)
+            let period = win_period(window)
+            win_with(slot) { mut s => s.windows[i].period = period }
+            return .None
+        }
+        WM_TIMER => {
+            win_queue_frames(slot)
+            WinApi.deliver(slot)
+        }
+        WM_QUERYENDSESSION => {
+            // It wants its answer now, so the system waits and shows why, while the program asks its user.
+            let _ = WinApi.block_end(window, win_text("Closing open documents"))
+            let at = win_now(slot)
+            win_with(slot) { mut s => queue_push(mut s.queue, .App { at, what: .QuitRequested }) }
+        }
+        WM_IME_SETCONTEXT | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => { return win_compose(slot, i, window, message, w, l) }
+        WM_CHAR => { win_stray_char(slot, i, w) }
+        _ => { return .None }
+    }
+    .Some(0)
+}
+
+/// Takes in the size of the window, and asks for a picture that fits it at once.
+priv fn win_resize(slot: u64, i: u64, window: u64) needs { WinApi } {
+    let metrics = win_measure(window)
+    let now = win_now(slot)
+    win_with(slot) { mut s =>
+        if s.windows[i].metrics == metrics { return }
+        s.windows[i].metrics = metrics
+        queue_push(mut s.queue, .Window { id: win_id(s, i), at: now, what: .Resized(metrics) })
+        if s.windows[i].visible { win_queue_live(mut s, i, now) }
+    }
+}
+
+/// Tells the program when the window appears or disappears.
+priv fn win_see(slot: u64, i: u64, visible: bool) needs { WinApi } {
+    if win_with(slot, { mut s => s.windows[i].visible == visible }) { return }
+    if !visible { win_cancel(slot, i) }
+    win_with(slot) { mut s =>
+        s.windows[i].visible = visible
+        // One that showed with its first picture still has it.
+        if visible && s.windows[i].last == 0 { s.windows[i].exposed = true }
+    }
+    win_tell(slot, i, .Visible(visible))
+}
+
+priv fn win_focus(slot: u64, i: u64, on: bool) needs { WinApi } {
+    let changed = win_with(slot) { mut s =>
+        // The releases go to another window from here on.
+        s.held = [0; 4]
+        std.mem.replace(mut s.windows[i].keyed, on) != on
+    }
+    if !on { win_cancel(slot, i) }
+    if changed { win_tell(slot, i, .Focused(on)) }
+}
+
+/// The program goes on after it was asked to quit.
+priv fn win_refuse_quit(slot: u64) needs { WinApi } {
+    let windows: Vec<u64> = win_with(slot) { mut s => [s.windows[i].window for i in 0..s.windows.len() if s.slots.open[i]] }
+    for w in windows { let _ = WinApi.allow_end(w) }
+}
+
+// The clipboard.
+
+/// Another program may have it open for a moment.
+priv fn win_open_clipboard(slot: u64) -> bool needs { WinApi } {
+    let helper = win_with(slot) { mut s => s.helper }
+    for _ in 0..10 {
+        if WinApi.open_clipboard(helper) != 0 { return true }
+        WinApi.sleep(5)
+    }
+    false
+}
+
+priv fn win_paste(slot: u64) -> Option<str> needs { WinApi } {
+    if !win_open_clipboard(slot) { return .None }
+    let memory = WinApi.copied(13)
+    let from = if memory == 0 { 0 } else { WinApi.lock(memory) }
+    let out: Option<str> = .None
+    if from != 0 {
+        let count = WinApi.size_of(memory) / 2
+        let units: Vec<u16> = [0u16 for _ in 0..count]
+        WinApi.take_units(mut units, from, std.ffi.CSize.from_u64(count * 2))
+        let _ = WinApi.unlock(memory)
+        let n: u64 = 0
+        while n < units.len() && units[n] != 0 { n += 1 }
+        // Lines end with two characters here, and with one in Ichor.
+        out = .Some(std.utf16.utf16_to_utf8_lossy(units[0..n]).replace("\r\n", "\n"))
+    }
+    let _ = WinApi.close_clipboard()
+    out
+}
+
+priv fn win_copy(slot: u64, text: str) needs { WinApi } {
+    let units = win_text(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    if !win_open_clipboard(slot) { return }
+    let _ = WinApi.empty_clipboard()
+    let bytes = std.ffi.CSize.from_u64(units.len() * 2)
+    let memory = WinApi.allocate(2, bytes)
+    let to = if memory == 0 { 0 } else { WinApi.lock(memory) }
+    if to != 0 {
+        WinApi.put_units(to, units, bytes)
+        let _ = WinApi.unlock(memory)
+        // It belongs to the clipboard, unless that refuses it.
+        if WinApi.copy(13, memory) == 0 { let _ = WinApi.free(memory) }
+    }
+    let _ = WinApi.close_clipboard()
+}
