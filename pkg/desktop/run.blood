@@ -85,7 +85,12 @@ linear struct Screen {
     list: ichor.scene.DrawList
     /// The Metal renderer knows the window's layer.
     attached: bool
+    /// How often no new renderer came about since the last one lost its GPU.
+    tries: u32 = 0
 }
+
+/// So often it has to be a GPU. A driver that starts again needs a moment, and Windows would draw on the CPU from then on.
+const GPU_TRIES: u32 = 5
 
 fn Screen.new() -> Screen needs { Gpu } fails { ichor.platform.Refused } {
     if std.os.target() is .MacOs {
@@ -94,16 +99,54 @@ fn Screen.new() -> Screen needs { Gpu } fails { ichor.platform.Refused } {
         metal.push(move gpu)
         Screen { metal: move metal, vulkan: [], direct: [], list: ichor.scene.DrawList.new(), attached: false }
     } else if std.os.target() is .Windows {
-        let gpu = ichor.direct3d.DirectRenderer.new() catch { ichor.direct3d.DirectError { reason } => fail ichor.platform.Refused { reason } }
-        let direct: Vec<ichor.direct3d.DirectRenderer> = []
-        direct.push(move gpu)
-        Screen { metal: [], vulkan: [], direct: move direct, list: ichor.scene.DrawList.new(), attached: false }
+        Screen { metal: [], vulkan: [], direct: new_direct(false)?, list: ichor.scene.DrawList.new(), attached: false }
     } else {
-        let gpu = ichor.vulkan.VulkanRenderer.new(true) catch { ichor.vulkan.VulkanError { reason } => fail ichor.platform.Refused { reason } }
-        let vulkan: Vec<ichor.vulkan.VulkanRenderer> = []
-        vulkan.push(move gpu)
-        Screen { metal: [], vulkan: move vulkan, direct: [], list: ichor.scene.DrawList.new(), attached: false }
+        Screen { metal: [], vulkan: new_vulkan()?, direct: [], list: ichor.scene.DrawList.new(), attached: false }
     }
+}
+
+/// The renderer for Windows. Metal has none of these: it keeps its device for the whole run, and makes up for lost frames
+/// by itself.
+fn new_direct(needs_gpu: bool) -> Vec<ichor.direct3d.DirectRenderer> needs { Gpu } fails { ichor.platform.Refused } {
+    let gpu = ichor.direct3d.DirectRenderer.new(needs_gpu) catch { ichor.direct3d.DirectError { reason } => fail ichor.platform.Refused { reason } }
+    let direct: Vec<ichor.direct3d.DirectRenderer> = []
+    direct.push(move gpu)
+    direct
+}
+
+/// The renderer for Linux.
+fn new_vulkan() -> Vec<ichor.vulkan.VulkanRenderer> needs { Gpu } fails { ichor.platform.Refused } {
+    let gpu = ichor.vulkan.VulkanRenderer.new(true) catch { ichor.vulkan.VulkanError { reason, .. } => fail ichor.platform.Refused { reason } }
+    let vulkan: Vec<ichor.vulkan.VulkanRenderer> = []
+    vulkan.push(move gpu)
+    vulkan
+}
+
+/// Makes a renderer in place of one that has lost its GPU.
+fn Screen.renew(mut s: Screen) needs { Gpu } fails { ichor.platform.Refused } {
+    s.tries += 1
+    if std.os.target() is .Windows {
+        let new = new_direct(s.tries <= GPU_TRIES)?
+        for r in move new { s.direct.push(move r) }
+    } else if std.os.target() is .Linux {
+        let new = new_vulkan()?
+        for r in move new { s.vulkan.push(move r) }
+    }
+}
+
+/// Lets go of a renderer that has lost its GPU, and says whether it had.
+fn Screen.drop_lost(mut s: Screen) -> bool needs { Gpu } {
+    if std.os.target() is .Windows {
+        if !s.direct[0].is_lost() { return false }
+        let gone = std.mem.take(mut s.direct)
+        for r in move gone { ichor.direct3d.DirectRenderer.release(move r) }
+    } else if std.os.target() is .Linux {
+        if !s.vulkan[0].is_lost() { return false }
+        let gone = std.mem.take(mut s.vulkan)
+        for r in move gone { ichor.vulkan.VulkanRenderer.release(move r) }
+    } else { return false }
+    s.tries = 0
+    true
 }
 
 fn Screen.draw(
@@ -114,6 +157,10 @@ fn Screen.draw(
     metrics: ichor.event.Metrics
     frame: ichor.event.Frame
 ) -> ichor.app.Drawn needs { Gpu } {
+    if s.metal.is_empty() && s.direct.is_empty() && s.vulkan.is_empty() {
+        let made = try s.renew()
+        if made is .Err(_) { return .Failed }
+    }
     s.list.build(scene, metrics.scale)
     let (shown, waited): (bool, u64) = if std.os.target() is .MacOs {
         let .Metal { layer } = surface.native() else { return .Shown }
@@ -127,7 +174,7 @@ fn Screen.draw(
         let .X11 { display, window } = surface.native() else { return .Shown }
         (s.vulkan[0].present(display, window, scene, s.list, textures), s.vulkan[0].waited())
     }
-    if !shown { return .Failed }
+    if !shown { return if s.drop_lost() { .Lost } else { .Failed } }
     // A picture of the window that is free comes at once, and one that is not with a refresh of the display.
     if waited > frame.period / 4 { .Waited } else { .Shown }
 }
