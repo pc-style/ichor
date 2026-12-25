@@ -4,8 +4,8 @@
 /// program one by one. The server says when a window needs its picture again, and a timer at the rate of the display
 /// answers `Platform.request_frame`.
 ///
-/// Left out so far: dialogs about files, which answer as if the user had cancelled, files dropped on a window,
-/// the look of the system, assistive tools, and text that an input method has not finished, which it shows itself.
+/// Left out so far: files dropped on a window, assistive tools, and text that an input method has not finished, which it
+/// shows itself.
 namespace ichor.platform
 
 priv struct XWindow {
@@ -45,6 +45,8 @@ priv struct XWindow {
     full: u64 = 0
     plain: u64 = 0
     context: u64 = 0
+    /// The user answered a dialog about files, and the program has not heard of it.
+    answered: bool = false
 }
 
 /// Names that the server knows by number.
@@ -92,6 +94,14 @@ priv struct XState {
     copied: Option<str> = .None
     pumping: bool = false
     delivered: u64 = 0
+    /// The bus of the session, and what the portal there says about the look of the system. `look_asked` is the serial
+    /// of our question.
+    bus: XBus
+    look: XLook = XLook {}
+    look_asked: u32 = 0
+    look_known: bool = false
+    /// Its dialogs about files.
+    dialogs: Vec<XDialog> = []
 }
 
 /// Two presses count as a double click within this many milliseconds and points.
@@ -117,8 +127,10 @@ priv fn x_now() -> u64 needs { Xlib } {
 priv fn x_start() -> u64 needs { Xlib } {
     let _ = Xlib.init_threads()
     let d = Xlib.open_display(0)
-    let s = XState { display: d, slots: slots_new(), queue: queue_new() }
+    let s = XState { display: d, slots: slots_new(), queue: queue_new(), bus: XBus { bus: ichor.dbus.Bus.new() } }
     if d == 0 { return std.hot.box_new<XState>(move s) }
+    // The answer comes while the rest starts.
+    x_join(mut s)
     s.drawing = Xlib.open_display(0)
     let _ = Xlib.on_error(Xlib.error_addr())
     s.root = Xlib.root(d)
@@ -159,6 +171,7 @@ priv fn x_start() -> u64 needs { Xlib } {
 
 priv fn x_stop(slot: u64) needs { Xlib } {
     let s = std.hot.box_into_inner<XState>(slot)
+    bus_close(mut s.bus)
     if s.display == 0 { return }
     for w in s.dead { let _ = Xlib.destroy_window(s.display, w) }
     for m in [s.full, s.plain] { if m != 0 { let _ = Xlib.close_method(m) } }
@@ -217,7 +230,7 @@ priv fn x_open(mut s: XState, options: WindowOptions) -> Option<(ichor.event.Win
     w = std.num.max(w, 1)
     h = std.num.max(h, 1)
     // What shows until the first picture, and beside the old one while the window grows.
-    let back: u64 = if options.appearance is .Some(.Dark) { 0x1E1E1E } else { 0xFFFFFF }
+    let back: u64 = if (options.appearance ?? x_look(mut s).appearance()) is .Dark { 0x1E1E1E } else { 0xFFFFFF }
     let window = Xlib.create_window(d, s.root, 0, 0, w, h, 0, 0, back)
     if window == 0 { return .None }
     // The old picture stays at the top left while the window changes its size.
@@ -268,6 +281,7 @@ priv fn x_pair(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32
 priv fn x_context(method: u64, window: u64) -> u64 needs { Xlib } { Xlib.create_context(method, c"inputStyle", 0x0408, c"clientWindow", window, 0) }
 
 priv fn x_close(mut s: XState, id: ichor.event.WindowId) needs { Xlib } {
+    x_set_file_dialog(mut s, id, .None)
     slots_free(mut s.slots, id)
     s.unseen.retain({ u => u != id })
     let w = s.windows[id.slot]
@@ -384,24 +398,25 @@ priv fn x_pump(slot: u64, until: u64, on: (ichor.event.Event) -> ()) needs { Xli
         s.pumping = false
         // What the handler asked for goes to the server now, and not when the next event comes.
         if s.display != 0 { let _ = Xlib.flush(s.display) }
+        bus_write(mut s.bus)
     }
 }
 
-/// Sleeps until the server, another thread or the time asks for something. Whether it was one of the last two, and
+/// Sleeps until the server, the bus, another thread or the time asks for something. Whether it was one of the last two, and
 /// for the time not that of a frame.
 priv fn x_wait(slot: u64, wake: i32, until: u64) -> bool needs { Xlib } {
-    let (socket, next): (i32, u64) = x_with(slot) { mut s =>
+    let (socket, bus, next): (i32, u64, u64) = x_with(slot) { mut s =>
         let next = until
         for i in 0..s.windows.len() { if s.slots.open[i] && s.windows[i].wants_frame && s.windows[i].visible { next = std.num.min(next, x_due(s, i)) } }
-        (if s.display == 0 { -1 } else { Xlib.socket(s.display) }, next)
+        (if s.display == 0 { -1 } else { Xlib.socket(s.display) }, bus_poll(s.bus), next)
     }
     let now = x_now()
     // A day is as good as forever, because the loop comes back here.
     let left = if next <= now { 0 } else { std.num.min(next - now, 86_400_000_000_000) }
-    let fds: [u64; 2] = [x_listen(socket), x_listen(wake)]
+    let fds: [u64; 3] = [x_listen(socket), x_listen(wake), bus]
     // Xlib may have read events already that nobody took.
     let waits = x_with(slot, { mut s => s.display == 0 || Xlib.pending(s.display) == 0 })
-    if waits { let _ = Xlib.wait(mut fds, 2, [(left / 1_000_000_000).to_i64(), (left % 1_000_000_000).to_i64()], 0) }
+    if waits { let _ = Xlib.wait(mut fds, 3, [(left / 1_000_000_000).to_i64(), (left % 1_000_000_000).to_i64()], 0) }
     if waits && (fds[1] >> 48) & 1 != 0 {
         let count: u64 = 0
         let _ = Xlib.read(wake, mut count, std.ffi.CSize.from_u64(8))
@@ -420,6 +435,8 @@ priv fn x_pop(mut s: XState) -> Option<ichor.event.Event> {
             if !slots_has(s.slots, id) { continue }
             // This frame answers every request made before it, also one made since it was queued.
             if what is .Frame(_) { s.windows[id.slot].wants_frame = false }
+            // The program took the dialog back after the user had answered it.
+            if what is .Files(_) && !std.mem.replace(mut s.windows[id.slot].answered, false) { continue }
         }
         s.delivered += 1
         return .Some(e)
@@ -439,6 +456,7 @@ priv fn x_take_all(mut s: XState) needs { Xlib } {
         if Xlib.filters(e.words, 0) != 0 { continue }
         x_take(mut s, e)
     }
+    x_hear(mut s)
     let now = x_now()
     for i in 0..s.windows.len() {
         if !s.slots.open[i] { continue }
@@ -488,6 +506,8 @@ priv fn x_take(mut s: XState, e: XEvent) needs { Xlib } {
         return
     }
     let .Some(i) = x_find(s, e.window()) else { return }
+    // Until a dialog about files is answered, its window takes no input. A release goes only to the press before it.
+    if (kind == X_KEY_DOWN || kind == X_BUTTON_DOWN) && x_asks(s, i) { return }
     if kind == X_KEY_DOWN || kind == X_KEY_UP {
         s.time = e.word(56)
         x_key(mut s, i, e, kind == X_KEY_DOWN)

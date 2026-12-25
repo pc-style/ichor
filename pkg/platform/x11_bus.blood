@@ -1,0 +1,165 @@
+/// The bus of the desktop, D-Bus. Behind it is the portal, a service that every large desktop has: it knows what the
+/// user chose for all programs. A program without a bus or without a portal works, and looks light.
+namespace ichor.platform
+
+/// A socket to a bus. `fd` is negative when there is none, or no longer.
+priv struct XBus { fd: i32 = -1, bus: ichor.dbus.Bus }
+
+/// What the user chose for all programs.
+@derive(Copy, Eq)
+struct XLook {
+    dark: bool = false
+    strong: bool = false
+    still: bool = false
+    /// The switch of GNOME for animations. Portals from before 2025 have only that one.
+    animates: bool = true
+}
+
+/// Its name on the bus and the path of its object.
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_LOOK: str = "org.freedesktop.portal.Settings"
+/// How long the first window may wait for the answer of the portal, so that it does not open light and turn dark.
+priv const LOOK_WAITS: u64 = 100_000_000
+
+priv fn bus_open(address: str) -> XBus needs { Xlib } {
+    let b = XBus { bus: ichor.dbus.Bus.new() }
+    let name = ichor.dbus.socket_of(address) ?? return b
+    let path = std.bytes.of_str(name)
+    if path.len() == 0 || path.len() > 107 { return b }
+    // A `sockaddr_un`: two bytes for the kind, the path and a zero. An abstract name has no zero at its end.
+    let to: [u8; 110] = [0; 110]
+    to[0] = 1
+    for i in 0..path.len() { to[2 + i] = path[i] }
+    let size = path.len() + if path[0] == 0 { 2 } else { 3 }
+    // Closed when a new program takes the place of this one, and nothing on it waits.
+    b.fd = Xlib.new_socket(1, 1 | 0x8_0800, 0)
+    if b.fd >= 0 && Xlib.connect(b.fd, to, size.to_u32()) != 0 { bus_close(mut b) }
+    b
+}
+
+priv fn bus_close(mut b: XBus) needs { Xlib } {
+    if b.fd >= 0 { let _ = Xlib.close(b.fd) }
+    b.fd = -1
+}
+
+/// Writes as much as the socket takes. `bus_poll` waits for the rest.
+priv fn bus_write(mut b: XBus) needs { Xlib } {
+    if b.fd < 0 { return }
+    let left = b.bus.output().len()
+    if left == 0 { return }
+    // Without a signal when the bus is gone, which would end the program.
+    let n = Xlib.write(b.fd, b.bus.output()[..], std.ffi.CSize.from_u64(left), 0x4000)
+    if n > 0 { b.bus.sent(n.to_u64()) }
+}
+
+/// Writes what waits and reads what has come.
+priv fn bus_move(mut b: XBus) needs { Xlib } {
+    bus_write(mut b)
+    while b.fd >= 0 {
+        let part: [u8; 4096] = [0; 4096]
+        let n = Xlib.receive(b.fd, mut part, std.ffi.CSize.from_u64(4096), 0)
+        if n < 0 { return }
+        if n == 0 { bus_close(mut b) } else { b.bus.feed(part[0..n.to_u64()]) }
+    }
+}
+
+/// Its `pollfd`.
+priv fn bus_poll(b: XBus) -> u64 { if b.fd >= 0 && b.bus.output().len() > 0 { x_listen(b.fd) | (4 << 32) } else { x_listen(b.fd) } }
+
+/// The value of a variable of the environment.
+priv fn x_env(name: std.ffi.CStr) -> Option<str> needs { Xlib } {
+    let at = Xlib.env(name)
+    if at == 0 { return .None }
+    let size = Xlib.length(at)
+    let out: Vec<u8> = [0u8 for _ in 0..size.to_u64()]
+    if out.len() > 0 { Xlib.copy(mut out, at, size) }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Joins the bus of the session and asks how programs should look.
+priv fn x_join(mut s: XState) needs { Xlib } {
+    let folder = x_env(c"XDG_RUNTIME_DIR") ?? ""
+    s.bus = bus_open(x_env(c"DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=$folder/bus")
+    // First, so that no change is lost between the two.
+    s.bus.bus.listen("type='signal',interface='$PORTAL_LOOK',member='SettingChanged',path='$PORTAL_PATH'")
+    s.look_asked = s.bus.bus.call(PORTAL, PORTAL_PATH, PORTAL_LOOK, "ReadAll", [.List { of: "s", items: [.Str("org.freedesktop.appearance"), .Str("org.gnome.desktop.interface")] }])
+    s.bus.bus.listen("type='signal',sender='$PORTAL',interface='$PORTAL_REQUEST',member='Response'")
+    s.bus.bus.listen("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$PORTAL'")
+    bus_write(mut s.bus)
+}
+
+/// Takes in what the bus sent.
+priv fn x_hear(mut s: XState) needs { Xlib } {
+    if s.bus.fd < 0 { return }
+    bus_move(mut s.bus)
+    while s.bus.bus.next() is .Some(m) {
+        if m.answers == s.look_asked && m.kind is .Answer | .Error {
+            let look = s.look
+            for v in m.body { look_read_all(mut look, v) }
+            x_set_system_look(mut s, look)
+            s.look_known = true
+        } else if m.kind is .Signal && m.interface == PORTAL_LOOK && m.member == "SettingChanged" && m.body.len() == 3 {
+            let look = s.look
+            look_read(mut look, m.body[0], m.body[1], m.body[2])
+            x_set_system_look(mut s, look)
+        } else if m.kind is .Signal && m.member == "NameOwnerChanged" && m.body.len() == 3 && m.body[2] == .Str("") {
+            x_lose_files(mut s)
+        } else { x_hear_files(mut s, m) }
+    }
+    if s.bus.bus.over { bus_close(mut s.bus) }
+    if s.bus.fd < 0 { x_lose_files(mut s) }
+}
+
+/// Waits for the look of the system, the first time that somebody asks for it.
+priv fn x_look(mut s: XState) -> XLook needs { Xlib } {
+    let end = x_now() + LOOK_WAITS
+    while !s.look_known && s.bus.fd >= 0 {
+        let now = x_now()
+        if now >= end { break }
+        let fds: [u64; 1] = [bus_poll(s.bus)]
+        let _ = Xlib.wait(mut fds, 1, [0, (end - now).to_i64()], 0)
+        x_hear(mut s)
+    }
+    s.look_known = true
+    s.look
+}
+
+priv fn x_set_system_look(mut s: XState, look: XLook) needs { Xlib } {
+    let before = std.mem.replace(mut s.look, look)
+    // Nobody has asked yet, so nobody has another answer.
+    if !s.look_known { return }
+    let at = x_now()
+    if look.dark != before.dark { queue_push(mut s.queue, .App { at, what: .Appearance(look.appearance()) }) }
+    if look.strong != before.strong { queue_push(mut s.queue, .App { at, what: .IncreaseContrast(look.strong) }) }
+    if look.reduces_motion() != before.reduces_motion() { queue_push(mut s.queue, .App { at, what: .ReduceMotion(look.reduces_motion()) }) }
+}
+
+fn XLook.appearance(l: XLook) -> ichor.event.Appearance { if l.dark { .Dark } else { .Light } }
+fn XLook.reduces_motion(l: XLook) -> bool { l.still || !l.animates }
+
+/// Reads the answer of `ReadAll`: names of groups, each with its settings.
+fn look_read_all(mut look: XLook, all: ichor.dbus.Value) {
+    let .List { items: groups, .. } = all else { return }
+    for g in groups {
+        let .Entry(group) = g else { continue }
+        let .List { items, .. } = group[1] else { continue }
+        for i in items { if i is .Entry(one) { look_read(mut look, group[0], one[0], one[1]) } }
+    }
+}
+
+/// Reads one setting. Those we do not know are passed over, and numbers we do not know mean that the user chose nothing.
+fn look_read(mut look: XLook, group: ichor.dbus.Value, name: ichor.dbus.Value, value: ichor.dbus.Value) {
+    let .Str(space) = group else { return }
+    let .Str(key) = name else { return }
+    match value.inner() {
+        .U32(n) => {
+            if space != "org.freedesktop.appearance" { return }
+            if key == "color-scheme" { look.dark = n == 1 }
+            if key == "contrast" { look.strong = n == 1 }
+            if key == "reduced-motion" { look.still = n == 1 }
+        }
+        .Bool(on) => { if space == "org.gnome.desktop.interface" && key == "enable-animations" { look.animates = on } }
+        _ => {}
+    }
+}
