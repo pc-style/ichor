@@ -1,0 +1,114 @@
+/// Files that the user drags over a window from another program, over the XDND protocol. The other program sends the
+/// messages, and each one about a place waits for our answer, which the handler of the program decides.
+namespace ichor.platform
+
+/// What is over a window of ours now.
+priv struct XDrag {
+    /// The window of the other program.
+    source: u64
+    /// The place in `windows`.
+    over: u64
+    /// It said that it has the addresses of something.
+    lists: bool
+    /// The files behind them, once it has told us.
+    paths: Option<Vec<str>> = .None
+    at: ichor.Point = ichor.Point {}
+    /// The program has heard of the files, and not that they left.
+    told: bool = false
+}
+
+/// Windows with this property hear of drags, by this version of the protocol.
+priv const DRAG_VERSION: u64 = 5
+
+priv fn x_take_drags(s: XState, window: u64) needs { Xlib } {
+    let _ = Xlib.set_words(s.display, window, s.atoms.drag_aware, X_ATOM, 32, 0, [DRAG_VERSION], 1)
+}
+
+/// A message of the other program. False when it is about something else.
+priv fn x_drag(mut s: XState, i: u64, e: XEvent) -> bool needs { Xlib } {
+    let (sort, source): (u64, u64) = (e.word(40), e.word(56))
+    let a = s.atoms
+    if sort == a.drag_enter {
+        x_end_drag(mut s)
+        // Three kinds fit into the message, and the first bit says that there are more.
+        let kinds: Vec<u64> = if e.word(64) & 1 != 0 { x_drag_kinds(s, source) } else { [e.word(72), e.word(80), e.word(88)] }
+        let lists = kinds.contains(a.uris)
+        // Its end, when the other program crashes.
+        let _ = Xlib.select(s.display, source, X_STRUCTURE)
+        s.drag = .Some(XDrag { source, over: i, lists })
+        return true
+    }
+    if sort != a.drag_position && sort != a.drag_leave && sort != a.drag_drop { return false }
+    let .Some(drag) = std.mem.take(mut s.drag) else { return true }
+    if drag.source != source || drag.over != i {
+        s.drag = .Some(drag)
+        return true
+    }
+    if sort == a.drag_leave { x_drag_left(mut s, drag) } else if sort == a.drag_position {
+        // While a dialog is open, nothing else in the window takes input.
+        let shut = x_asks(s, i)
+        if drag.lists && !shut && drag.paths is .None { drag.paths = x_drag_files(s, e.word(80)) }
+        // A link from a browser is an address too. One that does not tell what it has before the end may have files.
+        let files = drag.lists && !shut && !(drag.paths is .Some(p) && p.is_empty())
+        if files {
+            drag.at = x_root_point(s, s.windows[i].window, e.word(72))
+            drag.told = true
+            x_tell(mut s, i, .Drop(.Over(drag.at)))
+        } else { x_drag_answer(s, drag, false) }
+        s.drag = .Some(drag)
+    } else {
+        let takes = drag.told && s.windows[i].takes_files && !x_asks(s, i)
+        if takes && drag.paths is .None { drag.paths = x_drag_files(s, e.word(72)) }
+        let paths = drag.paths.clone() ?? []
+        let done = takes && !paths.is_empty()
+        if done { x_tell(mut s, i, .Drop(.Files { at: drag.at, paths })) } else if drag.told { x_tell(mut s, i, .Drop(.Leave)) }
+        x_send(s, source, a.drag_finished, [s.windows[i].window, if done { 1 } else { 0 }, if done { a.drag_copy } else { 0 }, 0, 0])
+        let _ = Xlib.select(s.display, source, 0)
+    }
+    true
+}
+
+/// Answers a place, after the program has had its say.
+priv fn x_drag_seen(mut s: XState) needs { Xlib } {
+    if std.mem.replace(mut s.drag_waits, false) && s.drag is .Some(drag) { x_drag_answer(s, drag, s.windows[drag.over].takes_files) }
+}
+
+priv fn x_drag_answer(s: XState, drag: XDrag, takes: bool) needs { Xlib } {
+    // The second bit asks for every move, and the empty rectangle leaves none out.
+    x_send(s, drag.source, s.atoms.drag_status, [s.windows[drag.over].window, if takes { 3 } else { 2 }, 0, 0, if takes { s.atoms.drag_copy } else { 0 }])
+}
+
+priv fn x_send(s: XState, to: u64, sort: u64, data: [u64; 5]) needs { Xlib } { x_message(s, to, to, sort, data, 0) }
+
+/// A place on the screen, as this message has it, in our window.
+priv fn x_root_point(s: XState, window: u64, place: u64) -> ichor.Point needs { Xlib } {
+    let (x, y): (i32, i32) = (0, 0)
+    let child: u64 = 0
+    let _ = Xlib.translate(s.display, s.root, window, ((place >> 16) & 0xffff).to_i32(), (place & 0xffff).to_i32(), mut x, mut y, mut child)
+    ichor.Point { x: x.to_f32() / s.scale, y: y.to_f32() / s.scale }
+}
+
+/// The drag is over without a drop.
+priv fn x_end_drag(mut s: XState) needs { Xlib } { if std.mem.take(mut s.drag) is .Some(drag) { x_drag_left(mut s, drag) } }
+
+priv fn x_drag_left(mut s: XState, drag: XDrag) needs { Xlib } {
+    let _ = Xlib.select(s.display, drag.source, 0)
+    if drag.told && s.slots.open[drag.over] { x_tell(mut s, drag.over, .Drop(.Leave)) }
+}
+
+/// The files that the other program has, none when it has only other addresses, and nothing when it does not say.
+priv fn x_drag_files(s: XState, time: u64) -> Option<Vec<str>> needs { Xlib } {
+    let bytes = x_fetch(s, s.atoms.drag, s.atoms.uris, time) ?? return .None
+    .Some(files_of(std.text.from_utf8_lossy(bytes)))
+}
+
+priv fn x_drag_kinds(s: XState, source: u64) -> Vec<u64> needs { Xlib } {
+    if x_property(s, source, s.atoms.drag_kinds, false) is .Some((_, bytes)) { words_of(bytes) } else { [] }
+}
+
+/// The paths in a `text/uri-list`: one address on each line, and lines that begin with # say nothing.
+fn files_of(list: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for line in list.split("\n") { if file_path(line.trim()) is .Some(path) { paths.push(path) } }
+    paths
+}

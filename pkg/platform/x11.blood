@@ -4,7 +4,7 @@
 /// program one by one. The server says when a window needs its picture again, and a timer at the rate of the display
 /// answers `Platform.request_frame`.
 ///
-/// Left out so far: files dropped on a window, and text that an input method has not finished, which it shows itself.
+/// Left out so far: text that an input method has not finished, which it shows itself.
 namespace ichor.platform
 
 priv struct XWindow {
@@ -46,6 +46,8 @@ priv struct XWindow {
     context: u64 = 0
     /// The user answered a dialog about files, and the program has not heard of it.
     answered: bool = false
+    /// What the program last said about files over the window.
+    takes_files: bool = false
 }
 
 /// Names that the server knows by number.
@@ -54,6 +56,8 @@ priv struct XAtoms {
     protocols: u64 = 0, close: u64 = 0, ping: u64 = 0, name: u64 = 0, utf8: u64 = 0, state: u64 = 0, hidden: u64 = 0, active: u64 = 0
     manager: u64 = 0, variant: u64 = 0, clipboard: u64 = 0, targets: u64 = 0, text: u64 = 0, plain: u64 = 0, plain_utf8: u64 = 0
     parts: u64 = 0, passing: u64 = 0, resources: u64 = 0
+    drag: u64 = 0, drag_aware: u64 = 0, drag_kinds: u64 = 0, drag_enter: u64 = 0, drag_position: u64 = 0, drag_status: u64 = 0, drag_leave: u64 = 0
+    drag_drop: u64 = 0, drag_finished: u64 = 0, drag_copy: u64 = 0, uris: u64 = 0
 }
 
 /// A cursor that the server has made.
@@ -101,6 +105,10 @@ priv struct XState {
     look_known: bool = false
     /// Its dialogs about files.
     dialogs: Vec<XDialog> = []
+    /// Files that the user holds over a window.
+    drag: Option<XDrag> = .None
+    /// The program hears of their place now, and the other program waits for the answer.
+    drag_waits: bool = false
     /// The bus of the tools, and what they find there. `tools_asked` is the serial of our question where it is.
     tools: XBus
     tools_asked: u32 = 0
@@ -145,6 +153,10 @@ priv fn x_start() -> u64 needs { Xlib } {
         clipboard: Xlib.atom(d, c"CLIPBOARD", 0), targets: Xlib.atom(d, c"TARGETS", 0), text: Xlib.atom(d, c"TEXT", 0)
         plain: Xlib.atom(d, c"text/plain", 0), plain_utf8: Xlib.atom(d, c"text/plain;charset=utf-8", 0), parts: Xlib.atom(d, c"INCR", 0)
         passing: Xlib.atom(d, c"ICHOR_CLIPBOARD", 0), resources: Xlib.atom(d, c"RESOURCE_MANAGER", 0)
+        drag: Xlib.atom(d, c"XdndSelection", 0), drag_aware: Xlib.atom(d, c"XdndAware", 0), drag_kinds: Xlib.atom(d, c"XdndTypeList", 0)
+        drag_enter: Xlib.atom(d, c"XdndEnter", 0), drag_position: Xlib.atom(d, c"XdndPosition", 0), drag_status: Xlib.atom(d, c"XdndStatus", 0)
+        drag_leave: Xlib.atom(d, c"XdndLeave", 0), drag_drop: Xlib.atom(d, c"XdndDrop", 0), drag_finished: Xlib.atom(d, c"XdndFinished", 0)
+        drag_copy: Xlib.atom(d, c"XdndActionCopy", 0), uris: Xlib.atom(d, c"text/uri-list", 0)
     }
     // For the scale.
     let _ = Xlib.select(d, s.root, X_PROPERTIES)
@@ -219,6 +231,17 @@ priv fn x_property(s: XState, window: u64, name: u64, take: bool) -> Option<(u64
     if sort == 0 { .None } else { .Some((sort, move out)) }
 }
 
+/// What a property of 32 bits holds.
+fn words_of(bytes: Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..bytes.len() / 8 {
+        let word: u64 = 0
+        for b in 0..8u64 { word |= bytes[k * 8 + b].to_u64() << (b * 8) }
+        out.push(word)
+    }
+    out
+}
+
 priv fn x_set_text(s: XState, window: u64, name: u64, sort: u64, text: str) needs { Xlib } {
     let bytes = std.bytes.of_str(text)
     let _ = Xlib.set_bytes(s.display, window, name, sort, 8, 0, bytes, bytes.len().to_i32())
@@ -251,6 +274,7 @@ priv fn x_open(mut s: XState, options: WindowOptions) -> Option<(ichor.event.Win
     hints[3] = x_pair(min_w, min_h)
     hints[4] = x_pair(w, h)
     Xlib.set_hints(d, window, hints)
+    x_take_drags(s, window)
     x_set_title(s, window, options.title)
     x_set_look(s, window, options.appearance)
     // Its name in task bars and in rules of window managers is that of the program.
@@ -291,6 +315,7 @@ priv fn x_context(method: u64, window: u64) -> u64 needs { Xlib } { Xlib.create_
 
 priv fn x_close(mut s: XState, id: ichor.event.WindowId) needs { Xlib } {
     x_set_file_dialog(mut s, id, .None)
+    if s.drag is .Some(drag) && drag.over == id.slot.to_u64() { x_end_drag(mut s) }
     slots_free(mut s.slots, id)
     s.unseen.retain({ u => u != id })
     let w = s.windows[id.slot]
@@ -326,17 +351,17 @@ priv fn x_raise(mut s: XState, id: ichor.event.WindowId, keyboard: bool) needs {
         let _ = Xlib.focus(s.display, window, 2, 0)
         return
     }
-    x_message(s, s.root, window, s.atoms.active, [1, s.time, 0], 0x18_0000)
+    x_message(s, s.root, window, s.atoms.active, [1, s.time, 0, 0, 0], 0x18_0000)
 }
 
 /// Sends a `ClientMessage` about `window`.
-priv fn x_message(s: XState, to: u64, window: u64, sort: u64, data: [u64; 3], mask: i64) needs { Xlib } {
+priv fn x_message(s: XState, to: u64, window: u64, sort: u64, data: [u64; 5], mask: i64) needs { Xlib } {
     let e = XEvent {}
     e.words[0] = X_MESSAGE.to_u64()
     e.words[4] = window
     e.words[5] = sort
     e.words[6] = 32
-    for i in 0..3u64 { e.words[7 + i] = data[i] }
+    for i in 0..5u64 { e.words[7 + i] = data[i] }
     let _ = Xlib.send(s.display, to, 0, mask, e.words)
 }
 
@@ -399,6 +424,7 @@ priv fn x_pump(slot: u64, until: u64, on: (ichor.event.Event) -> ()) needs { Xli
             // Before the handler reads what another thread left for it: a later wake counts again.
             if e is .App { what: .Wake, .. } { WakeSeen.seen() }
             on(e)
+            x_with(slot) { mut s => x_drag_seen(mut s) }
         }
         if x_with(slot, { mut s => s.delivered != before }) { break }
         if x_wait(slot, wake, until) { x_with(slot) { mut s => queue_push(mut s.queue, .App { at: x_now(), what: .Wake }) } }
@@ -445,6 +471,7 @@ priv fn x_pop(mut s: XState) -> Option<ichor.event.Event> {
             if !slots_has(s.slots, id) { continue }
             // This frame answers every request made before it, also one made since it was queued.
             if what is .Frame(_) { s.windows[id.slot].wants_frame = false }
+            if what is .Drop(d) && d is .Over(_) { s.drag_waits = true }
             // The program took the dialog back after the user had answered it.
             if what is .Files(_) && !std.mem.replace(mut s.windows[id.slot].answered, false) { continue }
         }
@@ -516,6 +543,7 @@ priv fn x_take(mut s: XState, e: XEvent) needs { Xlib } {
         if e.word(40) == s.atoms.resources { x_rescale(mut s) }
         return
     }
+    if kind == X_DESTROYED && s.drag is .Some(drag) && drag.source == e.word(40) { return x_end_drag(mut s) }
     let .Some(i) = x_find(s, e.window()) else { return }
     // Until a dialog about files is answered, its window takes no input. A release goes only to the press before it.
     if (kind == X_KEY_DOWN || kind == X_BUTTON_DOWN) && x_asks(s, i) { return }
@@ -548,17 +576,13 @@ priv fn x_take(mut s: XState, e: XEvent) needs { Xlib } {
     } else if kind == X_PROPERTY && e.word(40) == s.atoms.state {
         s.windows[i].hidden = false
         if x_property(s, e.window(), s.atoms.state, false) is .Some((_, bytes)) {
-            for k in 0..bytes.len() / 8 {
-                let atom: u64 = 0
-                for b in 0..8u64 { atom |= bytes[k * 8 + b].to_u64() << (b * 8) }
-                if atom == s.atoms.hidden { s.windows[i].hidden = true }
-            }
+            if words_of(bytes).contains(s.atoms.hidden) { s.windows[i].hidden = true }
         }
         x_see(mut s, i)
-    } else if kind == X_MESSAGE && e.word(40) == s.atoms.protocols {
+    } else if kind == X_MESSAGE && !x_drag(mut s, i, e) && e.word(40) == s.atoms.protocols {
         if e.word(56) == s.atoms.close { x_tell(mut s, i, .CloseRequested) }
         // The window manager asks whether the program still answers.
-        if e.word(56) == s.atoms.ping { x_message(s, s.root, s.root, s.atoms.protocols, [e.word(56), e.word(64), e.word(72)], 0x18_0000) }
+        if e.word(56) == s.atoms.ping { x_message(s, s.root, s.root, s.atoms.protocols, [e.word(56), e.word(64), e.word(72), 0, 0], 0x18_0000) }
     }
 }
 
@@ -624,25 +648,30 @@ priv fn x_give_selection(s: XState, e: XEvent) needs { Xlib } {
     let _ = Xlib.flush(s.display)
 }
 
-/// Asks the program that has the clipboard for its text. One that does not answer gets a second.
 priv fn x_paste(mut s: XState) -> Option<str> needs { Xlib } {
     if s.display == 0 { return .None }
     if s.copied is .Some(text) { return .Some(text.clone()) }
-    if Xlib.selection_owner(s.display, s.atoms.clipboard) == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(x_fetch(s, s.atoms.clipboard, s.atoms.utf8, s.time) ?? return .None))
+}
+
+/// Asks the program that has a selection, such as the clipboard, for its bytes of one kind. One that does not answer
+/// gets a second.
+priv fn x_fetch(s: XState, selection: u64, wanted: u64, time: u64) -> Option<Vec<u8>> needs { Xlib } {
+    if Xlib.selection_owner(s.display, selection) == 0 { return .None }
     // What an earlier question left.
     let _ = Xlib.delete_property(s.display, s.helper, s.atoms.passing)
-    let _ = Xlib.ask_selection(s.display, s.atoms.clipboard, s.atoms.utf8, s.atoms.passing, s.helper, s.time)
+    let _ = Xlib.ask_selection(s.display, selection, wanted, s.atoms.passing, s.helper, time)
     let here = x_answer(s, X_SELECTION_HERE) ?? return .None
     if here.word(56) == 0 { return .None }
     let .Some((sort, bytes)) = x_property(s, s.helper, s.atoms.passing, true) else { return .None }
-    if sort != s.atoms.parts { return .Some(std.text.from_utf8_lossy(bytes)) }
-    // A long text comes in parts, each once the one before is gone, and an empty one is the end.
+    if sort != s.atoms.parts { return .Some(bytes) }
+    // Many bytes come in parts, each once the one before is gone, and an empty one is the end.
     let all: Vec<u8> = []
     loop {
         let change = x_answer(s, X_PROPERTY) ?? return .None
         if change.word(40) != s.atoms.passing || change.half(56) != 0 { continue }
         let .Some((_, part)) = x_property(s, s.helper, s.atoms.passing, true) else { continue }
-        if part.is_empty() { return .Some(std.text.from_utf8_lossy(all)) }
+        if part.is_empty() { return .Some(all) }
         all.push_bytes(part)
     }
 }

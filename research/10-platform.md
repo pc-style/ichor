@@ -344,6 +344,8 @@ So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). 
 - Until the answer, the window behind takes no keys or clicks, as on macOS. It can be closed.
 - Portals before 2025 do not know `reduced-motion`. GNOME's switch for animations, `enable-animations`, is read as well. KDE's own setting is not.
 
+**Files dropped on a window** come over XDND (`x11_drop.blood`), tried with `lab/platform_drop` and the file manager PCManFM 1.4.0. The boxes show their outlines, and several files with a folder arrive together, with accents, spaces and `#` in their names. 8 of 8 drops arrived when the button was let go 30 ms after the last move. Escape, leaving the window, a modal and an open file dialog all keep the files away. When the file manager is killed while it drags, the outline goes. Text and links from Chrome are refused. If a box begins to take files while they already rest on it, they have to move once more, because the other program asks only then.
+
 ## What Wayland and Win32 would need
 
 All of this section is unverified.
