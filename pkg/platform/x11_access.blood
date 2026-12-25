@@ -1,0 +1,687 @@
+/// Screen readers on Linux. They ask over AT-SPI, which has a bus of its own: the program is one object there, and so is
+/// each window and each node that a tool finds in one. The answers come from a `Mirror` for each window that
+/// `Platform.publish` keeps up to date, so no question reaches the program but the first, which sends `Ask.Listen`. An
+/// action sends `Ask.Act`.
+///
+/// The numbers of roles and states are those of `atspi-constants.h` in at-spi2-core 2.56.
+namespace ichor.platform
+
+/// The program itself. Tools know it by this path.
+const SPI_ROOT: str = "/org/a11y/atspi/accessible/root"
+/// What the path of a window or a node begins with.
+priv const SPI_NODES: str = "/org/a11y/atspi/accessible/"
+
+/// A window as the tools find it. The root of its mirror stands for the window.
+struct SpiWindow {
+    id: ichor.event.WindowId
+    title: str = ""
+    /// It has the keyboard.
+    active: bool = false
+    /// Where its content begins on the screen, in pixels, and how many of them a point has.
+    origin: ichor.Point = ichor.Point {}
+    scale: f32 = 1.0
+    /// The program has been asked to tell about it.
+    asked: bool = false
+    mirror: ichor.access.Mirror
+}
+
+/// The path of a node.
+fn spi_path(w: ichor.event.WindowId, id: ichor.core.NodeId) -> str { "$SPI_NODES${w.slot}_${w.gen}_${id.slot}_${id.gen}" }
+
+/// The window and the node that a path names. They may be gone.
+fn spi_ids(path: str) -> Option<(ichor.event.WindowId, ichor.core.NodeId)> {
+    if !path.starts_with(SPI_NODES) { return .None }
+    let rest = path[SPI_NODES.len()..].clone()
+    let all: Vec<u32> = []
+    for part in rest.split("_") {
+        // Another program can send anything, and a number that is too large would end this one.
+        if part.len() == 0 || part.len() > 10 { return .None }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n > 0xffff_ffff { return .None }
+        all.push(n.to_u32())
+    }
+    if all.len() != 4 { return .None }
+    .Some((ichor.event.WindowId { slot: all[0], gen: all[1] }, ichor.core.NodeId { slot: all[2], gen: all[3] }))
+}
+
+/// The number and the name of the role of a node.
+fn spi_role(m: ichor.access.Mirror, id: ichor.core.NodeId) -> (u32, str) {
+    let e = m.entry(id)
+    if m.is_menu(id) { return (33, "menu") }
+    if m.is_entry(id) {
+        return match e.role {
+            .Checkbox | .Switch => (8, "check menu item")
+            .Radio => (45, "radio menu item")
+            _ => (35, "menu item")
+        }
+    }
+    match e.role {
+        .Window => (23, "frame")
+        .Group => if e.clips { (49, "scroll pane") } else { (39, "panel") }
+        .Text => (29, "label")
+        .Image => (27, "image")
+        .Button => (43, "button")
+        .Link => (88, "link")
+        // There is a role for a switch since 2025, and tools from before that do not know its number.
+        .Checkbox | .Switch => (7, "check box")
+        .Slider => (51, "slider")
+        .Splitter => (53, "split pane")
+        .Progress => (42, "progress bar")
+        .RadioGroup => (99, "grouping")
+        .Radio => (44, "radio button")
+        .TabList => (38, "page tab list")
+        .Tab => (37, "page tab")
+        .Select => (11, "combo box")
+        .TextField => if e.secret { (40, "password text") } else if e.lines { (61, "text") } else { (79, "entry") }
+        .List => (31, "list")
+        .Item => (32, "list item")
+        .Table => (55, "table")
+        .Tree => (65, "tree")
+        .Row => if e.branch.is_some() { (91, "tree item") } else { (90, "table row") }
+        .Cell => (56, "table cell")
+        .ColumnHeader => (57, "table column header")
+        .Dialog => (16, "dialog")
+        .Alert => (2, "alert")
+    }
+}
+
+/// Whether the keyboard goes to the node. The window stands for no focus at all.
+priv fn spi_has_focus(w: SpiWindow, id: ichor.core.NodeId) -> bool { w.active && id != w.mirror.root() && w.mirror.focused() == id }
+
+/// The states of a node, one bit for each.
+fn spi_states(w: SpiWindow, id: ichor.core.NodeId) -> u64 {
+    let e = w.mirror.entry(id)
+    // Showing and visible.
+    let out: u64 = 1 << 25 | 1 << 30
+    // Enabled and sensitive.
+    if !e.disabled { out |= 1 << 8 | 1 << 24 }
+    if id == w.mirror.root() {
+        // Resizable, and active.
+        out |= 1 << 21
+        if w.active { out |= 1 << 1 }
+    }
+    if e.can.focus { out |= 1 << 11 }
+    if spi_has_focus(w, id) { out |= 1 << 12 }
+    match e.state.value {
+        // Checkable, and then checked or neither on nor off.
+        .Checked(on) => { out |= 1 << 41 | if on { 1 << 4 } else { 0 } }
+        .Mixed => { out |= 1 << 41 | 1 << 32 }
+        _ => {}
+    }
+    if e.state.selected is .Some(on) {
+        // A radio button is checked. Everything else can be selected.
+        if e.role is .Radio { out |= 1 << 41 | if on { 1 << 4 } else { 0 } } else { out |= 1 << 22 | if on { 1 << 23 } else { 0 } }
+    }
+    // Expandable, and then expanded or collapsed.
+    if e.state.expanded is .Some(on) { out |= 1 << 9 | if on { 1 << 10 } else { 1 << 5 } }
+    // It opens something.
+    if e.opens_menu || e.role is .Select { out |= 1 << 42 }
+    if e.role is .Dialog { out |= 1 << 16 }
+    if e.role is .TextField {
+        // Editable or read-only, several lines or one, and with text that can be selected.
+        out |= if e.can.edit { 1 << 7 } else { 1 << 43 }
+        out |= if e.lines { 1 << 17 } else { 1 << 26 }
+        if e.can.caret { out |= 1 << 38 }
+    }
+    out
+}
+
+/// What a tool says first about a node.
+fn spi_name(w: SpiWindow, id: ichor.core.NodeId) -> str {
+    if id == w.mirror.root() { return w.title.clone() }
+    match w.mirror.entry(id).role {
+        .Row => w.mirror.words(id)
+        .Alert => w.mirror.message(id)
+        _ => w.mirror.entry(id).name.clone()
+    }
+}
+
+/// What has no place of its own in AT-SPI, in the words that browsers use. Places count from 1.
+fn spi_attributes(m: ichor.access.Mirror, id: ichor.core.NodeId) -> Vec<(str, str)> {
+    let e = m.entry(id)
+    let out: Vec<(str, str)> = [("toolkit", "Ichor")]
+    match e.grid {
+        .Row(n) => out.push(("rowindex", "${n + 1}"))
+        .Column(n) => out.push(("colindex", "${n + 1}"))
+        _ => {}
+    }
+    if e.branch is .Some(b) {
+        out.push(("level", "${b.level + 1}"))
+        out.push(("posinset", "${b.at + 1}"))
+        out.push(("setsize", "${b.of}"))
+    }
+    // Said for every header: a tool that hears of a change without a value forgets the rest of these too.
+    if e.role is .ColumnHeader { out.push(("sort", match e.sorted { .Some(.Ascending) => "ascending", .Some(.Descending) => "descending", .None => "none" })) }
+    out
+}
+
+/// What a tool can have done to a node, in the order of its numbers.
+fn spi_actions(m: ichor.access.Mirror, id: ichor.core.NodeId) -> Vec<(str, ichor.access.Action)> {
+    let e = m.entry(id)
+    let out: Vec<(str, ichor.access.Action)> = []
+    if m.takes(id, .Press) { out.push(("click", .Press)) }
+    if e.state.expanded is .Some(on) && m.takes(id, .Expand(!on)) { out.push((if on { "collapse" } else { "expand" }, .Expand(!on))) }
+    if m.takes(id, .Dismiss) { out.push(("dismiss", .Dismiss)) }
+    out
+}
+
+// What tools ask.
+
+/// The program as the tools find it. Whoever has the socket moves the bytes of the bus, and takes what is in `asks` to the
+/// program.
+struct Spi {
+    program: str = ""
+    /// The registry gives each program one.
+    number: i32 = 0
+    /// What the program is in, as a message names it.
+    around: ichor.dbus.Value = spi_ref("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
+    /// A tool listens to what happens in the program.
+    heard: bool = false
+    /// The serials of two questions to the registry: to take us in, and what the tools listen to.
+    joins: u32 = 0
+    looks: u32 = 0
+    windows: Vec<SpiWindow> = []
+    /// Questions about a window of which the program has told nothing yet.
+    waiting: Vec<ichor.dbus.Message> = []
+    asks: Vec<(ichor.event.WindowId, ichor.access.Ask)> = []
+}
+
+priv const SPI_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// How a message names an object.
+priv fn spi_ref(name: str, path: str) -> ichor.dbus.Value { .Struct([.Str(name.clone()), .Path(path.clone())]) }
+priv fn spi_no_ref() -> ichor.dbus.Value { spi_ref("", "/org/a11y/atspi/null") }
+priv fn spi_texts(all: Vec<str>) -> ichor.dbus.Value { .List { of: "s", items: [.Str(t.clone()) for t in all] } }
+priv fn spi_pairs(all: Vec<(str, str)>) -> ichor.dbus.Value { .List { of: "{ss}", items: [.Entry([.Str(p.0.clone()), .Str(p.1.clone())]) for p in all] } }
+priv fn spi_bits(states: u64) -> ichor.dbus.Value { .List { of: "u", items: [.U32((states & 0xffff_ffff).to_u32()), .U32((states >> 32).to_u32())] } }
+
+fn spi_window(a: Spi, id: ichor.event.WindowId) -> Option<u64> {
+    for i in 0..a.windows.len() { if a.windows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Answers a question. One about a window of which the program has told nothing yet waits until it has, unless it is `late`.
+fn spi_call(mut a: Spi, mut bus: ichor.dbus.Bus, m: ichor.dbus.Message, late: bool) {
+    let me = bus.name.clone()
+    if m.path == SPI_ROOT {
+        let answer = spi_program(mut a, me, m)
+        return spi_say(mut bus, m, move answer)
+    }
+    // A tool that finds nothing here asks for each thing when it needs it. With a refusal it complains.
+    if m.path == "/org/a11y/atspi/cache" && m.member == "GetItems" { return bus.answer(m, [.List { of: "((so)(so)(so)iiassusau)", items: [] }]) }
+    let there: Option<(u64, ichor.core.NodeId)> = if spi_ids(m.path) is .Some((w, id)) { if spi_window(a, w) is .Some(i) { .Some((i, id)) } else { .None } } else { .None }
+    let .Some((i, id)) = there else { return spi_say_gone(mut bus, m) }
+    if !a.windows[i].mirror.contains(a.windows[i].mirror.root()) {
+        if late { return spi_say_gone(mut bus, m) }
+        a.waiting.push(m.clone())
+        return spi_listen(mut a, i)
+    }
+    if !a.windows[i].mirror.contains(id) { return spi_say_gone(mut bus, m) }
+    let answer = spi_node(a.windows[i], mut a.asks, me, id, m)
+    spi_say(mut bus, m, move answer)
+}
+
+priv fn spi_say(mut bus: ichor.dbus.Bus, m: ichor.dbus.Message, move answer: Option<Vec<ichor.dbus.Value>>) {
+    let .Some(body) = move answer else { return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "There is no such ${m.interface}.${m.member}") }
+    bus.answer(m, move body)
+}
+
+/// A tool takes this as the end of an object that it still knows.
+priv fn spi_say_gone(mut bus: ichor.dbus.Bus, m: ichor.dbus.Message) { bus.refuse(m, "org.freedesktop.DBus.Error.UnknownObject", "There is no ${m.path}") }
+
+/// Has the program tell about a window from now on.
+priv fn spi_listen(mut a: Spi, i: u64) {
+    if std.mem.replace(mut a.windows[i].asked, true) { return }
+    let id = a.windows[i].id
+    a.asks.push((id, .Listen))
+}
+
+/// The name of the property that `m` asks for. No two interfaces here have the same one.
+priv fn spi_wanted(m: ichor.dbus.Message) -> Option<str> { if m.member == "Get" && m.body.len() == 2 { m.body[1].text() } else { .None } }
+
+/// The number that a question begins with.
+priv fn spi_number(m: ichor.dbus.Message, at: u64) -> Option<i32> { if at < m.body.len() && m.body[at] is .I32(n) { .Some(n) } else { .None } }
+
+/// One of some objects, or none for a number that there is not.
+priv fn spi_pick(all: Vec<ichor.dbus.Value>, n: i32) -> ichor.dbus.Value { if n >= 0 && n.to_u64() < all.len() { all[n.to_u64()].clone() } else { spi_no_ref() } }
+
+/// Answers a question about the program.
+priv fn spi_program(mut a: Spi, me: str, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    let windows: Vec<ichor.dbus.Value> = [spi_ref(me, spi_path(w.id, w.mirror.root())) for w in a.windows]
+    if m.interface == SPI_PROPERTIES {
+        if m.member == "Set" && m.body.len() == 3 && m.body[1].text() == .Some("Id") {
+            let to = m.body[2].inner()
+            if to is .I32(n) { a.number = n }
+            return .Some([])
+        }
+        let name = spi_wanted(m)?
+        return .Some([ichor.dbus.variant(match name {
+            "Name" => .Str(a.program.clone())
+            "Description" | "Locale" | "AccessibleId" | "HelpText" => .Str("")
+            "Parent" => a.around.clone()
+            "ChildCount" => .I32(windows.len().to_i32())
+            "ToolkitName" => .Str("Ichor")
+            "Version" => .Str("")
+            "AtspiVersion" => .Str("2.1")
+            "Id" => .I32(a.number)
+            _ => return .None
+        })])
+    }
+    match m.member {
+        "GetRole" => .Some([.U32(75)])
+        "GetRoleName" | "GetLocalizedRoleName" => .Some([.Str("application")])
+        "GetState" => .Some([spi_bits(0)])
+        "GetAttributes" => .Some([spi_pairs([("toolkit", "Ichor")])])
+        "GetApplication" => .Some([spi_ref(me, SPI_ROOT)])
+        "GetInterfaces" => .Some([spi_texts(["org.a11y.atspi.Accessible", "org.a11y.atspi.Application"])])
+        "GetRelationSet" => .Some([.List { of: "(ua(so))", items: [] }])
+        "GetIndexInParent" => .Some([.I32(-1)])
+        "GetChildren" => .Some([.List { of: "(so)", items: windows }])
+        "GetChildAtIndex" => .Some([spi_pick(windows, spi_number(m, 0)?)])
+        "GetLocale" => .Some([.Str("")])
+        _ => .None
+    }
+}
+
+/// Answers a question about a node. What the program has to do for it goes into `asks`.
+priv fn spi_node(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, me: str, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    if m.interface == SPI_PROPERTIES { return .Some([ichor.dbus.variant(spi_property(w, me, id, spi_wanted(m)?)?)]) }
+    match m.interface {
+        "org.a11y.atspi.Accessible" => spi_accessible(w, me, id, m)
+        "org.a11y.atspi.Component" => spi_component(w, mut asks, me, id, m)
+        "org.a11y.atspi.Action" => {
+            let all = spi_actions(w.mirror, id)
+            if m.member == "GetActions" { return .Some([.List { of: "(sss)", items: [.Struct([.Str(one.0.clone()), .Str(""), .Str("")]) for one in all] }]) }
+            let n = spi_number(m, 0)?
+            if n < 0 || n.to_u64() >= all.len() { return .None }
+            match m.member {
+                "GetName" | "GetLocalizedName" => .Some([.Str(all[n.to_u64()].0.clone())])
+                "GetDescription" | "GetKeyBinding" => .Some([.Str("")])
+                "DoAction" => .Some([.Bool(spi_act(w, mut asks, id, all[n.to_u64()].1))])
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Hands an action to the program. Whether the node takes it.
+priv fn spi_act(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, id: ichor.core.NodeId, action: ichor.access.Action) -> bool {
+    let .Some(ask) = w.mirror.act(id, action) else { return false }
+    asks.push((w.id, ask.clone()))
+    true
+}
+
+priv fn spi_property(w: SpiWindow, me: str, id: ichor.core.NodeId, name: str) -> Option<ichor.dbus.Value> {
+    match name {
+        "Name" => .Some(.Str(spi_name(w, id)))
+        "Description" => .Some(.Str(w.mirror.help(id).to_owned()))
+        "Locale" | "AccessibleId" | "HelpText" => .Some(.Str(""))
+        "Parent" => .Some(if id == w.mirror.root() { spi_ref(me, SPI_ROOT) } else { spi_ref(me, spi_path(w.id, w.mirror.parent(id))) })
+        "ChildCount" => .Some(.I32(spi_inside(w, id).len().to_i32()))
+        "NActions" => .Some(.I32(spi_actions(w.mirror, id).len().to_i32()))
+        _ => .None
+    }
+}
+
+priv fn spi_inside(w: SpiWindow, id: ichor.core.NodeId) -> Vec<ichor.core.NodeId> {
+    let out: Vec<ichor.core.NodeId> = []
+    w.mirror.children(id, mut out)
+    out
+}
+
+/// The interfaces that a node answers. They stay the same while a control is disabled.
+fn spi_interfaces(m: ichor.access.Mirror, id: ichor.core.NodeId) -> Vec<str> {
+    let can = m.entry(id).can
+    let out: Vec<str> = ["org.a11y.atspi.Accessible", "org.a11y.atspi.Component"]
+    if can.press || can.expand || can.dismiss { out.push("org.a11y.atspi.Action") }
+    out
+}
+
+priv fn spi_accessible(w: SpiWindow, me: str, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    match m.member {
+        "GetRole" => .Some([.U32(spi_role(w.mirror, id).0)])
+        "GetRoleName" | "GetLocalizedRoleName" => .Some([.Str(spi_role(w.mirror, id).1)])
+        "GetState" => .Some([spi_bits(spi_states(w, id))])
+        "GetAttributes" => .Some([spi_pairs(spi_attributes(w.mirror, id))])
+        "GetApplication" => .Some([spi_ref(me, SPI_ROOT)])
+        "GetInterfaces" => .Some([spi_texts(spi_interfaces(w.mirror, id))])
+        "GetRelationSet" => .Some([.List { of: "(ua(so))", items: [] }])
+        "GetIndexInParent" => .Some([.I32(spi_index(w, id))])
+        "GetChildren" => .Some([.List { of: "(so)", items: [spi_ref(me, spi_path(w.id, c)) for c in spi_inside(w, id)] }])
+        "GetChildAtIndex" => .Some([spi_pick([spi_ref(me, spi_path(w.id, c)) for c in spi_inside(w, id)], spi_number(m, 0)?)])
+        _ => .None
+    }
+}
+
+/// Which one a node is in what it is in, or -1.
+priv fn spi_index(w: SpiWindow, id: ichor.core.NodeId) -> i32 {
+    if id == w.mirror.root() { return -1 }
+    let beside = spi_inside(w, w.mirror.parent(id))
+    for i in 0..beside.len() { if beside[i] == id { return i.to_i32() } }
+    -1
+}
+
+/// In pixels, because that is what everything else on the screen counts in. A row far down in a long list is still a number.
+priv fn spi_pixels(x: f32) -> i32 { std.num.clamp(x.round(), -1_000_000_000.0, 1_000_000_000.0).to_i32() }
+
+/// Where a node is, in pixels: on the screen for 0, in the window for 1 and in what it is in for 2.
+fn spi_box(w: SpiWindow, id: ichor.core.NodeId, kind: u32) -> (i32, i32, i32, i32) {
+    let r = w.mirror.frame(id)
+    let from = if kind == 0 { ichor.Point { x: -w.origin.x / w.scale, y: -w.origin.y / w.scale } } else if kind == 2 && id != w.mirror.root() {
+        let up = w.mirror.frame(w.mirror.parent(id))
+        ichor.Point { x: up.x, y: up.y }
+    } else { ichor.Point {} }
+    (spi_pixels((r.x - from.x) * w.scale), spi_pixels((r.y - from.y) * w.scale), spi_pixels(r.w * w.scale), spi_pixels(r.h * w.scale))
+}
+
+priv fn spi_component(w: SpiWindow, mut asks: Vec<(ichor.event.WindowId, ichor.access.Ask)>, me: str, id: ichor.core.NodeId, m: ichor.dbus.Message) -> Option<Vec<ichor.dbus.Value>> {
+    // How places are counted comes last in every question about one.
+    let kind: u32 = if m.body.len() > 0 && m.body[m.body.len() - 1] is .U32(k) { k } else { 0 }
+    let (x, y, wide, high) = spi_box(w, id, kind)
+    match m.member {
+        "GetExtents" => .Some([.Struct([.I32(x), .I32(y), .I32(wide), .I32(high)])])
+        "GetPosition" => .Some([.I32(x), .I32(y)])
+        "GetSize" => .Some([.I32(wide), .I32(high)])
+        "Contains" | "GetAccessibleAtPoint" => {
+            // From the corner of the node, in points.
+            let dx = (spi_number(m, 0)?.to_f32() - x.to_f32()) / w.scale
+            let dy = (spi_number(m, 1)?.to_f32() - y.to_f32()) / w.scale
+            let r = w.mirror.frame(id)
+            let at = ichor.Point { x: r.x + dx, y: r.y + dy }
+            if m.member == "Contains" { return .Some([.Bool(r.contains(at))]) }
+            let found = w.mirror.hit(at)
+            // Only what is in the node counts.
+            let up = found
+            while up != id && up != w.mirror.root() { up = w.mirror.parent(up) }
+            .Some([if up == id && found != id { spi_ref(me, spi_path(w.id, found)) } else { spi_no_ref() }])
+        }
+        // A window, something that was opened above it, or a part of it.
+        "GetLayer" => .Some([.U32(if id == w.mirror.root() { 7 } else if w.mirror.is_menu(id) { 5 } else { 3 })])
+        "GetMDIZOrder" => .Some([.I16(0)])
+        "GetAlpha" => .Some([.F64(1.0)])
+        "GrabFocus" => .Some([.Bool(spi_act(w, mut asks, id, .Focus))])
+        "ScrollTo" => .Some([.Bool(spi_act(w, mut asks, id, .Reveal))])
+        "ScrollToPoint" | "SetExtents" | "SetPosition" | "SetSize" => .Some([.Bool(false)])
+        _ => .None
+    }
+}
+
+// What tools hear.
+
+priv const SPI_REGISTRY: str = "org.a11y.atspi.Registry"
+priv const SPI_REGISTRY_PATH: str = "/org/a11y/atspi/registry"
+
+/// Joins the tools once the bus has given us a name.
+fn spi_join(mut a: Spi, mut bus: ichor.dbus.Bus) {
+    if a.joins != 0 || bus.name.is_empty() { return }
+    let me = bus.name.clone()
+    a.joins = bus.call(SPI_REGISTRY, SPI_ROOT, "org.a11y.atspi.Socket", "Embed", [spi_ref(me, SPI_ROOT)])
+    bus.listen("type='signal',interface='$SPI_REGISTRY',path='$SPI_REGISTRY_PATH'")
+    spi_look(mut a, mut bus)
+}
+
+/// Asks what the tools listen to.
+priv fn spi_look(mut a: Spi, mut bus: ichor.dbus.Bus) { a.looks = bus.call(SPI_REGISTRY, SPI_REGISTRY_PATH, SPI_REGISTRY, "GetRegisteredEvents", []) }
+
+/// Takes in one message.
+fn spi_hear(mut a: Spi, mut bus: ichor.dbus.Bus, m: ichor.dbus.Message) {
+    match m.kind {
+        .Call => spi_call(mut a, mut bus, m, false)
+        // A tool came or went.
+        .Signal => { if m.interface == SPI_REGISTRY && (m.member == "EventListenerRegistered" || m.member == "EventListenerDeregistered") { spi_look(mut a, mut bus) } }
+        .Answer => {
+            if m.body.is_empty() { return }
+            if m.answers == a.joins { a.around = m.body[0].clone() }
+            if m.answers == a.looks && m.body[0] is .List { items, .. } {
+                a.heard = !items.is_empty()
+                if a.heard { for i in 0..a.windows.len() { spi_listen(mut a, i) } }
+            }
+        }
+        .Error => {}
+    }
+}
+
+/// Answers what still waits, although the program has told nothing.
+fn spi_give_up(mut a: Spi, mut bus: ichor.dbus.Bus) { for m in std.mem.take(mut a.waiting) { spi_call(mut a, mut bus, m, true) } }
+
+/// Says that something happened to the object at `path`. `kind` is `Object` or `Window`.
+priv fn spi_tell(mut bus: ichor.dbus.Bus, path: str, kind: str, what: str, detail: str, n: i32, move value: ichor.dbus.Value) {
+    bus.emit(path, "org.a11y.atspi.Event.$kind", what, [.Str(detail.clone()), .I32(n), .I32(0), ichor.dbus.variant(move value), .List { of: "{sv}", items: [] }])
+}
+
+/// Takes in how a window is now, which may be a new one.
+fn spi_see(mut a: Spi, mut bus: ichor.dbus.Bus, id: ichor.event.WindowId, title: str, active: bool, origin: ichor.Point, scale: f32) {
+    let me = bus.name.clone()
+    if spi_window(a, id) is .None {
+        let n = a.windows.len()
+        a.windows.push(SpiWindow { id, title: title.clone(), active, mirror: ichor.access.Mirror.new() })
+        if a.heard {
+            spi_tell(mut bus, SPI_ROOT, "Object", "ChildrenChanged", "add", n.to_i32(), spi_ref(me, spi_path(id, a.windows[n].mirror.root())))
+            spi_listen(mut a, n)
+        }
+    }
+    let i = spi_window(a, id) ?? return
+    a.windows[i].origin = origin
+    a.windows[i].scale = scale
+    let named = a.windows[i].title != title
+    let turned = a.windows[i].active != active
+    if named { a.windows[i].title = title.clone() }
+    if turned { a.windows[i].active = active }
+    // The first report says the rest.
+    if !a.heard || !a.windows[i].mirror.contains(a.windows[i].mirror.root()) { return }
+    if named { spi_tell(mut bus, spi_path(id, a.windows[i].mirror.root()), "Object", "PropertyChange", "accessible-name", 0, .Str(title.clone())) }
+    if turned { spi_turn(a.windows[i], mut bus) }
+}
+
+/// Says that a window got the keyboard or lost it. Orca follows only what is in the window that got it last.
+priv fn spi_turn(w: SpiWindow, mut bus: ichor.dbus.Bus) {
+    let root = spi_path(w.id, w.mirror.root())
+    let on: i32 = if w.active { 1 } else { 0 }
+    let at = w.mirror.focused()
+    if w.active { spi_tell(mut bus, root, "Window", "Activate", "", 0, .Str("")) }
+    spi_tell(mut bus, root, "Object", "StateChanged", "active", on, .I32(0))
+    if at != w.mirror.root() { spi_tell(mut bus, spi_path(w.id, at), "Object", "StateChanged", "focused", on, .I32(0)) }
+    if !w.active { spi_tell(mut bus, root, "Window", "Deactivate", "", 0, .Str("")) }
+}
+
+/// Forgets the windows that are not in `open`.
+fn spi_keep(mut a: Spi, mut bus: ichor.dbus.Bus, open: Vec<ichor.event.WindowId>) {
+    let me = bus.name.clone()
+    let i: u64 = 0
+    while i < a.windows.len() {
+        let id = a.windows[i].id
+        if open.contains(id) {
+            i += 1
+            continue
+        }
+        let root = spi_path(id, a.windows[i].mirror.root())
+        if a.heard {
+            spi_tell(mut bus, root, "Window", "Destroy", "", 0, .Str(""))
+            spi_tell(mut bus, SPI_ROOT, "Object", "ChildrenChanged", "remove", i.to_i32(), spi_ref(me, root))
+        }
+        let _ = a.windows.try_remove(i)
+    }
+}
+
+/// Takes in what the program tells of a window, says what is new, and answers what waited for it.
+fn spi_publish(mut a: Spi, mut bus: ichor.dbus.Bus, id: ichor.event.WindowId, c: ichor.access.Changes) {
+    let i = spi_window(a, id) ?? return
+    if a.windows[i].mirror.contains(a.windows[i].mirror.root()) {
+        if a.heard { spi_apply(mut a.windows[i], mut bus, c) } else { a.windows[i].mirror.apply(c) }
+        return
+    }
+    a.windows[i].mirror.apply(c)
+    if a.heard && a.windows[i].active { spi_turn(a.windows[i], mut bus) }
+    for m in std.mem.take(mut a.waiting) { spi_call(mut a, mut bus, m, false) }
+}
+
+/// Brings the mirror up to date and says what is new in it.
+priv fn spi_apply(mut w: SpiWindow, mut bus: ichor.dbus.Bus, c: ichor.access.Changes) {
+    let left = w.mirror.focused()
+    // What a tool may know, before it changes. The focus comes first, because it is lost before it is won.
+    let was: Vec<(ichor.core.NodeId, u64, Vec<(str, str)>)> = [(left, spi_states(w, left), spi_attributes(w.mirror, left))]
+    let fresh: Vec<ichor.core.NodeId> = []
+    for d in c.entries {
+        if !w.mirror.contains(d.id) { fresh.push(d.id) } else if d.id != left { was.push((d.id, spi_states(w, d.id), spi_attributes(w.mirror, d.id))) }
+    }
+    // What may have another name because of what is in it.
+    let around = spi_tell_children(w, mut bus, c.gone, "remove")
+    w.mirror.apply(c)
+    for id in spi_tell_children(w, mut bus, fresh, "add") { if !around.contains(id) { around.push(id) } }
+    let notices = w.mirror.notices.clone()
+    for n in notices {
+        match n {
+            .Named(id) => {
+                spi_tell_name(w, mut bus, id)
+                let up = w.mirror.parent(id)
+                if !around.contains(up) { around.push(up) }
+            }
+            .Valued(id) => { if w.mirror.entry(id).state.value is .Number { at, .. } { spi_tell(mut bus, spi_path(w.id, id), "Object", "PropertyChange", "accessible-value", 0, .F64(at.to_f64())) } }
+            // Both the header that sorted the rows and the one that does now have this.
+            .Sorted(id) => { if w.mirror.entry(id).sorted is .Some(_) { spi_tell(mut bus, spi_path(w.id, w.mirror.parent(id)), "Object", "RowReordered", "", 0, .Str("")) } }
+            _ => {}
+        }
+    }
+    for id in around { if w.mirror.contains(id) && w.mirror.entry(id).role is .Row | .Alert { spi_tell_name(w, mut bus, id) } }
+    for (id, states, attributes) in was {
+        if !w.mirror.contains(id) { continue }
+        for one in spi_attributes(w.mirror, id) { if !attributes.contains(one) { spi_tell(mut bus, spi_path(w.id, id), "Object", "AttributesChanged", one.0, 0, .Str(one.1.clone())) } }
+        spi_tell_states(w, mut bus, id, states)
+    }
+    let to = w.mirror.focused()
+    if !was.any({ one => one.0 == to }) { spi_tell_states(w, mut bus, to, if spi_has_focus(w, to) { spi_states(w, to) ^ (1 << 12) } else { spi_states(w, to) }) }
+    for n in notices {
+        match n {
+            .RowsSelected(id) => spi_tell(mut bus, spi_path(w.id, id), "Object", "SelectionChanged", "", 0, .Str(""))
+            .Selected(id) => spi_tell(mut bus, spi_path(w.id, w.mirror.parent(id)), "Object", "SelectionChanged", "", 0, .Str(""))
+            // 2 is for what cannot wait. After the focus, because a tool stops talking when that moves.
+            .Said(id) => spi_tell(mut bus, spi_path(w.id, id), "Object", "Announcement", "", 2, .Str(w.mirror.message(id)))
+            _ => {}
+        }
+    }
+}
+
+priv fn spi_tell_name(w: SpiWindow, mut bus: ichor.dbus.Bus, id: ichor.core.NodeId) { spi_tell(mut bus, spi_path(w.id, id), "Object", "PropertyChange", "accessible-name", 0, .Str(spi_name(w, id))) }
+
+/// Says which of `ids` a tool finds, or found, in something that is not one of them. Returns what those are in.
+priv fn spi_tell_children(w: SpiWindow, mut bus: ichor.dbus.Bus, ids: Vec<ichor.core.NodeId>, how: str) -> Vec<ichor.core.NodeId> {
+    let me = bus.name.clone()
+    let marked: Vec<bool> = []
+    for id in ids {
+        if !w.mirror.contains(id) { continue }
+        while marked.len() <= id.slot.to_u64() { marked.push(false) }
+        marked[id.slot] = true
+    }
+    let around: Vec<ichor.core.NodeId> = []
+    for id in ids {
+        if !w.mirror.contains(id) { continue }
+        let up = w.mirror.parent(id)
+        if !(up.slot.to_u64() < marked.len() && marked[up.slot]) && !around.contains(up) { around.push(up) }
+    }
+    for up in around {
+        let inside = spi_inside(w, up)
+        for k in 0..inside.len() {
+            if !(inside[k].slot.to_u64() < marked.len() && marked[inside[k].slot]) { continue }
+            spi_tell(mut bus, spi_path(w.id, up), "Object", "ChildrenChanged", how, k.to_i32(), spi_ref(me, spi_path(w.id, inside[k])))
+        }
+    }
+    around
+}
+
+/// Says which states of a node are not as they were `before`.
+priv fn spi_tell_states(w: SpiWindow, mut bus: ichor.dbus.Bus, id: ichor.core.NodeId, before: u64) {
+    let now = spi_states(w, id)
+    if now == before { return }
+    let path = spi_path(w.id, id)
+    for bit in 0..44u64 {
+        if ((now ^ before) >> bit) & 1 == 0 { continue }
+        spi_tell(mut bus, path, "Object", "StateChanged", spi_state_name(bit), if (now >> bit) & 1 != 0 { 1 } else { 0 }, .I32(0))
+    }
+}
+
+/// The name of a state that `spi_states` gives.
+fn spi_state_name(bit: u64) -> str {
+    match bit {
+        1 => "active"
+        4 => "checked"
+        5 => "collapsed"
+        7 => "editable"
+        8 => "enabled"
+        9 => "expandable"
+        10 => "expanded"
+        11 => "focusable"
+        12 => "focused"
+        16 => "modal"
+        17 => "multi-line"
+        21 => "resizable"
+        22 => "selectable"
+        23 => "selected"
+        24 => "sensitive"
+        25 => "showing"
+        26 => "single-line"
+        30 => "visible"
+        32 => "indeterminate"
+        38 => "selectable-text"
+        41 => "checkable"
+        42 => "has-popup"
+        43 => "read-only"
+        _ => ""
+    }
+}
+
+// What the rest of the platform calls.
+
+/// The session bus said where the tools have theirs.
+priv fn x_tools_open(mut s: XState, address: str) needs { Xlib } {
+    s.spi.program = x_program()
+    s.tools = bus_open(address)
+    bus_write(mut s.tools)
+}
+
+/// Takes in what the tools sent, and passes on to the program what they want of it.
+priv fn x_tools_hear(mut s: XState) needs { Xlib } {
+    if s.tools.fd < 0 { return }
+    // The program has heard of these by now.
+    spi_give_up(mut s.spi, mut s.tools.bus)
+    bus_move(mut s.tools)
+    let seen = false
+    while s.tools.bus.next() is .Some(m) {
+        spi_join(mut s.spi, mut s.tools.bus)
+        // What a tool asks about may have moved. Nobody asks for long, so this need not be quick.
+        if m.kind is .Call && !std.mem.replace(mut seen, true) { x_tools_see(mut s) }
+        spi_hear(mut s.spi, mut s.tools.bus, m)
+    }
+    spi_join(mut s.spi, mut s.tools.bus)
+    if s.spi.heard && !seen { x_tools_see(mut s) }
+    for (id, ask) in std.mem.take(mut s.spi.asks) { if slots_has(s.slots, id) { x_tell(mut s, id.slot.to_u64(), .Access(ask.clone())) } }
+    if s.tools.bus.over { bus_close(mut s.tools) }
+    bus_write(mut s.tools)
+}
+
+/// Looks up how the windows are now.
+priv fn x_tools_see(mut s: XState) needs { Xlib } {
+    let open: Vec<ichor.event.WindowId> = [x_id(s, i) for i in 0..s.windows.len() if s.slots.open[i]]
+    spi_keep(mut s.spi, mut s.tools.bus, open)
+    for id in open {
+        let window = s.windows[id.slot].window
+        let title = if x_property(s, window, s.atoms.name, false) is .Some((_, bytes)) { std.text.from_utf8_lossy(bytes) } else { "" }
+        let x: i32 = 0
+        let y: i32 = 0
+        let child: u64 = 0
+        let _ = Xlib.translate(s.display, window, s.root, 0, 0, mut x, mut y, mut child)
+        spi_see(mut s.spi, mut s.tools.bus, id, title, s.windows[id.slot].keyed, ichor.Point { x: x.to_f32(), y: y.to_f32() }, s.scale)
+    }
+}
+
+/// Takes in what the program tells about a window.
+priv fn x_publish(mut s: XState, id: ichor.event.WindowId, changes: ichor.access.Changes) needs { Xlib } {
+    if s.tools.fd < 0 { return }
+    spi_publish(mut s.spi, mut s.tools.bus, id, changes)
+    bus_write(mut s.tools)
+}
