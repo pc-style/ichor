@@ -5,8 +5,7 @@
 /// from `win_deliver`, which `win_message` also calls when it cannot wait for `win_pump`: for a resize step, for a wake,
 /// and at each tick of a timer while a loop of the system runs.
 ///
-/// Left out so far: dialogs about files, which answer as if the user had cancelled, files dropped on a window, and
-/// assistive tools.
+/// Left out so far: assistive tools.
 namespace ichor.platform
 
 priv struct WinWindow {
@@ -41,6 +40,13 @@ priv struct WinWindow {
     secret: bool = false
     /// The input method has unfinished text.
     composing: bool = false
+    /// The dialog that shows on the window, or 0, and one that has yet to open.
+    panel: u64 = 0
+    asks: Option<ichor.event.FileDialog> = .None
+    /// Something is dragged over the window that has files, where the program knows it, and whether it takes them.
+    files_over: bool = false
+    files_at: Option<ichor.Point> = .None
+    takes_files: bool = false
 }
 
 priv struct WinState {
@@ -58,6 +64,9 @@ priv struct WinState {
     unseen: Vec<ichor.event.WindowId> = []
     /// Closed ones. A renderer may still hold on to them, so they go with the platform.
     dead: Vec<u64> = []
+    /// What Windows calls about drags: the table of functions, and an object for each window.
+    drops: u64 = 0
+    targets: Vec<u64> = []
     queue: Queue
     appearance: ichor.event.Appearance = .Light
     reduce_motion: bool = false
@@ -95,9 +104,11 @@ priv fn win_now(slot: u64) -> u64 needs { WinApi } { win_time(win_with(slot) { m
 
 priv fn win_start() -> u64 needs { WinApi } {
     // Reading these addresses is also what makes the linker keep the functions.
-    platform_check(!WinApi.pump_addr().is_null() && !WinApi.deliver_addr().is_null())
+    platform_check(!WinApi.pump_addr().is_null() && !WinApi.deliver_addr().is_null() && !WinApi.com_addr().is_null())
     // The manifest of the program says so too, unless somebody wrote another one.
     let _ = WinApi.know_pixels(-4)
+    win_leave_console()
+    let _ = WinApi.start_ole(0)
     let program = WinApi.program(0)
     let name = win_text("IchorWindow")
     let kept = WinApi.allocate(0, std.ffi.CSize.from_u64(name.len() * 2))
@@ -117,6 +128,7 @@ priv fn win_start() -> u64 needs { WinApi } {
     // Exact to less than a millisecond, which Windows before version 1803 cannot do.
     s.timer = WinApi.timer(0, 0, 2, 0x1F_0003)
     if s.timer == 0 { s.timer = WinApi.timer(0, 0, 0, 0x1F_0003) }
+    s.drops = win_drop_table()
     let (appearance, still, contrast) = win_settings()
     s.appearance = appearance
     s.reduce_motion = still
@@ -127,14 +139,27 @@ priv fn win_start() -> u64 needs { WinApi } {
     slot
 }
 
+/// Windows opens a console beside a program that was not started in one, because Blood 0.0.21 cannot say that it is an app.
+/// Nobody else is in that one, so it goes.
+priv fn win_leave_console() needs { WinApi } {
+    let programs: [u32; 2] = [0; 2]
+    if WinApi.console_programs(mut programs, 2) == 1 { let _ = WinApi.leave_console() }
+}
+
 priv fn win_stop(slot: u64) needs { WinApi } {
     let (helper, dead): (u64, Vec<u64>) = win_with(slot) { mut s => (s.helper, std.mem.take(mut s.dead)) }
     if helper != 0 { let _ = WinApi.set_word(helper, WIN_SLOT, 0) }
-    for w in dead { let _ = WinApi.destroy(w) }
+    for w in dead {
+        let _ = WinApi.ignore_drags(w)
+        let _ = WinApi.destroy(w)
+    }
     if helper != 0 { let _ = WinApi.destroy(helper) }
     let s = std.hot.box_into_inner<WinState>(slot)
     let _ = WinApi.unregister(s.class, s.program)
     if s.timer != 0 { let _ = WinApi.close_handle(s.timer) }
+    for t in s.targets { let _ = WinApi.free(t) }
+    let _ = WinApi.free(s.drops)
+    WinApi.stop_ole()
 }
 
 // What the user chose for the whole system.
@@ -172,7 +197,7 @@ priv fn win_read_settings(slot: u64) needs { WinApi } {
 }
 
 priv fn win_paint_bar(window: u64, look: ichor.event.Appearance) needs { WinApi } {
-    let _ = WinApi.title_bar(window, 20, if look is .Dark { 1 } else { 0 }, 4)
+    let _ = WinApi.title_bar(window, 20, [if look is .Dark { 1 } else { 0 }], 4)
 }
 
 // Windows.
@@ -202,6 +227,7 @@ priv fn win_open(slot: u64, options: WindowOptions) -> (Window, Surface) needs {
     // From here on its messages reach us.
     let _ = WinApi.set_word(window, WIN_SLOT, slot)
     let _ = WinApi.use_method(window, 0, 0)
+    win_drop_open(slot, window)
     (Window { id }, Surface { id, native: .Windows { window } })
 }
 
@@ -236,6 +262,7 @@ priv fn win_period(window: u64) -> u64 needs { WinApi } {
 priv fn win_handle(slot: u64, id: ichor.event.WindowId) -> u64 { win_with(slot) { mut s => s.windows[id.slot].window } }
 
 priv fn win_close(slot: u64, id: ichor.event.WindowId) needs { WinApi } {
+    win_set_file_dialog(slot, id, .None)
     let window = win_handle(slot, id)
     let _ = WinApi.set_word(window, WIN_SLOT, 0)
     win_with(slot) { mut s =>
@@ -352,6 +379,7 @@ pub fn win_pump(slot: u64, until: u64, on: std.ffi.CFn<fn(u64) -> ()>, ctx: u64)
         }
         loop {
             win_show_new(slot)
+            win_open_dialogs(slot)
             let message: [u64; 6] = [0; 6]
             while WinApi.peek(mut message, 0, 0, 0, 1) != 0 {
                 let _ = WinApi.translate(message)
@@ -376,9 +404,11 @@ priv fn win_wait(slot: u64, until: u64) needs { WinApi } {
     let (next, timer): (u64, u64) = win_with(slot) { mut s =>
         let next = until
         for i in 0..s.windows.len() {
+            if !s.slots.open[i] { continue }
             let w = s.windows[i]
-            if s.slots.open[i] && w.visible && w.exposed { next = now }
-            if s.slots.open[i] && w.visible && w.wants_frame { next = std.num.min(next, w.last + w.period) }
+            // A dialog that has yet to open does not wait either.
+            if w.asks is .Some(_) || (w.visible && w.exposed) { next = now }
+            if w.visible && w.wants_frame { next = std.num.min(next, w.last + w.period) }
         }
         (next, s.timer)
     }

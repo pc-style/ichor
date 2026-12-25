@@ -40,7 +40,7 @@ function Click($p, $x, $y) {
     [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 50
     [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
 }
-function Type($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 400 }
+function Press($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 400 }
 function Close-App($p, $name) {
     [void]$p.CloseMainWindow()
     if (!$p.WaitForExit(5000)) { $p.Kill(); throw "$name did not close" }
@@ -55,11 +55,11 @@ Close-App $p "lab.window"
 
 $p = Start-App "guide.books.main"
 Click $p 150 32
-Type "Dune {+} Solaris"
-Type "{ENTER}"
-Type "Lem"
-Type "^a"
-Type "^c"
+Press "Dune {+} Solaris"
+Press "{ENTER}"
+Press "Lem"
+Press "^a"
+Press "^c"
 Shot "books"
 $copied = Get-Clipboard
 "copied: $copied"
@@ -67,7 +67,7 @@ if ($copied -ne "Lem") { throw "the clipboard has '$copied'" }
 Close-App $p "guide.books"
 
 $p = Start-App "lab.window_login.main"
-Type "ada@example.org{TAB}secret"
+Press "ada@example.org{TAB}secret"
 Shot "login"
 Close-App $p "lab.window_login"
 
