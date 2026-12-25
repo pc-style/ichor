@@ -80,9 +80,11 @@ Shot "jot"
 Close-App $p "jot"
 
 "dropped here" | Set-Content -NoNewline "$env:RUNNER_TEMP/dropped.txt"
+# Without a console window, and first, so that the app comes to the front after it.
+$from = Start-Process conhost.exe -PassThru -ArgumentList "--headless", "pwsh", "-STA", "-File", "$PSScriptRoot/drag.ps1", "$env:RUNNER_TEMP\dropped.txt"
 $p = Start-App "lab.platform_drop.main"
-$from = Start-Process pwsh -PassThru -WindowStyle Hidden -ArgumentList "-STA", "-File", "$PSScriptRoot/drag.ps1", "$env:RUNNER_TEMP\dropped.txt"
-Start-Sleep 6
+Start-Sleep 4
+Shot "drag-ready"
 [void][Win]::SetCursorPos(820, 220); Start-Sleep -Milliseconds 200
 [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
 for ($x = 810; $x -ge 300; $x -= 30) { [void][Win]::SetCursorPos($x, 300); [Win]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40 }
