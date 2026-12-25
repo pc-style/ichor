@@ -1,0 +1,137 @@
+namespace ichor.dbus.tests
+
+priv fn every() -> Vec<ichor.dbus.Value> {
+    [
+        .Byte(7), .Bool(true), .I16(-2), .U16(65535), .I32(-70000), .U32(4000000000), .I64(-5000000000), .U64(1), .F64(-0.5)
+        .Str("zażółć"), .Path("/a/b"), .Types("a{sv}"), .File(3), .Byte(1)
+        .List { of: "(yx)", items: [.Struct([.Byte(1), .I64(-1)]), .Struct([.Byte(2), .I64(2)])] }
+        // An empty list still has the space before its first item.
+        .Byte(9), .List { of: "t", items: [] }, .Byte(9), .List { of: "ay", items: [.List { of: "y", items: [.Byte(4)] }] }
+        ichor.dbus.options([("one", .Str("1")), ("many", .Bool(false))]), ichor.dbus.variant(ichor.dbus.variant(.U16(5)))
+    ]
+}
+
+priv fn call() -> ichor.dbus.Message { ichor.dbus.Message { kind: .Call, serial: 9, path: "/x", interface: "a.b", member: "Do", to: "c.d", from: ":1.1", body: every() } }
+
+priv fn read(bytes: [u8]) -> Option<(ichor.dbus.Message, u64)> { ichor.dbus.Message.decode(bytes) catch { ichor.dbus.Malformed {} => .None } }
+priv fn damaged(bytes: [u8]) -> bool {
+    let _ = ichor.dbus.Message.decode(bytes) catch { ichor.dbus.Malformed {} => { return true } }
+    false
+}
+
+test "a message comes back as it was" {
+    let bytes = call().encode()
+    let twice = bytes.clone()
+    twice.push_bytes(bytes)
+    let .Some((m, size)) = read(twice) else { assert(false); return }
+    assert(size == bytes.len())
+    assert(m == call())
+    // Nothing is made of a part of it, wherever it is cut.
+    for n in 0..bytes.len() {
+        assert(!damaged(bytes[0..n]))
+        assert(read(bytes[0..n]) is .None)
+    }
+}
+
+/// Written out by hand from the specification.
+test "the bytes are those of the specification" {
+    let m = ichor.dbus.Message { kind: .Signal, serial: 2, quiet: true, path: "/", interface: "a.b", member: "C", body: [.Byte(1), .U32(258)] }
+    let want: Vec<u8> = [
+        'l', 4, 1, 1, 8, 0, 0, 0, 2, 0, 0, 0, 56, 0, 0, 0
+        1, 1, 'o', 0, 1, 0, 0, 0, '/', 0, 0, 0, 0, 0, 0, 0
+        2, 1, 's', 0, 3, 0, 0, 0, 'a', '.', 'b', 0, 0, 0, 0, 0
+        3, 1, 's', 0, 1, 0, 0, 0, 'C', 0, 0, 0, 0, 0, 0, 0
+        8, 1, 'g', 0, 2, 'y', 'u', 0
+        1, 0, 0, 0, 2, 1, 0, 0
+    ]
+    assert(m.encode() == want)
+}
+
+test "a sender with the other byte order is understood" {
+    let bytes: Vec<u8> = [
+        'B', 2, 1, 1, 0, 0, 0, 12, 0, 0, 0, 3, 0, 0, 0, 16
+        5, 1, 'u', 0, 0, 0, 0, 8, 8, 1, 'g', 0, 2, 'q', 's', 0
+        1, 2, 0, 0, 0, 0, 0, 3, 'a', 'b', 'c', 0
+    ]
+    let .Some((m, size)) = read(bytes) else { assert(false); return }
+    assert(size == 44)
+    assert(m == ichor.dbus.Message { kind: .Answer, serial: 3, answers: 8, quiet: true, body: [.U16(258), .Str("abc")] })
+}
+
+/// Whatever another program sends, we do not crash and do not run on.
+test "damaged bytes are refused"(seed: u64) {
+    let whole = call().encode()
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 500) { mut t =>
+        let bytes = whole.clone()
+        for _ in 0..t.pick(4) + 1 { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        let _ = damaged(bytes)
+        true
+    }
+    whole[0] = 'x'
+    assert(damaged(whole))
+}
+
+test "a type inside itself too deeply is refused" {
+    let v: ichor.dbus.Value = .Byte(1)
+    for _ in 0..40 { v = ichor.dbus.variant(v) }
+    let m = ichor.dbus.Message { kind: .Signal, body: [v.clone()] }
+    assert(read(m.encode()) is .Some(_))
+    for _ in 0..40 { v = ichor.dbus.variant(v) }
+    assert(damaged(ichor.dbus.Message { kind: .Signal, body: [v] }.encode()))
+}
+
+priv fn feed(mut b: ichor.dbus.Bus, text: str) { b.feed(std.bytes.of_str(text)) }
+
+test "a bus lets us in and says our name" {
+    let b = ichor.dbus.Bus.new()
+    let hello = std.text.from_utf8_lossy(b.output()[..])
+    assert(hello.starts_with("\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\nl"))
+    b.sent(b.output().len())
+    assert(b.output().len() == 0)
+    let asked = b.call("a.b", "/", "a.b", "Do", [])
+    feed(mut b, "DATA\r\nO")
+    assert(b.next() is .None)
+    feed(mut b, "K 0123\r\n")
+    b.feed(ichor.dbus.Message { kind: .Answer, serial: 1, answers: 1, body: [.Str(":1.7")] }.encode())
+    b.feed(ichor.dbus.Message { kind: .Answer, serial: 2, answers: asked, body: [.U32(4)] }.encode())
+    let .Some(m) = b.next() else { assert(false); return }
+    assert(b.name == ":1.7")
+    assert(m.answers == asked)
+    assert(m.body == [.U32(4)])
+    assert(b.next() is .None && !b.over)
+}
+
+test "a bus that refuses us is over" {
+    let b = ichor.dbus.Bus.new()
+    feed(mut b, "REJECTED EXTERNAL\r\n")
+    assert(b.next() is .None && b.over)
+}
+
+test "a call that wants no answer gets none" {
+    let b = ichor.dbus.Bus.new()
+    b.sent(b.output().len())
+    let m = call()
+    m.quiet = true
+    b.answer(m, [])
+    b.refuse(m, "a.b.C", "no")
+    assert(b.output().len() == 0)
+    m.quiet = false
+    b.answer(m, [.Bool(true)])
+    let .Some((a, _)) = read(b.output()[..]) else { assert(false); return }
+    assert((a.kind, a.answers, a.to) == (ichor.dbus.Kind.Answer, 9, ":1.1"))
+}
+
+test "an address names a socket" {
+    assert(ichor.dbus.socket_of("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus"))
+    assert(ichor.dbus.socket_of("tcp:host=a,port=1;unix:guid=12,path=/tmp/a%20b") == .Some("/tmp/a b"))
+    assert(ichor.dbus.socket_of("unix:abstract=/tmp/dbus-x,guid=1") == .Some("\0/tmp/dbus-x"))
+    assert(ichor.dbus.socket_of("autolaunch:") == .None)
+    assert(ichor.dbus.socket_of("") == .None)
+}
+
+test "options are found by name" {
+    let v = ichor.dbus.options([("a", .U32(1)), ("b", ichor.dbus.variant(.Str("x")))])
+    assert(ichor.dbus.types_of([v.clone()]) == "a{sv}")
+    assert(v.at("b") == .Some(.Str("x")))
+    assert(v.at("c") == .None)
+}
