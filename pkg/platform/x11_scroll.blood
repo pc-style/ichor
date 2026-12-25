@@ -1,0 +1,153 @@
+/// Precise scrolling over XInput 2. A trackpad and a good wheel count how far they turned, and an ordinary button event
+/// only says that it was one more notch. Moves and buttons come this way too, because the server sends each only once.
+namespace ichor.platform
+
+/// One direction in which a device scrolls. All devices move the same pointer, and each has counts of its own.
+@derive(Copy)
+priv struct XScroll {
+    device: u32
+    /// Which of the numbers in an event is its count.
+    number: u32
+    sideways: bool
+    /// How far the count goes for one notch. It can go down.
+    notch: f64
+    /// The count that we know last.
+    at: f64 = 0.0
+}
+
+priv const X_GENERIC: u32 = 35
+priv const XI_DOWN: u32 = 4
+priv const XI_UP: u32 = 5
+priv const XI_MOTION: u32 = 6
+/// Every device, and the pointers that the user sees, which speak for them.
+priv const XI_DEVICES: i32 = 0
+priv const XI_POINTERS: i32 = 1
+
+/// Asks the server for version 2.1, the first that counts scrolling. Without it the buttons of the wheel stay.
+priv fn x_start_scroll(mut s: XState) needs { Xlib } {
+    let (code, first, fault): (i32, i32, i32) = (0, 0, 0)
+    if Xlib.extension(s.display, c"XInputExtension", mut code, mut first, mut fault) == 0 { return }
+    let (major, minor): (i32, i32) = (2, 1)
+    if Xlib.input_version(s.display, mut major, mut minor) != 0 || major < 2 || major == 2 && minor < 1 { return }
+    s.input_code = code.to_u32()
+}
+
+priv fn x_take_scroll(s: XState, window: u64) needs { Xlib } {
+    if s.input_code == 0 { return }
+    // An `XIEventMask`: the devices, how many bytes the mask has, and where it is, which is right behind.
+    let at = Xlib.memory(std.ffi.CSize.from_u64(3), std.ffi.CSize.from_u64(8))
+    if at == 0 { return }
+    let mask: u64 = 0
+    for kind in [XI_DOWN, XI_UP, XI_MOTION] { mask |= 1 << kind.to_u64() }
+    Xlib.put_words(at, [XI_POINTERS.to_u64() | (4 << 32), at + 16, mask], std.ffi.CSize.from_u64(24))
+    let _ = Xlib.select_input(s.display, window, at, 1)
+    Xlib.free(at)
+}
+
+/// Learns the counts anew. They go on while the pointer is over other windows, which we do not hear of.
+priv fn x_learn_scroll(mut s: XState) needs { Xlib } {
+    if s.input_code == 0 { return }
+    s.scroll_asked = Xlib.next_request(s.display)
+    let n: i32 = 0
+    let all = Xlib.devices(s.display, XI_DEVICES, mut n)
+    if all == 0 { return }
+    s.scrolls.clear()
+    s.devices.clear()
+    for i in 0..std.num.max(n, 0).to_u64() {
+        // An `XIDeviceInfo`.
+        let d = x_words(all + i * 40, 40)
+        s.devices.push(d.half(0))
+        x_add_scrolls(mut s, d.half(0), d.half(28), d.word(32))
+    }
+    Xlib.free_devices(all)
+}
+
+/// Takes the directions of a device out of its classes.
+priv fn x_add_scrolls(mut s: XState, device: u32, count: u32, classes: u64) needs { Xlib } {
+    let from = s.scrolls.len()
+    for scrolls in [true, false] {
+        for i in 0..count.to_u64() {
+            let at = x_words(classes + i * 8, 8).word(0)
+            let kind = x_words(at, 4).half(0)
+            // First the directions, an `XIScrollClassInfo` each, and then their counts, from an `XIValuatorClassInfo`.
+            if scrolls && kind == 3 {
+                let c = x_words(at, 24)
+                let notch = c.float(16)
+                if notch != 0.0 { s.scrolls.push(XScroll { device, number: c.half(8), sideways: c.half(12) == 2, notch }) }
+            } else if !scrolls && kind == 2 {
+                let c = x_words(at, 48)
+                for k in from..s.scrolls.len() { if s.scrolls[k].number == c.half(8) { s.scrolls[k].at = c.float(40) } }
+            }
+        }
+    }
+}
+
+/// The first `size` bytes at an address of Xlib's.
+priv fn x_words(at: u64, size: u64) -> XEvent needs { Xlib } {
+    let out = XEvent {}
+    if at != 0 { Xlib.get_words(mut out.words, at, std.ffi.CSize.from_u64(size)) }
+    out
+}
+
+/// An event of XInput 2.
+priv fn x_take_input(mut s: XState, e: XEvent) needs { Xlib } {
+    // What it says lies elsewhere.
+    let c = XEvent { words: e.words }
+    if c.half(32) != s.input_code || Xlib.event_data(s.display, mut c.words) == 0 { return }
+    // An `XIDeviceEvent`.
+    let d = XEvent {}
+    Xlib.get_words(mut d.words, c.word(48), std.ffi.CSize.from_u64(184))
+    x_take_pointer(mut s, c.half(36), d)
+    Xlib.free_event_data(s.display, mut c.words)
+}
+
+/// A move or a button.
+priv fn x_take_pointer(mut s: XState, kind: u32, d: XEvent) needs { Xlib } {
+    // The buttons of a wheel that also counts.
+    if kind != XI_MOTION && d.half(120) & 0x1_0000 != 0 && d.half(56) >= 4 && d.half(56) <= 7 { return }
+    // As the server would have written it without the extension.
+    let e = XEvent {}
+    e.words[0] = (if kind == XI_DOWN { X_BUTTON_DOWN } else if kind == XI_UP { X_BUTTON_UP } else { X_MOTION }).to_u64()
+    e.words[4] = d.word(72)
+    e.words[7] = d.word(40)
+    e.words[8] = x_pair(d.float(104).to_i32().to_u32(), d.float(112).to_i32().to_u32())
+    e.words[10] = x_pair(d.half(180), d.half(56))
+    if kind == XI_MOTION {
+        let (dx, dy) = x_count_scroll(mut s, d)
+        if (dx != 0.0 || dy != 0.0) && x_find(s, d.word(72)) is .Some(i) {
+            let at = x_point(s, e)
+            // While a dialog is open, nothing else in the window takes input.
+            if !x_asks(s, i) { x_scroll(mut s, i, at, dx, dy, d.half(180)) }
+            if at == s.windows[i].pointer { return }
+        }
+    }
+    x_take(mut s, e)
+}
+
+/// How many lines the content moves with this event.
+priv fn x_count_scroll(mut s: XState, d: XEvent) -> (f32, f32) needs { Xlib } {
+    let (dx, dy): (f32, f32) = (0.0, 0.0)
+    // An `XIValuatorState`: a bit for each number that the event has, and those numbers without gaps.
+    let mask: [u64; 1] = [0]
+    Xlib.get_words(mut mask, d.word(152), std.ffi.CSize.from_u64(std.num.clamp(d.half(144), 0, 8).to_u64()))
+    // The first two are the place, and most moves have no other.
+    if mask[0] >> 2 == 0 { return (dx, dy) }
+    let device = d.half(52)
+    // The user plugged it in.
+    if !s.devices.contains(device) { x_learn_scroll(mut s) }
+    for k in 0..s.scrolls.len() {
+        let c = s.scrolls[k]
+        if c.device != device || c.number >= 64 || (mask[0] >> c.number) & 1 == 0 { continue }
+        let place: u64 = 0
+        for b in 0..c.number { place += (mask[0] >> b) & 1 }
+        let value: [u64; 1] = [0]
+        Xlib.get_words(mut value, d.word(160) + place * 8, std.ffi.CSize.from_u64(8))
+        // Older than our question, whose answer has it already.
+        if d.word(8) < s.scroll_asked { continue }
+        let now = std.f64.from_bits(value[0])
+        s.scrolls[k].at = now
+        let by = ((c.at - now) / c.notch).to_f32() * NOTCH_LINES
+        if c.sideways { dx += by } else { dy += by }
+    }
+    (dx, dy)
+}

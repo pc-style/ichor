@@ -1,0 +1,257 @@
+namespace ichor.platform.tests
+
+priv const WINDOW: ichor.event.WindowId = ichor.event.WindowId { slot: 2, gen: 7 }
+priv const OBJECT: str = "org.a11y.atspi.Accessible"
+
+priv fn node(slot: u32, gen: u32 = 0) -> ichor.core.NodeId { ichor.core.NodeId { slot, gen } }
+priv fn path(id: ichor.core.NodeId) -> str { ichor.platform.spi_path(WINDOW, id) }
+
+/// A connection that the bus has let in, with nothing left to send.
+priv fn joined() -> ichor.dbus.Bus {
+    let bus = ichor.dbus.Bus.new()
+    bus.name = ":1.5"
+    let n = bus.output().len()
+    bus.sent(n)
+    bus
+}
+
+/// Everything that was sent since the last time.
+priv fn sent(mut bus: ichor.dbus.Bus) -> Vec<ichor.dbus.Message> {
+    let bytes = bus.output()[..].to_vec()
+    bus.sent(bytes.len())
+    let out: Vec<ichor.dbus.Message> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let one = ichor.dbus.Message.decode(bytes[at..]) catch { ichor.dbus.Malformed {} => .None }
+        let .Some((m, size)) = move one else { break }
+        at += size
+        out.push(move m)
+    }
+    assert at == bytes.len()
+    out
+}
+
+priv fn question(path: str, interface: str, member: str, move body: Vec<ichor.dbus.Value>) -> ichor.dbus.Message {
+    ichor.dbus.Message { kind: .Call, serial: 9, from: ":1.9", path: path.clone(), interface: interface.clone(), member: member.clone(), body }
+}
+
+/// Asks something and returns what comes back, which is nothing after a refusal.
+priv fn ask(mut a: ichor.platform.Spi, mut bus: ichor.dbus.Bus, path: str, interface: str, member: str, move body: Vec<ichor.dbus.Value>) -> Vec<ichor.dbus.Value> {
+    ichor.platform.spi_call(mut a, mut bus, question(path, interface, member, move body), false)
+    let all = sent(mut bus)
+    if all.len() == 1 && all[0].kind is .Answer { all[0].body.clone() } else { [] }
+}
+
+priv fn property(mut a: ichor.platform.Spi, mut bus: ichor.dbus.Bus, path: str, interface: str, name: str) -> Option<ichor.dbus.Value> {
+    let got = ask(mut a, mut bus, path, "org.freedesktop.DBus.Properties", "Get", [.Str(interface.clone()), .Str(name.clone())])
+    if got.len() == 1 { .Some(got[0].inner()) } else { .None }
+}
+
+/// The paths that an answer names.
+priv fn paths(got: Vec<ichor.dbus.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if got.len() != 1 { return out }
+    let .List { items, .. } = got[0] else { return out }
+    for i in items { if i is .Struct(pair) && pair[1] is .Path(p) { out.push(p.clone()) } }
+    out
+}
+
+/// What is in the window of these tests. A row or its text has another node each time that the row comes back.
+struct Room {
+    entries: Vec<ichor.access.Entry>
+    gens: [u32; 11] = [0; 11]
+    rows: [bool; 2] = [true; 2]
+    focus: u32 = 7
+}
+
+priv fn room() -> Room {
+    let table = ichor.access.Entry { role: .Table, name: "Books", grid: .Size { rows: 9, columns: 1 }, can: ichor.access.Can { focus: true } }
+    let header = ichor.access.Entry { role: .ColumnHeader, name: "Title", grid: .Column(0), can: ichor.access.Can { press: true } }
+    let row = ichor.access.Entry { role: .Row, grid: .Row(3), state: ichor.access.State { selected: .Some(false) }, can: ichor.access.Can { select: true } }
+    let text = ichor.access.Entry { role: .Text, name: "Emma" }
+    let field = ichor.access.Entry { role: .TextField, name: "Search", can: ichor.access.Can { focus: true, edit: true, caret: true } }
+    let box = ichor.access.Entry { role: .Checkbox, name: "Lent", state: ichor.access.State { value: .Checked(false) }, can: ichor.access.Can { press: true, focus: true } }
+    let alert = ichor.access.Entry { role: .Alert }
+    Room { entries: [ichor.access.Entry { role: .Window }, table, header, row.clone(), text.clone(), row, text.clone(), field, box, alert, text] }
+}
+
+priv fn Room.id(r: Room, slot: u32) -> ichor.core.NodeId { node(slot, r.gens[slot]) }
+priv fn Room.has(r: Room, slot: u32) -> bool { !(slot == 3 || slot == 4) && !(slot == 5 || slot == 6) || (if slot < 5 { r.rows[0] } else { r.rows[1] }) }
+
+/// All that a tool could want to hear of it.
+priv fn Room.tell(r: Room) -> ichor.access.Changes {
+    let c = ichor.access.Changes { focus: .Some(r.id(r.focus)), layers: [ichor.access.Layer { id: node(0) }] }
+    for slot in 0..11u32 { if r.has(slot) {
+        c.entries.push(ichor.access.Described { id: r.id(slot), entry: r.entries[slot].clone() })
+        c.places.push(ichor.access.Placed { id: r.id(slot), place: ichor.access.Place { box: if slot == 0 { ichor.Rect { w: 400.0, h: 300.0 } } else { ichor.Rect { x: 10.0, y: slot.to_f32() * 20.0, w: 50.0, h: 20.0 } } } })
+    } }
+    let lists: Vec<(u32, Vec<u32>)> = [(0, [1, 7, 8, 9]), (1, [2, 3, 5]), (3, [4]), (5, [6]), (9, [10])]
+    for (parent, inside) in lists {
+        if !r.has(parent) { continue }
+        let n: u32 = 0
+        for slot in inside { if r.has(slot) {
+            c.children.push(r.id(slot))
+            n += 1
+        } }
+        c.lists.push(ichor.access.Filled { parent: r.id(parent), count: n })
+    }
+    c
+}
+
+/// A program with the window, and with tools that listen.
+priv fn program(mut bus: ichor.dbus.Bus, r: Room) -> ichor.platform.Spi {
+    let a = ichor.platform.Spi { program: "books", heard: true }
+    ichor.platform.spi_see(mut a, mut bus, WINDOW, "Books", true, ichor.Point { x: 100.0, y: 40.0 }, 2.0)
+    ichor.platform.spi_publish(mut a, mut bus, WINDOW, r.tell())
+    let _ = sent(mut bus)
+    a.asks.clear()
+    a
+}
+
+test "a path names one node of one window, and no other text names any" {
+    let id = node(4_294_967_295, 12)
+    let .Some((w, back)) = ichor.platform.spi_ids(path(id)) else { return assert false }
+    assert w == WINDOW && back == id
+    // The third one is one more than a node can have, and the fourth has more digits than any number here.
+    for tail in ["root", "null", "2_7_4294967296_12", "2_7_99999999999999999999999_12", "2_7_1", "2_7_1_2_3", "2_7__1", "2_7_-1_2", "2_7_1_ż", ""] { assert ichor.platform.spi_ids("/org/a11y/atspi/accessible/$tail") is .None }
+    assert ichor.platform.spi_ids("/2_7_1_2") is .None
+}
+
+test "a question about a new window waits until the program has told about it" {
+    let bus = joined()
+    let a = ichor.platform.Spi {}
+    ichor.platform.spi_see(mut a, mut bus, WINDOW, "Books", true, ichor.Point {}, 1.0)
+    // Nobody has asked yet, so the program does no work for tools.
+    assert a.asks.is_empty() && sent(mut bus).is_empty()
+    let root = path(node(0))
+    for name in ["GetRole", "GetChildren"] { ichor.platform.spi_call(mut a, mut bus, question(root, OBJECT, name, []), false) }
+    assert sent(mut bus).is_empty()
+    assert a.asks == [(WINDOW, ichor.access.Ask.Listen)]
+    ichor.platform.spi_publish(mut a, mut bus, WINDOW, room().tell())
+    let got = sent(mut bus)
+    assert got.len() == 2 && got[0].body == [.U32(23)] && paths(got[1].body) == [path(node(1)), path(node(7)), path(node(8)), path(node(9))]
+    // A program that tells nothing does not keep the tool waiting.
+    let other = ichor.event.WindowId { slot: 3, gen: 0 }
+    ichor.platform.spi_see(mut a, mut bus, other, "", false, ichor.Point {}, 1.0)
+    ichor.platform.spi_call(mut a, mut bus, question(ichor.platform.spi_path(other, node(0)), OBJECT, "GetRole", []), false)
+    ichor.platform.spi_give_up(mut a, mut bus)
+    let got = sent(mut bus)
+    assert got.len() == 1 && got[0].kind is .Error && a.waiting.is_empty()
+}
+
+test "every question gets one answer, also one that makes no sense" {
+    let bus = joined()
+    let a = program(mut bus, room())
+    let bodies: Vec<Vec<ichor.dbus.Value>> = [[], [.I32(-1)], [.I32(2_147_483_647)], [.I32(-2_147_483_648), .I32(2_147_483_647), .U32(9)], [.Str("a"), .Str("Id"), .Str("b")]]
+    for at in ["/", ichor.platform.SPI_ROOT, path(node(0)), path(node(8)), path(node(8, 1)), path(node(99)), "/org/a11y/atspi/cache"] {
+        for interface in [OBJECT, "org.a11y.atspi.Component", "org.a11y.atspi.Action", "org.freedesktop.DBus.Properties", ""] {
+            for member in ["GetChildAtIndex", "GetAccessibleAtPoint", "DoAction", "GetName", "Get", "Set", "GetItems", "Nothing"] {
+                for body in bodies {
+                    ichor.platform.spi_call(mut a, mut bus, question(at, interface, member, body.clone()), false)
+                    assert sent(mut bus).len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "a tool presses, focuses and finds by place" {
+    let bus = joined()
+    let a = program(mut bus, room())
+    let box = path(node(8))
+    assert property(mut a, mut bus, box, "org.a11y.atspi.Action", "NActions") == .Some(.I32(1))
+    assert ask(mut a, mut bus, box, "org.a11y.atspi.Action", "DoAction", [.I32(0)]) == [.Bool(true)]
+    assert ask(mut a, mut bus, box, "org.a11y.atspi.Component", "GrabFocus", []) == [.Bool(true)]
+    assert a.asks == [(WINDOW, ichor.access.Ask.Act { node: node(8), action: .Press }), (WINDOW, .Act { node: node(8), action: .Focus })]
+    // The window begins at 100, 40 and a point has two pixels. The box lies in the window at 10, 160.
+    assert ask(mut a, mut bus, box, "org.a11y.atspi.Component", "GetExtents", [.U32(0)]) == [.Struct([.I32(120), .I32(360), .I32(100), .I32(40)])]
+    assert ask(mut a, mut bus, box, "org.a11y.atspi.Component", "GetExtents", [.U32(1)]) == [.Struct([.I32(20), .I32(320), .I32(100), .I32(40)])]
+    for (kind, x, y) in [(0u32, 121i32, 361i32), (1, 21, 321)] {
+        let got = ask(mut a, mut bus, path(node(0)), "org.a11y.atspi.Component", "GetAccessibleAtPoint", [.I32(x), .I32(y), .U32(kind)])
+        assert got == [.Struct([.Str(":1.5"), .Path(box.clone())])]
+    }
+}
+
+/// What a tool keeps of a node.
+@derive(Eq)
+struct Kept { path: str, name: str, states: u64, attributes: Vec<(str, str)>, inside: Vec<str> }
+
+/// Asks for a node and for all that is in it.
+priv fn keep(mut a: ichor.platform.Spi, mut bus: ichor.dbus.Bus, at: str, mut out: Vec<Kept>) {
+    let k = Kept { path: at.clone(), name: "", states: 0, attributes: [], inside: paths(ask(mut a, mut bus, at, OBJECT, "GetChildren", [])) }
+    if property(mut a, mut bus, at, OBJECT, "Name") is .Some(.Str(t)) { k.name = t.clone() }
+    let states = ask(mut a, mut bus, at, OBJECT, "GetState", [])
+    if states[0] is .List { items, .. } && items[0] is .U32(low) && items[1] is .U32(high) { k.states = low.to_u64() | (high.to_u64() << 32) }
+    let attributes = ask(mut a, mut bus, at, OBJECT, "GetAttributes", [])
+    if attributes[0] is .List { items, .. } { for i in items { if i is .Entry(e) { k.attributes.push((e[0].text() ?? "", e[1].text() ?? "")) } } }
+    let inside = k.inside.clone()
+    out.push(move k)
+    for c in inside { keep(mut a, mut bus, c, mut out) }
+}
+
+/// Changes what a tool kept as libatspi does when it hears a signal.
+priv fn hear(mut all: Vec<Kept>, m: ichor.dbus.Message) {
+    let .Str(detail) = m.body[0] else { return }
+    let .I32(n) = m.body[1] else { return }
+    let value = m.body[3].inner()
+    for i in 0..all.len() {
+        if all[i].path != m.path { continue }
+        match m.member {
+            "StateChanged" => { for bit in 0..64u64 { if ichor.platform.spi_state_name(bit) == detail { all[i].states = all[i].states & (0xffff_ffff_ffff_ffff ^ (1 << bit)) | (if n != 0 { 1 << bit } else { 0 }) } } }
+            "PropertyChange" => { if detail == "accessible-name" { all[i].name = value.text() ?? "" } }
+            "AttributesChanged" => {
+                // It drops all of them when it gets no value.
+                if (value.text() ?? "").is_empty() { all[i].attributes.clear() }
+                for k in 0..all[i].attributes.len() { if all[i].attributes[k].0 == detail { all[i].attributes[k].1 = value.text() ?? "" } }
+            }
+            "ChildrenChanged" => {
+                let .Struct(child) = value else { continue }
+                let who = child[1].text() ?? ""
+                if detail == "add" { all[i].inside.insert(n.to_u64(), who) catch { std.NotFound { .. } => {} } } else { all[i].inside.retain({ p => p != who }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+test "a tool that keeps what it heard knows what one that asks again gets" (seed: u64) {
+    verify.property(seed: seed.wrapping_mul(1_000_003), trials: 60) { mut tape =>
+        let bus = joined()
+        let r = room()
+        let a = program(mut bus, r)
+        let ok = true
+        for _ in 0..4 {
+            let kept: Vec<Kept> = []
+            keep(mut a, mut bus, path(node(0)), mut kept)
+            let gone: Vec<ichor.core.NodeId> = []
+            for _ in 0..1 + tape.pick(4) {
+                match tape.pick(10) {
+                    0 => { r.entries[8].state.value = [ichor.access.Value.Checked(false), .Checked(true), .Mixed][tape.pick(3)] }
+                    1 => { r.entries[8].disabled = tape.pick(2) == 0 }
+                    2 => { r.entries[3 + 2 * tape.pick(2)].state.selected = .Some(tape.pick(2) == 0) }
+                    3 => { r.entries[4 + 2 * tape.pick(2)].name = ["Emma", "Ulysses", ""][tape.pick(3)].clone() }
+                    4 => { r.entries[3 + 2 * tape.pick(2)].grid = .Row(tape.pick(9)) }
+                    5 => { r.entries[2].sorted = [Option<ichor.access.Order>.None, .Some(.Ascending), .Some(.Descending)][tape.pick(3)] }
+                    6 => { r.entries[10].name = ["Saved", "Lost"][tape.pick(2)].clone() }
+                    7 => { r.entries[7].name = ["Search", "Find"][tape.pick(2)].clone() }
+                    8 => { r.focus = [0u32, 1, 7, 8][tape.pick(4)] }
+                    _ => {
+                        let k = tape.pick(2)
+                        let slot = 3 + 2 * k.to_u32()
+                        if r.rows[k] { for s in [slot, slot + 1] { gone.push(r.id(s)) } } else { for s in [slot, slot + 1] { r.gens[s] += 1 } }
+                        r.rows[k] = !r.rows[k]
+                    }
+                }
+            }
+            let c = r.tell()
+            c.gone = gone
+            if tape.pick(3) == 0 { ichor.platform.spi_see(mut a, mut bus, WINDOW, ["Books", "Books, changed"][tape.pick(2)], tape.pick(2) == 0, ichor.Point {}, 2.0) }
+            ichor.platform.spi_publish(mut a, mut bus, WINDOW, c)
+            for m in sent(mut bus) { hear(mut kept, m) }
+            let now: Vec<Kept> = []
+            keep(mut a, mut bus, path(node(0)), mut now)
+            for k in kept { for n in now { if n.path == k.path && n != k { ok = false } } }
+        }
+        ok
+    }
+}

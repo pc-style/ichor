@@ -11,7 +11,7 @@ You should be able to read Blood. You do not need to know Ichor or any other use
 Ichor is an early version, so check this list first.
 
 - Apps run on a Mac with Apple silicon and, since December 2026, on Linux with X11 and Vulkan 1.1 and on Windows 11 with Direct3D 11. Desktops with Wayland show them through XWayland. On a screen with scale 2, text is sharp there only if the desktop lets X11 programs draw all pixels themselves. GNOME 48 does so with the setting `xwayland-native-scaling`, which is off by default. Sway cannot, and enlarges the picture.
-- On Linux these do nothing yet: dialogs for files answer as if the user had cancelled, files cannot be dropped on a window, no menu bar shows, screen readers hear nothing, and an app does not learn whether the desktop is dark. An input method, as for Japanese, shows unfinished text in a window of its own, and a trackpad scrolls in steps like a wheel. An app that is opened with a file, as from "Open With", does not hear of it. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
+- On Linux no menu bar shows yet. The screen reader Orca says windows, buttons, menus and the names of other controls. It does not say yet what is in a field, the value of a slider, or which row of a table or a tree is selected. The dialogs for files and the choice of light or dark come from the portal of the desktop, `xdg-desktop-portal`, which GNOME, KDE and most others bring along. Without one, a dialog answers as if the user had cancelled, and the app looks light. An input method, as for Japanese, shows unfinished text in a window of its own, and scrolling stops as soon as the fingers leave the trackpad. An app that is opened with a file, as from "Open With", does not hear of it. X11 lets every other program read the keys, also while the user types a password. Ichor has only run on a Linux machine without a graphics card, where a program plays the GPU.
 - On Microsoft Windows no menu bar shows, screen readers hear nothing, a trackpad scrolls in lines, and there is no command that packs an app: you pass on the `.exe` with its fonts beside it. A console may flash when an app starts. Ichor has only run on Windows Server 2025, which has the desktop of Windows 11, without a graphics card. Nobody has tried an input method there, a display with another scale than 100%, a graphics driver that restarts, or Windows 10. Blood calls its own support for Windows experimental.
 - Ichor works as a Git submodule, not as a Git dependency. It opens windows through `std.Unsafe`, which Blood 0.0.19 refuses to every package that it fetches, whatever you grant.
 - An app brings its own fonts. Inter and JetBrains Mono are in `pkg/text/fonts`, with their licenses. Without a font, text shows as blocks. For emoji, add [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/blob/v2.051/fonts/Noto-COLRv1.ttf), 5 MB, as one more `FontFile` with `font: .Custom(1)`, and ship its license with it. Other emoji fonts, such as the one of macOS, do not work yet.
@@ -27,7 +27,7 @@ Ichor is an early version, so check this list first.
 
 ## Set up
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. On Windows it needs LLVM and the Visual Studio Build Tools with the C++ workload. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.21, the only version that Ichor is tested with. On a Mac it needs the Xcode Command Line Tools 16.3 or newer, because packing an app fails with older ones. On Linux it needs Clang and a few libraries, on Debian and Ubuntu `sudo apt install clang libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libvulkan-dev`. Tests need them too. On Windows it needs LLVM and the Visual Studio Build Tools with the C++ workload. Your app has a Git repository of its own, with Ichor in it as a submodule. Run these in its root:
 
 ```sh
 git submodule add https://github.com/pc-style/ichor.git ichor
@@ -975,7 +975,7 @@ assert s.closed() && s.state().app.saved == "Milk"
 
 ## 14. Fill the menu bar and ask for a file
 
-The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux without a menu bar and without dialogs, and on Windows without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
+The note in [`lab/guide_files`](../lab/guide_files) is kept in a file that the user chooses. `blood run guide.files.main` opens it, on Linux and Windows without a menu bar. What the menu bar can ask for is an enum, `ui.menu_bar` says where each entry stands, and `ui.on_action` says what it does:
 
 ```blood lab/guide_files/main.blood
 @derive(Copy, ichor.Action)
@@ -1044,7 +1044,7 @@ if me.choosing {
 }
 ```
 
-**Here `types` makes all other files gray**, in capitals or not, and a link counts as the file that it leads to. Name the same endings as in [`bundle.json`](#say-which-files-the-app-opens), without a dot. An ending says nothing about what is in the file, so `load` still has to answer for a damaged one.
+**Here `types` makes all other files gray**, in capitals or not, and a link counts as the file that it leads to. On Linux the dialog leaves them out, goes by the name of the link, and opens again when the user types the path of one. Name the same endings as in [`bundle.json`](#say-which-files-the-app-opens), without a dot. An ending says nothing about what is in the file, so `load` still has to answer for a damaged one.
 
 The dialog only chooses. A job writes the file, as in section 11, and answers with what it wrote:
 
@@ -1104,7 +1104,7 @@ s.click(.Button, "Save", within: "Save changes?")
 
 While the window waits, nothing tells the user why it is still there. So show a word such as "Saving" while `me.saving.waiting()`. The window waits for every job in front of the save too. Cancel one that nobody needs any more once `me.leaving` is `.Yes`.
 
-On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written.
+On a Mac the dialog hangs from the top of the window. Until the user answers it, the window takes no clicks or keys, and the entries of the app are disabled. If the user logs out meanwhile, the question of section 13 appears under the dialog. They answer the dialog first and then see the question. If they chose a file, the window closes by itself once the note is written. On Linux the dialog is a window of its own, that of the desktop, and the window behind it takes no clicks or keys either.
 
 A test chooses entries and answers the dialog:
 
@@ -1685,12 +1685,12 @@ books/install.sh             # books/install.sh --remove takes it out of the men
 
 `install.sh` needs no administrator. It writes one file, `~/.local/share/applications/com.example.books.desktop`, which names the app where it lies, so run it again after you move the folder. A new version goes over the old folder and keeps its place in the menu. `ichor.app.resource` finds the files of the app in `resources` beside the program.
 
-**The archive does not hold the system's own libraries.** The app needs glibc 2.34 or newer, `libX11`, `libXcursor`, `libXrandr`, `libxkbcommon`, the Vulkan loader `libvulkan`, and a Vulkan driver, for which most systems have Mesa. A new desktop of Ubuntu, Debian or Fedora comes with all of them. `install.sh` says which libraries are missing. On a small system, install them yourself:
+**The archive does not hold the system's own libraries.** The app needs glibc 2.34 or newer, `libX11`, `libXcursor`, `libXi`, `libXrandr`, `libxkbcommon`, the Vulkan loader `libvulkan`, and a Vulkan driver, for which most systems have Mesa. A new desktop of Ubuntu, Debian or Fedora comes with all of them. `install.sh` says which libraries are missing. On a small system, install them yourself:
 
 | System | Command |
 |---|---|
-| Debian, Ubuntu | `sudo apt install libx11-6 libxcursor1 libxrandr2 libxkbcommon0 libvulkan1 mesa-vulkan-drivers` |
-| Fedora | `sudo dnf install libX11 libXcursor libXrandr libxkbcommon vulkan-loader mesa-vulkan-drivers` |
+| Debian, Ubuntu | `sudo apt install libx11-6 libxcursor1 libxi6 libxrandr2 libxkbcommon0 libvulkan1 mesa-vulkan-drivers` |
+| Fedora | `sudo dnf install libX11 libXcursor libXi libXrandr libxkbcommon vulkan-loader mesa-vulkan-drivers` |
 
 We built the app of this guide on Debian 13 and started it from its menu entry on Ubuntu 22.04, Debian 12 and Fedora 45, in containers that share an X server and draw without a graphics card. It runs on the kind of processor that you build on. Systems with another C library, such as Alpine, cannot start it. The menu does not offer the app for files yet, so `opens` below is for macOS only.
 

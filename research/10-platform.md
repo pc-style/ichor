@@ -332,6 +332,28 @@ So does a session from a Mac (verified, `lab/platform_mac/replay_tests.blood`). 
 - `Xft.dpi` sets the scale, also while a program runs. Without a window manager the window takes the keyboard itself.
 - `xdotool type` loses letters that the layout lacks, because it changes the layout for each. `xdotool getwindowgeometry` is wrong by the title bar under openbox, so aim with `mousemove --window`.
 
+## The Linux desktop over D-Bus
+
+`pkg/dbus` has the messages of D-Bus in Blood, and `x11_bus.blood` the socket, which `x_wait` listens to beside the X server. A program asks the portal, `xdg-desktop-portal`, and so works with any desktop that has one. Tried with `dbus-daemon` 1.16, the portal 1.20.3 and its GTK dialogs 1.15.3 under openbox. The dialogs of GNOME and KDE were not tried.
+
+- **Every type survives the way through the daemon.** `busctl` sent `lab/platform_bus` one value of each and got the same back, also a text of 100 kB. A type with a letter of two bytes, which another program can send, used to stop ours; random damage in a test found that.
+- **The first picture has the right look.** The answer of the portal was there before the program asked in 20 of 20 starts. The wait ends after 100 ms, also with a bus that never answers. When no program had used the portal yet, it took longer to start than that, and the program opened light and turned dark. Changes of light, contrast and animations arrive once each.
+- **A bus that is missing, ends or sends nonsense** leaves a program that runs, looks light, and uses no measurable CPU time.
+- **Saving never replaces a file unasked.** The portal asks that only for the name that was typed. "one" becomes `one.txt` here, so if that exists, the dialog opens again with the full name, and then asks. It also opens again when the user types the path of a file that does not fit.
+- When the portal is killed under an open dialog, the program hears that the user cancelled, and the next dialog starts the portal again. When the window closes, its dialog goes.
+- Until the answer, the window behind takes no keys or clicks, as on macOS. It can be closed.
+- Portals before 2025 do not know `reduced-motion`. GNOME's switch for animations, `enable-animations`, is read as well. KDE's own setting is not.
+
+**Files dropped on a window** come over XDND (`x11_drop.blood`), tried with `lab/platform_drop` and the file manager PCManFM 1.4.0. The boxes show their outlines, and several files with a folder arrive together, with accents, spaces and `#` in their names. 8 of 8 drops arrived when the button was let go 30 ms after the last move. Escape, leaving the window, a modal and an open file dialog all keep the files away. When the file manager is killed while it drags, the outline goes. Text and links from Chrome are refused. If a box begins to take files while they already rest on it, they have to move once more, because the other program asks only then.
+
+**Precise scrolling** comes over XInput 2 (`x11_scroll.blood`). A device counts how far it scrolled, and says how much of that is one notch, which moves the content by 3 lines as before. Tried on Xorg 21.1.16 with its `inputtest` driver, which a script moves like a trackpad and a mouse. No real trackpad has been tried.
+
+- 200 steps of 1/40 notch end on the same picture as 5 notches of a wheel, in a list of 200,000 rows, and a single step of 1/24 notch already moves it.
+- The counts go on while the pointer is over other windows, so they are asked for whenever it enters. After 10 notches elsewhere, the next small step moves by that step only. Each device has counts of its own, so changing from the trackpad to the mouse loses nothing.
+- The server also sends a button for each full notch. Those carry a mark and are dropped. The wheel of `xdotool`, which has only buttons, still works.
+- X11 does not say when the fingers leave the trackpad. So there is no momentum, and a gesture that reaches the end of an inner list goes on in the one around it, which it does not on macOS.
+- The first step of a device that is plugged in while the pointer rests in the window is lost by design. That was not tried.
+
 ## What Wayland and Win32 would need
 
 All of this section is unverified.
