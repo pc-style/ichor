@@ -18,33 +18,34 @@ pub fn build(a: About, s: Option<Signing> = .None) -> str needs { std.sys.Fs, st
     for (at, inside) in [(app.clone(), app.clone()), (stage.clone(), new.clone())] {
         if is_there(at) && !is_ours(inside) { fail Stopped { why: "$at is there and this command did not make it. Move it away first" } }
     }
-    try {
-        // What a run that was interrupted left behind.
-        if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
-        let stopped: Option<str> = try {
+    in_stage(stage) {
+        try {
             // First, because a build takes long.
             let certificate: Option<str> = if s is .Some(who) { .Some(find_certificate(who)?) } else { .None }
             fill(a, new)?
             sign(new, certificate)?
             if s is .Some(who) { notarize(new, "$stage/${a.name}.zip", who)? }
+            if is_there(app) { std.sys.Fs.exchange(new, app)? } else { std.sys.Fs.rename(new, app)? }
             .None
         } catch {
             Stopped { why } => .Some(why)
             std.sys.IoError { kind, path, .. } => .Some("$path: $kind")
         }
-        if stopped is .Some(why) {
-            if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
-            fail Stopped { why }
-        }
-        if is_there(app) {
-            std.sys.Fs.exchange(new, app)?
-        } else { std.sys.Fs.rename(new, app)? }
-        std.sys.Fs.remove_tree(stage)?
-    } catch {
-        std.sys.IoError { kind, path, .. } => fail Stopped { why: "$path: $kind" }
-        Stopped { why } => fail Stopped { why }
-    }
+    }?
     app
+}
+
+/// Runs `work`, which fills the folder `stage`, moves what it made to its place at the end, and otherwise says why not.
+/// The folder is gone after that either way.
+fn in_stage(stage: str, work: () -> Option<str>) needs { std.sys.Fs } fails { Stopped } {
+    let stopped: Option<str> = try {
+        // What a run that was interrupted left behind.
+        if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
+        let why = work()
+        if is_there(stage) { std.sys.Fs.remove_tree(stage)? }
+        why
+    } catch { std.sys.IoError { kind, path, .. } => .Some("$path: $kind") }
+    if stopped is .Some(why) { fail Stopped { why } }
 }
 
 priv fn fill(a: About, new: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
@@ -52,14 +53,19 @@ priv fn fill(a: About, new: str) needs { std.sys.Fs, std.sys.Process } fails { S
     std.sys.Fs.make_dir_all("$new/Contents/MacOS")?
     // First, so that the folder counts as ours even if nothing else gets there.
     std.sys.Fs.write("$new/Contents/Info.plist", std.bytes.of_str(info_plist(a)))?
+    copy_files(a, resources)?
+    if a.icon is .Some(p) { icon("./$p", new)? }
+    // After the icon, because this takes the longest and a bad picture should not wait for it.
+    run("blood", ["build", "--release", "--lto", "full", a.entry.clone(), "-o", "$new/Contents/MacOS/${a.name}"], .Inherit)?
+}
+
+/// Puts the files of the app where `ichor.app.resource` finds them.
+fn copy_files(a: About, resources: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(resources)?
     for p in a.files {
         std.sys.Fs.make_dir_all(folder_of("$resources/$p"))?
         let _ = std.sys.Fs.copy_file_with(p, "$resources/$p", std.sys.CopyOptions {})?
     }
-    if a.icon is .Some(p) { icon("./$p", new)? }
-    // After the icon, because this takes the longest and a bad picture should not wait for it.
-    run("blood", ["build", "--release", "--lto", "full", a.entry.clone(), "-o", "$new/Contents/MacOS/${a.name}"], .Inherit)?
 }
 
 /// Has macOS make its icon file, which holds the picture at ten sizes.
