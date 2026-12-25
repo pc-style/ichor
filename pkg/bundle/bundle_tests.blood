@@ -37,7 +37,7 @@ layer Noted: Tape {
 /// Runs no tool. It writes the file that the tool would write, so that a missing folder shows.
 layer Tools: std.sys.Process needs { Tape, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let tool = if cmd.program == "xcrun" && cmd.args[0] == "notarytool" { cmd.args[1].clone() } else if cmd.program == "xcrun" { cmd.args[0].clone() } else { cmd.program.clone() }
+        let tool = if cmd.program == "xcrun" && cmd.args[0] == "notarytool" || cmd.program == "env" { cmd.args[1].clone() } else if cmd.program == "xcrun" { cmd.args[0].clone() } else { cmd.program.clone() }
         // A bar between arguments, so that one with a space in it differs from two.
         let broken = Tape.note("${cmd.program}|${std.text.join(cmd.args, "|")}", tool)
         // Like the real ones, a tool that was told who signs says so in its complaint.
@@ -46,7 +46,7 @@ layer Tools: std.sys.Process needs { Tape, std.sys.Fs } {
         let last = cmd.args[cmd.args.len() - 1].clone()
         if tool == "ditto" { let _ = std.sys.Fs.stat("${cmd.args[4]}/Contents/signed")? }
         let writes: Option<str> = match tool {
-            "security" | "submit" | "log" => .None
+            "security" | "submit" | "log" | "chmod" => .None
             "codesign" => .Some("$last/Contents/signed")
             "stapler" => .Some("$last/Contents/stapled")
             _ => .Some(last)
@@ -332,5 +332,69 @@ test "a mistake after the folder is refused before anything runs, and not repeat
         }
         assert why_not(BOOKS, ["--certificate", ONE])? == "--certificate goes with --notarize. Without it, the app is signed for this Mac only"
         assert Tape.commands().is_empty()
+    }
+}
+
+/// What the command says on Linux when it packs nothing, or "" if it did.
+fn why_not_packed(json: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    project(json)?
+    try {
+        let _ = ichor.bundle.pack(ichor.bundle.read("app/bundle.json")?, "x86_64")?
+        ""
+    } catch { ichor.bundle.Stopped { why } => why }
+}
+
+test "an archive for Linux holds the program, its files, its icon, a menu entry and a script" {
+    provide { std.sys.MemFs, Noted, Tools } {
+        assert why_not_packed(ALL)? == ""
+        let new = "./.books.ichor-pack"
+        ichor.testing.golden(std.text.join(Tape.commands(), "\n"), """
+            chmod|755|$new/books/install.sh
+            env|BLOOD_NO_RELR=1|blood|build|--release|--lto|full|books.main|-o|$new/books/books
+            tar|--create|--gzip|--owner=0|--group=0|--numeric-owner|--mode=u+w,go-w,a+rX|--sort=name|-C|$new|books|--file|$new/books-1.0.2-linux-x86_64.tar.gz
+            """)
+        assert names(".")? == "LICENSE app art books-1.0.2-linux-x86_64.tar.gz fonts"
+        // A new one takes its place only when it is whole.
+        for tool in ["chmod", "blood", "tar"] {
+            std.sys.Fs.write("books-1.0.2-linux-x86_64.tar.gz", std.bytes.of_str("before"))?
+            Tape.break_tool(tool)
+            assert why_not_packed(ALL)? == "$tool failed: it broke"
+            assert std.sys.Fs.read_text("books-1.0.2-linux-x86_64.tar.gz")? == "before"
+            assert names(".")? == "LICENSE app art books-1.0.2-linux-x86_64.tar.gz fonts"
+        }
+        assert why_not_packed(BOOKS.replace("example.books", "example.-b"))? == "on Linux the last word of the id names the program, so \"-b\" cannot begin with a hyphen"
+    }
+}
+
+/// Runs the script in a folder with a menu of its own, and returns whether it went well.
+fn install(dir: str, folder: str, arg: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("env")
+    for word in ["XDG_DATA_HOME=$dir/data", "sh", "$dir/$folder/install.sh", arg.clone()] { c.args.push(word.clone()) }
+    std.sys.Process.run_status(c)?.status == (std.sys.Exit.Code { code: 0 })
+}
+
+test "the script of an archive puts the app into the menu from where it lies, and takes it out again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        std.test.with_temp_dir("pack") { dir =>
+            let a = ichor.bundle.About { name: "Tom & Ann's \\ Books", id: "com.example.long-name-of-books", version: "1.0", entry: "books.main", icon: .Some("icon.png") }
+            for folder in ["my apps", "50%"] {
+                std.sys.Fs.make_dir_all("$dir/$folder")?
+                std.sys.Fs.write("$dir/$folder/${a.id}.desktop", std.bytes.of_str(ichor.bundle.menu_entry(a, "long-name-of-books")))?
+                std.sys.Fs.write("$dir/$folder/install.sh", std.bytes.of_str(ichor.bundle.install_script(a, "long-name-of-books")))?
+            }
+            let entry = "$dir/data/applications/${a.id}.desktop"
+            assert !install(dir, "50%", "")? && !std.sys.Fs.exists(entry)?
+            assert install(dir, "my apps", "")?
+            ichor.testing.golden(std.sys.Fs.read_text(entry)?, """
+                [Desktop Entry]
+                Type=Application
+                Name=Tom & Ann's \\\\ Books
+                StartupWMClass=long-name-of-bo
+                Exec="$dir/my apps/long-name-of-books"
+                Icon=$dir/my apps/${a.id}.png
+
+                """)
+            assert install(dir, "my apps", "--remove")? && !std.sys.Fs.exists(entry)?
+        }?
     }
 }

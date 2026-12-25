@@ -1,0 +1,82 @@
+namespace ichor.bundle
+
+/// Packs the program for Linux and returns the path of the archive. In it is one folder, with the program, its files, its
+/// icon, an entry for the menu of the desktop, and a script that puts the entry there. `cpu` is part of the name.
+///
+/// The last word of the id names the folder and the program, because names in a shell have no spaces.
+pub fn pack(a: About, cpu: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Stopped } {
+    let program = program_of(a)
+    if program.starts_with("-") { fail Stopped { why: "on Linux the last word of the id names the program, so \"$program\" cannot begin with a hyphen" } }
+    for p in a.files { check_file(p)? }
+    if a.icon is .Some(p) { check_file(p)? }
+    let name = "$program-${a.version}-linux-$cpu.tar.gz"
+    let stage = "./.$program.ichor-pack"
+    in_stage(stage) {
+        try {
+            fill_folder(a, program, "$stage/$program")?
+            // For everybody, and without the name of the user who packs it.
+            run("tar", ["--create", "--gzip", "--owner=0", "--group=0", "--numeric-owner", "--mode=u+w,go-w,a+rX", "--sort=name", "-C", stage.clone(), program.clone(), "--file", "$stage/$name"], .Capture)?
+            std.sys.Fs.rename("$stage/$name", "./$name")?
+            .None
+        } catch {
+            Stopped { why } => .Some(why)
+            std.sys.IoError { kind, path, .. } => .Some("$path: $kind")
+        }
+    }?
+    "./$name"
+}
+
+priv fn program_of(a: About) -> str { a.id.split(".")[std.text.count(a.id, ".")].clone() }
+
+priv fn fill_folder(a: About, program: str, folder: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    copy_files(a, "$folder/resources")?
+    if a.icon is .Some(p) { let _ = std.sys.Fs.copy_file_with(p, "$folder/${a.id}.png", std.sys.CopyOptions {})? }
+    std.sys.Fs.write("$folder/${a.id}.desktop", std.bytes.of_str(menu_entry(a, program)))?
+    let script = "$folder/install.sh"
+    std.sys.Fs.write(script, std.bytes.of_str(install_script(a, program)))?
+    run("chmod", ["755", script.clone()], .Capture)?
+    // Last, because it takes the longest. Without the variable, a program that is built on a new system does not start on
+    // one with a glibc before 2.36, such as Ubuntu 22.04.
+    run("env", ["BLOOD_NO_RELR=1", "blood", "build", "--release", "--lto", "full", a.entry.clone(), "-o", "$folder/$program"], .Inherit)?
+}
+
+/// What a desktop wants to know of the app. It is for a system that has the program on its PATH and the icon among its
+/// own. The script names both by where they are.
+fn menu_entry(a: About, program: str) -> str {
+    // The desktop ties a window to its entry by the name of the program, of which Linux tells 15 bytes.
+    let window = if program.len() > 15 { program[..15].clone() } else { program.clone() }
+    let icon = if a.icon.is_some() { "Icon=${a.id}\n" } else { "" }
+    "[Desktop Entry]\nType=Application\nName=${a.name.replace("\\", "\\\\")}\nExec=$program\n${icon}StartupWMClass=$window\n"
+}
+
+/// Only the id and the program go into it, which are letters, digits, dots and hyphens.
+fn install_script(a: About, program: str) -> str {
+    let icon = if a.icon.is_some() { "\n    echo \"Icon=$$here/${a.id}.png\"" } else { "" }
+    """
+    #!/bin/sh
+    # Puts the app into the menu of your desktop. It stays in this folder, so run this again after you move the folder.
+    # With --remove it takes the app out of the menu.
+    set -e
+    here=$$(cd "$$(dirname "$$0")" && pwd)
+    entry=$${XDG_DATA_HOME:-$$HOME/.local/share}/applications/${a.id}.desktop
+    if [ "$$1" = --remove ]; then
+        rm -f "$$entry"
+        echo "The app is not in the menu any more. You can delete this folder now."
+        exit
+    fi
+    case $$here in *['"`$$\\%']*)
+        echo 'Move this folder first. The menu cannot take a path with one of " ` $$ \\ % in it.' >&2
+        exit 1
+    esac
+    if ldd "$$here/$program" | grep "not found"; then
+        echo "The app does not start before you install the libraries above." >&2
+    fi
+    mkdir -p "$$(dirname "$$entry")"
+    {
+        grep -v -e "^Exec=" -e "^Icon=" "$$here/${a.id}.desktop"
+        echo "Exec=\\"$$here/$program\\""$icon
+    } > "$$entry"
+    echo "The app is in the menu now."
+
+    """
+}
