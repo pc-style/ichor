@@ -1,0 +1,158 @@
+/// The dialogs about files, which the portal shows. Each is an object on the bus, and says with a signal what the user
+/// chose. Without a portal a dialog answers at once, as if the user had cancelled it.
+namespace ichor.platform
+
+/// A dialog that is open, or that the portal is about to open.
+priv struct XDialog {
+    id: ichor.event.WindowId
+    asks: ichor.event.FileDialog
+    /// The serial of our call.
+    call: u32
+    /// The object for this dialog and the portal that has it, once that has answered the call.
+    handle: str = ""
+    portal: str = ""
+    /// The program took it back before that.
+    gone: bool = false
+}
+
+priv const PORTAL_FILES: str = "org.freedesktop.portal.FileChooser"
+priv const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
+
+/// Takes the dialog of a window away if it has one, and opens the new one.
+priv fn x_set_file_dialog(mut s: XState, id: ichor.event.WindowId, dialog: Option<ichor.event.FileDialog>) needs { Xlib } {
+    s.windows[id.slot].answered = false
+    for d in mut s.dialogs {
+        if d.id != id || d.gone { continue }
+        d.gone = true
+        if d.handle != "" { let _ = s.bus.bus.call(PORTAL, d.handle, PORTAL_REQUEST, "Close", []) }
+    }
+    // One whose object we do not know yet is closed when we do.
+    s.dialogs.retain({ d => !d.gone || d.handle == "" })
+    if dialog is .Some(asks) { x_ask_files(mut s, id, asks) } else { bus_write(mut s.bus) }
+}
+
+priv fn x_ask_files(mut s: XState, id: ichor.event.WindowId, asks: ichor.event.FileDialog) needs { Xlib } {
+    if s.bus.fd < 0 { return x_answer_files(mut s, id, []) }
+    let window = s.windows[id.slot].window
+    // In the title of the dialog stands the name of the window, which is in the language of the program.
+    let title = if x_property(s, window, s.atoms.name, false) is .Some((_, bytes)) { std.text.from_utf8_lossy(bytes) } else { "" }
+    let how = if asks is .Save { .. } { "SaveFile" } else { "OpenFile" }
+    let call = s.bus.bus.call(PORTAL, PORTAL_PATH, PORTAL_FILES, how, [.Str("x11:${hex(window)}"), .Str(title), file_options(asks)])
+    s.dialogs.push(XDialog { id, asks: asks.clone(), call })
+    bus_write(mut s.bus)
+}
+
+priv fn x_answer_files(mut s: XState, id: ichor.event.WindowId, move paths: Vec<str>) needs { Xlib } {
+    if !slots_has(s.slots, id) { return }
+    s.windows[id.slot].answered = true
+    x_tell(mut s, id.slot.to_u64(), .Files(move paths))
+}
+
+/// A message that may be about a dialog.
+priv fn x_hear_files(mut s: XState, m: ichor.dbus.Message) needs { Xlib } {
+    let mine = std.slice.find_index(s.dialogs, { d => if m.kind is .Signal { d.handle != "" && m.path == d.handle && m.from == d.portal } else { m.answers == d.call } })
+    let .Some(i) = mine else { return }
+    if m.kind is .Answer && m.body.len() > 0 && m.body[0] is .Path(handle) {
+        if s.dialogs[i].gone { let _ = s.bus.bus.call(PORTAL, handle, PORTAL_REQUEST, "Close", []) } else {
+            s.dialogs[i].handle = handle.clone()
+            s.dialogs[i].portal = m.from.clone()
+            return
+        }
+    }
+    let d = s.dialogs.remove(i) ?? return
+    if d.gone { return }
+    let paths = file_answer(m)
+    // The portal lets the user name files that do not fit, and asks whether to replace a file only for the name that
+    // was typed, without the ending that it gets here. So the user is asked again.
+    let whole: Vec<str> = []
+    let again = false
+    for p in paths {
+        let full = d.asks.completed(p)
+        if !d.asks.takes(p) || full != p && x_exists(full) { again = true }
+        whole.push(full)
+    }
+    if !again { x_answer_files(mut s, d.id, whole) } else if slots_has(s.slots, d.id) {
+        x_ask_files(mut s, d.id, match d.asks { .Save { types, .. } => .Save { suggest: whole[0].clone(), types: types.clone() }, _ => d.asks.clone() })
+    }
+}
+
+/// Whether a window has a dialog.
+priv fn x_asks(s: XState, i: u64) -> bool { s.dialogs.any({ d => !d.gone && d.id.slot.to_u64() == i }) }
+
+/// The portal is gone, and no dialog of it will answer.
+priv fn x_lose_files(mut s: XState) needs { Xlib } {
+    for d in std.mem.take(mut s.dialogs) { if !d.gone { x_answer_files(mut s, d.id, []) } }
+}
+
+priv fn x_exists(path: str) -> bool needs { Xlib } {
+    let name = std.bytes.of_str(path)
+    let text: Vec<u8> = []
+    text.push_bytes(name)
+    text.push(0)
+    Xlib.access(text, 0) == 0
+}
+
+priv fn hex(n: u64) -> str {
+    let digit = "0123456789abcdef"[n % 16..n % 16 + 1].clone()
+    if n < 16 { digit } else { "${hex(n / 16)}$digit" }
+}
+
+/// What the portal is told about a dialog.
+fn file_options(asks: ichor.event.FileDialog) -> ichor.dbus.Value {
+    let all: Vec<(str, ichor.dbus.Value)> = []
+    let types: Vec<str> = []
+    match asks {
+        .Open { many, folders, types: t } => {
+            all.push(("multiple", .Bool(many)))
+            all.push(("directory", .Bool(folders)))
+            // Every folder fits.
+            if !folders { types = t.clone() }
+        }
+        .Save { suggest, types: t } => {
+            let (folder, name) = ichor.event.split_path(asks.completed(suggest))
+            all.push(("current_name", .Str(name)))
+            if folder.starts_with("/") {
+                let bytes: Vec<ichor.dbus.Value> = []
+                for b in std.bytes.of_str("$folder\0") { bytes.push(.Byte(b)) }
+                all.push(("current_folder", .List { of: "y", items: bytes }))
+            }
+            types = t.clone()
+        }
+    }
+    if !types.is_empty() {
+        let (name, patterns): (str, Vec<ichor.dbus.Value>) = ("", [])
+        for t in types {
+            name.push(if name.is_empty() { "." } else { ", ." })
+            name.push(t)
+            // Patterns tell capitals from small letters.
+            let pattern = "*."
+            for c in t.chars() {
+                let one = ""
+                one.push_char(c)
+                pattern.push("[${one.lower()}${one.upper()}]")
+            }
+            patterns.push(.Struct([.U32(0), .Str(pattern)]))
+        }
+        all.push(("filters", .List { of: "(sa(us))", items: [.Struct([.Str(name), .List { of: "(us)", items: patterns }])] }))
+    }
+    ichor.dbus.options(move all)
+}
+
+/// The paths that the user chose, or none. The portal's number for that is 0.
+fn file_answer(m: ichor.dbus.Message) -> Vec<str> {
+    let paths: Vec<str> = []
+    if m.kind is .Signal && m.body.len() == 2 && m.body[0] is .U32(0) && m.body[1].at("uris") is .Some(.List { items, .. }) {
+        for i in items { if i is .Str(uri) && file_path(uri) is .Some(path) { paths.push(path) } }
+    }
+    paths
+}
+
+/// The path that an address such as "file:///home/me/a%20b" names. A host, which some programs write, is this one.
+fn file_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest = uri[7..].clone()
+    let at = rest.find("/") ?? return .None
+    let path = ichor.dbus.unescaped(rest[at..]) ?? return .None
+    // A folder of its own ends without a slash on macOS too.
+    if path.len() > 1 && path.ends_with("/") { .Some(path[..path.len() - 1].clone()) } else { .Some(path) }
+}

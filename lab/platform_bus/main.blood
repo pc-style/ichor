@@ -1,0 +1,53 @@
+/// Takes the name `dev.ichor.Bus` and serves `/dev/ichor/Bus` until it is asked to `Stop`:
+///
+///     gdbus call --session -d dev.ichor.Bus -o /dev/ichor/Bus -m dev.ichor.Bus.Add 2 3
+///
+/// `Echo` gives back what it gets, and every `Add` also sends the signal `Added`.
+namespace lab.platform_bus
+
+priv const NAME: str = "dev.ichor.Bus"
+
+/// Answers one call. False for the last one.
+fn serve(mut bus: ichor.dbus.Bus, m: ichor.dbus.Message) -> bool needs { std.sys.Stdio } {
+    if m.kind is .Error { std.sys.Stdio.eprintln("refused: ${m.error}") }
+    if !(m.kind is .Call) { return true }
+    if m.interface != NAME {
+        bus.refuse(m, "org.freedesktop.DBus.Error.UnknownInterface", "There is no ${m.interface} here")
+        return true
+    }
+    if m.member == "Echo" { bus.answer(m, m.body.clone()) }
+    else if m.member == "Stop" {
+        bus.answer(m, [])
+        return false
+    } else if m.member == "Add" && m.body.len() == 2 && m.body[0] is .I32(a) && m.body[1] is .I32(b) {
+        bus.emit("/dev/ichor/Bus", NAME, "Added", [.I32(a.wrapping_add(b))])
+        bus.answer(m, [.I32(a.wrapping_add(b))])
+    } else { bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "There is no such ${m.member}") }
+    true
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.os.Errno } {
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? return
+    let path = ichor.dbus.socket_of(address) ?? return
+    provide { std.os.Libc } {
+        let fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move fd)
+        let bus = ichor.dbus.Bus.new()
+        let _ = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", [.Str(NAME), .U32(0)])
+        let on = true
+        while on && !bus.over {
+            let n = bus.output().len()
+            if n > 0 {
+                std.os.send_all(fd, bus.output()[..])?
+                bus.sent(n)
+            }
+            let part: [u8; 4096] = [0; 4096]
+            let got = std.os.recv(fd, mut part)?
+            if got == 0 { break }
+            bus.feed(part[0..got])
+            while bus.next() is .Some(m) { on = serve(mut bus, m) && on }
+        }
+        std.os.send_all(fd, bus.output()[..])?
+        std.sys.Stdio.eprintln("it was ${bus.name}")
+    }
+}
