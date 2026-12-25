@@ -1,0 +1,542 @@
+/// The Direct3D 11 renderer, for Windows. It draws what `ichor.render.CpuRenderer` draws, from the same scene and draw list.
+///
+/// The driver keeps the frames apart that the GPU still draws: a buffer that is filled again gets new memory from it, and
+/// an object that nobody holds any more goes once the GPU is done with it.
+namespace ichor.direct3d
+
+/// Why Direct3D refused.
+@derive(Eq, Show)
+pub struct DirectError { pub reason: str }
+
+// The registers in `pkg/render/shaders.hlsl`, one per array of the scene, and one for the texture of a batch.
+priv const DX_SLOTS: u64 = 0
+priv const DX_SCOPES: u64 = 1
+priv const DX_CLIPS: u64 = 2
+priv const DX_GRADIENTS: u64 = 3
+priv const DX_STOPS: u64 = 4
+priv const DX_SHADOWS: u64 = 5
+priv const DX_QUADS: u64 = 6
+priv const DX_IMAGES: u64 = 7
+priv const DX_GLYPHS: u64 = 8
+priv const DX_OUTLINES: u64 = 9
+priv const DX_PATCHES: u64 = 10
+priv const DX_COVERAGE: u64 = 11
+priv const DX_ARRAYS: u64 = 12
+priv const DX_PAGE: u64 = 12
+
+// Direct3D's own numbers.
+priv const DX_R8: u32 = 61
+priv const DX_RGBA8: u32 = 28
+priv const DX_BGRA8: u32 = 87
+priv const DX_READ: u32 = 8
+priv const DX_DRAWN_TO: u32 = 32
+priv const DX_CONSTANTS: u32 = 4
+/// Shader model 5.
+priv const DX_LEVEL_11: u32 = 0xb000
+/// Milliseconds to wait for a picture of the window. A window that nobody sees may never give one back.
+priv const DX_PATIENCE: u32 = 200
+
+/// `PassBuffer` in the shaders.
+@repr(C) @derive(Copy)
+priv struct DrawInfo { x: f32, y: f32, w: f32, h: f32, scale: f32, first: u32 = 0, origin_x: f32 = 0.0, origin_y: f32 = 0.0 }
+
+@derive(Copy)
+priv struct DirectBuffer { buffer: u64 = 0, view: u64 = 0, size: u64 = 0 }
+
+/// A texture with what it takes to read it, and for one that is drawn into also to do that.
+@derive(Copy)
+priv struct DirectTexture { texture: u64 = 0, view: u64 = 0, target: u64 = 0, w: u32 = 0, h: u32 = 0 }
+
+/// The shaders of one kind of batch.
+@derive(Copy)
+priv struct DirectPipe { vertex: u64 = 0, pixel: u64 = 0 }
+@derive(Copy)
+priv struct DirectPipes {
+    plains: DirectPipe = DirectPipe {}, shadows: DirectPipe = DirectPipe {}, quads: DirectPipe = DirectPipe {}, outlines: DirectPipe = DirectPipe {}
+    images: DirectPipe = DirectPipe {}, glyphs: DirectPipe = DirectPipe {}, direct: DirectPipe = DirectPipe {}, group: DirectPipe = DirectPipe {}
+}
+
+/// Memory for what a call points to. The first 64 bytes are for what it answers.
+priv const DX_ROOM: u64 = 1024
+
+/// Owns every GPU object. Give it back with `release`.
+pub linear struct DirectRenderer {
+    priv room: u64
+    priv device: u64
+    priv context: u64
+    /// Every shader that was made.
+    priv shaders: Vec<u64>
+    priv pipes: DirectPipes
+    priv blend: u64
+    priv raster: u64
+    priv constants: u64
+    priv buffers: Vec<DirectBuffer>
+    priv textures: Map<ichor.scene.TextureId, DirectTexture>
+    /// By group id. They only grow, and are kept for the next frame.
+    priv layers: Vec<DirectTexture>
+    /// The window, the pictures that it and the GPU pass to each other, and the one to draw into.
+    priv window: u64
+    priv chain: u64
+    priv picture: DirectTexture
+    /// Is set when the window can take another frame, or 0.
+    priv ready: u64
+    /// Nanoseconds that the last `present` waited for that.
+    priv waited: u64
+}
+
+/// Finds a GPU and gets it ready to draw. Without one, Windows draws on the CPU.
+pub fn DirectRenderer.new() -> DirectRenderer needs { DirectCalls } fails { DirectError } {
+    let r = DirectRenderer {
+        room: DirectCalls.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(DX_ROOM)), device: 0, context: 0, shaders: [], pipes: DirectPipes {}, blend: 0, raster: 0, constants: 0
+        buffers: [DirectBuffer {} for _ in 0..DX_ARRAYS], textures: Map.new<ichor.scene.TextureId, DirectTexture>(), layers: [], window: 0, chain: 0, picture: DirectTexture {}, ready: 0, waited: 0
+    }
+    let done = try r.set_up()
+    if move done is .Err(e) {
+        DirectRenderer.release(move r)
+        fail e
+    }
+    r
+}
+
+/// Frees everything.
+pub fn DirectRenderer.release(move r: DirectRenderer) needs { DirectCalls } {
+    r.drop_window()
+    for b in r.buffers {
+        drop_object(b.view)
+        drop_object(b.buffer)
+    }
+    r.textures.for_each() { _, t => drop_texture(t) }
+    for t in r.layers { drop_texture(t) }
+    for s in r.shaders { drop_object(s) }
+    for o in [r.blend, r.raster, r.constants, r.context, r.device] { drop_object(o) }
+    DirectCalls.free(r.room)
+    let DirectRenderer { .. } = move r
+}
+
+/// Calls function `index` of `object`.
+priv fn com_do(object: u64, index: u32, args: [u64; 6]) -> u64 needs { DirectCalls } { DirectCalls.com(object, index, args) }
+
+/// Lets go of an object, if there is one.
+priv fn drop_object(object: u64) needs { DirectCalls } { if object != 0 { let _ = com_do(object, RELEASE, [0; 6]) } }
+
+priv fn drop_texture(t: DirectTexture) needs { DirectCalls } {
+    drop_object(t.target)
+    drop_object(t.view)
+    drop_object(t.texture)
+}
+
+/// Fails unless `code`, of which only the low half counts, says that all went well.
+priv fn direct_done(code: u64, what: str) fails { DirectError } {
+    let low = (code & 0xffff_ffff).to_u32()
+    if low < 0x8000_0000 { return }
+    let why = match low {
+        0x8007_000E => "out of memory"
+        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 => "the GPU stopped working"
+        _ => "error $low"
+    }
+    fail DirectError { reason: "Direct3D could not $what: $why" }
+}
+
+/// Where `words` lie for the next call.
+priv fn DirectRenderer.put(r: DirectRenderer, words: [u32]) -> u64 needs { DirectCalls } requires words.len() * 4 <= DX_ROOM - 64 {
+    DirectCalls.put_words(r.room + 64, words, std.ffi.CSize.from_u64(words.len() * 4))
+    r.room + 64
+}
+
+/// Calls a function whose answer is an object, for which `args` has the address of the room in its place.
+priv fn DirectRenderer.make(r: DirectRenderer, object: u64, index: u32, args: [u64; 6], what: str) -> u64 needs { DirectCalls } fails { DirectError } {
+    direct_done(com_do(object, index, args), what)?
+    r.answer()
+}
+
+priv fn DirectRenderer.answer(r: DirectRenderer) -> u64 needs { DirectCalls } {
+    let out: u64 = 0
+    DirectCalls.take_word(mut out, r.room, std.ffi.CSize.from_u64(8))
+    out
+}
+
+priv fn DirectRenderer.set_up(mut r: DirectRenderer) needs { DirectCalls } fails { DirectError } {
+    // Reading this address is also what makes the linker keep the function.
+    if r.room == 0 || DirectCalls.com_addr().is_null() { fail DirectError { reason: "out of memory" } }
+    let level: u32 = 0
+    // The GPU that has the display, and then the part of Windows that draws on the CPU. 0x20 lets it draw BGRA.
+    let code = DirectCalls.create_device(0, 1, 0, 0x20, 0, 0, 7, mut r.device, mut level, mut r.context)
+    if code < 0 || level < DX_LEVEL_11 {
+        for o in [r.context, r.device] { drop_object(o) }
+        r.context = 0
+        r.device = 0
+        let code = DirectCalls.create_device(0, 5, 0, 0x20, 0, 0, 7, mut r.device, mut level, mut r.context)
+        if code < 0 || level < DX_LEVEL_11 { fail DirectError { reason: "this machine has no Direct3D 11" } }
+    }
+    let slot = r.shader(NEW_VERTEX_SHADER, SLOT_VERTEX)?
+    let quad = r.shader(NEW_VERTEX_SHADER, QUAD_VERTEX)?
+    r.pipes.plains = DirectPipe { vertex: r.shader(NEW_VERTEX_SHADER, PLAIN_VERTEX)?, pixel: r.shader(NEW_PIXEL_SHADER, PLAIN_FRAGMENT)? }
+    r.pipes.shadows = DirectPipe { vertex: slot, pixel: r.shader(NEW_PIXEL_SHADER, SHADOW_FRAGMENT)? }
+    r.pipes.quads = DirectPipe { vertex: quad, pixel: r.shader(NEW_PIXEL_SHADER, QUAD_FRAGMENT)? }
+    r.pipes.outlines = DirectPipe { vertex: slot, pixel: r.shader(NEW_PIXEL_SHADER, OUTLINE_FRAGMENT)? }
+    r.pipes.images = DirectPipe { vertex: slot, pixel: r.shader(NEW_PIXEL_SHADER, IMAGE_FRAGMENT)? }
+    let glyph = r.shader(NEW_PIXEL_SHADER, GLYPH_FRAGMENT)?
+    r.pipes.glyphs = DirectPipe { vertex: r.shader(NEW_VERTEX_SHADER, GLYPH_VERTEX)?, pixel: glyph }
+    r.pipes.direct = DirectPipe { vertex: r.shader(NEW_VERTEX_SHADER, DIRECT_VERTEX)?, pixel: glyph }
+    r.pipes.group = DirectPipe { vertex: slot, pixel: r.shader(NEW_PIXEL_SHADER, GROUP_FRAGMENT)? }
+    // D3D11_BLEND_DESC: what is drawn, over what was there times the rest of its alpha.
+    let blend: [u32; 66] = [0; 66]
+    for (i, word) in [(2u64, 1u32), (3, 2), (4, 6), (5, 1), (6, 2), (7, 6), (8, 1), (9, 15)] { blend[i] = word }
+    r.blend = r.make(r.device, NEW_BLEND, [r.put(blend), r.room, 0, 0, 0, 0], "describe how to blend")?
+    // D3D11_RASTERIZER_DESC: filled, and seen from both sides.
+    r.raster = r.make(r.device, NEW_RASTER, [r.put([3, 1, 0, 0, 0, 0, 1, 0, 0, 0]), r.room, 0, 0, 0, 0], "describe how to fill")?
+    r.constants = r.new_buffer(std.mem.size_of<DrawInfo>(), DX_CONSTANTS, 0)?
+}
+
+priv fn DirectRenderer.shader(mut r: DirectRenderer, sort: u32, code: [u32]) -> u64 needs { DirectCalls } fails { DirectError } {
+    let at = DirectCalls.address_of_words(code, r.room, std.ffi.CSize.from_u64(0))
+    let made = r.make(r.device, sort, [at, code.len() * 4, 0, r.room, 0, 0], "make a shader")?
+    r.shaders.push(made)
+    made
+}
+
+/// A buffer that the CPU fills anew each time, for constants or for an array with rows of `stride` bytes.
+priv fn DirectRenderer.new_buffer(r: DirectRenderer, size: u64, use_as: u32, stride: u32) -> u64 needs { DirectCalls } fails { DirectError } {
+    let desc = r.put([size.to_u32(), 2, use_as, 0x1_0000, if stride > 0 { 0x40 } else { 0 }, stride])
+    r.make(r.device, NEW_BUFFER, [desc, 0, r.room, 0, 0, 0], "make a buffer of $size bytes")?
+}
+
+/// A texture that shaders can read, and that is drawn into if `drawn`.
+priv fn DirectRenderer.new_texture(r: DirectRenderer, format: u32, w: u32, h: u32, drawn: bool) -> DirectTexture needs { DirectCalls } fails { DirectError } {
+    let t = DirectTexture { w, h }
+    errdefer drop_texture(t)
+    t.texture = r.make(r.device, NEW_TEXTURE, [r.put([w, h, 1, 1, format, 1, 0, 0, if drawn { DX_READ | DX_DRAWN_TO } else { DX_READ }, 0, 0]), 0, r.room, 0, 0, 0], "make a texture of $w by $h pixels")?
+    t.view = r.make(r.device, NEW_VIEW, [t.texture, 0, r.room, 0, 0, 0], "look at a texture")?
+    if drawn { t.target = r.make(r.device, NEW_TARGET, [t.texture, 0, r.room, 0, 0, 0], "draw into a texture")? }
+    t
+}
+
+// The arrays of a frame.
+
+/// Memory for `bytes` of one array, and that number as C takes it. `close` gives it to the GPU.
+priv fn DirectRenderer.open(mut r: DirectRenderer, which: u64, bytes: u64, stride: u64) -> (u64, std.ffi.CSize) needs { DirectCalls } fails { DirectError } {
+    let old = r.buffers[which]
+    if old.size < bytes || old.size == 0 {
+        // Whole rows.
+        let size = (std.num.max(bytes + bytes / 2, 4096) + stride - 1) / stride * stride
+        let new = DirectBuffer { size }
+        errdefer drop_object(new.buffer)
+        new.buffer = r.new_buffer(size, DX_READ, stride.to_u32())?
+        new.view = r.make(r.device, NEW_VIEW, [new.buffer, 0, r.room, 0, 0, 0], "look at a buffer")?
+        r.buffers[which] = new
+        drop_object(old.view)
+        drop_object(old.buffer)
+    }
+    (r.map(r.buffers[which].buffer)?, std.ffi.CSize.from_u64(bytes))
+}
+
+/// New memory for all of a buffer.
+priv fn DirectRenderer.map(r: DirectRenderer, buffer: u64) -> u64 needs { DirectCalls } fails { DirectError } {
+    r.make(r.context, MAP, [buffer, 0, 4, 0, r.room, 0], "fill a buffer")?
+}
+
+priv fn DirectRenderer.close(r: DirectRenderer, which: u64) needs { DirectCalls } { let _ = com_do(r.context, UNMAP, [r.buffers[which].buffer, 0, 0, 0, 0, 0]) }
+
+priv fn DirectRenderer.upload(mut r: DirectRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList) needs { DirectCalls } fails { DirectError } {
+    let row = std.mem.size_of<ichor.scene.Slot>()
+    let (at, n) = r.open(DX_SLOTS, d.slots.len() * row, row)?
+    DirectCalls.put_slots(at, d.slots, n)
+    r.close(DX_SLOTS)
+    let row = std.mem.size_of<ichor.scene.ScopeRow>()
+    let (at, n) = r.open(DX_SCOPES, d.scopes.len() * row, row)?
+    DirectCalls.put_scopes(at, d.scopes, n)
+    r.close(DX_SCOPES)
+    let row = std.mem.size_of<ichor.scene.Clip>()
+    let (at, n) = r.open(DX_CLIPS, s.clips.len() * row, row)?
+    DirectCalls.put_clips(at, s.clips, n)
+    r.close(DX_CLIPS)
+    let row = std.mem.size_of<ichor.scene.Gradient>()
+    let (at, n) = r.open(DX_GRADIENTS, s.gradients.len() * row, row)?
+    DirectCalls.put_gradients(at, s.gradients, n)
+    r.close(DX_GRADIENTS)
+    let row = std.mem.size_of<ichor.scene.MixedStop>()
+    let (at, n) = r.open(DX_STOPS, s.stops.len() * row, row)?
+    DirectCalls.put_stops(at, s.stops, n)
+    r.close(DX_STOPS)
+    let row = std.mem.size_of<ichor.scene.Shadow>()
+    let (at, n) = r.open(DX_SHADOWS, s.shadows.len() * row, row)?
+    DirectCalls.put_shadows(at, s.shadows, n)
+    r.close(DX_SHADOWS)
+    let row = std.mem.size_of<ichor.scene.Quad>()
+    let (at, n) = r.open(DX_QUADS, s.quads.len() * row, row)?
+    DirectCalls.put_quads(at, s.quads, n)
+    r.close(DX_QUADS)
+    let row = std.mem.size_of<ichor.scene.Image>()
+    let (at, n) = r.open(DX_IMAGES, s.images.len() * row, row)?
+    DirectCalls.put_images(at, s.images, n)
+    r.close(DX_IMAGES)
+    let row = std.mem.size_of<ichor.scene.Glyph>()
+    let (at, n) = r.open(DX_GLYPHS, s.glyphs.len() * row, row)?
+    DirectCalls.put_glyphs(at, s.glyphs, n)
+    r.close(DX_GLYPHS)
+    let row = std.mem.size_of<ichor.scene.Outline>()
+    let (at, n) = r.open(DX_OUTLINES, s.outlines.len() * row, row)?
+    DirectCalls.put_outlines(at, s.outlines, n)
+    r.close(DX_OUTLINES)
+    let row = std.mem.size_of<ichor.scene.Patch>()
+    let (at, n) = r.open(DX_PATCHES, d.patches.len() * row, row)?
+    DirectCalls.put_patches(at, d.patches, n)
+    r.close(DX_PATCHES)
+    // Read as words of four bytes.
+    let (at, n) = r.open(DX_COVERAGE, d.coverage.len(), 4)?
+    DirectCalls.put_bytes(at, d.coverage, n)
+    r.close(DX_COVERAGE)
+}
+
+/// Applies the texture changes. After a failure they can all be applied again: each new texture takes the place of the one
+/// with its name.
+priv fn DirectRenderer.update(mut r: DirectRenderer, u: ichor.scene.TextureUpdates) needs { DirectCalls } fails { DirectError } {
+    let bytes = DirectCalls.address_of(u.bytes, r.room, std.ffi.CSize.from_u64(0))
+    for change in u.changes {
+        match change {
+            .Create { id, width, height } => {
+                let size: u64 = if id.kind() == .MaskPage { 1 } else { 4 }
+                let t = r.new_texture(if size == 1 { DX_R8 } else { DX_RGBA8 }, width, height, false)?
+                if r.textures.remove(id) is .Some(old) { drop_texture(old) }
+                r.textures.insert(id, t)
+                let empty: Vec<u8> = [0u8 for _ in 0..width.to_u64() * height.to_u64() * size]
+                let _ = com_do(r.context, WRITE_TEXTURE, [t.texture, 0, 0, DirectCalls.address_of(empty, r.room, std.ffi.CSize.from_u64(0)), width.to_u64() * size, 0])
+            }
+            .Write { id, tile, first_byte } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                let size: u64 = if id.kind() == .MaskPage { 1 } else { 4 }
+                // D3D11_BOX: left, top, front, right, bottom, back.
+                let part = r.put([tile.u.to_u32(), tile.v.to_u32(), 0, tile.u.to_u32() + tile.w.to_u32(), tile.v.to_u32() + tile.h.to_u32(), 1])
+                let _ = com_do(r.context, WRITE_TEXTURE, [t.texture, 0, part, bytes + first_byte, tile.w.to_u64() * size, 0])
+            }
+            .Remove { id } => { if r.textures.remove(id) is .Some(old) { drop_texture(old) } }
+        }
+    }
+}
+
+// Drawing.
+
+/// Draws one frame that ends in `target`, of `w` by `h` pixels.
+priv fn DirectRenderer.draw(mut r: DirectRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, target: u64, w: u32, h: u32) needs { DirectCalls } fails { DirectError } {
+    r.upload(s, d)?
+    r.update(u)?
+    while r.layers.len() < s.groups.len() { r.layers.push(DirectTexture {}) }
+    let c = r.context
+    // Triangles that share a side with the one before.
+    let _ = com_do(c, SHAPE, [5, 0, 0, 0, 0, 0])
+    let _ = com_do(c, RASTER, [r.raster, 0, 0, 0, 0, 0])
+    let _ = com_do(c, BLEND, [r.blend, 0, 0xffff_ffff, 0, 0, 0])
+    let views: [u32; 24] = [0; 24]
+    for i in 0..DX_ARRAYS {
+        views[i * 2] = (r.buffers[i].view & 0xffff_ffff).to_u32()
+        views[i * 2 + 1] = (r.buffers[i].view >> 32).to_u32()
+    }
+    let list = r.put(views)
+    for stage in [VERTEX_VIEWS, PIXEL_VIEWS] { let _ = com_do(c, stage, [0, DX_ARRAYS, list, 0, 0, 0]) }
+    let list = r.put_object(r.constants)
+    for stage in [VERTEX_CONSTANTS, PIXEL_CONSTANTS] { let _ = com_do(c, stage, [0, 1, list, 0, 0, 0]) }
+    for p in d.passes {
+        match p.target {
+            .Window => r.run(d, p, target, w, h)?
+            .Group { id } => {
+                let layer = r.room_for(id, (p.pixels.x1 - p.pixels.x0).to_u32(), (p.pixels.y1 - p.pixels.y0).to_u32())?
+                r.run(d, p, layer.target, layer.w, layer.h)?
+            }
+        }
+    }
+}
+
+/// Where the address of one object lies for the next call.
+priv fn DirectRenderer.put_object(r: DirectRenderer, object: u64) -> u64 needs { DirectCalls } { r.put([(object & 0xffff_ffff).to_u32(), (object >> 32).to_u32()]) }
+
+/// The texture for group `id`, at least `w` by `h`.
+priv fn DirectRenderer.room_for(mut r: DirectRenderer, id: u32, w: u32, h: u32) -> DirectTexture needs { DirectCalls } fails { DirectError } {
+    let old = r.layers[id]
+    if old.w >= w && old.h >= h { return old }
+    let layer = r.new_texture(DX_BGRA8, std.num.max(old.w, w), std.num.max(old.h, h), true)?
+    r.layers[id] = layer
+    drop_texture(old)
+    layer
+}
+
+/// Draws one pass into a picture of `w` by `h` pixels.
+priv fn DirectRenderer.run(mut r: DirectRenderer, d: ichor.scene.DrawList, pass: ichor.scene.Pass, target: u64, w: u32, h: u32) needs { DirectCalls } fails { DirectError } {
+    let c = r.context
+    // A picture cannot be read and drawn into at once.
+    let _ = com_do(c, PIXEL_VIEWS, [DX_PAGE, 1, r.put_object(0), 0, 0, 0])
+    let _ = com_do(c, TARGETS, [1, r.put_object(target), 0, 0, 0, 0])
+    // With premultiplied alpha, like everything that is drawn over it.
+    let k = (if pass.target is .Window { d.background } else { ichor.Color {} }).channels()
+    let (at, four) = (r.room + 64, std.ffi.CSize.from_u64(16))
+    DirectCalls.put_floats(at, [k[0] * k[3], k[1] * k[3], k[2] * k[3], k[3]], four)
+    let _ = com_do(c, CLEAR, [target, at, 0, 0, 0, 0])
+    DirectCalls.put_floats(at, [0.0, 0.0, w.to_f32(), h.to_f32(), 0.0, 1.0], std.ffi.CSize.from_u64(24))
+    let _ = com_do(c, VIEWPORTS, [1, at, 0, 0, 0, 0])
+    let info = DrawInfo { x: pass.pixels.x0.to_f32(), y: pass.pixels.y0.to_f32(), w: w.to_f32(), h: h.to_f32(), scale: d.scale }
+    for i in pass.first_batch..pass.first_batch + pass.batch_count {
+        let batch = d.batches[i]
+        let texture: u64 = 0
+        let pipe = match batch.kind {
+            .Plain => r.pipes.plains
+            .Shadows => r.pipes.shadows
+            .Quads => r.pipes.quads
+            .Outlines => r.pipes.outlines
+            .Images { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                texture = t.view
+                r.pipes.images
+            }
+            .Glyphs { texture: id } => {
+                let .Some(t) = r.textures.lookup(id) else { continue }
+                texture = t.view
+                if batch.direct { r.pipes.direct } else { r.pipes.glyphs }
+            }
+            .Group { id } => {
+                let place = d.slots[batch.first].pixels
+                info.origin_x = place.x0.to_f32()
+                info.origin_y = place.y0.to_f32()
+                texture = r.layers[id].view
+                r.pipes.group
+            }
+        }
+        let _ = com_do(c, VERTEX_SHADER, [pipe.vertex, 0, 0, 0, 0, 0])
+        let _ = com_do(c, PIXEL_SHADER, [pipe.pixel, 0, 0, 0, 0, 0])
+        if texture != 0 { let _ = com_do(c, PIXEL_VIEWS, [DX_PAGE, 1, r.put_object(texture), 0, 0, 0]) }
+        info.first = batch.first
+        DirectCalls.put_info(r.map(r.constants)?, info, std.ffi.CSize.from_u64(std.mem.size_of<DrawInfo>()))
+        let _ = com_do(c, UNMAP, [r.constants, 0, 0, 0, 0, 0])
+        let _ = com_do(c, DRAW, [4, batch.count.to_u64(), 0, 0, 0, 0])
+    }
+}
+
+/// What one offscreen picture cost, in nanoseconds.
+@derive(Copy)
+pub struct DirectTiming {
+    /// The CPU's time to copy the scene and record the commands.
+    pub encode_ns: u64
+    /// From giving it to the GPU until the picture was there.
+    pub wait_ns: u64
+}
+
+/// Applies `u`, draws `d`, and waits for the pixels. For tests and screenshots. After a failure pass `u` again.
+pub fn DirectRenderer.render(mut r: DirectRenderer, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates, mut out: ichor.render.Picture) -> DirectTiming
+    needs { DirectCalls } fails { DirectError }
+{
+    out.reset(d.width.to_u32(), d.height.to_u32())
+    if out.pixels.len() == 0 { return DirectTiming { encode_ns: 0, wait_ns: 0 } }
+    let start = std.perf.now_ns()
+    let target = r.new_texture(DX_BGRA8, out.w, out.h, true)?
+    defer drop_texture(target)
+    // The CPU can read this one, and shaders cannot.
+    let copy = r.make(r.device, NEW_TEXTURE, [r.put([out.w, out.h, 1, 1, DX_BGRA8, 1, 0, 3, 0, 0x2_0000, 0]), 0, r.room, 0, 0, 0], "make a picture to read")?
+    defer drop_object(copy)
+    r.draw(s, d, u, target.target, out.w, out.h)?
+    let _ = com_do(r.context, COPY, [copy, target.texture, 0, 0, 0, 0])
+    let given = std.perf.now_ns()
+    // Waits for the GPU. The bytes of a row in memory follow the address.
+    direct_done(com_do(r.context, MAP, [copy, 0, 1, 0, r.room, 0]), "read the picture")?
+    let end = std.perf.now_ns()
+    let from = r.answer()
+    let pitch: u64 = 0
+    DirectCalls.take_word(mut pitch, r.room + 8, std.ffi.CSize.from_u64(4))
+    let row = out.w.to_u64() * 4
+    let line: Vec<u8> = [0u8 for _ in 0..row]
+    for y in 0..out.h.to_u64() {
+        DirectCalls.take_bytes(mut line, from + y * pitch, std.ffi.CSize.from_u64(row))
+        for x in 0..out.w.to_u64() {
+            let at = y * row + x * 4
+            out.pixels[at] = line[x * 4 + 2]
+            out.pixels[at + 1] = line[x * 4 + 1]
+            out.pixels[at + 2] = line[x * 4]
+            out.pixels[at + 3] = line[x * 4 + 3]
+        }
+    }
+    let _ = com_do(r.context, UNMAP, [copy, 0, 0, 0, 0, 0])
+    DirectTiming { encode_ns: given - start, wait_ns: end - given }
+}
+
+// The window.
+
+/// Applies `u` and shows `d` in a window. The window outlives the renderer, or a call with another one.
+///
+/// Returns false when Direct3D refused something that the frame needs. The window then keeps what it shows. Pass `u` again,
+/// but not at once.
+pub fn DirectRenderer.present(mut r: DirectRenderer, window: u64, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) -> bool needs { DirectCalls } {
+    if d.width == 0 || d.height == 0 { return false }
+    match try r.show(window, s, d, u) {
+        .Ok(_) => true
+        .Err(_) => {
+            r.drop_window()
+            false
+        }
+    }
+}
+
+/// How many nanoseconds the last `present` waited until the window could take another frame. It does when frames come
+/// faster than the display shows them.
+pub fn DirectRenderer.waited(r: DirectRenderer) -> u64 { r.waited }
+
+priv fn DirectRenderer.show(mut r: DirectRenderer, window: u64, s: ichor.scene.Scene, d: ichor.scene.DrawList, u: ichor.scene.TextureUpdates) needs { DirectCalls } fails { DirectError } {
+    let (w, h): (u32, u32) = (d.width.to_u32(), d.height.to_u32())
+    if r.window != window { r.use_window(window, w, h)? }
+    if r.picture.w != w || r.picture.h != h {
+        // Nothing may hold on to the old pictures.
+        r.drop_picture()
+        direct_done(com_do(r.chain, RESIZE, [0, w.to_u64(), h.to_u64(), 0, 0x40, 0]), "change the size of the window's pictures")?
+    }
+    if r.picture.target == 0 {
+        let texture = r.make(r.chain, PICTURE, [0, r.put(D3D_TEXTURE), r.room, 0, 0, 0], "get a picture of the window")?
+        r.picture = DirectTexture { texture, w, h }
+        r.picture.target = r.make(r.device, NEW_TARGET, [texture, 0, r.room, 0, 0, 0], "draw into the window")?
+    }
+    let asked = std.perf.now_ns()
+    if r.ready != 0 { let _ = DirectCalls.wait(r.ready, DX_PATIENCE) }
+    r.waited = std.perf.now_ns() - asked
+    r.draw(s, d, u, r.picture.target, w, h)?
+    // With the next refresh of the display.
+    direct_done(com_do(r.chain, PRESENT, [1, 0, 0, 0, 0, 0]), "show a frame")?
+}
+
+priv fn DirectRenderer.use_window(mut r: DirectRenderer, window: u64, w: u32, h: u32) needs { DirectCalls } fails { DirectError } {
+    r.drop_window()
+    // Only the factory that made the device can make pictures for it.
+    let device = r.make(r.device, AS, [r.put(DXGI_DEVICE), r.room, 0, 0, 0, 0], "reach the display")?
+    defer drop_object(device)
+    let adapter = r.make(device, ADAPTER, [r.room, 0, 0, 0, 0, 0], "reach the display")?
+    defer drop_object(adapter)
+    let factory = r.make(adapter, PARENT, [r.put(DXGI_FACTORY_2), r.room, 0, 0, 0, 0], "reach the display")?
+    defer drop_object(factory)
+    // DXGI_SWAP_CHAIN_DESC1: two pictures that are never stretched and never kept, opaque, with something to wait for.
+    let desc = r.put([w, h, DX_BGRA8, 0, 1, 0, DX_DRAWN_TO, 2, 1, 4, 3, 0x40])
+    r.chain = r.make(factory, NEW_CHAIN, [r.device, window, desc, 0, 0, r.room], "make pictures of the window")?
+    // Alt with Enter belongs to the program.
+    let _ = com_do(factory, LEAVE_KEYS, [window, 2, 0, 0, 0, 0])
+    let chain = r.make(r.chain, AS, [r.put(DXGI_CHAIN_2), r.room, 0, 0, 0, 0], "reach the window")?
+    // One frame may wait for the display, so that what the user sees is as new as it can be.
+    let _ = com_do(chain, QUEUE_LENGTH, [1, 0, 0, 0, 0, 0])
+    r.ready = com_do(chain, READY, [0; 6])
+    drop_object(chain)
+    r.picture = DirectTexture { w, h }
+    r.window = window
+}
+
+/// Lets go of the picture of the window, which the GPU forgets with everything else that it was told to use.
+priv fn DirectRenderer.drop_picture(mut r: DirectRenderer) needs { DirectCalls } {
+    if r.context != 0 {
+        let _ = com_do(r.context, CLEAR_STATE, [0; 6])
+        let _ = com_do(r.context, FLUSH, [0; 6])
+    }
+    drop_texture(r.picture)
+    r.picture = DirectTexture {}
+}
+
+priv fn DirectRenderer.drop_window(mut r: DirectRenderer) needs { DirectCalls } {
+    r.drop_picture()
+    if r.ready != 0 { let _ = DirectCalls.close(r.ready) }
+    drop_object(r.chain)
+    // A window takes a new chain only once the old one is gone.
+    if r.context != 0 { let _ = com_do(r.context, FLUSH, [0; 6]) }
+    r.ready = 0
+    r.chain = 0
+    r.window = 0
+}

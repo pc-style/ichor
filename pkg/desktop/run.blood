@@ -1,11 +1,11 @@
 namespace ichor.desktop
 
-/// Everything `run` needs, on macOS and on Linux. Only the `main` of a program can provide it, because Blood lets no
+/// Everything `run` needs, on macOS, Linux and Windows. Only the `main` of a program can provide it, because Blood lets no
 /// library decide that native code runs.
 pub bundle Native = { ichor.platform.Native, Gpu, ichor.app.Tool.Off }
 
-/// The GPU's functions: those of Metal on macOS, and those of Vulkan on Linux.
-pub bundle Gpu = { ichor.render.MetalCalls, ichor.vulkan.VulkanCalls }
+/// The GPU's functions: those of Metal on macOS, of Vulkan on Linux and of Direct3D on Windows.
+pub bundle Gpu = { ichor.render.MetalCalls, ichor.vulkan.VulkanCalls, ichor.direct3d.DirectCalls }
 
 /// Opens a window, shows the `ichor.View` of `state` in it, and returns the state once the user closed the window
 /// or quit.
@@ -75,12 +75,13 @@ pub fn run_windows_jobs<S: ichor.app.Windows<W> + ichor.work.Program<J, R> + std
     }?
 }
 
-/// What draws in one window. Blood leaves out the code of the other system only behind `std.os.target()`, so everything
+/// What draws in one window. Blood leaves out the code of another system only behind `std.os.target()`, so everything
 /// that names a renderer asks.
 linear struct Screen {
-    /// One of the two has one renderer: the first on macOS, the second on Linux.
+    /// One of the three has one renderer: the first on macOS, the second on Linux, the third on Windows.
     metal: Vec<ichor.render.MetalRenderer>
     vulkan: Vec<ichor.vulkan.VulkanRenderer>
+    direct: Vec<ichor.direct3d.DirectRenderer>
     list: ichor.scene.DrawList
     /// The Metal renderer knows the window's layer.
     attached: bool
@@ -91,12 +92,17 @@ fn Screen.new() -> Screen needs { Gpu } fails { ichor.platform.Refused } {
         let gpu = ichor.render.MetalRenderer.new() catch { ichor.render.MetalError { reason } => fail ichor.platform.Refused { reason } }
         let metal: Vec<ichor.render.MetalRenderer> = []
         metal.push(move gpu)
-        Screen { metal: move metal, vulkan: [], list: ichor.scene.DrawList.new(), attached: false }
+        Screen { metal: move metal, vulkan: [], direct: [], list: ichor.scene.DrawList.new(), attached: false }
+    } else if std.os.target() is .Windows {
+        let gpu = ichor.direct3d.DirectRenderer.new() catch { ichor.direct3d.DirectError { reason } => fail ichor.platform.Refused { reason } }
+        let direct: Vec<ichor.direct3d.DirectRenderer> = []
+        direct.push(move gpu)
+        Screen { metal: [], vulkan: [], direct: move direct, list: ichor.scene.DrawList.new(), attached: false }
     } else {
         let gpu = ichor.vulkan.VulkanRenderer.new(true) catch { ichor.vulkan.VulkanError { reason } => fail ichor.platform.Refused { reason } }
         let vulkan: Vec<ichor.vulkan.VulkanRenderer> = []
         vulkan.push(move gpu)
-        Screen { metal: [], vulkan: move vulkan, list: ichor.scene.DrawList.new(), attached: false }
+        Screen { metal: [], vulkan: move vulkan, direct: [], list: ichor.scene.DrawList.new(), attached: false }
     }
 }
 
@@ -114,12 +120,11 @@ fn Screen.draw(
         if !s.attached { s.metal[0].attach(layer) }
         s.attached = true
         (s.metal[0].present(layer, scene, s.list, textures, frame.live), s.metal[0].waited())
+    } else if std.os.target() is .Windows {
+        let .Windows { window } = surface.native() else { return .Shown }
+        (s.direct[0].present(window, scene, s.list, textures), s.direct[0].waited())
     } else {
-        let (display, window): (u64, u64) = match surface.native() {
-            .X11 { display, window } => (display, window)
-            .Windows { window } => (0, window)
-            _ => { return .Shown }
-        }
+        let .X11 { display, window } = surface.native() else { return .Shown }
         (s.vulkan[0].present(display, window, scene, s.list, textures), s.vulkan[0].waited())
     }
     if !shown { return .Failed }
@@ -127,13 +132,14 @@ fn Screen.draw(
     if waited > frame.period / 4 { .Waited } else { .Shown }
 }
 
-/// Takes a renderer of the other system, which there never is.
+/// Takes a renderer of another system, which there never is.
 fn never<T: ?Discard>(move gpu: T) requires false { never(move gpu) }
 
 fn Screen.release(move s: Screen) needs { Gpu } {
-    let Screen { metal, vulkan, .. } = move s
+    let Screen { metal, vulkan, direct, .. } = move s
     for r in move metal { if std.os.target() is .MacOs { ichor.render.MetalRenderer.release(move r) } else { never(move r) } }
-    for r in move vulkan { if std.os.target() is .MacOs { never(move r) } else { ichor.vulkan.VulkanRenderer.release(move r) } }
+    for r in move vulkan { if std.os.target() is .Linux { ichor.vulkan.VulkanRenderer.release(move r) } else { never(move r) } }
+    for r in move direct { if std.os.target() is .Windows { ichor.direct3d.DirectRenderer.release(move r) } else { never(move r) } }
 }
 
 /// A screen for each window. They cannot share one, because two windows use the same names for
